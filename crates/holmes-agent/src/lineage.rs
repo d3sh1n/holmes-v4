@@ -152,10 +152,11 @@ fn gist_of(value: &Value, is_error: bool) -> String {
         return format!("batch {} row(s), {blocked} failed", rows.len());
     }
     if let Some(receipts) = value.get("receipts_harvested").and_then(Value::as_u64) {
-        return format!(
-            "exit={:?} receipts_harvested={receipts}",
-            value.get("exit_code")
-        );
+        let exit_str = value
+            .get("exit_code")
+            .map(Value::to_string)
+            .unwrap_or_else(|| "null".into());
+        return format!("exit={exit_str} receipts_harvested={receipts}");
     }
     if let Some(exit) = value.get("exit_code") {
         return format!("exit={exit}");
@@ -340,22 +341,38 @@ pub fn lineage_prompt(broker: &RuntimeBroker, intent: &Intent) -> Option<String>
     }
     let mut out = String::new();
     for (kind, hash) in &sources {
-        let block = render_capsule(broker, kind, hash);
-        if out.len() + block.len() > MAX_PROMPT_CHARS {
+        let rem = MAX_PROMPT_CHARS.saturating_sub(out.len());
+        if rem < 280 {
+            break;
+        }
+        let block = render_capsule(broker, kind, hash, rem);
+        if block.is_empty() || out.len() + block.len() > MAX_PROMPT_CHARS {
             break;
         }
         out.push_str(&block);
-        out.push('\n');
+        if out.len() < MAX_PROMPT_CHARS {
+            out.push('\n');
+        }
     }
     (!out.is_empty()).then(|| out)
 }
 
-fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str) -> String {
+fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str, max_bytes: usize) -> String {
     let Ok(bytes) = broker.store().read_artifact(hash) else {
-        return format!("Capsule {hash} could not be read.\n");
+        let msg = format!("Capsule {hash} could not be read.\n");
+        return if msg.len() <= max_bytes {
+            msg
+        } else {
+            String::new()
+        };
     };
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return format!("Capsule {hash} is not readable JSON.\n");
+        let msg = format!("Capsule {hash} is not readable JSON.\n");
+        return if msg.len() <= max_bytes {
+            msg
+        } else {
+            String::new()
+        };
     };
     let text = |pointer: &str| {
         value
@@ -370,7 +387,7 @@ fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str) -> String {
     } else {
         settlement
     };
-    let mut lines = vec![format!(
+    let header = format!(
         "From {kind} `{}` ({}): attempt by {} — {} turn(s), ended {}. Takeaway: {}",
         text("/intent_id"),
         clip(&text("/intent_title"), 80),
@@ -378,36 +395,83 @@ fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str) -> String {
         value.get("turns").and_then(Value::as_u64).unwrap_or(0),
         text("/outcome"),
         clip(&takeaway, 220)
-    )];
+    );
+    let findings_line = value
+        .get("findings_proposed")
+        .and_then(Value::as_array)
+        .filter(|f| !f.is_empty())
+        .map(|findings| {
+            let ids: Vec<&str> = findings.iter().filter_map(Value::as_str).collect();
+            format!("Findings already proposed: {}", ids.join(", "))
+        });
+    let hash_disp: String = hash.chars().take(64).collect();
+    let footer = format!(
+        "Do not repeat these calls unless something changed. Full capsule: fs_read(\"artifact:{hash_disp}\")."
+    );
+
+    let reserved = header.len()
+        + 1
+        + footer.len()
+        + 2
+        + findings_line.as_ref().map(|l| l.len() + 1).unwrap_or(0);
+    if reserved > max_bytes {
+        let minimal = format!("{header}\n{footer}\n");
+        return if minimal.len() <= max_bytes {
+            minimal
+        } else {
+            String::new()
+        };
+    }
+
+    let mut body_budget = max_bytes.saturating_sub(reserved);
+    let mut call_lines_rev: Vec<String> = Vec::new();
+    let mut calls_total = 0usize;
     if let Some(calls) = value.get("tool_calls").and_then(Value::as_array) {
-        lines.push(format!("Already tried ({} call(s)):", calls.len()));
-        for call in calls.iter().rev().take(MAX_PROMPT_CALLS).rev() {
-            let args = call.get("args").and_then(Value::as_str).unwrap_or("");
-            let artifact = call
-                .get("artifact")
-                .and_then(Value::as_str)
-                .map(|hash| format!(" artifact={}", &hash[..12.min(hash.len())]))
-                .unwrap_or_default();
-            lines.push(format!(
-                " {}. {}{}{} → {}{}",
-                call.get("seq").and_then(Value::as_u64).unwrap_or(0),
-                call.get("tool").and_then(Value::as_str).unwrap_or("?"),
-                if args.is_empty() { "" } else { " " },
-                clip(args, 90),
-                call.get("gist").and_then(Value::as_str).unwrap_or("?"),
-                artifact
-            ));
+        calls_total = calls.len();
+        let sub_header = format!("Already tried ({calls_total} call(s)):");
+        if body_budget > sub_header.len() + 64 {
+            body_budget = body_budget.saturating_sub(sub_header.len() + 64);
+            for call in calls.iter().rev().take(MAX_PROMPT_CALLS) {
+                let args = call.get("args").and_then(Value::as_str).unwrap_or("");
+                let artifact = call
+                    .get("artifact")
+                    .and_then(Value::as_str)
+                    .map(|h| format!(" artifact={}", h.chars().take(12).collect::<String>()))
+                    .unwrap_or_default();
+                let line = format!(
+                    " {}. {}{}{} → {}{}",
+                    call.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                    call.get("tool").and_then(Value::as_str).unwrap_or("?"),
+                    if args.is_empty() { "" } else { " " },
+                    clip(args, 90),
+                    call.get("gist").and_then(Value::as_str).unwrap_or("?"),
+                    artifact
+                );
+                if line.len() + 1 > body_budget {
+                    break;
+                }
+                body_budget = body_budget.saturating_sub(line.len() + 1);
+                call_lines_rev.push(line);
+            }
         }
     }
-    if let Some(findings) = value.get("findings_proposed").and_then(Value::as_array)
-        && !findings.is_empty()
-    {
-        let ids: Vec<&str> = findings.iter().filter_map(Value::as_str).collect();
-        lines.push(format!("Findings already proposed: {}", ids.join(", ")));
+    call_lines_rev.reverse();
+
+    let mut lines = vec![header];
+    if calls_total > 0 {
+        lines.push(format!("Already tried ({calls_total} call(s)):"));
+        if calls_total > call_lines_rev.len() {
+            lines.push(format!(
+                " … ({} earlier call(s) omitted for prompt budget; read full capsule artifact)",
+                calls_total - call_lines_rev.len()
+            ));
+        }
+        lines.extend(call_lines_rev);
     }
-    lines.push(format!(
-        "Do not repeat these calls unless something changed. Full capsule: fs_read(\"artifact:{hash}\")."
-    ));
+    if let Some(fl) = findings_line {
+        lines.push(fl);
+    }
+    lines.push(footer);
     lines.join("\n") + "\n"
 }
 

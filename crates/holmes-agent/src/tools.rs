@@ -230,7 +230,7 @@ impl ToolExecutor {
         if name == "fs_read"
             && let Some(p) = args.get("path").and_then(Value::as_str)
         {
-            let lc = p.to_ascii_lowercase();
+            let lc = p.trim().to_ascii_lowercase();
             if lc.ends_with(".js")
                 || lc.ends_with(".map")
                 || lc.ends_with(".wasm")
@@ -245,6 +245,86 @@ impl ToolExecutor {
             }
         }
         self.execute(ctx, name, args).await
+    }
+
+    /// Execution-layer role permission matrix (enforced fail-closed before MCP, extra tools, or native dispatch).
+    pub fn is_tool_permitted_for_role(&self, role: ActorRole, tool_name: &str) -> bool {
+        if matches!(role, ActorRole::Operator | ActorRole::Runtime) {
+            return true;
+        }
+        if tool_name.starts_with("mcp__") {
+            return matches!(
+                role,
+                ActorRole::Lead | ActorRole::Worker | ActorRole::Verifier
+            );
+        }
+        if self
+            .extra_tools
+            .iter()
+            .any(|extra| extra.definition().name == tool_name)
+        {
+            return matches!(role, ActorRole::Lead | ActorRole::Worker);
+        }
+        match role {
+            ActorRole::Curator => {
+                matches!(
+                    tool_name,
+                    "list_findings_detail" | "fs_read" | "curate_findings"
+                )
+            }
+            ActorRole::Strategist => matches!(
+                tool_name,
+                "fs_read"
+                    | "read_endpoint_coverage"
+                    | "discover_asset"
+                    | "record_primitive"
+                    | "record_dead_end"
+                    | "upsert_intent"
+                    | "upsert_goal"
+                    | "upsert_gap"
+                    | "upsert_product_model"
+                    | "upsert_invariant"
+                    | "upsert_hypothesis"
+                    | "search_mind_palace"
+            ),
+            ActorRole::Worker => matches!(
+                tool_name,
+                "web_surface_probe"
+                    | "http_request"
+                    | "http_batch"
+                    | "auth_diff_probe"
+                    | "browser_render"
+                    | "oob_probe"
+                    | "shell_exec"
+                    | "fs_read"
+                    | "fs_write"
+                    | "fs_list"
+                    | "fs_search"
+                    | "crystallize_tool"
+                    | "run_crystallized_tool"
+                    | "read_endpoint_coverage"
+                    | "discover_asset"
+                    | "complete_intent"
+                    | "record_primitive"
+                    | "record_dead_end"
+                    | "save_auth_profile"
+                    | "search_mind_palace"
+                    | "propose_finding"
+            ),
+            ActorRole::Verifier => matches!(
+                tool_name,
+                "http_request"
+                    | "http_batch"
+                    | "browser_render"
+                    | "shell_exec"
+                    | "fs_read"
+                    | "fs_list"
+                    | "fs_search"
+                    | "run_crystallized_tool"
+            ),
+            ActorRole::Lead => true,
+            ActorRole::Operator | ActorRole::Runtime => true,
+        }
     }
 
     /// Return role-appropriate, de-academicized veteran tool definitions:
@@ -484,32 +564,32 @@ impl ToolExecutor {
             defs.push(endpoint_coverage_tool_def());
         }
 
-        // Core Field Attack-Graph Actions (lean 5-tool kit shared across field roles).
+        // Core Field Attack-Graph Actions (lean field kit; Strategist plans via upsert_intent, never complete_intent).
         if matches!(
             role,
             ActorRole::Lead | ActorRole::Worker | ActorRole::Strategist
         ) {
-            defs.extend([
-                ToolDefinition {
-                    name: "discover_asset".into(),
-                    description: "Record an OSINT-discovered network asset (web_origin, domain_wildcard, host_port, or cidr) tied to a declared Organization/Wildcard target. High-confidence assets auto-promote into active Case Scope.".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string", "description": "Optional lowercase slug ID (auto-generated if omitted)" },
-                            "source_target_key": { "type": "string", "description": "Originating target key (e.g. 'org:acme-src' or '*.acme.com')" },
-                            "kind": { "type": "string", "enum": ["web_origin", "domain_wildcard", "host_port", "cidr"] },
-                            "value": { "type": "string", "description": "Asset value (e.g. 'https://portal.acme.com', '*.acme.cn', 'api.acme.com:8443', or '203.0.113.0/24')" },
-                            "exclude_hosts": { "type": "array", "items": { "type": "string" } },
-                            "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
-                            "source": { "type": "string", "description": "OSINT source (e.g. 'crt.sh', 'dns_cname', 'rdap', 'js_bundle')" },
-                            "attribution_evidence": { "type": "string", "description": "Concrete attribution proof linking this asset to the declared company/target" },
-                            "artifact_hashes": { "type": "array", "items": { "type": "string" } }
-                        },
-                        "required": ["source_target_key", "value", "confidence", "source", "attribution_evidence"]
-                    }),
-                },
-                ToolDefinition {
+            defs.push(ToolDefinition {
+                name: "discover_asset".into(),
+                description: "Record an OSINT-discovered network asset (web_origin, domain_wildcard, host_port, or cidr) tied to a declared Organization/Wildcard target. High-confidence assets auto-promote into active Case Scope.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Optional lowercase slug ID (auto-generated if omitted)" },
+                        "source_target_key": { "type": "string", "description": "Originating target key (e.g. 'org:acme-src' or '*.acme.com')" },
+                        "kind": { "type": "string", "enum": ["web_origin", "domain_wildcard", "host_port", "cidr"] },
+                        "value": { "type": "string", "description": "Asset value (e.g. 'https://portal.acme.com', '*.acme.cn', 'api.acme.com:8443', or '203.0.113.0/24')" },
+                        "exclude_hosts": { "type": "array", "items": { "type": "string" } },
+                        "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+                        "source": { "type": "string", "description": "OSINT source (e.g. 'crt.sh', 'dns_cname', 'rdap', 'js_bundle')" },
+                        "attribution_evidence": { "type": "string", "description": "Concrete attribution proof linking this asset to the declared company/target" },
+                        "artifact_hashes": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["source_target_key", "value", "confidence", "source", "attribution_evidence"]
+                }),
+            });
+            if matches!(role, ActorRole::Lead | ActorRole::Worker) {
+                defs.push(ToolDefinition {
                     name: "complete_intent".into(),
                     description: "Finish or park an Intent with a 1-sentence `summary` + optional `artifact_hashes`. Pass `outcome=\"parked\"` + `blocker_capability` (e.g. 'auth_session', 'ssrf_pivot', 'request_signer') when blocked by missing prerequisites so Reactive Graph Search wakes it automatically once acquired.".into(),
                     parameters: json!({
@@ -523,7 +603,9 @@ impl ToolExecutor {
                         },
                         "required": ["outcome", "summary"]
                     }),
-                },
+                });
+            }
+            defs.extend([
                 ToolDefinition {
                     name: "record_primitive".into(),
                     description: "Record an acquired capability Primitive (e.g. `auth_session`, `ssrf_pivot`, `file_read`, `request_signer`, `sql_injection`) citing 64-char hex `artifact_hashes`. Automatically bridges matching Gaps and wakes Parked Intents!".into(),
@@ -876,6 +958,23 @@ impl ToolExecutor {
             };
         }
 
+        // Enforce strict per-role permission matrix BEFORE MCP, extra_tools, or native dispatch.
+        if !self.is_tool_permitted_for_role(ctx.actor, tool_name) {
+            let msg = if ctx.actor == ActorRole::Worker && tool_name == "upsert_intent" {
+                "Single-Planner Authority: Workers cannot spawn or mutate Intents via `upsert_intent`. Finish your current Intent and append `[LEAD-FOR-PLANNER] <1-line clue>` to `RECON_STATE.md` (`mode=\"append\"`) so Strategist/Lead schedules follow-up work!".to_string()
+            } else {
+                format!(
+                    "Role permission denied: actor `{:?}` is not permitted to invoke tool `{tool_name}`.",
+                    ctx.actor
+                )
+            };
+            return ToolExecutionOutput {
+                content: json!({ "error": msg }).to_string(),
+                is_error: true,
+                proposed_finding_id: None,
+            };
+        }
+
         // External MCP bridge (`mcp__<server>__<tool>`).
         if let Some(rest) = tool_name.strip_prefix("mcp__")
             && let Some((server, remote_tool)) = rest.split_once("__")
@@ -925,22 +1024,39 @@ impl ToolExecutor {
             };
         }
 
-        if server == "chrome-hook" {
-            let state = match self.broker.store().read_arc() {
-                Ok(s) => s,
-                Err(err) => {
-                    return ToolExecutionOutput {
-                        content: json!({ "error": format!("failed to read Case state: {err}") })
-                            .to_string(),
-                        is_error: true,
-                        proposed_finding_id: None,
-                    };
-                }
+        let state = match self.broker.store().read_arc() {
+            Ok(s) => s,
+            Err(err) => {
+                return ToolExecutionOutput {
+                    content: json!({ "error": format!("failed to read Case state: {err}") })
+                        .to_string(),
+                    is_error: true,
+                    proposed_finding_id: None,
+                };
+            }
+        };
+        if state.operational_state != CaseOperationalState::Active && remote_tool != "browser_close"
+        {
+            return ToolExecutionOutput {
+                content: json!({
+                    "error": format!(
+                        "Case '{}' is {:?}; MCP execution blocked (`{server}:{remote_tool}`)",
+                        state.case_id, state.operational_state
+                    )
+                })
+                .to_string(),
+                is_error: true,
+                proposed_finding_id: None,
             };
+        }
+
+        if server == "chrome-hook" {
             if !args.is_object() {
                 args = json!({});
             }
-            // Fail-closed Case Scope enforcement on target URLs (`url`, `start_url`) and loopback guard on `cdp_url`.
+            let mut stripped_unknown_args: Vec<String> = Vec::new();
+            let mut arg_warning: Option<String> = None;
+            // Fail-closed Case Scope + Ban + DNS SSRF enforcement on target URLs (`url`, `start_url`) and loopback guard on `cdp_url`.
             for url_field in ["url", "start_url"] {
                 if let Some(raw_url) = args
                     .get(url_field)
@@ -948,50 +1064,15 @@ impl ToolExecutor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && *s != "about:blank")
                 {
-                    let parsed = match url::Url::parse(raw_url) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            return ToolExecutionOutput {
-                                content: json!({
-                                    "error": format!("invalid `{url_field}` '{raw_url}': {e}")
-                                })
-                                .to_string(),
-                                is_error: true,
-                                proposed_finding_id: None,
-                            };
-                        }
-                    };
-                    if !matches!(parsed.scheme(), "http" | "https") {
-                        return ToolExecutionOutput {
-                            content: json!({
-                                "error": format!("unsupported URL scheme '{}' in `{url_field}` (only http/https allowed)", parsed.scheme())
-                            })
-                            .to_string(),
-                            is_error: true,
-                            proposed_finding_id: None,
-                        };
-                    }
-                    let host = parsed.host_str().unwrap_or("");
-                    let port = parsed.port_or_known_default();
-                    if host.is_empty() || !state.is_network_in_scope(host, port) {
+                    if let Err(err) = self
+                        .broker
+                        .validate_effective_url_target(&state, raw_url)
+                        .await
+                    {
                         return ToolExecutionOutput {
                             content: json!({
                                 "error": format!(
-                                    "chrome-hook `{remote_tool}` denied: target '{host}' is outside authorized Case Scope"
-                                )
-                            })
-                            .to_string(),
-                            is_error: true,
-                            proposed_finding_id: None,
-                        };
-                    }
-                    // Operator bans bind on browser traffic exactly like on native requests.
-                    if let Some(rule) = state.policy.denied_by(&host, parsed.path()) {
-                        return ToolExecutionOutput {
-                            content: json!({
-                                "error": format!(
-                                    "chrome-hook `{remote_tool}` blocked by operator ban `{}` ({})",
-                                    rule.label, rule.reason
+                                    "chrome-hook `{remote_tool}` `{url_field}` denied: {err}"
                                 )
                             })
                             .to_string(),
@@ -1080,6 +1161,12 @@ impl ToolExecutor {
                         );
                     }
                 }
+                if remote_tool == "browser_network_dump" && obj.remove("dump_hooks").is_some() {
+                    arg_warning = Some(
+                        "`browser_network_dump` does not accept `dump_hooks`; invoke `browser_eval(dump_hooks=true)` to inspect JS crypto/XHR/fetch hooks."
+                            .to_string(),
+                    );
+                }
                 // Strip dangerous host-filesystem / binary / proxy override parameters so callers
                 // can never trigger arbitrary `rmtree(user_data_dir)`, spawn custom binaries, or
                 // reroute browser traffic to an untrusted proxy.
@@ -1092,32 +1179,106 @@ impl ToolExecutor {
                     "args",
                     "host",
                     "port",
+                    "resolve_only",
                 ] {
                     obj.remove(forbidden_key);
                 }
-                for path_key in ["path", "output_path", "har_path", "file_path"] {
+                let ws_dir = self.broker.store().workspace_dir();
+                for path_key in [
+                    "path",
+                    "output_path",
+                    "har_path",
+                    "file_path",
+                    "storage_state",
+                ] {
                     if let Some(raw_p) = obj.get(path_key).and_then(Value::as_str) {
                         let trimmed = raw_p.trim();
-                        if trimmed.starts_with('/')
-                            || trimmed.contains("..")
-                            || trimmed.contains('\\')
+                        if !trimmed.is_empty() {
+                            let norm_rel = holmes_runtime::normalize_workspace_rel_path(trimmed);
+                            if norm_rel.is_empty()
+                                || norm_rel.starts_with('/')
+                                || norm_rel.contains("..")
+                                || norm_rel.contains('\\')
+                            {
+                                return ToolExecutionOutput {
+                                    content: json!({
+                                        "error": format!("chrome-hook `{remote_tool}` `{path_key}` must be a safe workspace-relative path (got '{raw_p}')")
+                                    })
+                                    .to_string(),
+                                    is_error: true,
+                                    proposed_finding_id: None,
+                                };
+                            }
+                            if norm_rel.eq_ignore_ascii_case("auth_profiles.json") {
+                                return ToolExecutionOutput {
+                                    content: json!({
+                                        "error": format!("chrome-hook `{remote_tool}` `{path_key}` cannot target protected `auth_profiles.json`; use `save_auth_profile` or choose another workspace filename.")
+                                    })
+                                    .to_string(),
+                                    is_error: true,
+                                    proposed_finding_id: None,
+                                };
+                            }
+                            let confined = match holmes_runtime::resolve_jailed_path(
+                                &ws_dir, &norm_rel, false,
+                            ) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    return ToolExecutionOutput {
+                                        content: json!({
+                                            "error": format!("chrome-hook `{remote_tool}` `{path_key}` rejected by workspace jail: {err}")
+                                        })
+                                        .to_string(),
+                                        is_error: true,
+                                        proposed_finding_id: None,
+                                    };
+                                }
+                            };
+                            obj.insert(
+                                path_key.into(),
+                                json!(confined.to_string_lossy().into_owned()),
+                            );
+                        }
+                    }
+                }
+                if let Some(raw_payloads) = obj.get("payloads").and_then(Value::as_str) {
+                    let trimmed = raw_payloads.trim();
+                    if let Some(at_file) = trimmed.strip_prefix('@') {
+                        let norm_rel = holmes_runtime::normalize_workspace_rel_path(at_file);
+                        if norm_rel.is_empty()
+                            || norm_rel.starts_with('/')
+                            || norm_rel.contains("..")
+                            || norm_rel.contains('\\')
+                            || norm_rel.eq_ignore_ascii_case("auth_profiles.json")
                         {
                             return ToolExecutionOutput {
                                 content: json!({
-                                    "error": format!("chrome-hook `{remote_tool}` `{path_key}` must be a safe workspace-relative path (got '{raw_p}')")
+                                    "error": format!("chrome-hook `{remote_tool}` `payloads` @file must be a safe workspace-relative path (got '{raw_payloads}')")
                                 })
                                 .to_string(),
                                 is_error: true,
                                 proposed_finding_id: None,
                             };
                         }
-                        if !trimmed.is_empty() {
-                            let confined = self.broker.store().workspace_dir().join(trimmed);
-                            obj.insert(
-                                path_key.into(),
-                                json!(confined.to_string_lossy().into_owned()),
-                            );
-                        }
+                        let confined = match holmes_runtime::resolve_jailed_path(
+                            &ws_dir, &norm_rel, false,
+                        ) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return ToolExecutionOutput {
+                                        content: json!({
+                                            "error": format!("chrome-hook `{remote_tool}` `payloads` @file rejected by workspace jail: {err}")
+                                        })
+                                        .to_string(),
+                                        is_error: true,
+                                        proposed_finding_id: None,
+                                    };
+                            }
+                        };
+                        obj.insert(
+                            "payloads".into(),
+                            json!(format!("@{}", confined.to_string_lossy())),
+                        );
                     }
                 }
                 if props.contains("proxy") {
@@ -1131,7 +1292,121 @@ impl ToolExecutor {
                     }
                 }
                 if !props.is_empty() {
+                    stripped_unknown_args = obj
+                        .keys()
+                        .filter(|k| !props.contains(*k))
+                        .cloned()
+                        .collect();
                     obj.retain(|k, _| props.contains(k));
+                }
+            }
+
+            // Two-stage preflight on `browser_replay`: resolve effective `(method, url)` after event lookup +
+            // `find`/`replace_with` mutation, then enforce Case Scope, Operator bans, DNS SSRF, and Risk Gate #1!
+            if remote_tool == "browser_replay" {
+                let mut preflight_args = args.clone();
+                if let Some(pobj) = preflight_args.as_object_mut() {
+                    pobj.insert("resolve_only".into(), json!(true));
+                }
+                let (pre_res, _) = match self
+                    .mcp
+                    .call_chrome_hook_for_case(
+                        &state.case_id,
+                        "browser_replay",
+                        preflight_args,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return ToolExecutionOutput {
+                            content: json!({
+                                "error": format!("chrome-hook `browser_replay` preflight failed: {err}")
+                            })
+                            .to_string(),
+                            is_error: true,
+                            proposed_finding_id: None,
+                        };
+                    }
+                };
+                let pre_payload = extract_mcp_json_payload(&pre_res).unwrap_or(pre_res);
+                if pre_payload.get("ok").and_then(Value::as_bool) == Some(false) {
+                    let err_msg = pre_payload
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("replay event resolution failed");
+                    return ToolExecutionOutput {
+                        content: json!({ "ok": false, "error": err_msg }).to_string(),
+                        is_error: true,
+                        proposed_finding_id: None,
+                    };
+                }
+                let eff_url = pre_payload
+                    .get("effective_url")
+                    .or_else(|| pre_payload.get("url"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let eff_method = pre_payload
+                    .get("effective_method")
+                    .or_else(|| pre_payload.get("method"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                let parsed_eff = match self
+                    .broker
+                    .validate_effective_url_target(&state, &eff_url)
+                    .await
+                {
+                    Ok(u) => u,
+                    Err(err) => {
+                        return ToolExecutionOutput {
+                            content: json!({
+                                "error": format!(
+                                    "chrome-hook `browser_replay` effective URL '{eff_url}' denied: {err}"
+                                )
+                            })
+                            .to_string(),
+                            is_error: true,
+                            proposed_finding_id: None,
+                        };
+                    }
+                };
+                let eff_host = parsed_eff.host_str().unwrap_or("");
+                let (_, _, _, action_class) = holmes_runtime::classify_http_action(
+                    &state,
+                    eff_host,
+                    parsed_eff.port_or_known_default(),
+                    parsed_eff.path(),
+                    parsed_eff.query().unwrap_or(""),
+                    &eff_method,
+                );
+                let pattern_key = format!("{eff_method} {}", parsed_eff.as_str());
+                if let Err(err) = self
+                    .broker
+                    .enforce_external_risk_gate(
+                        &state,
+                        &exec_id,
+                        ctx.actor,
+                        &ctx.actor_id,
+                        action_class,
+                        Some(eff_host.to_string()),
+                        &pattern_key,
+                        &pattern_key,
+                    )
+                    .await
+                {
+                    return ToolExecutionOutput {
+                        content: json!({
+                            "error": format!("chrome-hook `browser_replay` blocked by Risk Gate #1: {err}")
+                        })
+                        .to_string(),
+                        is_error: true,
+                        proposed_finding_id: None,
+                    };
                 }
             }
 
@@ -1163,10 +1438,25 @@ impl ToolExecutor {
                 .await
             {
                 Ok((mut result, persist_extra)) => {
+                    let payload_ok_false = extract_mcp_json_payload(&result)
+                        .and_then(|p| p.get("ok").and_then(Value::as_bool))
+                        == Some(false);
                     let is_err = result
                         .get("isError")
                         .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || payload_ok_false;
+                    if let Some(obj) = result.as_object_mut() {
+                        if let Some(w) = arg_warning {
+                            obj.insert("holmes_warning".into(), json!(w));
+                        }
+                        if !stripped_unknown_args.is_empty() {
+                            obj.insert(
+                                "holmes_stripped_unknown_args".into(),
+                                json!(stripped_unknown_args),
+                            );
+                        }
+                    }
                     let bytes = serde_json::to_vec_pretty(&result).unwrap_or_default();
                     let mut hashes = BTreeSet::new();
                     if let Ok(meta) = self.broker.store().store_artifact(
@@ -1190,19 +1480,38 @@ impl ToolExecutor {
                                 | "browser_storage_save"
                                 | "browser_close"
                         );
-                    if should_sync
-                        && let Some(synced_profile) = sync_chrome_hook_session_to_case(
+                    if should_sync {
+                        match sync_chrome_hook_session_to_case(
                             &self.broker,
                             ctx,
                             &state,
+                            remote_tool,
                             &eff_slot,
                             &result,
                             persist_extra.as_ref(),
                             &hashes,
-                        )
-                        && let Some(obj) = result.as_object_mut()
-                    {
-                        obj.insert("holmes_synced_auth_profile".into(), json!(synced_profile));
+                        ) {
+                            Some(synced_profile) => {
+                                if let Some(obj) = result.as_object_mut() {
+                                    obj.insert(
+                                        "holmes_synced_auth_profile".into(),
+                                        json!(synced_profile),
+                                    );
+                                }
+                            }
+                            None => {
+                                if matches!(
+                                    remote_tool,
+                                    "browser_cookies_set" | "browser_persist" | "browser_attach"
+                                ) && let Some(obj) = result.as_object_mut()
+                                {
+                                    obj.insert(
+                                        "holmes_auth_sync_note".into(),
+                                        json!("No in-scope session cookies or auth tokens found to sync into auth_profiles.json"),
+                                    );
+                                }
+                            }
+                        }
                     }
                     let _ = self.broker.store().record_execution(ExecutionRecord {
                         id: exec_id,
@@ -1246,10 +1555,14 @@ impl ToolExecutor {
 
         match self.mcp.call(server, remote_tool, args.clone()).await {
             Ok(result) => {
+                let payload_ok_false = extract_mcp_json_payload(&result)
+                    .and_then(|p| p.get("ok").and_then(Value::as_bool))
+                    == Some(false);
                 let is_err = result
                     .get("isError")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || payload_ok_false;
                 let bytes = serde_json::to_vec_pretty(&result).unwrap_or_default();
                 let mut hashes = BTreeSet::new();
                 if let Ok(meta) = self.broker.store().store_artifact(
@@ -1724,7 +2037,8 @@ impl ToolExecutor {
             }
 
             "fs_read" => {
-                let path = req_str(&args, "path")?;
+                let raw_path = req_str(&args, "path")?;
+                let path = raw_path.trim().to_string();
                 let start = args
                     .get("start_line")
                     .and_then(Value::as_u64)
@@ -1750,7 +2064,42 @@ impl ToolExecutor {
                         ));
                     }
                 }
-                match self.broker.fs_read(&path, start, end) {
+                let effective_path = if ctx.actor == ActorRole::Worker && !is_special_scheme {
+                    let norm_rel = holmes_runtime::normalize_workspace_rel_path(&path).to_string();
+                    if let Some(ref iid) = ctx.active_intent_id {
+                        let intent_dir = self.broker.ensure_intent_workspace(iid);
+                        let intent_prefix = format!("{intent_dir}/");
+                        if norm_rel.eq_ignore_ascii_case("RECON_STATE.md")
+                            || norm_rel.eq_ignore_ascii_case("auth_profiles.json")
+                            || norm_rel == "tools"
+                            || norm_rel.starts_with("tools/")
+                            || norm_rel == intent_dir
+                            || norm_rel.starts_with(&intent_prefix)
+                        {
+                            norm_rel
+                        } else if norm_rel.starts_with("intents/") {
+                            return Err(format!(
+                                "Worker `fs_read` is isolated to `{intent_dir}/` (plus shared `RECON_STATE.md`, `auth_profiles.json`, `tools/`, and `artifact:`/`repo:`/`binary:`); reading sibling intent directory '{path}' is denied."
+                            ));
+                        } else {
+                            format!("{intent_dir}/{norm_rel}")
+                        }
+                    } else if norm_rel.starts_with("intents/") {
+                        let own_dir = self.broker.ensure_intent_workspace(&ctx.actor_id);
+                        let own_prefix = format!("{own_dir}/");
+                        if norm_rel != own_dir && !norm_rel.starts_with(&own_prefix) {
+                            return Err(format!(
+                                "Worker `fs_read` cannot inspect another intent's directory '{path}'."
+                            ));
+                        }
+                        norm_rel
+                    } else {
+                        norm_rel
+                    }
+                } else {
+                    path.clone()
+                };
+                match self.broker.fs_read(&effective_path, start, end) {
                     Ok(content) => {
                         let out_txt = if ctx.actor == ActorRole::Strategist && content.len() > 4_000
                         {
@@ -1762,7 +2111,7 @@ impl ToolExecutor {
                             content
                         };
                         Ok((
-                            json!({ "path": path, "exists": true, "content": out_txt }),
+                            json!({ "path": effective_path, "exists": true, "content": out_txt }),
                             None,
                         ))
                     }
@@ -1771,7 +2120,7 @@ impl ToolExecutor {
                     {
                         Ok((
                             json!({
-                                "path": path,
+                                "path": effective_path,
                                 "exists": false,
                                 "content": "",
                                 "note": "Workspace file has not been created yet (empty). Do NOT search for it with fs_list or fs_search."
@@ -1790,10 +2139,7 @@ impl ToolExecutor {
                     .get("mode")
                     .and_then(Value::as_str)
                     .is_some_and(|m| m.eq_ignore_ascii_case("append"));
-                let norm_path = path
-                    .trim()
-                    .trim_start_matches("./")
-                    .trim_start_matches("workspace/");
+                let norm_path = holmes_runtime::normalize_workspace_rel_path(&path).to_string();
                 if norm_path.eq_ignore_ascii_case("auth_profiles.json") {
                     if append {
                         return Err("cannot `append` raw text to `auth_profiles.json` — call `save_auth_profile` instead so the JSON array schema stays valid!".into());
@@ -1832,18 +2178,71 @@ impl ToolExecutor {
                         None,
                     ));
                 }
+                // Shared `RECON_STATE.md` is strictly append-only across all agent roles so one call can NEVER wipe existing recon!
+                if norm_path.eq_ignore_ascii_case("RECON_STATE.md") {
+                    let meta = self
+                        .broker
+                        .fs_append(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            "RECON_STATE.md",
+                            content.as_bytes(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    return Ok((
+                        json!({
+                            "path": "RECON_STATE.md",
+                            "mode": "append",
+                            "artifact_hash": meta.hash,
+                            "bytes": meta.byte_len,
+                            "note": if append { Value::Null } else { json!("Coerced `RECON_STATE.md` write to safe deduplicated `append` mode to preserve shared reconnaissance notes.") }
+                        }),
+                        None,
+                    ));
+                }
+                let effective_write_path = if ctx.actor == ActorRole::Worker {
+                    let owner_key = ctx
+                        .active_intent_id
+                        .as_deref()
+                        .unwrap_or(ctx.actor_id.as_str());
+                    let intent_dir = self.broker.ensure_intent_workspace(owner_key);
+                    let intent_prefix = format!("{intent_dir}/");
+                    if norm_path == intent_dir || norm_path.starts_with(&intent_prefix) {
+                        norm_path
+                    } else if norm_path.starts_with("intents/") || norm_path.starts_with("tools/") {
+                        return Err(format!(
+                            "Worker `fs_write` is isolated to `{intent_dir}/` (use `crystallize_tool` for `tools/` or `RECON_STATE.md` for shared notes); denied '{path}'."
+                        ));
+                    } else if norm_path.is_empty() {
+                        return Err("`path` cannot be empty".into());
+                    } else {
+                        format!("{intent_dir}/{norm_path}")
+                    }
+                } else {
+                    path.clone()
+                };
                 let meta = if append {
                     self.broker
-                        .fs_append(ctx.actor, &ctx.actor_id, &path, content.as_bytes())
+                        .fs_append(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            &effective_write_path,
+                            content.as_bytes(),
+                        )
                         .map_err(|e| e.to_string())?
                 } else {
                     self.broker
-                        .fs_write(ctx.actor, &ctx.actor_id, &path, content.as_bytes())
+                        .fs_write(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            &effective_write_path,
+                            content.as_bytes(),
+                        )
                         .map_err(|e| e.to_string())?
                 };
                 Ok((
                     json!({
-                        "path": path,
+                        "path": effective_write_path,
                         "mode": if append { "append" } else { "overwrite" },
                         "artifact_hash": meta.hash,
                         "bytes": meta.byte_len
@@ -1930,21 +2329,85 @@ impl ToolExecutor {
             }
 
             "fs_list" => {
-                let path = opt_str(&args, "path");
+                let raw_path = opt_str(&args, "path");
+                let effective_path = if ctx.actor == ActorRole::Worker {
+                    let owner_key = ctx
+                        .active_intent_id
+                        .as_deref()
+                        .unwrap_or(ctx.actor_id.as_str());
+                    let intent_dir = self.broker.ensure_intent_workspace(owner_key);
+                    let intent_prefix = format!("{intent_dir}/");
+                    match raw_path {
+                        None => Some(intent_dir),
+                        Some(p) if p.starts_with("repo:") => Some(p),
+                        Some(p) => {
+                            let norm = holmes_runtime::normalize_workspace_rel_path(&p).to_string();
+                            if norm.is_empty() {
+                                Some(intent_dir)
+                            } else if norm == "tools"
+                                || norm.starts_with("tools/")
+                                || norm == intent_dir
+                                || norm.starts_with(&intent_prefix)
+                            {
+                                Some(norm)
+                            } else if norm.starts_with("intents/") {
+                                return Err(format!(
+                                    "Worker `fs_list` is isolated to `{intent_dir}/` (plus `tools/` and `repo:`); listing '{p}' is denied."
+                                ));
+                            } else {
+                                Some(format!("{intent_dir}/{norm}"))
+                            }
+                        }
+                    }
+                } else {
+                    raw_path
+                };
                 let files = self
                     .broker
-                    .fs_list(path.as_deref())
+                    .fs_list(effective_path.as_deref())
                     .map_err(|e| e.to_string())?;
                 Ok((json!({ "files": files }), None))
             }
 
             "fs_search" => {
                 let pattern = req_str(&args, "pattern")?;
-                let scope = opt_str(&args, "scope");
+                let raw_scope = opt_str(&args, "scope");
+                let effective_scope = if ctx.actor == ActorRole::Worker {
+                    let owner_key = ctx
+                        .active_intent_id
+                        .as_deref()
+                        .unwrap_or(ctx.actor_id.as_str());
+                    let intent_dir = self.broker.ensure_intent_workspace(owner_key);
+                    let intent_prefix = format!("{intent_dir}/");
+                    match raw_scope {
+                        None => Some(intent_dir),
+                        Some(s) if s.starts_with("repo:") => Some(s),
+                        Some(s) => {
+                            let norm = holmes_runtime::normalize_workspace_rel_path(&s).to_string();
+                            if norm.is_empty() {
+                                Some(intent_dir)
+                            } else if norm == "tools"
+                                || norm.starts_with("tools/")
+                                || norm == intent_dir
+                                || norm.starts_with(&intent_prefix)
+                            {
+                                Some(norm)
+                            } else if norm.starts_with("intents/") {
+                                return Err(format!(
+                                    "Worker `fs_search` is isolated to `{intent_dir}/` (plus `tools/` and `repo:`); searching '{s}' is denied."
+                                ));
+                            } else {
+                                Some(format!("{intent_dir}/{norm}"))
+                            }
+                        }
+                    }
+                } else {
+                    raw_scope
+                };
                 let max_hits = args.get("max_hits").and_then(Value::as_u64).unwrap_or(50) as usize;
                 let hits = self
                     .broker
-                    .fs_search(&pattern, scope.as_deref(), max_hits)
+                    .fs_search(&pattern, effective_scope.as_deref(), max_hits)
                     .map_err(|e| e.to_string())?;
                 Ok((json!({ "hits": hits }), None))
             }
@@ -2415,24 +2878,34 @@ impl ToolExecutor {
                             .into(),
                     );
                 }
-                let kind = args
-                    .get("kind")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<IntentKind>(v).ok())
-                    .unwrap_or(IntentKind::Explore);
-                let status = args
+                let explicit_status = args
                     .get("status")
                     .cloned()
-                    .and_then(|v| serde_json::from_value::<IntentStatus>(v).ok())
-                    .unwrap_or(IntentStatus::Open);
-                let affinity = match opt_str(&args, "sticky_worker_id") {
-                    Some(w) => IntentAffinity::Sticky { worker_id: w },
-                    None => IntentAffinity::Stateless,
-                };
+                    .and_then(|v| serde_json::from_value::<IntentStatus>(v).ok());
                 let intent_id = req_str(&args, "id")?;
                 let title = req_str(&args, "title")?;
                 let description = req_str(&args, "description")?;
                 let cur_state_opt = store.read_arc().ok();
+                let existing = cur_state_opt
+                    .as_ref()
+                    .and_then(|s| s.intents.get(&intent_id).cloned());
+                let kind = args
+                    .get("kind")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<IntentKind>(v).ok())
+                    .or_else(|| existing.as_ref().map(|e| e.kind.clone()))
+                    .unwrap_or(IntentKind::Explore);
+                let status = explicit_status
+                    .clone()
+                    .or_else(|| existing.as_ref().map(|e| e.status.clone()))
+                    .unwrap_or(IntentStatus::Open);
+                let affinity = match opt_str(&args, "sticky_worker_id") {
+                    Some(w) => IntentAffinity::Sticky { worker_id: w },
+                    None => existing
+                        .as_ref()
+                        .map(|e| e.affinity.clone())
+                        .unwrap_or(IntentAffinity::Stateless),
+                };
 
                 if status == IntentStatus::Open {
                     if ctx.actor == ActorRole::Strategist
@@ -2459,9 +2932,6 @@ impl ToolExecutor {
                     }
                 }
 
-                let existing = cur_state_opt
-                    .as_ref()
-                    .and_then(|s| s.intents.get(&intent_id).cloned());
                 let parent_intent_id = if self.ablation.lineage_capsule {
                     match opt_str(&args, "parent_intent_id") {
                         Some(parent) => {
@@ -2486,17 +2956,39 @@ impl ToolExecutor {
                 } else {
                     None
                 };
+                if let Some(ref ex) = existing
+                    && ex.status == IntentStatus::Claimed
+                    && ex.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                    && ex.lease_expires_at_ms.unwrap_or(0) > now_ms()
+                    && ctx.actor != ActorRole::Operator
+                    && !matches!(
+                        status,
+                        IntentStatus::Claimed | IntentStatus::Pruned | IntentStatus::Merged
+                    )
+                {
+                    return Err(format!(
+                        "intent '{intent_id}' is actively claimed by '{}' — cannot revoke active lease via `upsert_intent` (omit `status` to update priority/description in place).",
+                        ex.claimed_by.as_deref().unwrap_or("worker")
+                    ));
+                }
                 let (claimed_by, lease_expires_at_ms) = if status == IntentStatus::Claimed {
                     existing
-                        .map(|e| (e.claimed_by, e.lease_expires_at_ms))
+                        .as_ref()
+                        .map(|e| (e.claimed_by.clone(), e.lease_expires_at_ms))
                         .unwrap_or((None, None))
                 } else {
                     (None, None)
                 };
-                let raw_prio = args.get("priority").and_then(Value::as_i64).unwrap_or(50) as i32;
+                let raw_prio = args
+                    .get("priority")
+                    .and_then(Value::as_i64)
+                    .map(|n| n as i32)
+                    .or_else(|| existing.as_ref().map(|e| e.priority))
+                    .unwrap_or(50);
                 // Operator / Lead P0 Preemption: intents dispatched by `Lead` on behalf of the
                 // Operator jump straight to the front of the Swarm queue (`>= 400`)!
-                let effective_prio = if ctx.actor == ActorRole::Lead && status == IntentStatus::Open
+                let effective_prio = if ctx.actor == ActorRole::Lead
+                    && matches!(status, IntentStatus::Open | IntentStatus::Claimed)
                 {
                     raw_prio.max(400)
                 } else {
@@ -2508,29 +3000,75 @@ impl ToolExecutor {
                     description,
                     kind,
                     affinity,
-                    target: opt_str(&args, "target"),
+                    target: opt_str(&args, "target")
+                        .or_else(|| existing.as_ref().and_then(|e| e.target.clone())),
                     priority: effective_prio,
-                    status,
-                    depends_on_intent_ids: opt_str_set(&args, "depends_on_intent_ids"),
-                    required_capabilities: opt_str_set(&args, "required_capabilities"),
-                    source_primitive_ids: opt_str_set(&args, "source_primitive_ids"),
-                    fills_gap_ids: opt_str_set(&args, "fills_gap_ids"),
-                    hypothesis_id: opt_str(&args, "hypothesis_id"),
+                    status: status.clone(),
+                    depends_on_intent_ids: if args.get("depends_on_intent_ids").is_some() {
+                        opt_str_set(&args, "depends_on_intent_ids")
+                    } else {
+                        existing
+                            .as_ref()
+                            .map(|e| e.depends_on_intent_ids.clone())
+                            .unwrap_or_default()
+                    },
+                    required_capabilities: if args.get("required_capabilities").is_some() {
+                        opt_str_set(&args, "required_capabilities")
+                    } else {
+                        existing
+                            .as_ref()
+                            .map(|e| e.required_capabilities.clone())
+                            .unwrap_or_default()
+                    },
+                    source_primitive_ids: if args.get("source_primitive_ids").is_some() {
+                        opt_str_set(&args, "source_primitive_ids")
+                    } else {
+                        existing
+                            .as_ref()
+                            .map(|e| e.source_primitive_ids.clone())
+                            .unwrap_or_default()
+                    },
+                    fills_gap_ids: if args.get("fills_gap_ids").is_some() {
+                        opt_str_set(&args, "fills_gap_ids")
+                    } else {
+                        existing
+                            .as_ref()
+                            .map(|e| e.fills_gap_ids.clone())
+                            .unwrap_or_default()
+                    },
+                    hypothesis_id: opt_str(&args, "hypothesis_id")
+                        .or_else(|| existing.as_ref().and_then(|e| e.hypothesis_id.clone())),
                     claimed_by,
                     lease_expires_at_ms,
-                    merged_into: opt_str(&args, "merged_into"),
+                    merged_into: opt_str(&args, "merged_into")
+                        .or_else(|| existing.as_ref().and_then(|e| e.merged_into.clone())),
                     parent_intent_id,
-                    prune_reason: opt_str(&args, "prune_reason"),
-                    outcome_summary: opt_str(&args, "outcome_summary"),
-                    // Only the engine may attach a capsule; an upsert never forges one.
-                    lineage_capsule_hash: None,
-                    evidence_artifact_hashes: opt_str_set(&args, "evidence_artifact_hashes"),
-                    attempt_count: 0,
+                    prune_reason: opt_str(&args, "prune_reason")
+                        .or_else(|| existing.as_ref().and_then(|e| e.prune_reason.clone())),
+                    outcome_summary: opt_str(&args, "outcome_summary")
+                        .or_else(|| existing.as_ref().and_then(|e| e.outcome_summary.clone())),
+                    parked_by_guard: existing
+                        .as_ref()
+                        .is_some_and(|e| e.parked_by_guard && status == IntentStatus::Parked),
+                    // Preserve engine-attached capsule on existing intent; caller never forges one.
+                    lineage_capsule_hash: existing
+                        .as_ref()
+                        .and_then(|e| e.lineage_capsule_hash.clone()),
+                    evidence_artifact_hashes: if args.get("evidence_artifact_hashes").is_some() {
+                        opt_str_set(&args, "evidence_artifact_hashes")
+                    } else {
+                        existing
+                            .as_ref()
+                            .map(|e| e.evidence_artifact_hashes.clone())
+                            .unwrap_or_default()
+                    },
+                    attempt_count: existing.as_ref().map(|e| e.attempt_count).unwrap_or(0),
                     escalation_tier: args
                         .get("escalation_tier")
                         .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        .min(2) as u8,
+                        .map(|n| n.min(2) as u8)
+                        .or_else(|| existing.as_ref().map(|e| e.escalation_tier))
+                        .unwrap_or(0),
                     updated_at_revision: 0,
                 };
                 let state = store
@@ -2552,39 +3090,43 @@ impl ToolExecutor {
                 let art_hashes = opt_str_set(&args, "artifact_hashes");
 
                 let cur_state = store.read_arc().map_err(|e| e.to_string())?;
-                let Some(mut cur_intent) = cur_state.intents.get(&intent_id).cloned() else {
+                let Some(cur_intent_init) = cur_state.intents.get(&intent_id).cloned() else {
                     return Err(format!("unknown intent '{intent_id}'"));
                 };
-                if cur_intent.status == IntentStatus::Claimed
-                    && cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
-                    && cur_intent.lease_expires_at_ms.unwrap_or(0) > now_ms()
+                if ctx.actor == ActorRole::Worker {
+                    let is_active_self =
+                        ctx.active_intent_id.as_deref() == Some(intent_id.as_str());
+                    let holds_live_lease = cur_intent_init.status == IntentStatus::Claimed
+                        && cur_intent_init.claimed_by.as_deref() == Some(ctx.actor_id.as_str())
+                        && cur_intent_init.lease_expires_at_ms.unwrap_or(0) > now_ms();
+                    if !is_active_self && !holds_live_lease {
+                        return Err(format!(
+                            "Worker '{}' may only call `complete_intent` on its own actively claimed intent (got '{intent_id}')",
+                            ctx.actor_id
+                        ));
+                    }
+                }
+                if cur_intent_init.status == IntentStatus::Claimed
+                    && cur_intent_init.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                    && cur_intent_init.lease_expires_at_ms.unwrap_or(0) > now_ms()
                 {
                     return Err(format!(
                         "intent '{intent_id}' is actively claimed by '{}' — do not close another worker's active lease",
-                        cur_intent.claimed_by.as_deref().unwrap_or("worker")
+                        cur_intent_init.claimed_by.as_deref().unwrap_or("worker")
                     ));
                 }
-                let target_str = cur_intent
+                let target_str = cur_intent_init
                     .target
                     .clone()
                     .or_else(|| cur_state.targets.keys().next().cloned())
                     .unwrap_or_else(|| "unknown".into());
-
-                cur_intent.outcome_summary = Some(summary.chars().take(480).collect());
-                let art_hashes = resolve_artifact_hashes(&cur_state, art_hashes);
-                for h in &art_hashes {
-                    if cur_state.artifacts.contains_key(h) {
-                        cur_intent.evidence_artifact_hashes.insert(h.clone());
-                    }
-                }
-                cur_intent.claimed_by = None;
-                cur_intent.lease_expires_at_ms = None;
+                let resolved_art_hashes = resolve_artifact_hashes(&cur_state, art_hashes);
 
                 match outcome.as_str() {
                     "parked" => {
-                        cur_intent.status = IntentStatus::Parked;
-                        if let Some(cap) = blocker_cap.filter(|s| !s.trim().is_empty()) {
-                            cur_intent.required_capabilities.insert(cap.clone());
+                        if let Some(ref cap) = blocker_cap
+                            && !cap.trim().is_empty()
+                        {
                             let gap_id = format!(
                                 "gap-{}-{}",
                                 intent_id
@@ -2598,16 +3140,15 @@ impl ToolExecutor {
                                     .collect::<String>()
                                     .to_ascii_lowercase()
                             );
-                            cur_intent.fills_gap_ids.insert(gap_id.clone());
                             let _ = store.upsert_gap(
                                 ctx.actor,
                                 &ctx.actor_id,
                                 Gap {
                                     id: gap_id,
-                                    target: target_str,
+                                    target: target_str.clone(),
                                     target_invariant_id: None,
                                     description: summary.clone(),
-                                    required_capability: cap,
+                                    required_capability: cap.clone(),
                                     status: GapStatus::Open,
                                     bridged_by_primitive_ids: BTreeSet::new(),
                                     updated_at_revision: 0,
@@ -2616,31 +3157,123 @@ impl ToolExecutor {
                         }
                     }
                     "dead_end" => {
-                        cur_intent.status = IntentStatus::Completed;
                         let _ = store.record_dead_end(
                             ctx.actor,
                             &ctx.actor_id,
                             DeadEnd {
                                 fingerprint: format!("intent:{intent_id}"),
-                                target: target_str,
+                                target: target_str.clone(),
                                 reason: summary.chars().take(240).collect(),
-                                artifact_hashes: art_hashes,
+                                artifact_hashes: resolved_art_hashes.clone(),
                                 recorded_at_revision: 0,
                             },
                         );
                     }
-                    _ => {
-                        cur_intent.status = IntentStatus::Completed;
+                    _ => {}
+                }
+
+                // Settle with CAS retry so concurrent non-conflicting events don't fail,
+                // while a reclaimed lease by another worker is NEVER clobbered (#55.8).
+                let mut settled_rev = 0u64;
+                let mut settled = false;
+                for _ in 0..8 {
+                    let latest = store.read_arc().map_err(|e| e.to_string())?;
+                    let Some(mut cur_intent) = latest.intents.get(&intent_id).cloned() else {
+                        return Err(format!("unknown intent '{intent_id}'"));
+                    };
+                    if cur_intent.status == IntentStatus::Claimed
+                        && cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                        && cur_intent.lease_expires_at_ms.unwrap_or(0) > now_ms()
+                    {
+                        return Err(format!(
+                            "intent '{intent_id}' was reclaimed by '{}' before settlement",
+                            cur_intent.claimed_by.as_deref().unwrap_or("worker")
+                        ));
+                    }
+                    let was_claimed_by_self = cur_intent.status == IntentStatus::Claimed
+                        && cur_intent.claimed_by.as_deref() == Some(ctx.actor_id.as_str());
+                    cur_intent.outcome_summary = Some(summary.chars().take(480).collect());
+                    cur_intent.parked_by_guard = false;
+                    for h in &resolved_art_hashes {
+                        if latest.artifacts.contains_key(h) {
+                            cur_intent.evidence_artifact_hashes.insert(h.clone());
+                        }
+                    }
+                    cur_intent.claimed_by = None;
+                    cur_intent.lease_expires_at_ms = None;
+                    match outcome.as_str() {
+                        "parked" => {
+                            cur_intent.status = IntentStatus::Parked;
+                            if let Some(ref cap) = blocker_cap
+                                && !cap.trim().is_empty()
+                            {
+                                cur_intent.required_capabilities.insert(cap.clone());
+                                let gap_id = format!(
+                                    "gap-{}-{}",
+                                    intent_id
+                                        .chars()
+                                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                                        .take(18)
+                                        .collect::<String>(),
+                                    cap.chars()
+                                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                                        .take(14)
+                                        .collect::<String>()
+                                        .to_ascii_lowercase()
+                                );
+                                cur_intent.fills_gap_ids.insert(gap_id);
+                            }
+                        }
+                        _ => {
+                            cur_intent.status = IntentStatus::Completed;
+                        }
+                    }
+                    if was_claimed_by_self {
+                        let target_next = cur_intent.clone();
+                        match store.settle_claimed_intent_cas(&ctx.actor_id, &intent_id, |next| {
+                            *next = target_next.clone();
+                        }) {
+                            Ok(Some(st)) => {
+                                settled_rev = st.revision;
+                                settled = true;
+                                break;
+                            }
+                            Ok(None) => {
+                                return Err(format!(
+                                    "intent '{intent_id}' is no longer claimed by '{}'",
+                                    ctx.actor_id
+                                ));
+                            }
+                            Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                            Err(e) => return Err(e.to_string()),
+                        }
+                    } else {
+                        match store.append_event(
+                            latest.revision,
+                            ctx.actor,
+                            &ctx.actor_id,
+                            Event::IntentUpserted { intent: cur_intent },
+                        ) {
+                            Ok(st) => {
+                                settled_rev = st.revision;
+                                settled = true;
+                                break;
+                            }
+                            Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                            Err(e) => return Err(e.to_string()),
+                        }
                     }
                 }
-                let updated = store
-                    .upsert_intent(ctx.actor, &ctx.actor_id, cur_intent)
-                    .map_err(|e| e.to_string())?;
+                if !settled {
+                    return Err(format!(
+                        "failed to settle intent '{intent_id}' due to concurrent ledger contention"
+                    ));
+                }
                 Ok((
                     json!({
                         "intent_id": intent_id,
                         "outcome": outcome,
-                        "revision": updated.revision,
+                        "revision": settled_rev,
                     }),
                     None,
                 ))
@@ -2649,18 +3282,23 @@ impl ToolExecutor {
             "record_primitive" => {
                 let cur_state = store.read_arc().map_err(|e| e.to_string())?;
                 let raw_hashes = opt_str_set(&args, "artifact_hashes");
+                let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
+                // Agent-supplied `verified: true` is ONLY honored when grounded in real Case artifacts (#54.15).
+                let verified = args
+                    .get("verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && !resolved_hashes.is_empty()
+                    && matches!(ctx.actor, ActorRole::Operator | ActorRole::Runtime);
                 let prim = Primitive {
                     id: sanitize_slug_id(&req_str(&args, "id")?, "prim"),
                     kind: clip_utf8_bytes(&req_str(&args, "kind")?, 120),
                     target: clip_utf8_bytes(&req_str(&args, "target")?, 250),
                     summary: clip_utf8_bytes(&req_str(&args, "summary")?, 500),
                     conditions: opt_str_vec(&args, "conditions"),
-                    artifact_hashes: resolve_artifact_hashes(&cur_state, raw_hashes),
+                    artifact_hashes: resolved_hashes,
                     reusable_tool_id: opt_str(&args, "reusable_tool_id"),
-                    verified: args
-                        .get("verified")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    verified,
                     recorded_at_revision: 0,
                 };
                 let state = store
@@ -3330,10 +3968,44 @@ fn normalize_verification_spec_json(
     serde_json::from_value(v).map_err(|e| format!("invalid verification spec: {e}"))
 }
 
-/// Derive a replayable spec from the cited evidence; `None` when nothing replayable was
-/// cited. There is deliberately NO fallback: an earlier version synthesised
-/// `GET <target>` expecting 200, which turned any artifact — including a note the agent
-/// wrote itself — into a `Verified` finding on a site whose homepage simply loads.
+fn extract_distinctive_text_needle(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        if matches!(
+            lc.as_str(),
+            "{" | "}"
+                | "["
+                | "]"
+                | "<!doctype html>"
+                | "<html>"
+                | "</html>"
+                | "<head>"
+                | "</head>"
+                | "<body>"
+                | "</body>"
+        ) || lc.starts_with("<!doctype")
+        {
+            continue;
+        }
+        let needle: String = trimmed.chars().take(120).collect();
+        if !needle.trim().is_empty() {
+            return Some(needle);
+        }
+    }
+    let compact = raw.trim();
+    if !compact.is_empty() {
+        Some(compact.chars().take(120).collect())
+    } else {
+        None
+    }
+}
+
+/// Derive a non-vacuous replayable spec from the cited evidence; `None` when nothing
+/// replayable (with a concrete positive body/stdout needle) was cited (#34).
 fn synthesize_verification_from_artifacts(
     broker: &RuntimeBroker,
     state: &holmes_kernel::CaseState,
@@ -3352,6 +4024,16 @@ fn synthesize_verification_from_artifacts(
         if meta.media_type == "application/vnd.holmes.http+json"
             && let Some(url) = val.pointer("/request/url").and_then(Value::as_str)
         {
+            let resp_body = val
+                .pointer("/response/body")
+                .or_else(|| val.pointer("/response/body_preview"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(body_needle) = extract_distinctive_text_needle(resp_body) else {
+                // Status-only HTTP specs are vacuous and rejected by Truth Gate #2;
+                // return None so propose_finding asks the caller for an explicit spec!
+                continue;
+            };
             let method = val
                 .pointer("/request/method")
                 .and_then(Value::as_str)
@@ -3376,7 +4058,7 @@ fn synthesize_verification_from_artifacts(
                 headers,
                 body,
                 expect_status,
-                expect_body_contains: None,
+                expect_body_contains: Some(body_needle),
                 negative_control_url: None,
                 negative_control_method: None,
                 negative_control_headers: BTreeMap::new(),
@@ -3387,6 +4069,17 @@ fn synthesize_verification_from_artifacts(
         if meta.media_type == "application/vnd.holmes.shell+json"
             && let Some(cmd) = val.get("command").and_then(Value::as_str)
         {
+            let stdout_raw = val.get("stdout").and_then(Value::as_str).unwrap_or("");
+            let stderr_raw = val.get("stderr").and_then(Value::as_str).unwrap_or("");
+            let stdout_needle = extract_distinctive_text_needle(stdout_raw);
+            let stderr_needle = if stdout_needle.is_none() {
+                extract_distinctive_text_needle(stderr_raw)
+            } else {
+                None
+            };
+            if stdout_needle.is_none() && stderr_needle.is_none() {
+                continue;
+            }
             let args: Vec<String> = val
                 .get("args")
                 .cloned()
@@ -3406,8 +4099,8 @@ fn synthesize_verification_from_artifacts(
                 args,
                 cwd,
                 expect_exit_code: code,
-                expect_stdout_contains: None,
-                expect_stderr_contains: None,
+                expect_stdout_contains: stdout_needle,
+                expect_stderr_contains: stderr_needle,
                 script_artifact_hash: Some(h.clone()),
                 timeout_secs: 60,
             });
@@ -4273,15 +4966,15 @@ pub(crate) fn extract_operator_directives_and_bans(
             continue;
         }
         directives.push(clip_utf8_bytes(txt, 240));
-        let lc = txt.to_ascii_lowercase();
-        let has_neg = lc.contains("不要")
-            || lc.contains("别再")
-            || lc.contains("禁止")
-            || lc.contains("停止")
-            || lc.contains("do not")
-            || lc.contains("don't")
-            || lc.contains("stop ");
-        if has_neg && (lc.contains("验证码") || lc.contains("captcha")) {
+        let clauses = ban_clauses(txt);
+        let explicit_captcha_ban = clauses.iter().any(|c| {
+            let clc = c.to_ascii_lowercase();
+            (clc.contains("验证码") || clc.contains("captcha"))
+                && !clc.contains("并发")
+                && !clc.contains("concurrent")
+                && !clc.contains("rate")
+        });
+        if explicit_captcha_ban {
             let cap_kw: &'static [&'static str] = &[
                 "captcha",
                 "验证码",
@@ -4379,39 +5072,138 @@ const BAN_CUES: &[&str] = &[
     "forbidden",
 ];
 
-/// Split an operator message into clauses and keep those carrying a negation cue, so
-/// "继续测 /api/orders，但不要碰 /sso/sendSms" bans only the second path.
+const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
+    "不要忘",
+    "不要漏",
+    "不要跳",
+    "不要停",
+    "不要放过",
+    "不要忽略",
+    "不要落",
+    "别忘",
+    "别漏",
+    "别跳",
+    "别停",
+    "别放过",
+    "别忽略",
+    "没有说不要",
+    "没说不要",
+    "没有说别",
+    "没说别",
+    "没有禁止",
+    "并未禁止",
+    "没禁止",
+    "不是不要",
+    "不要并发",
+    "别并发",
+    "禁止并发",
+    "do not forget",
+    "don't forget",
+    "dont forget",
+    "do not skip",
+    "don't skip",
+    "dont skip",
+    "do not miss",
+    "don't miss",
+    "did not say do not",
+    "didn't say don't",
+    "never said do not",
+    "never said don't",
+];
+
+fn is_genuine_ban_clause(raw_clause: &str) -> bool {
+    let trimmed = raw_clause.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with('？') {
+        return false;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    if NON_BAN_NEGATION_PATTERNS.iter().any(|p| lc.contains(p)) {
+        return false;
+    }
+    // Find earliest ban cue and ensure the target URL/path appears AFTER the ban cue
+    // (so "<endpoint> 不要并发" rate-limit guidance does NOT ban <endpoint>).
+    let Some(cue_pos) = BAN_CUES.iter().filter_map(|cue| lc.find(cue)).min() else {
+        return false;
+    };
+    let after_cue = &lc[cue_pos..];
+    if after_cue.contains("并发") || after_cue.contains("concurrent") {
+        return false;
+    }
+    true
+}
+
+/// Split an operator message into clauses and keep those carrying a genuine ban directive, so
+/// "继续测 /api/orders，但不要碰 /sso/sendSms" bans only `/sso/sendSms`, while reminders
+/// ("不要忘了测 /api/v2/export"), double negations ("我没有说不要测 /api/orders"), and questions
+/// are ignored (#28).
 fn ban_clauses(message: &str) -> Vec<String> {
     const SEPARATORS: &[&str] = &["但是", "但", "不过", ". ", " but ", " except ", " however "];
     let unified = SEPARATORS
         .iter()
         .fold(message.to_string(), |acc, sep| acc.replace(sep, "\x1F"));
-    unified
-        .split(|c: char| {
-            c == '\x1F'
-                || matches!(
-                    c,
-                    '，' | ',' | '。' | ';' | '；' | '\n' | '！' | '!' | '？' | '?'
-                )
-        })
-        .filter(|clause| {
-            let lc = clause.to_ascii_lowercase();
-            BAN_CUES.iter().any(|cue| lc.contains(cue))
-        })
-        .map(ToOwned::to_owned)
-        .collect()
+    let mut out = Vec::new();
+    for sentence in unified.split(['。', ';', '；', '\n', '！', '!']) {
+        let st = sentence.trim();
+        if st.is_empty() || st.ends_with('?') || st.ends_with('？') {
+            continue;
+        }
+        for sub in st.split(['\x1F', '，', ',']) {
+            let trimmed = sub.trim();
+            if is_genuine_ban_clause(trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
 }
 
-/// Route-like path tokens in a clause (`/sso/sendSms`, `/api/orders/{id}`).
-fn extract_ban_paths(clause: &str) -> Vec<String> {
+/// Extract `(optional_host, path)` ban targets from a negated clause, parsing full `http(s)://`
+/// URLs via `url::Url` first before scanning remaining bare `/path` tokens (#28).
+fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)> {
+    // Only extract targets appearing at or after the first ban cue in the clause.
+    let lc = clause.to_ascii_lowercase();
+    let start_offset = BAN_CUES
+        .iter()
+        .filter_map(|cue| lc.find(cue))
+        .min()
+        .unwrap_or(0);
+    let governed = &clause[start_offset..];
+
+    let mut targets: Vec<(Option<String>, String)> = Vec::new();
+    let mut scrubbed = governed.to_string();
+
+    // 1. Parse full `http://` / `https://` URLs via `url::Url`.
+    for raw_tok in governed.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | '，' | '。' | '；'
+            )
+    }) {
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if (tok.starts_with("http://") || tok.starts_with("https://"))
+            && let Ok(parsed) = url::Url::parse(tok)
+            && let Some(host) = parsed.host_str()
+        {
+            let clean_path = parsed.path().trim_end_matches('/');
+            let norm_path = if clean_path.is_empty() {
+                "/".to_string()
+            } else {
+                clean_path.to_string()
+            };
+            targets.push((Some(host.to_ascii_lowercase()), norm_path));
+            scrubbed = scrubbed.replace(tok, " ");
+        }
+    }
+
+    // 2. Scan remaining bare `/path` route tokens.
     fn is_route_char(b: u8) -> bool {
         b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'{' | b'}' | b'$')
     }
     fn starts_segment(b: u8) -> bool {
         b.is_ascii_alphanumeric() || matches!(b, b'*' | b'{' | b'$')
     }
-    let bytes = clause.as_bytes();
-    let mut out = Vec::new();
+    let bytes = scrubbed.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'/' || i + 1 >= bytes.len() || !starts_segment(bytes[i + 1]) {
@@ -4430,27 +5222,25 @@ fn extract_ban_paths(clause: &str) -> Vec<String> {
         while end > start + 1 && matches!(bytes[end - 1], b'.' | b'/') {
             end -= 1;
         }
-        let token = &clause[start..end];
+        let token = &scrubbed[start..end];
         if token.len() >= 3 {
-            out.push(token.to_string());
+            targets.push((None, token.to_string()));
         }
         i = j;
     }
-    out
+    targets
 }
 
-/// A chat message only bans paths with at least two segments (`/sso/sendSms`). A single
-/// segment such as `/api` would silently close the whole API surface off the back of one
-/// casual remark; that breadth is reserved for an explicit ban from the console or the API.
-fn is_specific_enough_for_chat(pattern: &str) -> bool {
+/// A chat message only bans paths with at least two segments (`/sso/sendSms`), OR a host-scoped
+/// single-segment path from an explicit full URL (`https://app.example.com/admin`).
+fn is_specific_enough_for_chat(host: Option<&str>, pattern: &str) -> bool {
+    if host.is_some() {
+        return pattern.len() >= 2 && pattern != "/";
+    }
     pattern.len() >= 3 && pattern.trim_start_matches('/').contains('/')
 }
 
 /// Register endpoint paths named in operator ban messages as hard `deny_rules`.
-///
-/// Before this, "stop touching `/sso/sendSms`" was not a ban at all: the only recognised
-/// ban was the captcha topic. Paths are taken from negated clauses only, and a lifted
-/// rule is never resurrected by old chat (see `CaseStore::add_deny_rule_from_chat`).
 /// Returns the labels registered on this call.
 pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
     let Ok(state) = broker.store().read_arc() else {
@@ -4465,11 +5255,11 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
         .take(24)
     {
         for clause in ban_clauses(&msg.content) {
-            for path in extract_ban_paths(&clause) {
+            for (host_opt, path) in extract_ban_targets(&clause) {
                 let rule = holmes_kernel::normalize_deny_rule(DenyRule {
                     id: String::new(),
                     label: String::new(),
-                    host: None,
+                    host: host_opt,
                     path_pattern: path,
                     reason: format!("Operator: {}", clip_utf8_bytes(&clause, 200)),
                     source: "chat".into(),
@@ -4477,14 +5267,20 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
                     active: true,
                 });
                 let pattern = rule.path_pattern.clone();
-                if !is_specific_enough_for_chat(&pattern)
-                    || candidates.iter().any(|c| c.path_pattern == pattern)
+                if !is_specific_enough_for_chat(rule.host.as_deref(), &pattern)
+                    || candidates
+                        .iter()
+                        .any(|c| c.host == rule.host && c.path_pattern == pattern)
                 {
                     continue;
                 }
+                let label = match &rule.host {
+                    Some(h) => format!("{h}{pattern}"),
+                    None => pattern.clone(),
+                };
                 candidates.push(DenyRule {
-                    id: sanitize_slug_id(&pattern, "ban"),
-                    label: pattern,
+                    id: sanitize_slug_id(&label, "ban"),
+                    label,
                     ..rule
                 });
             }
@@ -4493,6 +5289,7 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
     drop(state);
 
     let mut registered = Vec::new();
+    let mut registered_details = Vec::new();
     for rule in candidates {
         for _ in 0..5 {
             let Ok(rev) = broker.store().read_arc().map(|s| s.revision) else {
@@ -4505,6 +5302,12 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
                         revision: updated.revision,
                     });
                     registered.push(rule.label.clone());
+                    registered_details.push(format!(
+                        "`{}` (host={}, path={})",
+                        rule.label,
+                        rule.host.as_deref().unwrap_or("*"),
+                        rule.path_pattern
+                    ));
                     break;
                 }
                 Ok(None) => break,
@@ -4513,13 +5316,13 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
             }
         }
     }
-    if !registered.is_empty() {
+    if !registered_details.is_empty() {
         let msg = ChatMessage {
             id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12]),
             role: ChatRole::System,
             content: format!(
                 "🚫 已登记硬禁令: {}。运行时会拒绝发往这些路径的所有出站请求（含 Verifier 重放与在途 Worker）；如需恢复，请在「策略与审批」中解除。",
-                registered.join(", ")
+                registered_details.join(", ")
             ),
             steering: false,
             timestamp_ms: now_ms(),
@@ -4853,21 +5656,62 @@ fn extract_mcp_json_payload(mcp_val: &Value) -> Option<Value> {
     mcp_val.is_object().then(|| mcp_val.clone())
 }
 
+fn is_anonymous_noise_cookie_name(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    lc.contains("csrf")
+        || lc.contains("xsrf")
+        || lc.contains("anon")
+        || lc.contains("guest")
+        || lc.contains("locale")
+        || lc.contains("lang")
+        || lc.contains("theme")
+        || lc.contains("pref")
+        || lc == "uuid"
+        || lc.ends_with("_uuid")
+        || lc == "device_id"
+        || lc == "deviceid"
+        || lc.starts_with("_ga")
+        || lc.starts_with("_gid")
+        || lc.starts_with("hm_lvt")
+}
+
+fn is_login_or_blank_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    let path_lc = parsed.path().to_ascii_lowercase();
+    path_lc == "/login"
+        || path_lc.ends_with("/login")
+        || path_lc.contains("/login/")
+        || path_lc == "/signin"
+        || path_lc.ends_with("/signin")
+        || path_lc.contains("/sso/login")
+        || path_lc.contains("/auth/login")
+}
+
 /// Inspect Playwright `storage_state` saved by `chrome-hook` (`auth/<case_id>/<slot>.json`)
 /// and sync in-scope session cookies / bearer tokens into `workspace/auth_profiles.json`
-/// (`browser_<slot>`) plus a verified `auth_session` Primitive!
+/// (grouped per domain so IdP/cross-subdomain cookies are not leaked across unrelated origins),
+/// registering a verified `auth_session` Primitive ONLY when genuine post-login evidence exists (#15, #35.2)!
+#[allow(clippy::too_many_arguments)]
 fn sync_chrome_hook_session_to_case(
     broker: &RuntimeBroker,
-    ctx: &ToolContext,
+    _ctx: &ToolContext,
     state: &holmes_kernel::CaseState,
+    remote_tool: &str,
     slot: &str,
     main_res: &Value,
     persist_extra: Option<&Value>,
     exec_hashes: &BTreeSet<String>,
 ) -> Option<String> {
+    let main_payload = extract_mcp_json_payload(main_res);
     let payload = persist_extra
         .and_then(extract_mcp_json_payload)
-        .or_else(|| extract_mcp_json_payload(main_res))?;
+        .or_else(|| main_payload.clone())?;
     let primary_path = payload
         .get("primary")
         .and_then(Value::as_str)
@@ -4875,8 +5719,22 @@ fn sync_chrome_hook_session_to_case(
     let raw_storage = std::fs::read_to_string(primary_path).ok()?;
     let storage: Value = serde_json::from_str(&raw_storage).ok()?;
 
-    let mut cookie_pairs: Vec<String> = Vec::new();
-    let mut matched_host: Option<String> = None;
+    let current_page_url = main_payload
+        .as_ref()
+        .and_then(|p| {
+            p.get("url")
+                .or_else(|| p.get("final_url"))
+                .or_else(|| p.pointer("/page/url"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let current_page_host = url::Url::parse(current_page_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+
+    // Group cookies by matched in-scope domain so cookies from distinct domains stay separated (#35.2).
+    let mut cookies_by_domain: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut has_authenticated_cookie = false;
     if let Some(cookies) = storage.get("cookies").and_then(Value::as_array) {
         for c in cookies {
             let Some(name) = c
@@ -4893,22 +5751,34 @@ fn sync_chrome_hook_session_to_case(
             else {
                 continue;
             };
-            let dom = c
-                .get("domain")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim_start_matches('.');
-            if dom.is_empty() || !is_domain_relevant_to_case(state, dom) {
+            let raw_dom = c.get("domain").and_then(Value::as_str).unwrap_or("");
+            let Some(matched_target_host) = cookie_domain_for_case(state, raw_dom) else {
                 continue;
+            };
+            if !is_anonymous_noise_cookie_name(name) {
+                let looks_jwt = val.split('.').count() == 3 && val.starts_with("eyJ");
+                let lc_name = name.to_ascii_lowercase();
+                let looks_auth_name = [
+                    "sess", "sid", "token", "jwt", "sso", "auth", "ticket", "remember",
+                ]
+                .iter()
+                .any(|k| lc_name.contains(k));
+                if looks_jwt
+                    || remote_tool == "browser_cookies_set"
+                    || (looks_auth_name && !is_login_or_blank_url(current_page_url))
+                {
+                    has_authenticated_cookie = true;
+                }
             }
-            if matched_host.is_none() {
-                matched_host = Some(dom.to_string());
+            let entry = cookies_by_domain.entry(matched_target_host).or_default();
+            let pair = format!("{name}={val}");
+            if !entry.contains(&pair) {
+                entry.push(pair);
             }
-            cookie_pairs.push(format!("{name}={val}"));
         }
     }
 
-    let mut bearer_token: Option<String> = None;
+    let mut bearer_by_domain: BTreeMap<String, String> = BTreeMap::new();
     if let Some(origins) = storage.get("origins").and_then(Value::as_array) {
         for orig in origins {
             let orig_str = orig.get("origin").and_then(Value::as_str).unwrap_or("");
@@ -4917,12 +5787,13 @@ fn sync_chrome_hook_session_to_case(
             };
             let host = parsed_orig.host_str().unwrap_or("");
             let port = parsed_orig.port_or_known_default();
-            if host.is_empty() || !state.is_network_in_scope(host, port) {
+            if host.is_empty()
+                || (!state.is_network_in_scope(host, port)
+                    && cookie_domain_for_case(state, host).is_none())
+            {
                 continue;
             }
-            if matched_host.is_none() {
-                matched_host = Some(host.to_string());
-            }
+            let host_lc = host.to_ascii_lowercase();
             if let Some(ls) = orig.get("localStorage").and_then(Value::as_array) {
                 for item in ls {
                     let k = item.get("name").and_then(Value::as_str).unwrap_or("");
@@ -4935,7 +5806,7 @@ fn sync_chrome_hook_session_to_case(
                         continue;
                     }
                     let kl = k.to_ascii_lowercase();
-                    if bearer_token.is_none()
+                    if !bearer_by_domain.contains_key(&host_lc)
                         && (kl == "token"
                             || kl == "jwt"
                             || kl == "access_token"
@@ -4945,14 +5816,14 @@ fn sync_chrome_hook_session_to_case(
                             || kl.ends_with("_token")
                             || kl.ends_with("authtoken"))
                     {
-                        bearer_token = Some(v.to_string());
+                        bearer_by_domain.insert(host_lc.clone(), v.to_string());
                     }
                 }
             }
         }
     }
 
-    if cookie_pairs.is_empty() && bearer_token.is_none() {
+    if cookies_by_domain.is_empty() && bearer_by_domain.is_empty() {
         return None;
     }
 
@@ -4971,39 +5842,73 @@ fn sync_chrome_hook_session_to_case(
     } else {
         clean_slot
     };
-    let profile_id = format!("browser_{clean_slot}");
 
-    let mut hdr_map = serde_json::Map::new();
-    let mut primary_hn = "Cookie".to_string();
-    let mut primary_hv = String::new();
-    if !cookie_pairs.is_empty() {
-        let joined = cookie_pairs.join("; ");
-        primary_hv = joined.clone();
-        hdr_map.insert("Cookie".into(), json!(joined));
-    }
-    if let Some(tok) = bearer_token {
-        let auth_val = if tok.starts_with("Bearer ") || tok.starts_with("bearer ") {
-            tok
+    let mut all_domains: BTreeSet<String> = cookies_by_domain.keys().cloned().collect();
+    all_domains.extend(bearer_by_domain.keys().cloned());
+    let primary_domain = current_page_host
+        .as_ref()
+        .and_then(|ph| {
+            all_domains
+                .iter()
+                .find(|d| *d == ph || ph.ends_with(&format!(".{d}")))
+                .cloned()
+        })
+        .or_else(|| all_domains.iter().next().cloned())?;
+
+    let primary_profile_id = format!("browser_{clean_slot}");
+    let mut entries = Vec::new();
+    for dom in &all_domains {
+        let is_primary = dom == &primary_domain;
+        let prof_id = if is_primary {
+            primary_profile_id.clone()
         } else {
-            format!("Bearer {tok}")
+            format!(
+                "browser_{clean_slot}_{}",
+                sanitize_slug_id(dom, "host").replace('-', "_")
+            )
         };
-        if primary_hv.is_empty() {
-            primary_hn = "Authorization".into();
-            primary_hv = auth_val.clone();
+        let mut hdr_map = serde_json::Map::new();
+        let mut primary_hn = "Cookie".to_string();
+        let mut primary_hv = String::new();
+        if let Some(pairs) = cookies_by_domain.get(dom)
+            && !pairs.is_empty()
+        {
+            let joined = pairs.join("; ");
+            primary_hv = joined.clone();
+            hdr_map.insert("Cookie".into(), json!(joined));
         }
-        hdr_map.insert("Authorization".into(), json!(auth_val));
+        if let Some(tok) = bearer_by_domain.get(dom) {
+            let auth_val = if tok.starts_with("Bearer ") || tok.starts_with("bearer ") {
+                tok.clone()
+            } else {
+                format!("Bearer {tok}")
+            };
+            if primary_hv.is_empty() {
+                primary_hn = "Authorization".into();
+                primary_hv = auth_val.clone();
+            }
+            hdr_map.insert("Authorization".into(), json!(auth_val));
+        }
+        if primary_hv.is_empty() {
+            continue;
+        }
+        entries.push(json!({
+            "id": prof_id,
+            "role": prof_id,
+            "domain": dom,
+            "header_name": primary_hn,
+            "header_value": primary_hv,
+            "headers": hdr_map,
+            "notes": format!("Auto-synced from bundled chrome-hook slot '{clean_slot}' for domain '{dom}'")
+        }));
+    }
+    if entries.is_empty() {
+        return None;
     }
 
     // Upsert into `workspace/auth_profiles.json` always using canonical JSON Array schema!
     let existing_raw = broker.fs_read("auth_profiles.json", None, None).ok();
-    let incoming_entry = json!([{
-        "id": profile_id,
-        "role": profile_id,
-        "header_name": primary_hn,
-        "header_value": primary_hv,
-        "headers": hdr_map,
-        "notes": format!("Auto-synced from bundled chrome-hook slot '{clean_slot}'")
-    }]);
+    let incoming_entry = Value::Array(entries);
     let updated_json =
         merge_and_normalize_auth_profiles_value(existing_raw.as_deref(), &incoming_entry)
             .unwrap_or(incoming_entry);
@@ -5016,62 +5921,131 @@ fn sync_chrome_hook_session_to_case(
         );
     }
 
-    let target_label = matched_host
-        .or_else(|| state.targets.keys().next().cloned())
-        .unwrap_or_else(|| state.case_id.clone());
-    let mut prim_hashes = exec_hashes.clone();
-    if prim_hashes.is_empty()
-        && let Ok(meta) = broker.store().store_artifact(
-            ActorRole::Runtime,
-            "chrome-hook-sync",
-            "application/json",
-            format!("auth_session:{profile_id}"),
-            raw_storage.as_bytes(),
-        )
-    {
-        prim_hashes.insert(meta.hash);
-    }
-    if !prim_hashes.is_empty() {
-        let prim_id = format!("prim-browser-session-{clean_slot}");
-        let _ = broker.store().record_primitive(
-            ctx.actor,
-            &ctx.actor_id,
-            Primitive {
-                id: prim_id,
-                kind: "auth_session".into(),
-                target: target_label,
-                summary: format!(
-                    "Live authenticated browser session synced from chrome-hook slot '{clean_slot}' into `auth_profiles.json` role `{profile_id}`"
-                ),
-                conditions: Vec::new(),
-                artifact_hashes: prim_hashes,
-                reusable_tool_id: None,
-                verified: true,
-                recorded_at_revision: 0,
-            },
-        );
+    // Only emit a verified `auth_session` Primitive (which wakes Parked post-auth intents) when
+    // genuine authenticated evidence is present (#35.2)!
+    let is_genuinely_authenticated = !bearer_by_domain.is_empty() || has_authenticated_cookie;
+    if is_genuinely_authenticated {
+        let mut prim_hashes = exec_hashes.clone();
+        if prim_hashes.is_empty()
+            && let Ok(meta) = broker.store().store_artifact(
+                ActorRole::Runtime,
+                "chrome-hook-sync",
+                "application/json",
+                format!("auth_session:{primary_profile_id}"),
+                raw_storage.as_bytes(),
+            )
+        {
+            prim_hashes.insert(meta.hash);
+        }
+        if !prim_hashes.is_empty() {
+            let prim_id = format!("prim-browser-session-{clean_slot}");
+            let _ = broker.store().record_primitive(
+                ActorRole::Runtime,
+                "chrome-hook-sync",
+                Primitive {
+                    id: prim_id,
+                    kind: "auth_session".into(),
+                    target: primary_domain,
+                    summary: format!(
+                        "Live authenticated browser session synced from chrome-hook slot '{clean_slot}' into `auth_profiles.json` role `{primary_profile_id}`"
+                    ),
+                    conditions: Vec::new(),
+                    artifact_hashes: prim_hashes,
+                    reusable_tool_id: None,
+                    verified: true,
+                    recorded_at_revision: 0,
+                },
+            );
+        }
     }
 
-    Some(profile_id)
+    Some(primary_profile_id)
 }
 
-fn is_domain_relevant_to_case(state: &holmes_kernel::CaseState, domain: &str) -> bool {
-    if state.is_network_in_scope(domain, None)
-        || state.is_network_in_scope(domain, Some(80))
-        || state.is_network_in_scope(domain, Some(443))
+/// Match a cookie `Domain` attribute (including parent-domain `.example.com` cookies and
+/// non-80/443 `HostPort` / `Cidr` targets) against authorized Case Scope (#15).
+fn cookie_domain_for_case(state: &holmes_kernel::CaseState, raw_domain: &str) -> Option<String> {
+    let trimmed = raw_domain.trim();
+    let dom = trimmed.trim_start_matches('.').to_ascii_lowercase();
+    if dom.is_empty() {
+        return None;
+    }
+    if state.is_network_in_scope(&dom, None)
+        || state.is_network_in_scope(&dom, Some(80))
+        || state.is_network_in_scope(&dom, Some(443))
     {
-        return true;
+        return Some(dom);
     }
-    if matches!(domain, "127.0.0.1" | "localhost") {
-        return state.targets.values().any(|t| match t {
+
+    let check_spec = |spec: &TargetSpec| -> Option<String> {
+        match spec {
             TargetSpec::WebOrigin { origin, .. } => {
-                origin.contains("127.0.0.1") || origin.contains("localhost")
+                let u = url::Url::parse(origin).ok()?;
+                let th = u.host_str()?.to_ascii_lowercase();
+                if th == dom || th.ends_with(&format!(".{dom}")) {
+                    Some(th)
+                } else {
+                    None
+                }
             }
-            TargetSpec::HostPort { host, .. } => host == "127.0.0.1" || host == "localhost",
-            _ => false,
-        });
+            TargetSpec::DomainWildcard {
+                pattern,
+                exclude_hosts,
+                ..
+            } => {
+                let base = pattern.trim().trim_start_matches("*.").to_ascii_lowercase();
+                let excluded = exclude_hosts.iter().any(|ex| {
+                    let ex_lc = ex.trim().to_ascii_lowercase();
+                    if let Some(suf) = ex_lc.strip_prefix("*.") {
+                        dom == suf || dom.ends_with(&format!(".{suf}"))
+                    } else {
+                        dom == ex_lc
+                    }
+                });
+                if excluded {
+                    return None;
+                }
+                if dom == base
+                    || dom.ends_with(&format!(".{base}"))
+                    || base.ends_with(&format!(".{dom}"))
+                {
+                    Some(base)
+                } else {
+                    None
+                }
+            }
+            TargetSpec::HostPort { host, .. } => {
+                let th = host.trim().to_ascii_lowercase();
+                if th == dom || th.ends_with(&format!(".{dom}")) {
+                    Some(th)
+                } else {
+                    None
+                }
+            }
+            TargetSpec::Cidr { .. } => {
+                if state.is_network_in_scope(&dom, None) {
+                    Some(dom.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
+    for spec in state.targets.values() {
+        if let Some(matched) = check_spec(spec) {
+            return Some(matched);
+        }
     }
-    false
+    for asset in state.discovered_assets.values() {
+        if asset.status == AssetPromotionStatus::Promoted
+            && let Some(matched) = check_spec(&asset.target)
+        {
+            return Some(matched);
+        }
+    }
+    None
 }
 
 /// Veteran 1-call Web/SPA Triage: Soft-404 canary baseline, WAF/stack fingerprint,
@@ -5694,19 +6668,34 @@ async fn execute_oob_probe(
                 while tokio::time::Instant::now() < deadline {
                     let accept_fut = listener.accept();
                     let Ok(Ok((mut stream, peer))) =
-                        tokio::time::timeout(std::time::Duration::from_secs(30), accept_fut).await
+                        tokio::time::timeout(std::time::Duration::from_secs(10), accept_fut).await
                     else {
                         continue;
                     };
                     let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let n = match tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        stream.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) => n,
+                        _ => continue,
+                    };
                     let raw_txt = String::from_utf8_lossy(&buf[..n]).into_owned();
                     let req_line = raw_txt.lines().next().unwrap_or("").to_string();
-                    let _ = stream
-                        .write_all(
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        stream.write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
+                    // Require the Case-unique callback token in the HTTP request line / body before
+                    // recording an OOB hit or `ssrf_pivot` primitive so port scanners never trigger false wakes (#52.1)!
+                    if !req_line.contains(&tok_clone) && !raw_txt.contains(&tok_clone) {
+                        continue;
+                    }
                     let payload = json!({
                         "token": tok_clone,
                         "peer": peer.to_string(),
@@ -5748,13 +6737,29 @@ async fn execute_oob_probe(
                                 );
                             }
                         }
-                        hits.lock().unwrap_or_else(|e| e.into_inner()).push(OobHit {
-                            ts_ms: now_ms(),
-                            peer: peer.to_string(),
-                            request_line: req_line,
-                            raw_preview: raw_txt.chars().take(500).collect(),
-                            artifact_hash: meta.hash,
-                        });
+                        let mut guard = hits.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.len() < 64 {
+                            guard.push(OobHit {
+                                ts_ms: now_ms(),
+                                peer: peer.to_string(),
+                                request_line: req_line,
+                                raw_preview: raw_txt.chars().take(500).collect(),
+                                artifact_hash: meta.hash,
+                            });
+                        }
+                    }
+                }
+                // Evict expired listener entries once no hits arrived, keeping hit-bearing tokens readable briefly (#52.1).
+                let should_remove = hits.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if should_remove {
+                    oob_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&tok_clone);
+                } else {
+                    let mut reg = oob_registry().lock().unwrap_or_else(|e| e.into_inner());
+                    if reg.len() > 256 {
+                        reg.remove(&tok_clone);
                     }
                 }
             });

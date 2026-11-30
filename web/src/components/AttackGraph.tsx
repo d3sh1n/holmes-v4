@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { t, type Lang } from "../i18n";
 import type { AttackGraphView } from "../types";
 
@@ -37,6 +37,21 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
   const dragOrigin = useRef({ mx: 0, my: 0, sl: 0, st: 0 });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hiddenKinds, setHiddenKinds] = useState<Record<string, boolean>>({});
+
+  // Register non-passive wheel listener so Ctrl/Cmd + wheel zooms ONLY the graph, not the browser tab (#25.18).
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.1 : -0.1;
+        setZoom((z) => Math.min(1.9, Math.max(0.55, Number((z + delta).toFixed(2)))));
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [graph.nodes.length]);
 
   const visibleNodes = useMemo(
     () => graph.nodes.filter((n) => !hiddenKinds[n.kind]),
@@ -192,13 +207,6 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
           ref={stageRef}
           className="graph-stage"
           style={{ cursor: dragging ? "grabbing" : "grab" }}
-          onWheel={(e) => {
-            if (e.ctrlKey || e.metaKey) {
-              e.preventDefault();
-              const delta = e.deltaY < 0 ? 0.1 : -0.1;
-              setZoom((z) => Math.min(1.9, Math.max(0.55, Number((z + delta).toFixed(2)))));
-            }
-          }}
           onMouseDown={(e) => {
             if ((e.target as HTMLElement).closest("[data-graph-node]")) return;
             const el = stageRef.current;

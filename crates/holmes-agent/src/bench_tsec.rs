@@ -579,17 +579,92 @@ impl ExtraToolHandler for TsecSubmitFlagTool {
         };
 
         match self.client.submit_flag(&self.unique_code, flag).await {
-            Ok(SubmitFlagOutcome::Duplicate { message }) => ToolExecutionOutput {
-                content: json!({
-                    "status": "duplicate",
-                    "correct": true,
-                    "message": message,
-                    "note": "This flag was already accepted; continue searching for any remaining flags."
-                })
-                .to_string(),
-                is_error: false,
-                proposed_finding_id: None,
-            },
+            Ok(SubmitFlagOutcome::Duplicate { message }) => {
+                // If an earlier retry succeeded server-side over a flaky connection and the retry
+                // received 409 `duplicate`, credit the flag if we haven't recorded it locally yet (#54.24)!
+                let (newly_recovered, cur_count, tot_count, solved) = {
+                    let mut p = self.progress.lock().await;
+                    let mut newly = false;
+                    if !p.submitted_flags.iter().any(|f| f == flag) {
+                        p.submitted_flags.push(flag.to_string());
+                        p.correct_flag_count = p.correct_flag_count.saturating_add(1);
+                        newly = true;
+                    }
+                    let is_solved =
+                        p.total_flag_count > 0 && p.correct_flag_count >= p.total_flag_count;
+                    (newly, p.correct_flag_count, p.total_flag_count, is_solved)
+                };
+                if newly_recovered {
+                    if let Err(err) = self.broker.store().record_note(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        CognitionNote {
+                            id: format!("flag-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                            kind: NoteKind::Learning,
+                            target: Some(self.unique_code.clone()),
+                            content: format!(
+                                "TSecBench flag submit (409 duplicate recovery): correct=true ({cur_count}/{tot_count})"
+                            ),
+                            artifact_hashes: BTreeSet::new(),
+                            calibrated_confirmed: None,
+                            recorded_at_revision: 0,
+                        },
+                    ) {
+                        tracing::warn!(challenge = %self.unique_code, error = %err, "failed to record TSecBench duplicate-recovery flag note");
+                    }
+                    println!(
+                        "[FLAG] {} correct=true duplicate_recovered=true ({cur_count}/{tot_count}) all_captured={solved}",
+                        self.unique_code
+                    );
+                    if !solved {
+                        let primary_target = self
+                            .broker
+                            .store()
+                            .read_arc()
+                            .ok()
+                            .and_then(|s| s.targets.keys().next().cloned());
+                        if let Err(err) = self.broker.store().upsert_intent(
+                            ActorRole::Runtime,
+                            "tsec-flag-followup",
+                            Intent {
+                                id: format!("int-flag-followup-{cur_count}"),
+                                title: format!(
+                                    "Hunt remaining flags ({cur_count}/{tot_count}) on {}",
+                                    self.unique_code
+                                ),
+                                description: format!(
+                                    "Flag {cur_count}/{tot_count} was accepted! Pivot away from the already-exploited entry point to recover the remaining flag(s)."
+                                ),
+                                kind: IntentKind::DeepDive,
+                                affinity: IntentAffinity::Stateless,
+                                target: primary_target,
+                                priority: 85,
+                                status: IntentStatus::Open,
+                                ..Intent::default()
+                            },
+                        ) {
+                            tracing::warn!(challenge = %self.unique_code, error = %err, "failed to upsert TSecBench follow-up intent");
+                        }
+                    }
+                }
+                if solved {
+                    self.solved_notify.notify_waiters();
+                }
+                ToolExecutionOutput {
+                    content: json!({
+                        "status": "duplicate",
+                        "correct": true,
+                        "message": message,
+                        "correct_flag_count": cur_count,
+                        "total_flag_count": tot_count,
+                        "all_flags_captured": solved,
+                        "note": "This flag was already accepted; continue searching for any remaining flags."
+                    })
+                    .to_string(),
+                    is_error: false,
+                    proposed_finding_id: None,
+                }
+            }
             Ok(SubmitFlagOutcome::Evaluated(res)) => {
                 let mut solved = false;
                 {
@@ -608,7 +683,7 @@ impl ExtraToolHandler for TsecSubmitFlagTool {
                         }
                     }
                 }
-                let _ = self.broker.store().record_note(
+                if let Err(err) = self.broker.store().record_note(
                     ctx.actor,
                     &ctx.actor_id,
                     CognitionNote {
@@ -623,7 +698,9 @@ impl ExtraToolHandler for TsecSubmitFlagTool {
                         calibrated_confirmed: None,
                         recorded_at_revision: 0,
                     },
-                );
+                ) {
+                    tracing::warn!(challenge = %self.unique_code, error = %err, "failed to record TSecBench flag note");
+                }
                 println!(
                     "[FLAG] {} correct={} awarded={} ({}/{}) all_captured={}",
                     self.unique_code,
@@ -642,7 +719,7 @@ impl ExtraToolHandler for TsecSubmitFlagTool {
                         .read_arc()
                         .ok()
                         .and_then(|s| s.targets.keys().next().cloned());
-                    let _ = self.broker.store().upsert_intent(
+                    if let Err(err) = self.broker.store().upsert_intent(
                         ActorRole::Runtime,
                         "tsec-flag-followup",
                         Intent {
@@ -670,7 +747,9 @@ impl ExtraToolHandler for TsecSubmitFlagTool {
                             updated_at_revision: 0,
                             ..Intent::default()
                         },
-                    );
+                    ) {
+                        tracing::warn!(challenge = %self.unique_code, error = %err, "failed to upsert TSecBench follow-up intent");
+                    }
                 }
                 if solved {
                     self.solved_notify.notify_waiters();
@@ -883,19 +962,43 @@ pub async fn run_tsec_benchmark(cfg: TsecRunnerConfig) -> Result<TsecRunReport> 
         let c_client = client.clone();
         let c_cfg = cfg.clone();
         let c_used = Arc::clone(&used_case_ids);
-        handles.push(tokio::spawn(async move {
-            let res = run_single_challenge(c_client, c_cfg, challenge, queue_len, c_used).await;
-            drop(permit);
-            res
-        }));
+        let ch_meta = (
+            challenge.unique_code.clone(),
+            challenge.difficulty.clone(),
+            challenge.level,
+            challenge.correct_flag_count,
+            challenge.flag_count,
+        );
+        handles.push((
+            ch_meta,
+            tokio::spawn(async move {
+                let res = run_single_challenge(c_client, c_cfg, challenge, queue_len, c_used).await;
+                drop(permit);
+                res
+            }),
+        ));
     }
 
     let mut results = Vec::with_capacity(handles.len());
-    for h in handles {
+    for ((code, diff, lvl, init_ok, tot_flags), h) in handles {
         match h.await {
             Ok(r) => results.push(r),
             Err(e) => {
-                tracing::error!(error = %e, "TSecBench challenge task panicked");
+                tracing::error!(challenge = %code, error = %e, "TSecBench challenge task panicked");
+                results.push(TsecChallengeResult {
+                    unique_code: code,
+                    difficulty: diff,
+                    level: lvl,
+                    status: "panicked".into(),
+                    flags_captured: init_ok,
+                    flags_total: tot_flags,
+                    awarded_score: 0,
+                    elapsed_secs: 0.0,
+                    usage: UsageSnapshot::default(),
+                    container_addr: Vec::new(),
+                    case_dir: String::new(),
+                    error: Some(format!("task panicked: {e}")),
+                });
             }
         }
     }
@@ -1039,6 +1142,31 @@ async fn run_single_challenge(
         addrs
     );
 
+    // RAII guard ensures `close_challenge` runs even if `execute_started_challenge` panics or cancels (#54.25).
+    struct ContainerCloseGuard {
+        client: TsecClient,
+        unique_code: String,
+        disarmed: bool,
+    }
+    impl Drop for ContainerCloseGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let c = self.client.clone();
+                let code = self.unique_code.clone();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = c.close_challenge(&code).await;
+                    });
+                }
+            }
+        }
+    }
+    let mut close_guard = ContainerCloseGuard {
+        client: client.clone(),
+        unique_code: ch.unique_code.clone(),
+        disarmed: false,
+    };
+
     // Execute the solve attempt and ALWAYS close the container afterwards so we never leak slots.
     let outcome = execute_started_challenge(
         &client,
@@ -1051,6 +1179,7 @@ async fn run_single_challenge(
     )
     .await;
 
+    close_guard.disarmed = true;
     if let Err(close_err) = client.close_challenge(&ch.unique_code).await {
         tracing::warn!(
             challenge = %ch.unique_code,
@@ -1244,7 +1373,10 @@ async fn execute_started_challenge(
         .and_then(|s| s.targets.keys().next().cloned());
     let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), mission_cfg).await?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(effective_timeout_secs);
+    let bounded_timeout = Duration::from_secs(effective_timeout_secs.clamp(1, 86_400 * 30));
+    let deadline = tokio::time::Instant::now()
+        .checked_add(bounded_timeout)
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400));
     let mut nudges_sent = 0usize;
     let mut consecutive_no_call_nudges = 0u64;
     let mut last_nudge_llm_calls = 0u64;

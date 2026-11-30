@@ -286,14 +286,30 @@ async fn create_program(
     State(state): State<AppState>,
     Json(req): Json<CreateOrPatchProgramReq>,
 ) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let raw_id = req
+    let explicit_id = req
         .id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| sanitize_slug(&req.name));
-    let prog_id = if raw_id.is_empty() {
-        format!("asset-{}", &Uuid::new_v4().simple().to_string()[..8])
-    } else {
-        raw_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let pstore = state.program_store();
+    let prog_id = match &explicit_id {
+        Some(custom) => custom.clone(),
+        None => {
+            let base = sanitize_slug(&req.name);
+            if base.is_empty() {
+                format!("asset-{}", &Uuid::new_v4().simple().to_string()[..8])
+            } else if pstore.exists(&base) {
+                let prefix: String = base.chars().take(40).collect();
+                format!(
+                    "{}-{}",
+                    prefix.trim_end_matches('-'),
+                    &Uuid::new_v4().simple().to_string()[..8]
+                )
+            } else {
+                base
+            }
+        }
     };
     if !valid_case_id(&prog_id) {
         return Err(api_err(StatusCode::BAD_REQUEST, "invalid program id"));
@@ -309,9 +325,8 @@ async fn create_program(
             "AssetProgram requires at least one authorized target",
         ));
     }
-    let prog = state
-        .program_store()
-        .create_or_update(
+    let prog = pstore
+        .create_new(
             &prog_id,
             req.name,
             req.description,
@@ -319,7 +334,13 @@ async fn create_program(
             req.auto_promote_high_confidence_assets,
             req.osint_allowed_hosts,
         )
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| match e {
+            holmes_kernel::Error::Conflict { .. } => api_err(
+                StatusCode::CONFLICT,
+                format!("AssetProgram '{prog_id}' already exists"),
+            ),
+            other => api_err(StatusCode::BAD_REQUEST, other.to_string()),
+        })?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::to_value(prog).unwrap_or(Value::Null)),
@@ -439,15 +460,18 @@ async fn delete_program(
     }
     if q.delete_cases {
         for (cid, dir) in child_ids {
-            {
+            let live_opt = {
                 let mut guard = state.live_cases.lock().await;
-                if let Some(mut live) = guard.remove(&cid) {
-                    if let Some(h) = live.mission.take() {
-                        h.stop();
-                    }
-                    live.broker.approvals().cancel_all();
+                guard.remove(&cid)
+            };
+            if let Some(mut live) = live_opt {
+                if let Some(h) = live.mission.take() {
+                    h.stop_and_wait(Duration::from_secs(3)).await;
                 }
+                live.broker.approvals().cancel_all();
+                live.broker.shutdown_proxy().await;
             }
+            let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&cid).await;
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -482,23 +506,39 @@ async fn post_program_targets(
         .into_iter()
         .map(TargetSpec::normalize_user_input)
         .collect();
+    let remove_keys = req.remove_keys;
     let prog = state
         .program_store()
-        .update_targets(&program_id, add.clone(), req.remove_keys)
+        .update_targets(&program_id, add.clone(), remove_keys.clone())
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    // Propagate newly added Scope targets down to all child Cases of this AssetProgram.
-    if !add.is_empty() {
+    // Propagate BOTH added and removed Scope targets down to all child Cases of this AssetProgram (#26).
+    if !add.is_empty() || !remove_keys.is_empty() {
         for (_, dir) in state.list_case_dirs() {
             let store = CaseStore::new(dir);
             if let Ok(st) = store.read_arc()
                 && st.program_id.as_deref() == Some(program_id.as_str())
             {
-                let _ = store.update_targets(
-                    st.revision,
-                    add.clone(),
-                    Vec::new(),
-                    format!("Added to parent AssetProgram '{program_id}' scope"),
-                );
+                let effective_remove: Vec<String> = remove_keys
+                    .iter()
+                    .filter(|k| st.targets.contains_key(*k))
+                    .cloned()
+                    .collect();
+                // Keep at least one target in the child Case if removing all of them would violate Case invariant.
+                let safe_remove = if add.is_empty() && effective_remove.len() >= st.targets.len() {
+                    effective_remove
+                        .into_iter()
+                        .take(st.targets.len().saturating_sub(1))
+                        .collect()
+                } else {
+                    effective_remove
+                };
+                if !add.is_empty() || !safe_remove.is_empty() {
+                    let _ = store.update_targets_latest(
+                        add.clone(),
+                        safe_remove,
+                        format!("Updated in parent AssetProgram '{program_id}' scope"),
+                    );
+                }
             }
         }
     }
@@ -523,34 +563,47 @@ async fn decide_program_asset(
         .program_store()
         .decide_discovered_asset(&program_id, &asset_id, req.approve, &req.reason)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    if req.approve
-        && let Some(asset) = prog.discovered_assets.get(&asset_id)
-    {
+    if let Some(asset) = prog.discovered_assets.get(&asset_id) {
+        let target_key = asset.target.canonical_key();
         for (_, dir) in state.list_case_dirs() {
             let store = CaseStore::new(dir);
             if let Ok(st) = store.read_arc()
                 && st.program_id.as_deref() == Some(program_id.as_str())
             {
-                if st.discovered_assets.contains_key(&asset_id) {
-                    let _ = store.decide_discovered_asset(
-                        st.revision,
-                        &asset_id,
-                        true,
-                        req.reason.clone(),
-                    );
+                if req.approve {
+                    if st.discovered_assets.contains_key(&asset_id) {
+                        let _ = store.decide_discovered_asset_latest(
+                            &asset_id,
+                            true,
+                            req.reason.clone(),
+                        );
+                    } else {
+                        let _ = store.update_targets_latest(
+                            vec![asset.target.clone()],
+                            Vec::new(),
+                            format!("Promoted in parent AssetProgram '{program_id}'"),
+                        );
+                    }
+                    seed_manual_asset_explore_intent(&store, &target_key, &asset.source);
                 } else {
-                    let _ = store.update_targets(
-                        st.revision,
-                        vec![asset.target.clone()],
-                        Vec::new(),
-                        format!("Promoted in parent AssetProgram '{program_id}'"),
-                    );
+                    if st.discovered_assets.contains_key(&asset_id) {
+                        let _ = store.decide_discovered_asset_latest(
+                            &asset_id,
+                            false,
+                            req.reason.clone(),
+                        );
+                    }
+                    if let Ok(st_after) = store.read_arc()
+                        && st_after.targets.contains_key(&target_key)
+                        && st_after.targets.len() > 1
+                    {
+                        let _ = store.update_targets_latest(
+                            Vec::new(),
+                            vec![target_key.clone()],
+                            format!("Rejected in parent AssetProgram '{program_id}'"),
+                        );
+                    }
                 }
-                seed_manual_asset_explore_intent(
-                    &store,
-                    &asset.target.canonical_key(),
-                    &asset.source,
-                );
             }
         }
     }
@@ -561,6 +614,8 @@ async fn decide_program_asset(
 struct WriteProgramSharedReq {
     filename: String,
     content: String,
+    #[serde(default)]
+    replace: bool,
 }
 
 async fn write_program_shared_file(
@@ -571,20 +626,71 @@ async fn write_program_shared_file(
     if !valid_case_id(&program_id) {
         return Err(api_err(StatusCode::BAD_REQUEST, "invalid program id"));
     }
-    state
-        .program_store()
-        .write_shared_file(&program_id, &req.filename, &req.content)
+    let pstore = state.program_store();
+    let existing_prog = pstore.read_shared_file(&program_id, &req.filename);
+
+    // Non-destructively merge `auth_profiles.json` (by role `name`) and `RECON_STATE.md` across
+    // Program + child Cases unless `replace == true` was explicitly requested (e.g. role delete) (#4).
+    let mut final_content = match req.filename.as_str() {
+        "auth_profiles.json" => {
+            if req.replace {
+                let parsed = crate::parse_auth_profiles_list(&req.content)
+                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+                serde_json::to_string_pretty(&parsed)
+                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+            } else {
+                let mut acc =
+                    crate::merge_auth_profiles_json(existing_prog.as_deref(), &req.content)
+                        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+                // Pull in any roles discovered inside child Cases first, then overlay `req.content` on top
+                // so operator edits win for edited roles while child Case roles are preserved!
+                for (_, dir) in state.list_case_dirs() {
+                    let is_child = CaseStore::new(&dir)
+                        .read_arc()
+                        .ok()
+                        .is_some_and(|st| st.program_id.as_deref() == Some(program_id.as_str()));
+                    if !is_child {
+                        continue;
+                    }
+                    let case_auth = dir.join("workspace/auth_profiles.json");
+                    if let Ok(raw_child) = std::fs::read_to_string(&case_auth)
+                        && !raw_child.trim().is_empty()
+                        && let Ok(with_child) =
+                            crate::merge_auth_profiles_json(Some(&raw_child), &acc)
+                    {
+                        acc = with_child;
+                    }
+                }
+                acc
+            }
+        }
+        "RECON_STATE.md" => {
+            if req.replace {
+                req.content.clone()
+            } else {
+                crate::merge_recon_markdown(existing_prog.as_deref(), &req.content)
+            }
+        }
+        _ => req.content.clone(),
+    };
+
+    // Never clobber child Cases' RECON_STATE.md when an operator clicks Save on a blank Program note (#4).
+    let skip_empty_recon_overwrite =
+        req.filename == "RECON_STATE.md" && !req.replace && final_content.trim().is_empty();
+
+    pstore
+        .write_shared_file(&program_id, &req.filename, &final_content)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    // Mirror shared auth_profiles.json / RECON_STATE.md into child Cases' live brokers AND
-    // record `prim-vault-auth` when non-empty credentials arrive so Parked 401/403 Intents
-    // across all child Cases under this AssetProgram wake up immediately!
+
     if matches!(
         req.filename.as_str(),
         "auth_profiles.json" | "RECON_STATE.md"
-    ) {
+    ) && !skip_empty_recon_overwrite
+    {
         let has_creds = req.filename == "auth_profiles.json"
-            && req.content.trim().len() > 4
-            && req.content.trim() != "[]";
+            && crate::parse_auth_profiles_list(&final_content)
+                .ok()
+                .is_some_and(|v| !v.is_empty());
         for (cid, dir) in state.list_case_dirs() {
             let matches_prog = CaseStore::new(&dir)
                 .read_arc()
@@ -594,11 +700,20 @@ async fn write_program_shared_file(
                 continue;
             }
             if let Some(broker) = state.ensure_live_broker(&cid).await {
+                let to_write = if req.filename == "RECON_STATE.md" && !req.replace {
+                    let cur_case_recon = broker.fs_read("RECON_STATE.md", None, None).ok();
+                    let merged_case =
+                        crate::merge_recon_markdown(cur_case_recon.as_deref(), &final_content);
+                    final_content = crate::merge_recon_markdown(Some(&final_content), &merged_case);
+                    merged_case
+                } else {
+                    final_content.clone()
+                };
                 if let Ok(meta) = broker.fs_write(
                     ActorRole::Operator,
                     "operator",
                     &req.filename,
-                    req.content.as_bytes(),
+                    to_write.as_bytes(),
                 ) && has_creds
                     && let Ok(st) = broker.store().read_arc()
                     && let Some(first_target) = st.targets.keys().next().cloned()
@@ -627,6 +742,9 @@ async fn write_program_shared_file(
                     }
                 }
             }
+        }
+        if req.filename == "RECON_STATE.md" && !req.replace {
+            let _ = pstore.write_shared_file(&program_id, "RECON_STATE.md", &final_content);
         }
     }
     Ok(Json(json!({ "ok": true, "filename": req.filename })))
@@ -706,15 +824,18 @@ async fn delete_case(
     if !dir.is_dir() || !dir.join("events.jsonl").is_file() {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     }
-    {
+    let live_opt = {
         let mut guard = state.live_cases.lock().await;
-        if let Some(mut live) = guard.remove(&id) {
-            if let Some(handle) = live.mission.take() {
-                handle.stop();
-            }
-            live.broker.approvals().cancel_all();
+        guard.remove(&id)
+    };
+    if let Some(mut live) = live_opt {
+        if let Some(handle) = live.mission.take() {
+            handle.stop_and_wait(Duration::from_secs(3)).await;
         }
+        live.broker.approvals().cancel_all();
+        live.broker.shutdown_proxy().await;
     }
+    let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&id).await;
     std::fs::remove_dir_all(&dir)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "deleted": true, "case_id": id })))
@@ -987,6 +1108,18 @@ async fn get_case(
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
     let store = CaseStore::new(dir);
+    // Expire any stale pending approvals left behind after a process restart (`#53.11`).
+    {
+        let guard = state.live_cases.lock().await;
+        if let Some(live) = guard.get(&id) {
+            let _ = live
+                .broker
+                .approvals()
+                .expire_stale_pending(live.broker.store());
+        } else {
+            let _ = holmes_runtime::ApprovalHub::new().expire_stale_pending(&store);
+        }
+    }
     let overview = store
         .overview()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1129,12 +1262,69 @@ async fn get_artifact(
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
     let max_preview = 256 * 1024;
     let truncated = bytes.len() > max_preview;
-    let content = String::from_utf8_lossy(&bytes[..bytes.len().min(max_preview)]).into_owned();
+    // Issue #25.2: when an HTTP or Shell JSON capture exceeds 256 KB, preserve the full structured
+    // JSON envelope (method, URL, headers, status, cookies) and clip only the inner body fields so
+    // `ArtifactDrawer` keeps structured tabs, Repeater, and Copy-as-cURL working seamlessly!
+    let (content, envelope) = if truncated
+        && let Ok(mut parsed) = serde_json::from_slice::<Value>(&bytes)
+        && parsed.is_object()
+    {
+        let clip_str = |s: &str, max_chars: usize| -> String {
+            let mut out: String = s.chars().take(max_chars).collect();
+            if s.chars().count() > max_chars {
+                out.push_str("\n...[preview truncated for console drawer]...");
+            }
+            out
+        };
+        if let Some(req_obj) = parsed.get_mut("request").and_then(Value::as_object_mut) {
+            for field in ["body", "body_preview"] {
+                if let Some(s) = req_obj
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(|x| clip_str(x, 32_768))
+                {
+                    req_obj.insert(field.into(), Value::String(s));
+                }
+            }
+        }
+        if let Some(resp_obj) = parsed.get_mut("response").and_then(Value::as_object_mut) {
+            for field in ["body", "body_preview"] {
+                if let Some(s) = resp_obj
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(|x| clip_str(x, 131_072))
+                {
+                    resp_obj.insert(field.into(), Value::String(s));
+                }
+            }
+            resp_obj.insert("drawer_body_truncated".into(), Value::Bool(true));
+        }
+        for top_field in ["stdout", "stderr"] {
+            if let Some(s) = parsed
+                .get(top_field)
+                .and_then(Value::as_str)
+                .map(|x| clip_str(x, 98_304))
+                && let Some(top) = parsed.as_object_mut()
+            {
+                top.insert(top_field.into(), Value::String(s));
+            }
+        }
+        let serialized = serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| {
+            String::from_utf8_lossy(&bytes[..bytes.len().min(max_preview)]).into_owned()
+        });
+        (serialized, Some(parsed))
+    } else {
+        (
+            String::from_utf8_lossy(&bytes[..bytes.len().min(max_preview)]).into_owned(),
+            None,
+        )
+    };
     Ok(Json(json!({
         "hash": hash,
         "byte_len": bytes.len(),
         "truncated": truncated,
         "content": content,
+        "envelope": envelope,
     })))
 }
 
@@ -1184,6 +1374,8 @@ struct WriteWorkspaceFileReq {
     content: String,
     #[serde(default)]
     append: bool,
+    #[serde(default)]
+    replace: bool,
 }
 
 async fn write_workspace_file(
@@ -1194,12 +1386,60 @@ async fn write_workspace_file(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let prog_id_opt = broker
+        .store()
+        .read_arc()
+        .ok()
+        .and_then(|s| s.program_id.clone());
+
     let meta = if req.append {
         broker.fs_append(
             ActorRole::Operator,
             "operator",
             &req.path,
             req.content.as_bytes(),
+        )
+    } else if req.path == "auth_profiles.json" && !req.replace {
+        // Non-destructively merge incoming profiles onto BOTH local Case vault and Program vault (#4).
+        let existing_case = broker.fs_read("auth_profiles.json", None, None).ok();
+        let existing_prog = prog_id_opt.as_deref().and_then(|pid| {
+            state
+                .program_store()
+                .read_shared_file(pid, "auth_profiles.json")
+        });
+        let base = match (existing_prog.as_deref(), existing_case.as_deref()) {
+            (Some(p), Some(c)) => crate::merge_auth_profiles_json(Some(p), c).ok(),
+            (Some(p), None) => Some(p.to_string()),
+            (None, Some(c)) => Some(c.to_string()),
+            (None, None) => None,
+        };
+        let merged = crate::merge_auth_profiles_json(base.as_deref(), &req.content)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        broker.fs_write(
+            ActorRole::Operator,
+            "operator",
+            &req.path,
+            merged.as_bytes(),
+        )
+    } else if req.path == "auth_profiles.json" && req.replace {
+        let parsed = crate::parse_auth_profiles_list(&req.content)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        let normalized = serde_json::to_string_pretty(&parsed)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        broker.fs_write(
+            ActorRole::Operator,
+            "operator",
+            &req.path,
+            normalized.as_bytes(),
+        )
+    } else if req.path == "RECON_STATE.md" && !req.replace {
+        let existing_case = broker.fs_read("RECON_STATE.md", None, None).ok();
+        let merged = crate::merge_recon_markdown(existing_case.as_deref(), &req.content);
+        broker.fs_write(
+            ActorRole::Operator,
+            "operator",
+            &req.path,
+            merged.as_bytes(),
         )
     } else {
         broker.fs_write(
@@ -1210,22 +1450,32 @@ async fn write_workspace_file(
         )
     }
     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    // Sync shared AssetProgram files whenever `auth_profiles.json` or `RECON_STATE.md` is updated,
-    // AND if `auth_profiles.json` contains active credentials, record an `auth_session` Primitive so
-    // Reactive Graph Search immediately wakes any Parked 401/403 Intents and bridges auth Gaps!
+
+    // Sync shared AssetProgram files non-destructively whenever `auth_profiles.json` or `RECON_STATE.md` is updated!
     if matches!(req.path.as_str(), "auth_profiles.json" | "RECON_STATE.md")
         && let Ok(st) = broker.store().read_arc()
     {
         if let Some(pid) = st.program_id.as_deref()
             && let Ok(latest_txt) = broker.fs_read(&req.path, None, None)
         {
-            let _ = state
-                .program_store()
-                .write_shared_file(pid, &req.path, &latest_txt);
+            let pstore = state.program_store();
+            let to_sync = if req.replace {
+                latest_txt
+            } else if req.path == "auth_profiles.json" {
+                let prev = pstore.read_shared_file(pid, "auth_profiles.json");
+                crate::merge_auth_profiles_json(prev.as_deref(), &latest_txt).unwrap_or(latest_txt)
+            } else {
+                let prev = pstore.read_shared_file(pid, "RECON_STATE.md");
+                crate::merge_recon_markdown(prev.as_deref(), &latest_txt)
+            };
+            let _ = pstore.write_shared_file(pid, &req.path, &to_sync);
         }
         if req.path == "auth_profiles.json"
-            && req.content.trim().len() > 4
-            && req.content.trim() != "[]"
+            && broker
+                .fs_read("auth_profiles.json", None, None)
+                .ok()
+                .and_then(|s| crate::parse_auth_profiles_list(&s).ok())
+                .is_some_and(|v| !v.is_empty())
             && let Some(first_target) = st.targets.keys().next().cloned()
         {
             let _ = broker.store().record_primitive(
@@ -1254,6 +1504,117 @@ async fn write_workspace_file(
     })))
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PersistedTraceStats {
+    #[serde(default)]
+    scanned_bytes: u64,
+    #[serde(default)]
+    first_line_sig: String,
+    #[serde(default)]
+    llm_calls: u64,
+    #[serde(default)]
+    llm_errors: u64,
+    #[serde(default)]
+    compactions: u64,
+    #[serde(default)]
+    tool_calls: u64,
+    #[serde(default)]
+    tool_errors: u64,
+    #[serde(default)]
+    folded_outputs: u64,
+    #[serde(default)]
+    total_input_tokens: u64,
+    #[serde(default)]
+    total_output_tokens: u64,
+    #[serde(default)]
+    by_actor: BTreeMap<String, [u64; 4]>,
+}
+
+impl PersistedTraceStats {
+    fn absorb_line(&mut self, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let kind = v["kind"].as_str().unwrap_or_default();
+        let actor_id = v["actor_id"].as_str().unwrap_or("unknown").to_string();
+        match kind {
+            "llm_call" => {
+                self.llm_calls += 1;
+                let inp = v["input_tokens"].as_u64().unwrap_or(0);
+                let out = v["output_tokens"].as_u64().unwrap_or(0);
+                let has_err = v["error"].as_str().is_some();
+                self.total_input_tokens += inp;
+                self.total_output_tokens += out;
+                if v["compacted"].as_bool().unwrap_or(false) {
+                    self.compactions += 1;
+                }
+                if has_err {
+                    self.llm_errors += 1;
+                }
+                let e = self.by_actor.entry(actor_id).or_default();
+                e[0] += 1;
+                e[1] += inp;
+                e[2] += out;
+                if has_err {
+                    e[3] += 1;
+                }
+            }
+            "tool_exec" => {
+                self.tool_calls += 1;
+                if v["is_error"].as_bool().unwrap_or(false) {
+                    self.tool_errors += 1;
+                }
+                if v["folded"].as_bool().unwrap_or(false) {
+                    self.folded_outputs += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_tail_json_lines(
+    path: &std::path::Path,
+    max_tail_bytes: u64,
+    max_entries: usize,
+) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = f.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(max_tail_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines_iter = text.lines();
+    if start > 0 {
+        // Drop partial line split across seek boundary.
+        let _ = lines_iter.next();
+    }
+    let mut out = Vec::new();
+    for line in lines_iter.filter(|l| !l.trim().is_empty()) {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            out.push(v);
+        }
+    }
+    if out.len() > max_entries {
+        out.drain(0..out.len() - max_entries);
+    }
+    out
+}
+
 async fn get_case_trace(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1261,116 +1622,137 @@ async fn get_case_trace(
     let Some(dir) = state.case_dir(&id) else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
-    let trace_path = dir.join("logs/trace.jsonl");
-    let raw = std::fs::read_to_string(&trace_path).unwrap_or_default();
-    let mut llm_calls = 0u64;
-    let mut llm_errors = 0u64;
-    let mut compactions = 0u64;
-    let mut tool_calls = 0u64;
-    let mut tool_errors = 0u64;
-    let mut folded_outputs = 0u64;
-    let mut total_input_tokens = 0u64;
-    let mut total_output_tokens = 0u64;
-    let mut by_actor: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
-    let mut entries: Vec<Value> = Vec::new();
+    let pstore = state.program_store();
+    let payload = tokio::task::spawn_blocking(move || -> Value {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let kind = v["kind"].as_str().unwrap_or_default();
-        let actor_id = v["actor_id"].as_str().unwrap_or("unknown").to_string();
-        match kind {
-            "llm_call" => {
-                llm_calls += 1;
-                let inp = v["input_tokens"].as_u64().unwrap_or(0);
-                let out = v["output_tokens"].as_u64().unwrap_or(0);
-                let has_err = v["error"].as_str().is_some();
-                total_input_tokens += inp;
-                total_output_tokens += out;
-                if v["compacted"].as_bool().unwrap_or(false) {
-                    compactions += 1;
-                }
-                if has_err {
-                    llm_errors += 1;
-                }
-                let e = by_actor.entry(actor_id).or_default();
-                e.0 += 1;
-                e.1 += inp;
-                e.2 += out;
-                if has_err {
-                    e.3 += 1;
-                }
-            }
-            "tool_exec" => {
-                tool_calls += 1;
-                if v["is_error"].as_bool().unwrap_or(false) {
-                    tool_errors += 1;
-                }
-                if v["folded"].as_bool().unwrap_or(false) {
-                    folded_outputs += 1;
+        const MAX_TRACE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        const TAIL_READ_BYTES: u64 = 512 * 1024;
+
+        let logs_dir = dir.join("logs");
+        let trace_path = logs_dir.join("trace.jsonl");
+        let rotated_path = logs_dir.join("trace.1.jsonl");
+        let stats_path = logs_dir.join("trace_stats.json");
+
+        let exists = trace_path.is_file() || rotated_path.is_file();
+        let mut stats: PersistedTraceStats = std::fs::read(&stats_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+
+        if let Ok(mut tf) = std::fs::File::open(&trace_path)
+            && let Ok(meta) = tf.metadata()
+        {
+            let mut file_len = meta.len();
+            let mut first_buf = String::new();
+            let _ = BufReader::new(&tf).read_line(&mut first_buf);
+            let cur_sig: String = first_buf.trim().chars().take(96).collect();
+            if stats.scanned_bytes > file_len
+                || (!stats.first_line_sig.is_empty() && stats.first_line_sig != cur_sig)
+            {
+                // File was externally replaced or truncated (and no prior rotation): rescan cleanly.
+                if !rotated_path.is_file() {
+                    stats = PersistedTraceStats::default();
+                } else {
+                    stats.scanned_bytes = 0;
                 }
             }
-            _ => {}
+            stats.first_line_sig = cur_sig;
+
+            if file_len > stats.scanned_bytes
+                && tf.seek(SeekFrom::Start(stats.scanned_bytes)).is_ok()
+            {
+                let mut delta = Vec::with_capacity(
+                    (file_len - stats.scanned_bytes).min(8 * 1024 * 1024) as usize,
+                );
+                if tf.read_to_end(&mut delta).is_ok() {
+                    // Only advance scanned_bytes up to the last newline (or EOF if no trailing newline on static file).
+                    let text = String::from_utf8_lossy(&delta);
+                    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                        stats.absorb_line(line);
+                    }
+                    stats.scanned_bytes = file_len;
+                }
+            }
+
+            // Rotate unbounded `trace.jsonl` at 16 MiB while preserving cumulative metrics (`#5`).
+            if file_len > MAX_TRACE_FILE_BYTES {
+                drop(tf);
+                let _ = std::fs::rename(&trace_path, &rotated_path);
+                let _ = std::fs::write(&trace_path, b"");
+                stats.scanned_bytes = 0;
+                stats.first_line_sig.clear();
+                file_len = 0;
+            }
+            let _ = file_len;
+            if let Ok(encoded) = serde_json::to_vec(&stats) {
+                let _ = std::fs::write(&stats_path, encoded);
+            }
         }
-        entries.push(v);
-    }
 
-    let start = entries.len().saturating_sub(150);
-    let recent: Vec<Value> = entries.drain(start..).collect();
-    let actors: Vec<Value> = by_actor
-        .into_iter()
-        .map(|(actor_id, (calls, input_tokens, output_tokens, errors))| {
-            json!({
-                "actor_id": actor_id,
-                "calls": calls,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "errors": errors,
+        let mut recent = read_tail_json_lines(&trace_path, TAIL_READ_BYTES, 150);
+        if recent.len() < 150 && rotated_path.is_file() {
+            let needed = 150 - recent.len();
+            let mut older = read_tail_json_lines(&rotated_path, TAIL_READ_BYTES, needed);
+            older.extend(recent);
+            recent = older;
+        }
+
+        let actors: Vec<Value> = stats
+            .by_actor
+            .into_iter()
+            .map(|(actor_id, [calls, input_tokens, output_tokens, errors])| {
+                json!({
+                    "actor_id": actor_id,
+                    "calls": calls,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "errors": errors,
+                })
             })
+            .collect();
+
+        let prog_id_opt = CaseStore::new(&dir)
+            .read_arc()
+            .ok()
+            .and_then(|s| s.program_id.clone());
+        let recon_state = std::fs::read_to_string(dir.join("workspace/RECON_STATE.md"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                prog_id_opt
+                    .as_deref()
+                    .and_then(|pid| pstore.read_shared_file(pid, "RECON_STATE.md"))
+            });
+        let auth_profiles = std::fs::read_to_string(dir.join("workspace/auth_profiles.json"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                prog_id_opt
+                    .as_deref()
+                    .and_then(|pid| pstore.read_shared_file(pid, "auth_profiles.json"))
+            });
+
+        json!({
+            "exists": exists,
+            "llm_calls": stats.llm_calls,
+            "llm_errors": stats.llm_errors,
+            "compactions": stats.compactions,
+            "tool_calls": stats.tool_calls,
+            "tool_errors": stats.tool_errors,
+            "folded_outputs": stats.folded_outputs,
+            "total_input_tokens": stats.total_input_tokens,
+            "total_output_tokens": stats.total_output_tokens,
+            "by_actor": actors,
+            "recent": recent,
+            "recon_state": recon_state,
+            "auth_profiles": auth_profiles,
         })
-        .collect();
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let prog_id_opt = CaseStore::new(&dir)
-        .read_arc()
-        .ok()
-        .and_then(|s| s.program_id.clone());
-    let recon_state = std::fs::read_to_string(dir.join("workspace/RECON_STATE.md"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            prog_id_opt.as_deref().and_then(|pid| {
-                state
-                    .program_store()
-                    .read_shared_file(pid, "RECON_STATE.md")
-            })
-        });
-    let auth_profiles = std::fs::read_to_string(dir.join("workspace/auth_profiles.json"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            prog_id_opt.as_deref().and_then(|pid| {
-                state
-                    .program_store()
-                    .read_shared_file(pid, "auth_profiles.json")
-            })
-        });
-
-    Ok(Json(json!({
-        "exists": trace_path.is_file(),
-        "llm_calls": llm_calls,
-        "llm_errors": llm_errors,
-        "compactions": compactions,
-        "tool_calls": tool_calls,
-        "tool_errors": tool_errors,
-        "folded_outputs": folded_outputs,
-        "total_input_tokens": total_input_tokens,
-        "total_output_tokens": total_output_tokens,
-        "by_actor": actors,
-        "recent": recent,
-        "recon_state": recon_state,
-        "auth_profiles": auth_profiles,
-    })))
+    Ok(Json(payload))
 }
 
 #[derive(Deserialize)]
@@ -1602,14 +1984,13 @@ async fn start_mission(
         ablation: holmes_agent::AblationSwitches::all_on(),
     };
 
-    // Stop any previous mission BEFORE starting the new one so two MissionEngines never overlap.
-    {
+    // Stop and wait for any previous mission BEFORE starting the new one so two MissionEngines never overlap (#48.3).
+    let prev_handle = {
         let mut guard = state.live_cases.lock().await;
-        if let Some(live) = guard.get_mut(&id)
-            && let Some(old) = live.mission.take()
-        {
-            old.stop();
-        }
+        guard.get_mut(&id).and_then(|live| live.mission.take())
+    };
+    if let Some(old) = prev_handle {
+        old.stop_and_wait(Duration::from_secs(3)).await;
     }
 
     let handle = MissionEngine::start(broker, state.mcp_registry.clone(), config)
@@ -1631,13 +2012,21 @@ async fn stop_mission(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let mut guard = state.live_cases.lock().await;
-    if let Some(live) = guard.get_mut(&id) {
-        if let Some(handle) = live.mission.take() {
-            handle.stop();
+    let (handle_opt, broker_opt) = {
+        let mut guard = state.live_cases.lock().await;
+        match guard.get_mut(&id) {
+            Some(live) => (live.mission.take(), Some(live.broker.clone())),
+            None => (None, None),
         }
-        live.broker.approvals().cancel_all();
+    };
+    if let Some(handle) = handle_opt {
+        handle.stop_and_wait(Duration::from_secs(3)).await;
     }
+    if let Some(broker) = broker_opt {
+        broker.approvals().cancel_all();
+        broker.shutdown_proxy().await;
+    }
+    let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&id).await;
     Ok(Json(json!({ "stopped": true })))
 }
 
@@ -1742,6 +2131,7 @@ async fn control_case(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let is_pause = req.action == "pause";
     let is_stop = req.action == "stop";
     let is_resume = matches!(req.action.as_str(), "resume" | "reopen");
     let ev = match req.action.as_str() {
@@ -1756,8 +2146,13 @@ async fn control_case(
             ));
         }
     };
+    if is_pause {
+        broker.abort_proxy_connections().await;
+    }
     if is_stop {
         broker.approvals().cancel_all();
+        broker.shutdown_proxy().await;
+        let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&id).await;
     }
     let updated = broker
         .store()
@@ -1891,6 +2286,8 @@ struct PatchPolicyReq {
     expected_revision: u64,
     policy: BoundaryPolicy,
     reason: String,
+    #[serde(default)]
+    replace_approved_patterns: bool,
 }
 
 async fn patch_policy(
@@ -1907,10 +2304,43 @@ async fn patch_policy(
         .ok()
         .and_then(|s| s.policy.normalized_upstream_proxy())
         .is_some();
-    let updated = broker
-        .store()
-        .update_policy(req.expected_revision, req.policy, req.reason)
-        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+
+    // Retry on concurrent revision conflicts while preserving concurrently added bans / approved patterns (#2, #18).
+    let base_policy = req.policy;
+    let reason = req.reason;
+    let replace_patterns = req.replace_approved_patterns;
+    let updated = match broker.store().update_policy(
+        req.expected_revision,
+        base_policy.clone(),
+        reason.clone(),
+    ) {
+        Ok(st) => st,
+        Err(holmes_kernel::Error::Conflict { .. }) => {
+            edit_policy_with_retry(&broker, |rev| {
+                let latest = broker.store().read_arc()?;
+                let mut merged = base_policy.clone();
+                for live_rule in &latest.policy.deny_rules {
+                    if let Some(pos) = merged.deny_rules.iter().position(|r| r.id == live_rule.id) {
+                        // Preserve newly added active status if timestamps show live_rule is newer.
+                        if live_rule.created_at_ms > merged.deny_rules[pos].created_at_ms {
+                            merged.deny_rules[pos] = live_rule.clone();
+                        }
+                    } else {
+                        merged.deny_rules.push(live_rule.clone());
+                    }
+                }
+                if !replace_patterns {
+                    for pat in &latest.policy.approved_patterns {
+                        merged.approved_patterns.insert(pat.clone());
+                    }
+                }
+                broker.store().update_policy(rev, merged, reason.clone())
+            })
+            .await
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?
+        }
+        Err(other) => return Err(api_err(StatusCode::CONFLICT, other.to_string())),
+    };
     if !had_proxy
         && let Some(up) = updated.policy.normalized_upstream_proxy()
         && let Some(first_target) = updated.targets.keys().next().cloned()
@@ -1966,6 +2396,7 @@ async fn patch_policy(
 
 #[derive(Deserialize)]
 struct PostTargetsReq {
+    #[serde(default)]
     expected_revision: u64,
     #[serde(default)]
     add: Vec<TargetSpec>,
@@ -1982,6 +2413,7 @@ async fn post_targets(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let _ = req.expected_revision;
     let add: Vec<TargetSpec> = req
         .add
         .into_iter()
@@ -1989,7 +2421,7 @@ async fn post_targets(
         .collect();
     let updated = broker
         .store()
-        .update_targets(req.expected_revision, add, req.remove_keys, req.reason)
+        .update_targets_latest(add, req.remove_keys, req.reason)
         .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
     let _ = broker.events().send(RuntimeEvent::CaseUpdated {
         case_id: updated.case_id.clone(),
@@ -2058,6 +2490,7 @@ async fn upsert_case_goal(
 
 #[derive(Deserialize)]
 struct DecideAssetReq {
+    #[serde(default)]
     expected_revision: u64,
     approve: bool,
     reason: String,
@@ -2071,9 +2504,10 @@ async fn decide_discovered_asset(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let _ = req.expected_revision;
     let updated = broker
         .store()
-        .decide_discovered_asset(req.expected_revision, &asset_id, req.approve, req.reason)
+        .decide_discovered_asset_latest(&asset_id, req.approve, req.reason)
         .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
     if req.approve
         && let Some(asset) = updated.discovered_assets.get(&asset_id)
@@ -2290,9 +2724,213 @@ async fn verify_finding(
 
 #[derive(Deserialize)]
 struct SignFindingReq {
+    #[serde(default)]
     expected_revision: u64,
     approved: bool,
     reason: String,
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+fn anonymize_url_path_template(raw_url_or_target: &str) -> String {
+    let trimmed = raw_url_or_target
+        .trim()
+        .strip_prefix("origin:")
+        .unwrap_or(raw_url_or_target.trim());
+    let path = if let Ok(u) = url::Url::parse(trimmed) {
+        u.path().to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.split('?').next().unwrap_or(trimmed).to_string()
+    } else {
+        return "<target-endpoint>".into();
+    };
+    let segments: Vec<String> = path
+        .split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                String::new()
+            } else if seg.bytes().all(|b| b.is_ascii_digit())
+                || (seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+            {
+                "{id}".to_string()
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect();
+    let joined = segments.join("/");
+    if joined.is_empty() {
+        "/".into()
+    } else {
+        joined
+    }
+}
+
+fn scrub_mind_palace_text(
+    case_state: &holmes_kernel::CaseState,
+    finding_target: &str,
+    raw: &str,
+) -> String {
+    let mut out = report::redact_inline_credentials_in_text(raw);
+    let mut sensitive_terms: Vec<(String, &'static str)> = Vec::new();
+    let collect_url_terms = |u_str: &str, terms: &mut Vec<(String, &'static str)>| {
+        let clean = u_str.trim().strip_prefix("origin:").unwrap_or(u_str.trim());
+        if let Ok(u) = url::Url::parse(clean) {
+            let origin = u.origin().ascii_serialization();
+            if origin != "null" && origin.len() >= 4 {
+                terms.push((origin, "<target-origin>"));
+            }
+            if let Some(h) = u.host_str()
+                && h.len() >= 3
+            {
+                terms.push((h.to_string(), "<target-host>"));
+            }
+        }
+    };
+    collect_url_terms(finding_target, &mut sensitive_terms);
+    for t in case_state.targets.values() {
+        match t {
+            TargetSpec::WebOrigin { origin, .. } => collect_url_terms(origin, &mut sensitive_terms),
+            TargetSpec::DomainWildcard { pattern, .. } => {
+                let dom = pattern.trim().trim_start_matches("*.");
+                if dom.len() >= 3 {
+                    sensitive_terms.push((pattern.trim().to_string(), "<target-wildcard>"));
+                    sensitive_terms.push((dom.to_string(), "<target-domain>"));
+                }
+            }
+            TargetSpec::HostPort { host, .. } => {
+                if host.trim().len() >= 3 {
+                    sensitive_terms.push((host.trim().to_string(), "<target-host>"));
+                }
+            }
+            TargetSpec::Organization { name, aliases, .. } => {
+                if name.trim().len() >= 2 {
+                    sensitive_terms.push((name.trim().to_string(), "<target-org>"));
+                }
+                for al in aliases {
+                    if al.trim().len() >= 2 {
+                        sensitive_terms.push((al.trim().to_string(), "<target-org>"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Also scrub any generic `http(s)://<host>[:port]` hostnames appearing inline in summary/impact!
+    for scheme in ["https://", "http://"] {
+        let mut idx = 0usize;
+        while let Some(rel) = out[idx..].find(scheme) {
+            let h_start = idx + rel + scheme.len();
+            let rest = &out[h_start..];
+            let h_len = rest
+                .bytes()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                })
+                .count();
+            if h_len > 0 && &rest[..h_len] != "<target-host>" {
+                out.replace_range(h_start..h_start + h_len, "<target-host>");
+                idx = h_start + "<target-host>".len();
+            } else {
+                idx = h_start + h_len.max(1);
+            }
+        }
+    }
+    sensitive_terms.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    for (needle, placeholder) in sensitive_terms {
+        if needle.is_empty() {
+            continue;
+        }
+        // Case-insensitive replacement on ASCII hostnames; exact replacement on non-ASCII org names.
+        if needle.is_ascii() {
+            let needle_lc = needle.to_ascii_lowercase();
+            let mut cursor = 0usize;
+            while cursor <= out.len() {
+                let hay_lc = out[cursor..].to_ascii_lowercase();
+                let Some(pos) = hay_lc.find(&needle_lc) else {
+                    break;
+                };
+                let abs = cursor + pos;
+                let end = abs + needle.len();
+                if out.is_char_boundary(abs) && out.is_char_boundary(end) {
+                    out.replace_range(abs..end, placeholder);
+                    cursor = abs + placeholder.len();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            out = out.replace(&needle, placeholder);
+        }
+    }
+    if out.trim().is_empty() {
+        "desensitized pattern".into()
+    } else {
+        out
+    }
+}
+
+fn distill_desensitized_verification_hint(
+    spec: &holmes_kernel::VerificationSpec,
+    case_state: &holmes_kernel::CaseState,
+    finding_target: &str,
+) -> String {
+    match spec {
+        holmes_kernel::VerificationSpec::HttpReplay {
+            method,
+            url,
+            expect_status,
+            negative_control_url,
+            ..
+        } => {
+            let path_tmpl = anonymize_url_path_template(url);
+            let neg = if negative_control_url.is_some() {
+                "; includes negative control replay"
+            } else {
+                ""
+            };
+            format!(
+                "http_replay {} <target-origin>{} -> expect HTTP {:?}{} (credentials & body omitted)",
+                method.to_ascii_uppercase(),
+                path_tmpl,
+                expect_status,
+                neg
+            )
+        }
+        holmes_kernel::VerificationSpec::CommandPoC {
+            command,
+            expect_exit_code,
+            ..
+        } => {
+            let safe_cmd = scrub_mind_palace_text(case_state, finding_target, command);
+            format!(
+                "command_poc `{safe_cmd}` -> expect exit {:?} (arguments & credentials omitted)",
+                expect_exit_code
+            )
+        }
+        holmes_kernel::VerificationSpec::BrowserCheck { start_url, .. } => {
+            let path_tmpl = anonymize_url_path_template(start_url);
+            format!("browser_check on <target-origin>{path_tmpl} (steps & session omitted)")
+        }
+        holmes_kernel::VerificationSpec::StaticCodeProof {
+            file_path,
+            start_line,
+            end_line,
+            ..
+        } => format!("static_code_proof {file_path}:{start_line}-{end_line}"),
+        holmes_kernel::VerificationSpec::CrashTrace {
+            binary_target_id, ..
+        } => format!("crash_trace on binary `{binary_target_id}`"),
+    }
 }
 
 async fn sign_finding(
@@ -2303,13 +2941,16 @@ async fn sign_finding(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let _ = req.expected_revision;
     let updated = broker
         .store()
-        .sign_finding(req.expected_revision, &fid, req.approved, req.reason)
+        .sign_finding_latest(&fid, req.approved, req.reason)
         .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
 
-    // Auto-distill operator-approved findings into the platform Mind Palace so cross-Case
-    // EpisodicCard priors accumulate organically across SRC engagements!
+    // Auto-distill operator-approved findings into the platform Mind Palace with strict
+    // host/credential desensitization and AssetProgram-scoped `allowed_case_ids` (#51, #6, #25.15)!
+    let mut mp_published = false;
+    let mut mp_warning: Option<String> = None;
     if req.approved
         && let Some(finding) = updated.findings.get(&fid)
     {
@@ -2331,39 +2972,88 @@ async fn sign_finding(
         if let Some(ref cwe) = finding.cwe {
             tags.insert(cwe.to_ascii_lowercase());
         }
+
+        let safe_title = truncate_utf8_bytes(
+            &scrub_mind_palace_text(&updated, &finding.target, &finding.title),
+            240,
+        );
+        let safe_mech = truncate_utf8_bytes(
+            &scrub_mind_palace_text(&updated, &finding.target, &finding.summary),
+            3800,
+        );
+        let safe_inv = truncate_utf8_bytes(
+            &scrub_mind_palace_text(&updated, &finding.target, &finding.impact),
+            480,
+        );
+        let safe_ver_hint = truncate_utf8_bytes(
+            &distill_desensitized_verification_hint(
+                &finding.verification,
+                &updated,
+                &finding.target,
+            ),
+            3800,
+        );
+        let safe_signal = anonymize_url_path_template(&finding.target);
+
+        // Restrict visibility to sibling Cases within the same AssetProgram (never empty global wildcard!).
+        let mut allowed_cases = BTreeSet::new();
+        allowed_cases.insert(updated.case_id.clone());
         if let Some(ref pid) = updated.program_id {
-            tags.insert(pid.clone());
+            if let Ok(prog) = state.program_store().load(pid) {
+                for sc in prog.source_cases {
+                    allowed_cases.insert(sc);
+                }
+            }
+            for (cid, dir) in state.list_case_dirs() {
+                if CaseStore::new(dir)
+                    .read_arc()
+                    .ok()
+                    .is_some_and(|s| s.program_id.as_deref() == Some(pid.as_str()))
+                {
+                    allowed_cases.insert(cid);
+                }
+            }
         }
-        let ver_hint = serde_json::to_string(&finding.verification)
-            .unwrap_or_else(|_| "deterministic VerificationSpec".into());
+
         let card = EpisodicCard {
             id: card_id,
-            title: finding.title.chars().take(240).collect(),
+            title: safe_title,
             class: finding.class,
-            mechanism: finding.summary.chars().take(4000).collect(),
-            invariant_pattern: finding.impact.chars().take(480).collect(),
-            signals: vec![finding.target.clone()],
-            verification_hint: ver_hint.chars().take(4000).collect(),
+            mechanism: safe_mech,
+            invariant_pattern: safe_inv,
+            signals: vec![safe_signal],
+            verification_hint: safe_ver_hint,
             tags,
             source_case_id: updated.case_id.clone(),
             published_at_ms: now_ms(),
         };
         let mp = MindPalaceStore::new(state.mind_palace_dir());
-        let _ = mp.publish(
-            MindPalaceKind::EpisodicCard,
-            card,
-            Some(finding.target.clone()),
-            BTreeSet::new(),
-            365,
-        );
+        match mp.publish(MindPalaceKind::EpisodicCard, card, None, allowed_cases, 365) {
+            Ok(_) => mp_published = true,
+            Err(err) => {
+                tracing::warn!(case_id = %updated.case_id, finding_id = %fid, error = %err, "Failed to auto-publish desensitized EpisodicCard on signoff");
+                mp_warning = Some(err.to_string());
+            }
+        }
     }
 
-    Ok(Json(json!({ "revision": updated.revision })))
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: updated.revision,
+    });
+
+    Ok(Json(json!({
+        "revision": updated.revision,
+        "mind_palace_published": mp_published,
+        "mind_palace_warning": mp_warning,
+    })))
 }
 
 #[derive(Deserialize, Default)]
 struct ReportParams {
     format: Option<String>,
+    include_secrets: Option<String>,
+    include_rejected: Option<String>,
 }
 
 async fn export_report(
@@ -2378,11 +3068,15 @@ async fn export_report(
     let Ok(case_state) = store.read_arc() else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "case unreadable").into_response();
     };
+    let opts = report::ReportExportOptions {
+        include_secrets: flag_on(&q.include_secrets),
+        include_rejected: flag_on(&q.include_rejected),
+    };
     match q.format.as_deref().unwrap_or("md") {
         "json" => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-            report::json_report(&case_state),
+            report::json_report_with_options(&case_state, opts),
         )
             .into_response(),
         "sarif" => (
@@ -2391,13 +3085,13 @@ async fn export_report(
                 header::CONTENT_TYPE,
                 "application/sarif+json; charset=utf-8",
             )],
-            report::sarif_report(&case_state),
+            report::sarif_report_with_options(&case_state, opts),
         )
             .into_response(),
         _ => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-            report::markdown_report_with_store(&case_state, Some(&store)),
+            report::markdown_report_with_options(&case_state, Some(&store), opts),
         )
             .into_response(),
     }
@@ -2408,9 +3102,16 @@ async fn export_program_report(
     Path(program_id): Path<String>,
     Query(q): Query<ReportParams>,
 ) -> Response {
+    if !valid_case_id(&program_id) {
+        return api_err(StatusCode::BAD_REQUEST, "invalid program id").into_response();
+    }
     state.sync_programs_and_migrate_orphans();
     let Ok(program) = state.program_store().load(&program_id) else {
         return api_err(StatusCode::NOT_FOUND, "asset program not found").into_response();
+    };
+    let opts = report::ReportExportOptions {
+        include_secrets: flag_on(&q.include_secrets),
+        include_rejected: flag_on(&q.include_rejected),
     };
     let mut child_cases: Vec<(holmes_kernel::CaseState, CaseStore)> = Vec::new();
     for (_, dir) in state.list_case_dirs() {
@@ -2425,11 +3126,17 @@ async fn export_program_report(
         "json" => {
             let body = serde_json::to_string_pretty(&json!({
                 "schema": "holmes-v4-program-report",
+                "secrets_redacted": !opts.include_secrets,
+                "rejected_included": opts.include_rejected,
                 "program": program,
                 "cases": child_cases.iter().map(|(s, _)| json!({
                     "case_id": s.case_id,
                     "objective": s.objective,
-                    "findings": s.findings.values().collect::<Vec<_>>(),
+                    "findings": s.findings
+                        .values()
+                        .filter(|f| opts.include_rejected || f.status != holmes_kernel::FindingStatus::Rejected)
+                        .map(|f| report::finding_for_json_export(f, opts.include_secrets))
+                        .collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             }))
             .unwrap_or_else(|_| "{}".into());
@@ -2443,7 +3150,7 @@ async fn export_program_report(
         _ => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-            report::program_markdown_report(&program, &child_cases),
+            report::program_markdown_report_with_options(&program, &child_cases, opts),
         )
             .into_response(),
     }
@@ -2545,14 +3252,37 @@ async fn publish_mind_palace(
     Json(req): Json<PublishMpReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mp = MindPalaceStore::new(state.mind_palace_dir());
+    // Scrub inline credentials and enforce UTF-8 byte bounds so long Chinese findings never 400 (#25.15, #51).
+    let card_state = state
+        .case_dir(&req.source_case_id)
+        .and_then(|d| CaseStore::new(d).read_arc().ok());
+    let scrub = |txt: &str| -> String {
+        match &card_state {
+            Some(st) => scrub_mind_palace_text(st, "", txt),
+            None => report::redact_inline_credentials_in_text(txt),
+        }
+    };
+    let mut allowed = req.allowed_case_ids;
+    if allowed.is_empty() && !req.source_case_id.trim().is_empty() && req.source_case_id != "manual"
+    {
+        allowed.insert(req.source_case_id.clone());
+        if let Some(ref st) = card_state
+            && let Some(ref pid) = st.program_id
+            && let Ok(prog) = state.program_store().load(pid)
+        {
+            for sc in prog.source_cases {
+                allowed.insert(sc);
+            }
+        }
+    }
     let card = EpisodicCard {
         id: req.id,
-        title: req.title,
+        title: truncate_utf8_bytes(&scrub(&req.title), 240),
         class: req.class,
-        mechanism: req.mechanism,
-        invariant_pattern: req.invariant_pattern,
+        mechanism: truncate_utf8_bytes(&scrub(&req.mechanism), 3800),
+        invariant_pattern: truncate_utf8_bytes(&scrub(&req.invariant_pattern), 480),
         signals: Vec::new(),
-        verification_hint: req.verification_hint,
+        verification_hint: truncate_utf8_bytes(&scrub(&req.verification_hint), 3800),
         tags: req.tags,
         source_case_id: req.source_case_id,
         published_at_ms: now_ms(),
@@ -2562,7 +3292,7 @@ async fn publish_mind_palace(
             MindPalaceKind::EpisodicCard,
             card,
             None,
-            req.allowed_case_ids,
+            allowed,
             req.ttl_days,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -2590,12 +3320,32 @@ async fn list_providers(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({ "providers": masked }))
 }
 
+#[derive(Deserialize, Default)]
+struct SaveProviderQuery {
+    create: Option<String>,
+}
+
+fn normalize_provider_base_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
 async fn save_provider(
     State(state): State<AppState>,
+    Query(q): Query<SaveProviderQuery>,
     Json(mut cfg): Json<ProviderConfig>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let create_only = flag_on(&q.create);
     let mut list = state.providers.lock().await;
     if let Some(existing) = list.iter_mut().find(|p| p.id == cfg.id) {
+        if create_only {
+            return Err(api_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Provider id '{}' already exists; choose a distinct name/id or edit the existing entry",
+                    cfg.id
+                ),
+            ));
+        }
         let incoming = cfg.api_key.trim();
         if incoming.is_empty() || incoming == "***" || incoming == existing.masked().api_key {
             cfg.api_key = existing.api_key.clone();
@@ -2647,6 +3397,15 @@ async fn test_provider(
         if let Some(existing) = list.iter().find(|p| p.id == cfg.id) {
             let incoming = cfg.api_key.trim();
             if incoming.is_empty() || incoming == "***" || incoming == existing.masked().api_key {
+                // Issue #10.3: refuse to forward stored secret to a different `base_url`!
+                if normalize_provider_base_url(&cfg.base_url)
+                    != normalize_provider_base_url(&existing.base_url)
+                {
+                    return Err(api_err(
+                        StatusCode::BAD_REQUEST,
+                        "Enter the API key explicitly when testing a changed base_url (stored key is bound to its saved endpoint)",
+                    ));
+                }
                 cfg.api_key = existing.api_key.clone();
             }
         }

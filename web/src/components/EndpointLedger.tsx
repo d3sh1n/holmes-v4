@@ -1,7 +1,12 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { t, type Lang } from "../i18n";
-import type { EndpointCoverageNode, EndpointCoverageView, EndpointSignal } from "../types";
+import type {
+  EndpointCoverageNode,
+  EndpointCoverageView,
+  EndpointMethodCoverage,
+  EndpointSignal,
+} from "../types";
 
 const SIGNAL_BADGE: Record<EndpointSignal, string> = {
   allowed: "b-green",
@@ -17,8 +22,45 @@ const SIGNAL_BADGE: Record<EndpointSignal, string> = {
 };
 
 function statusLabel(status: number | null, signal: EndpointSignal): string {
+  if (signal === "soft_404") {
+    return status !== null ? `${status} soft-404` : "soft-404";
+  }
+  if (signal === "waf_block") {
+    return status !== null ? `${status} waf` : "waf";
+  }
+  if (signal === "denied" || signal === "transport_error") {
+    return status !== null ? `${status} ${signal.replace(/_/g, " ")}` : signal.replace(/_/g, " ");
+  }
   if (status !== null) return String(status);
   return signal === "discovered" ? "—" : signal.replace(/_/g, " ");
+}
+
+function dominantMethodSignal(coverage: EndpointMethodCoverage): EndpointSignal {
+  const seen = new Set<EndpointSignal>();
+  for (const vec of Object.values(coverage.vectors)) {
+    for (const out of Object.values(vec.roles)) {
+      if (out.request_count > 0) {
+        seen.add(out.signal);
+      }
+    }
+  }
+  if (seen.has("allowed")) return "allowed";
+  if (seen.has("waf_block")) return "waf_block";
+  if (seen.has("soft_404")) return "soft_404";
+  if (seen.has("auth_wall")) return "auth_wall";
+  if (seen.has("server_error")) return "server_error";
+  if (seen.has("denied")) return "denied";
+  if (seen.has("transport_error")) return "transport_error";
+  if (seen.has("client_error")) return "client_error";
+  if (seen.has("not_found")) return "not_found";
+  if (coverage.last_status !== null) {
+    if (coverage.last_status >= 200 && coverage.last_status < 400) return "allowed";
+    if (coverage.last_status === 401 || coverage.last_status === 403) return "auth_wall";
+    if (coverage.last_status === 404 || coverage.last_status === 410) return "not_found";
+    if (coverage.last_status >= 500) return "server_error";
+    return "client_error";
+  }
+  return "discovered";
 }
 
 function hostOf(origin: string): string {
@@ -103,6 +145,9 @@ export function EndpointLedger({
     };
   }, [caseId, revision, debouncedOrigin, unprobed, singleRole, selfReported, limit]);
 
+  const matchedCount = view ? (view.matched_total ?? view.total) : 0;
+  const droppedNodes = view?.dropped_nodes ?? 0;
+
   const totals =
     lang === "zh"
       ? `共 ${view?.total ?? 0} · 未请求 ${view?.unprobed ?? 0} · 单身份 ${view?.single_role ?? 0} · 仅自述 ${
@@ -149,6 +194,13 @@ export function EndpointLedger({
           {t(lang, "endpointsFilterSelf")}
         </label>
       </div>
+      {droppedNodes > 0 && (
+        <p className="mono" style={{ fontSize: 11.5, color: "var(--amber)", margin: "0 0 8px" }}>
+          {lang === "zh"
+            ? `⚠ 端点账本已达容量上限，已丢弃 ${droppedNodes} 条随机/未请求噪声节点以保护内存。`
+            : `⚠ Endpoint ledger cap reached; ${droppedNodes} overflow node(s) were dropped to bound memory.`}
+        </p>
+      )}
       {failed && (
         <p className="mono" style={{ fontSize: 12, color: "var(--red)" }}>
           {t(lang, "endpointsLoadError")}
@@ -181,12 +233,12 @@ export function EndpointLedger({
               ))}
             </tbody>
           </table>
-          {view.endpoints.length >= limit && limit < 500 && view.total > view.endpoints.length && (
+          {view.endpoints.length < matchedCount && limit < 500 && (
             <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
               <span className="mono" style={{ fontSize: 12, color: "var(--text-dim)" }}>
                 {lang === "zh"
-                  ? `当前显示前 ${view.endpoints.length} 条`
-                  : `Showing first ${view.endpoints.length} rows`}
+                  ? `当前显示前 ${view.endpoints.length} / ${matchedCount} 条匹配项`
+                  : `Showing first ${view.endpoints.length} of ${matchedCount} matching rows`}
               </span>
               <button
                 type="button"
@@ -195,6 +247,13 @@ export function EndpointLedger({
               >
                 {lang === "zh" ? "加载更多 (+200)" : "Load more (+200)"}
               </button>
+            </div>
+          )}
+          {matchedCount > 500 && view.endpoints.length >= 500 && (
+            <div className="mono" style={{ marginTop: 8, fontSize: 12, color: "var(--amber)" }}>
+              {lang === "zh"
+                ? `已显示单页上限 500 条（共 ${matchedCount} 条匹配）；请使用上方源站或筛选条件缩小范围。`
+                : `Showing page cap of 500 rows (${matchedCount} matched); narrow with the origin/filter controls above.`}
             </div>
           )}
         </div>
@@ -233,15 +292,20 @@ function EndpointRow({
       <td className="mono" style={{ whiteSpace: "nowrap" }}>
         {Object.entries(node.methods)
           .filter(([method]) => method !== "*")
-          .map(([method, coverage]) => (
-            <span
-              key={method}
-              className={`badge ${coverage.last_status !== null ? statusBadge(coverage.last_status) : "b-muted"}`}
-              title={`${coverage.request_count} request(s) · statuses ${coverage.statuses.join(", ") || "—"}`}
-            >
-              {method} {statusLabel(coverage.last_status, "discovered")}
-            </span>
-          ))}
+          .map(([method, coverage]) => {
+            const sig = dominantMethodSignal(coverage);
+            return (
+              <span
+                key={method}
+                className={`badge ${SIGNAL_BADGE[sig] || "b-muted"}`}
+                title={`${coverage.request_count} request(s) · signal=${sig} · statuses ${
+                  coverage.statuses.join(", ") || "—"
+                }`}
+              >
+                {method} {statusLabel(coverage.last_status, sig)}
+              </span>
+            );
+          })}
       </td>
       <td className="mono" style={{ wordBreak: "break-all" }}>
         {Object.entries(node.methods)
@@ -249,17 +313,22 @@ function EndpointRow({
           .flatMap(([method, coverage]) =>
             Object.entries(coverage.vectors).flatMap(([vector, vc]) =>
               Object.entries(vc.roles).map(([role, outcome]) => {
-                const label = `${method}${vector ? ` ${vector}` : ""} · ${
-                  role
-                }=${
+                const sigSuffix =
+                  outcome.signal === "soft_404"
+                    ? " [soft-404]"
+                    : outcome.signal === "waf_block"
+                      ? " [waf]"
+                      : "";
+                const label = `${method}${vector ? ` ${vector}` : ""} · ${role}=${
                   outcome.status !== null
-                    ? `${outcome.status}${outcome.on_wire ? "" : "?"}`
+                    ? `${outcome.status}${outcome.on_wire ? "" : "?"}${sigSuffix}`
                     : outcome.signal.replace(/_/g, " ")
                 }`;
+                const badgeCls = SIGNAL_BADGE[outcome.signal] || "b-muted";
                 return outcome.artifact_hash ? (
                   <button
                     key={`${method}|${vector}|${role}`}
-                    className="badge b-muted mono"
+                    className={`badge ${badgeCls} mono`}
                     style={{ cursor: "pointer", margin: 2 }}
                     title={t(lang, "endpointsOpenArtifact")}
                     onClick={() => onOpenArtifact(outcome.artifact_hash as string)}
@@ -267,7 +336,7 @@ function EndpointRow({
                     {label}
                   </button>
                 ) : (
-                  <span key={`${method}|${vector}|${role}`} className="badge b-muted mono" style={{ margin: 2 }}>
+                  <span key={`${method}|${vector}|${role}`} className={`badge ${badgeCls} mono`} style={{ margin: 2 }}>
                     {label}
                   </span>
                 );
@@ -277,12 +346,4 @@ function EndpointRow({
       </td>
     </tr>
   );
-}
-
-function statusBadge(status: number): string {
-  if (status >= 200 && status < 400) return SIGNAL_BADGE.allowed;
-  if (status === 401 || status === 403) return SIGNAL_BADGE.auth_wall;
-  if (status === 404 || status === 410) return SIGNAL_BADGE.not_found;
-  if (status >= 500) return SIGNAL_BADGE.server_error;
-  return SIGNAL_BADGE.client_error;
 }

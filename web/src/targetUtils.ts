@@ -14,24 +14,132 @@ function splitCommaList(raw?: string): string[] {
     .filter(Boolean);
 }
 
+function shortDeterministicHash(input: string): string {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(36).slice(0, 6);
+}
+
+function deriveSlugId(prefix: string, rawVal: string): string {
+  const base = rawVal
+    .trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter(Boolean)
+    .pop() || rawVal.trim();
+  const ascii = base
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 36);
+  if (ascii && /[a-z0-9]/.test(ascii)) {
+    return ascii;
+  }
+  return `${prefix}-${shortDeterministicHash(rawVal.trim())}`;
+}
+
+export function canonicalTargetKey(spec: TargetSpec): string {
+  switch (spec.kind) {
+    case "organization":
+      return `org:${spec.id}`;
+    case "domain_wildcard":
+      return `wildcard:${spec.pattern.trim().toLowerCase()}`;
+    case "web_origin":
+      return `origin:${spec.origin.trim().replace(/\/+$/, "").toLowerCase()}`;
+    case "host_port": {
+      const h = spec.host.trim().replace(/^\[|\]$/g, "").toLowerCase();
+      return spec.port ? `host:${h}:${spec.port}` : `host:${h}`;
+    }
+    case "cidr":
+      return `cidr:${spec.cidr.trim()}`;
+    case "repo_path":
+      return `repo:${spec.id}`;
+    case "binary_file":
+      return `binary:${spec.id}`;
+    case "container_lab":
+      return `lab:${spec.id}`;
+  }
+}
+
+/** Parse MCP command arguments supporting JSON arrays OR shell-style single/double quotes (#25.3). */
+export function parseMcpArgs(raw: string): { args: string[]; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { args: [] };
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+        return { args: parsed };
+      }
+      return { args: [], error: "JSON MCP args must be an array of strings." };
+    } catch (e) {
+      return { args: [], error: `Invalid JSON MCP args: ${(e as Error).message}` };
+    }
+  }
+  const out: string[] = [];
+  let cur = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < trimmed.length) {
+        cur += trimmed[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+    } else if (ch === "\\" && i + 1 < trimmed.length) {
+      cur += trimmed[++i];
+      inToken = true;
+    } else if (/\s/.test(ch)) {
+      if (inToken) {
+        out.push(cur);
+        cur = "";
+        inToken = false;
+      }
+    } else {
+      cur += ch;
+      inToken = true;
+    }
+  }
+  if (quote) {
+    return { args: [], error: `Unterminated ${quote} quote in MCP arguments.` };
+  }
+  if (inToken) {
+    out.push(cur);
+  }
+  return { args: out };
+}
+
+const DEFAULT_PLACEHOLDER_IDS = new Set(["", "target-1", "target-extra"]);
+
 export function parseTargetSpec(
   kind: TargetSpec["kind"],
   rawValue: string,
-  targetId = "target-1",
+  targetId = "",
   extra?: TargetExtraOptions
 ): { target?: TargetSpec; error?: string } {
   const val = rawValue.trim();
   if (!val) {
     return { error: "Target value is required." };
   }
-  const cleanId =
-    targetId
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._:-]+/g, "-")
-      .replace(/^-+|-+$/g, "") || `target-${Date.now().toString(36).slice(-4)}`;
+  const rawIdTrim = targetId.trim();
+  const hasCustomId = !DEFAULT_PLACEHOLDER_IDS.has(rawIdTrim);
+  const cleanCustomId = rawIdTrim
+    .toLowerCase()
+    .replace(/[^a-z0-9._:-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
 
-  let effectiveKind: TargetSpec["kind"] = (() => {
+  const effectiveKind: TargetSpec["kind"] = (() => {
     if (kind !== "organization") return kind;
     const strippedWc = val.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
     if (/^\*\.[a-z0-9.-]+\.[a-z]{2,}$/i.test(strippedWc)) return "domain_wildcard";
@@ -48,14 +156,10 @@ export function parseTargetSpec(
 
   switch (effectiveKind) {
     case "organization": {
-      const asciiSlug = val
-        .toLowerCase()
-        .replace(/[^a-z0-9._:-]+/g, "-")
-        .replace(/^-+|-+$/g, "");
       const id =
-        targetId.trim() && targetId.trim() !== "target-1"
-          ? cleanId
-          : asciiSlug || `org-${Date.now().toString(36).slice(-5)}`;
+        hasCustomId && cleanCustomId
+          ? cleanCustomId
+          : deriveSlugId("org", val);
       const aliases = splitCommaList(extra?.aliasesRaw);
       const icp = extra?.icpOrAsn?.trim() || undefined;
       return {
@@ -74,7 +178,17 @@ export function parseTargetSpec(
       if (!pattern.slice(2).includes(".")) {
         return { error: "Wildcard domain must look like *.example.com" };
       }
-      const exclude_hosts = splitCommaList(extra?.excludeHostsRaw);
+      const exclude_hosts = splitCommaList(extra?.excludeHostsRaw).map((ex) => {
+        const cleaned = ex.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").trim();
+        return cleaned;
+      });
+      for (const ex of exclude_hosts) {
+        if (ex.includes(":")) {
+          return {
+            error: `Excluded host '${ex}' must be a hostname or *.domain without a port.`,
+          };
+        }
+      }
       return {
         target: {
           kind: "domain_wildcard",
@@ -131,11 +245,29 @@ export function parseTargetSpec(
     case "cidr":
       return { target: { kind: "cidr", cidr: val } };
     case "repo_path":
-      return { target: { kind: "repo_path", id: cleanId, path: val } };
+      return {
+        target: {
+          kind: "repo_path",
+          id: hasCustomId && cleanCustomId ? cleanCustomId : deriveSlugId("repo", val),
+          path: val,
+        },
+      };
     case "binary_file":
-      return { target: { kind: "binary_file", id: cleanId, path: val } };
+      return {
+        target: {
+          kind: "binary_file",
+          id: hasCustomId && cleanCustomId ? cleanCustomId : deriveSlugId("bin", val),
+          path: val,
+        },
+      };
     case "container_lab":
-      return { target: { kind: "container_lab", id: cleanId, image: val } };
+      return {
+        target: {
+          kind: "container_lab",
+          id: hasCustomId && cleanCustomId ? cleanCustomId : deriveSlugId("lab", val),
+          image: val,
+        },
+      };
   }
 }
 

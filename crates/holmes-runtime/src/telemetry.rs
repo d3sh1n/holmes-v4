@@ -258,17 +258,62 @@ pub fn harvest_http_telemetry(
         };
     }
 
-    // Gate 1: Forward `auth_session` Primitive on 2xx/3xx with session-bearing `Set-Cookie`.
+    // Gate 1: Forward `auth_session` Primitive ONLY on genuine authentication / token-issuance
+    // exchanges (never on anonymous homepage `GET /`, `GET /login` form renders, or CSRF/locale cookies).
     if (200..400).contains(&status)
         && !set_cookies.is_empty()
         && let Some(art_hash) = artifact_hash.filter(|h| h.len() == 64)
     {
+        let method_upper = method.trim().to_ascii_uppercase();
+        let path_lc = path.to_ascii_lowercase();
+        let query_lc = parsed.query().unwrap_or("").to_ascii_lowercase();
+        let is_auth_endpoint = [
+            "login", "signin", "sign-in", "auth", "oauth", "sso", "cas", "saml", "callback",
+            "token", "session", "verify", "passport",
+        ]
+        .iter()
+        .any(|kw| path_lc.contains(kw));
+        let is_sso_callback_get = matches!(method_upper.as_str(), "GET" | "HEAD")
+            && (query_lc.contains("code=")
+                || query_lc.contains("ticket=")
+                || query_lc.contains("id_token=")
+                || query_lc.contains("token=")
+                || query_lc.contains("samlresponse="));
+        let is_mutating_auth =
+            !matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS") && is_auth_endpoint;
+
+        let mut has_jwt_cookie = false;
         let auth_cookies: Vec<String> = set_cookies
             .iter()
             .filter_map(|raw| {
-                let name = raw.split('=').next()?.trim();
+                let first_pair = raw.split(';').next()?.trim();
+                let (name_raw, val_raw) = first_pair.split_once('=')?;
+                let name = name_raw.trim();
+                let val = val_raw.trim().trim_matches('"');
+                if name.is_empty()
+                    || val.is_empty()
+                    || matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "deleted" | "null" | "none" | "false" | "0"
+                    )
+                {
+                    return None;
+                }
                 let lc = name.to_ascii_lowercase();
-                if ["sess", "sid", "token", "jwt", "sso", "auth", "uid", "user"]
+                // Reject non-auth CSRF, tracking, locale, theme, and anonymous visitor cookies.
+                if [
+                    "csrf", "xsrf", "uuid", "lang", "locale", "theme", "pref", "anon", "guest",
+                    "visitor", "track", "_ga", "_gid", "device", "trace", "captcha",
+                ]
+                .iter()
+                .any(|noise| lc.contains(noise))
+                {
+                    return None;
+                }
+                if val.starts_with("eyJ") && val.matches('.').count() == 2 && val.len() >= 32 {
+                    has_jwt_cookie = true;
+                }
+                if ["sess", "sid", "token", "jwt", "sso", "auth"]
                     .iter()
                     .any(|k| lc.contains(k))
                 {
@@ -278,7 +323,7 @@ pub fn harvest_http_telemetry(
                 }
             })
             .collect();
-        if !auth_cookies.is_empty() {
+        if !auth_cookies.is_empty() && (is_mutating_auth || is_sso_callback_get || has_jwt_cookie) {
             let prim_id = format!("auto-prim-auth-{host_slug}");
             if !state.primitives.contains_key(&prim_id) {
                 let _ = store.record_primitive(

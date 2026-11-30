@@ -320,6 +320,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         finding_id: "f-race-1".into(),
         verifier_id: "lead-1".into(),
         verifier_model: Some("model-a".into()),
+        verification_hash: None,
         outcome: VerificationOutcome::Verified,
         summary: "self check".into(),
         artifact_hashes: [verify_art.hash.clone()].into(),
@@ -342,6 +343,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         finding_id: "f-race-1".into(),
         verifier_id: "verifier-clean-1".into(),
         verifier_model: Some("independent-model".into()),
+        verification_hash: None,
         outcome: VerificationOutcome::Verified,
         summary: "Fresh sandbox run reproduced DOUBLE_REFUND_CONFIRMED deterministically".into(),
         artifact_hashes: [verify_art.hash.clone()].into(),
@@ -2581,6 +2583,7 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
                 finding_id: "f-verified".into(),
                 verifier_id: "verifier-1".into(),
                 verifier_model: None,
+                verification_hash: None,
                 outcome: VerificationOutcome::Verified,
                 summary: "replayed ok".into(),
                 artifact_hashes: [art.hash.clone()].into(),
@@ -2666,5 +2669,471 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
             .unwrap()
             .suppressed_target_keys
             .contains(&t_extra.canonical_key())
+    );
+}
+
+#[test]
+fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
+    use crate::program::{AssetProgramStore, derive_program_seed_from_case};
+    use crate::{
+        AssetConfidence, AssetPromotionStatus, CaseState, DenyRule, DiscoveredAsset,
+        EndpointObservation, EndpointSignal, FindingCurationPatch,
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. #27 & #49: Percent-encoded, double-slash, dot-segment, and matrix-param ban bypasses blocked;
+    //    exclude_hosts with port rejected; DenyRule host port normalized.
+    let bad_wc = TargetSpec::DomainWildcard {
+        pattern: "*.acme.test".into(),
+        exclude_hosts: vec!["pay.acme.test:8443".into()],
+        notes: None,
+    };
+    assert!(bad_wc.validate().is_err());
+
+    let store = CaseStore::new(dir.path().join("case-w1"));
+    let t_https = TargetSpec::WebOrigin {
+        origin: "https://app.acme.test".into(),
+        notes: None,
+    };
+    let s0 = store
+        .open_case(
+            "case-w1",
+            "Wave 1 kernel audit",
+            vec![t_https.clone()],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let s1 = store
+        .add_deny_rule(
+            s0.revision,
+            DenyRule {
+                id: "ban-sms".into(),
+                label: "/sso/sendSms".into(),
+                host: Some("https://app.acme.test:8443/ignored".into()),
+                path_pattern: "/sso/sendSms".into(),
+                reason: "operator ban".into(),
+                source: "api".into(),
+                created_at_ms: 1,
+                active: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        s1.policy.deny_rules[0].host.as_deref(),
+        Some("app.acme.test")
+    );
+    for variant in [
+        "/sso/sendSms",
+        "/sso/%73endSms",
+        "/sso/%2573endSms",
+        "/sso//sendSms",
+        "/sso/./sendSms",
+        "/sso/v1/../sendSms",
+        "/sso/sendSms;jsessionid=xyz",
+        "/sso%2fsendSms",
+    ] {
+        assert!(
+            s1.policy.denied_by("app.acme.test", variant).is_some(),
+            "variant `{variant}` must be blocked by `/sso/sendSms` ban!"
+        );
+    }
+
+    // 2. #55.1: Missing trailing newline on `events.jsonl` healed cleanly on next append.
+    {
+        let raw = std::fs::read(store.ledger_path()).unwrap();
+        assert_eq!(*raw.last().unwrap(), b'\n');
+        std::fs::write(store.ledger_path(), &raw[..raw.len() - 1]).unwrap();
+        crate::cache::invalidate(&store.ledger_path());
+    }
+    let art = store
+        .store_artifact(ActorRole::Worker, "worker-1", "text/plain", "ev", b"hello")
+        .unwrap();
+    crate::cache::invalidate(&store.ledger_path());
+    let replayed = store.read_arc().unwrap();
+    assert!(replayed.artifacts.contains_key(&art.hash));
+
+    // 3. #47.2 & #44.3: Unrelated prose words (`design`, `requires login`) do NOT wake Parked intents,
+    //    and `parked_by_guard` intents stay Parked even when matching primitives arrive!
+    let mut parked_auth = Intent {
+        id: "int-need-auth".into(),
+        title: "Need auth".into(),
+        description: "Test profile".into(),
+        target: Some("https://app.acme.test".into()),
+        status: IntentStatus::Parked,
+        required_capabilities: ["auth_session".to_string()].into(),
+        ..Intent::default()
+    };
+    let mut guard_parked = Intent {
+        id: "int-guard-parked".into(),
+        title: "Guard parked".into(),
+        description: "StallGuard".into(),
+        target: Some("https://app.acme.test".into()),
+        status: IntentStatus::Parked,
+        parked_by_guard: true,
+        required_capabilities: ["auth_session".to_string()].into(),
+        ..Intent::default()
+    };
+    store
+        .upsert_intent(ActorRole::Strategist, "s1", parked_auth.clone())
+        .unwrap();
+    store
+        .upsert_intent(ActorRole::Strategist, "s1", guard_parked.clone())
+        .unwrap();
+    store
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            Primitive {
+                id: "prim-xss".into(),
+                kind: "reflected_xss".into(),
+                target: "https://app.acme.test".into(),
+                summary: "Reflected XSS in design page requires login".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                reusable_tool_id: None,
+                verified: false,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let st = store.read_arc().unwrap();
+    assert_eq!(st.intents["int-need-auth"].status, IntentStatus::Parked);
+    assert!(!crate::capability_matches(
+        "ui_design_leak",
+        "request_signer"
+    ));
+    assert!(!crate::capability_matches(
+        "forced_redirect_resource",
+        "code_execution"
+    ));
+
+    // Sibling http://app.acme.test (`#55.6`) DOES match `https://app.acme.test` for `auth_session`,
+    // while `parked_by_guard` stays Parked!
+    store
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            Primitive {
+                id: "prim-real-auth".into(),
+                kind: "auth_session".into(),
+                target: "http://app.acme.test".into(),
+                summary: "Valid session token".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                reusable_tool_id: None,
+                verified: true,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let st = store.read_arc().unwrap();
+    assert_eq!(st.intents["int-need-auth"].status, IntentStatus::Open);
+    assert_eq!(st.intents["int-guard-parked"].status, IntentStatus::Parked);
+    let _ = (&mut parked_auth, &mut guard_parked);
+
+    // 4. #47.1 & #47.3: OperatorHint note protected from Worker overwrite; stale `verification_hash` ignored.
+    store
+        .append_latest(
+            ActorRole::Operator,
+            "operator",
+            Event::CognitionNoteRecorded {
+                note: CognitionNote {
+                    id: "hint-op-1".into(),
+                    kind: NoteKind::OperatorHint,
+                    target: None,
+                    content: "Focus on orders".into(),
+                    calibrated_confirmed: None,
+                    artifact_hashes: BTreeSet::new(),
+                    recorded_at_revision: 0,
+                },
+            },
+        )
+        .unwrap();
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Worker,
+                "worker-1",
+                Event::CognitionNoteRecorded {
+                    note: CognitionNote {
+                        id: "hint-op-1".into(),
+                        kind: NoteKind::Learning,
+                        target: None,
+                        content: "Hijacked!".into(),
+                        calibrated_confirmed: None,
+                        artifact_hashes: BTreeSet::new(),
+                        recorded_at_revision: 0,
+                    },
+                },
+            )
+            .is_err()
+    );
+
+    let spec_s1 = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: "https://app.acme.test/api/orders/1".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("secret_1".into()),
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+    };
+    let s1_hash = spec_s1.canonical_hash();
+    let mut spec_s2 = spec_s1.clone();
+    if let VerificationSpec::HttpReplay {
+        ref mut expect_body_contains,
+        ..
+    } = spec_s2
+    {
+        *expect_body_contains = Some("mutated_unverified_2".into());
+    }
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-race-spec".into(),
+                title: "IDOR".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::High,
+                cwe: None,
+                target: "https://app.acme.test".into(),
+                summary: "s".into(),
+                impact: "i".into(),
+                remediation: None,
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: spec_s1,
+                verifications: Vec::new(),
+                signoff: None,
+                proposed_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .curate_finding(
+            ActorRole::Curator,
+            "curator-1",
+            FindingCurationPatch {
+                finding_id: "f-race-spec".into(),
+                verification: Some(spec_s2.clone()),
+                title: None,
+                class: None,
+                severity_candidate: None,
+                cwe: None,
+                target: None,
+                summary: None,
+                impact: None,
+                remediation: None,
+                add_artifact_hashes: BTreeSet::new(),
+                add_primitive_ids: BTreeSet::new(),
+                archive_reason: None,
+                merged_into: None,
+            },
+        )
+        .unwrap();
+    // Stale receipt for S1 arrives after Curator changed spec to S2 -> must NOT promote to Verified!
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "verifier-1",
+            VerificationReceipt {
+                id: "ver-stale".into(),
+                finding_id: "f-race-spec".into(),
+                verifier_id: "verifier-1".into(),
+                verifier_model: None,
+                verification_hash: Some(s1_hash),
+                outcome: VerificationOutcome::Verified,
+                summary: "replayed S1".into(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verified_at_ms: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-race-spec"].status,
+        FindingStatus::Candidate
+    );
+
+    // 5. #55.4: Denied observation does not clobber existing 200 Allowed or hide single-role gap.
+    store
+        .append_latest(
+            ActorRole::Runtime,
+            "runtime",
+            Event::EndpointsObserved {
+                source: "test".into(),
+                observations: vec![
+                    EndpointObservation {
+                        origin: "https://app.acme.test".into(),
+                        method: "GET".into(),
+                        path: "/api/v1/account".into(),
+                        path_template: "/api/v1/account".into(),
+                        vector: String::new(),
+                        role: "user_a".into(),
+                        status: Some(200),
+                        signal: EndpointSignal::Allowed,
+                        content_type: Some("application/json".into()),
+                        on_wire: true,
+                        body_len: 120,
+                        actor: ActorRole::Worker,
+                        execution_id: None,
+                        artifact_hash: None,
+                        intent_id: None,
+                        observed_at_ms: 10,
+                    },
+                    EndpointObservation {
+                        origin: "https://app.acme.test".into(),
+                        method: "GET".into(),
+                        path: "/api/v1/account".into(),
+                        path_template: "/api/v1/account".into(),
+                        vector: String::new(),
+                        role: "user_a".into(),
+                        status: None,
+                        signal: EndpointSignal::Denied,
+                        content_type: None,
+                        on_wire: false,
+                        body_len: 0,
+                        actor: ActorRole::Worker,
+                        execution_id: None,
+                        artifact_hash: None,
+                        intent_id: None,
+                        observed_at_ms: 11,
+                    },
+                    EndpointObservation {
+                        origin: "https://app.acme.test".into(),
+                        method: "GET".into(),
+                        path: "/api/v1/account".into(),
+                        path_template: "/api/v1/account".into(),
+                        vector: String::new(),
+                        role: "user_b".into(),
+                        status: None,
+                        signal: EndpointSignal::Denied,
+                        content_type: None,
+                        on_wire: false,
+                        body_len: 0,
+                        actor: ActorRole::Worker,
+                        execution_id: None,
+                        artifact_hash: None,
+                        intent_id: None,
+                        observed_at_ms: 12,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+    let st = store.read_arc().unwrap();
+    let acct = &st.endpoints["https://app.acme.test/api/v1/account"];
+    assert!(acct.probed());
+    assert_eq!(acct.methods["GET"].last_status, Some(200));
+    assert_eq!(
+        acct.methods["GET"].vectors[""].roles["user_a"].status,
+        Some(200)
+    );
+    assert_eq!(
+        acct.single_role_vectors(),
+        vec![("GET".into(), "".into(), "user_a".into())]
+    );
+
+    // 6. #26, #3, #52.4: Program narrowing survives `sync_from_case`, `create_new` rejects duplicates,
+    //    and distinct CLI Organizations derive distinct program IDs!
+    let prog_store = AssetProgramStore::new(dir.path().join("programs"));
+    let t_beta = TargetSpec::WebOrigin {
+        origin: "https://beta.acme.test".into(),
+        notes: None,
+    };
+    prog_store
+        .create_new(
+            "acme-prog",
+            "Acme",
+            "",
+            vec![t_https.clone(), t_beta.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        prog_store
+            .create_new("acme-prog", "Other", "", vec![t_https.clone()], None, None)
+            .is_err()
+    );
+    prog_store
+        .update_targets("acme-prog", Vec::new(), vec![t_beta.canonical_key()])
+        .unwrap();
+    store
+        .record_discovered_asset(
+            ActorRole::Worker,
+            "worker-1",
+            DiscoveredAsset {
+                id: "asset-3p".into(),
+                source_target_key: t_https.canonical_key(),
+                target: TargetSpec::WebOrigin {
+                    origin: "https://thirdparty.acme.test".into(),
+                    notes: None,
+                },
+                source: "ct".into(),
+                confidence: AssetConfidence::Medium,
+                attribution_evidence: "seen".into(),
+                artifact_hashes: BTreeSet::new(),
+                status: AssetPromotionStatus::Pending,
+                discovered_by: String::new(),
+                discovered_at_revision: 0,
+                decision_reason: None,
+            },
+        )
+        .unwrap();
+    store
+        .update_targets_latest(vec![t_beta.clone()], Vec::new(), "add beta locally")
+        .unwrap();
+    prog_store
+        .sync_from_case("acme-prog", &store.read_arc().unwrap())
+        .unwrap();
+    let after_sync = prog_store.load("acme-prog").unwrap();
+    assert!(
+        !after_sync.targets.contains_key(&t_beta.canonical_key()),
+        "removed program target must NOT be resurrected by child sync!"
+    );
+    prog_store
+        .decide_discovered_asset("acme-prog", "asset-3p", false, "out of scope")
+        .unwrap();
+    let after_resync = prog_store
+        .sync_from_case("acme-prog", &store.read_arc().unwrap())
+        .unwrap();
+    assert_eq!(
+        after_resync.discovered_assets["asset-3p"].status,
+        AssetPromotionStatus::Rejected
+    );
+
+    let mut c1 = CaseState::default();
+    c1.targets.insert(
+        "org:org-1".into(),
+        TargetSpec::Organization {
+            id: "org-1".into(),
+            name: "Alpha Corp".into(),
+            aliases: Vec::new(),
+            icp_or_asn: None,
+            notes: None,
+        },
+    );
+    let mut c2 = CaseState::default();
+    c2.targets.insert(
+        "org:org-1".into(),
+        TargetSpec::Organization {
+            id: "org-1".into(),
+            name: "Beta Holdings".into(),
+            aliases: Vec::new(),
+            icp_or_asn: None,
+            notes: None,
+        },
+    );
+    assert_ne!(
+        derive_program_seed_from_case(&c1).0,
+        derive_program_seed_from_case(&c2).0
     );
 }

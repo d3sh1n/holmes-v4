@@ -448,6 +448,8 @@ export interface CaseSnapshot {
         parent_intent_id?: string | null;
         /** Capsule (content-addressed artifact) left by the last finished attempt. */
         lineage_capsule_hash?: string | null;
+        /** Authoritative kernel flag set when StallGuard parked this intent (#44.2). */
+        stall_guard_parked?: boolean;
       }
     >;
     primitives: Record<
@@ -508,6 +510,7 @@ export interface McpServerConfig {
   command: string;
   args: string[];
   enabled: boolean;
+  disabled?: boolean;
 }
 
 export interface MindPalaceHit {
@@ -575,6 +578,8 @@ export interface EndpointCoverageView {
   case_id: string;
   revision: number;
   total: number;
+  matched_total?: number;
+  dropped_nodes?: number;
   unprobed: number;
   single_role: number;
   self_reported_only: number;

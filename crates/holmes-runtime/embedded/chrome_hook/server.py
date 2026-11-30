@@ -310,6 +310,10 @@ def _prune_old_clones(kind: str, keep: Path) -> None:
         pass
 
 
+_APP_CLONE_LOCK = threading.Lock()
+_REAL_BROWSER_PIDS: dict[str, tuple[int, int, str]] = {}
+
+
 def _ensure_isolated_app(kind: str = "chrome") -> Optional[str]:
     """Return the executable path of an isolated clone of the real browser
     .app (macOS only), creating/refreshing it on first use or after a browser
@@ -318,76 +322,69 @@ def _ensure_isolated_app(kind: str = "chrome") -> Optional[str]:
     so in their result."""
     if platform.system() != "Darwin":
         return None
-    if kind in _APP_CLONE_CACHE:
-        return _APP_CLONE_CACHE[kind]
-    exe_path: Optional[str] = None
-    try:
-        src_bin = _browser_binary(kind)
-        if not src_bin:
-            raise RuntimeError(f"{kind} binary not found")
-        bundle = _app_bundle_of(src_bin)
-        if not bundle:
-            raise RuntimeError("binary is not inside a .app bundle")
-        info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
-        exe_name = str(info.get("CFBundleExecutable") or Path(src_bin).name)
-        stamp = _app_stamp(bundle, exe_name)
-        dest_root = APPS_ROOT / f"{kind}-{stamp}"
-        dest = dest_root / bundle.name
-        exe_rel = dest / "Contents" / "MacOS" / exe_name
-        marker = dest_root / f".ok-{stamp}"
-        if marker.exists() and exe_rel.exists():
-            _prune_old_clones(kind, dest_root)
-            _APP_CLONE_CACHE[kind] = str(exe_rel)
-            return str(exe_rel)
-        shutil.rmtree(dest_root, ignore_errors=True)
-        dest_root.mkdir(parents=True, exist_ok=True)
-        # -c = APFS clonefile: instant and space-free; fall back to a full copy.
-        r = subprocess.run(
-            ["cp", "-cR", str(bundle), str(dest)], capture_output=True, text=True, timeout=600
-        )
-        if r.returncode != 0:
-            r = subprocess.run(
-                ["cp", "-R", str(bundle), str(dest)], capture_output=True, text=True, timeout=3600
-            )
-        if r.returncode != 0 or not (dest / "Contents" / "Info.plist").exists():
-            raise RuntimeError(f"clone copy failed: {r.stderr.strip()[:200]}")
-        label = "Chrome Hook" if kind == "chrome" else f"{kind.capitalize()} Hook"
-        info["CFBundleIdentifier"] = f"local.chromehook.{kind}.{re.sub(r'[^0-9]', '', stamp)}"
-        info["CFBundleName"] = label
-        info["CFBundleDisplayName"] = label
-        info["CFBundleGetInfoString"] = f"{label} — chrome-hook-mcp automation"
-        # Never steal the user's file/http URL associations.
-        info["CFBundleDocumentTypes"] = []
-        info["CFBundleURLTypes"] = []
-        (dest / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
-        # cp preserves FinderInfo/resource-fork xattrs and codesign refuses to
-        # sign bundles carrying them ("detritus not allowed") — strip all
-        # extended attributes recursively before resigning.
-        subprocess.run(
-            ["xattr", "-cr", str(dest)],
-            capture_output=True,
-            timeout=600,
-        )
-        # Editing Info.plist invalidates the original signature; ad-hoc resign
-        # of the outer bundle (inner frameworks/helpers are untouched and keep
-        # their own valid seals — --deep would be slow and is discouraged).
-        r = subprocess.run(
-            ["codesign", "--force", "--sign", "-", str(dest)],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        if r.returncode != 0:
+    with _APP_CLONE_LOCK:
+        if kind in _APP_CLONE_CACHE:
+            return _APP_CLONE_CACHE[kind]
+        exe_path: Optional[str] = None
+        try:
+            src_bin = _browser_binary(kind)
+            if not src_bin:
+                raise RuntimeError(f"{kind} binary not found")
+            bundle = _app_bundle_of(src_bin)
+            if not bundle:
+                raise RuntimeError("binary is not inside a .app bundle")
+            info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+            exe_name = str(info.get("CFBundleExecutable") or Path(src_bin).name)
+            stamp = _app_stamp(bundle, exe_name)
+            dest_root = APPS_ROOT / f"{kind}-{stamp}"
+            dest = dest_root / bundle.name
+            exe_rel = dest / "Contents" / "MacOS" / exe_name
+            marker = dest_root / f".ok-{stamp}"
+            if marker.exists() and exe_rel.exists():
+                _prune_old_clones(kind, dest_root)
+                _APP_CLONE_CACHE[kind] = str(exe_rel)
+                return str(exe_rel)
             shutil.rmtree(dest_root, ignore_errors=True)
-            raise RuntimeError(f"codesign failed: {r.stderr.strip()[:200]}")
-        marker.write_text(stamp, encoding="utf-8")
-        _prune_old_clones(kind, dest_root)
-        exe_path = str(exe_rel)
-    except Exception as e:
-        _APP_CLONE_FAIL[kind] = str(e)
-        exe_path = None
-    _APP_CLONE_CACHE[kind] = exe_path
-    return exe_path
+            dest_root.mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(
+                ["cp", "-cR", str(bundle), str(dest)], capture_output=True, text=True, timeout=600
+            )
+            if r.returncode != 0:
+                r = subprocess.run(
+                    ["cp", "-R", str(bundle), str(dest)], capture_output=True, text=True, timeout=3600
+                )
+            if r.returncode != 0 or not (dest / "Contents" / "Info.plist").exists():
+                raise RuntimeError(f"clone copy failed: {r.stderr.strip()[:200]}")
+            label = "Chrome Hook" if kind == "chrome" else f"{kind.capitalize()} Hook"
+            info["CFBundleIdentifier"] = f"local.chromehook.{kind}.{re.sub(r'[^0-9]', '', stamp)}"
+            info["CFBundleName"] = label
+            info["CFBundleDisplayName"] = label
+            info["CFBundleGetInfoString"] = f"{label} — chrome-hook-mcp automation"
+            info["CFBundleDocumentTypes"] = []
+            info["CFBundleURLTypes"] = []
+            (dest / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
+            subprocess.run(
+                ["xattr", "-cr", str(dest)],
+                capture_output=True,
+                timeout=600,
+            )
+            r = subprocess.run(
+                ["codesign", "--force", "--sign", "-", str(dest)],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if r.returncode != 0:
+                shutil.rmtree(dest_root, ignore_errors=True)
+                raise RuntimeError(f"codesign failed: {r.stderr.strip()[:200]}")
+            marker.write_text(stamp, encoding="utf-8")
+            _prune_old_clones(kind, dest_root)
+            exe_path = str(exe_rel)
+        except Exception as e:
+            _APP_CLONE_FAIL[kind] = str(e)
+            exe_path = None
+        _APP_CLONE_CACHE[kind] = exe_path
+        return exe_path
 
 
 def _isolated_app_note(kind: str = "chrome") -> dict[str, Any]:
@@ -732,9 +729,13 @@ def _auth_candidates(slot: str, explicit: str = "", project: Optional[str] = Non
 
 
 def _pick_restore_path(slot: str, explicit: str = "", project: Optional[str] = None) -> Optional[Path]:
+    if explicit and explicit.strip():
+        exp_path = Path(explicit.strip()).expanduser()
+        if exp_path.exists() and exp_path.stat().st_size > 10:
+            return exp_path
     existing = [
         p
-        for p in _auth_candidates(slot, explicit, project=project)
+        for p in _auth_candidates(slot, "", project=project)
         if p.exists() and p.stat().st_size > 10
     ]
     if not existing:
@@ -977,6 +978,18 @@ def _read_body_preview(
     try:
         headers = resp.headers or {}
         ct = headers.get("content-type", "")
+        cl_raw = headers.get("content-length") or headers.get("Content-Length") or ""
+        try:
+            declared_len = int(str(cl_raw).strip()) if str(cl_raw).strip() else 0
+        except Exception:
+            declared_len = 0
+        hard_skip_cap = max(sess.max_body_bytes * 4, 4_194_304)
+        if declared_len > hard_skip_cap:
+            return (
+                f"[oversized response {declared_len} bytes skipped; {ct or 'unknown'}]",
+                f"skipped_oversized_{declared_len}",
+                None,
+            )
         raw = resp.body()
         n = len(raw)
         if n > sess.max_body_bytes:
@@ -1369,7 +1382,21 @@ def _make_on_new_page(sess: Session):
     return _on_new_page
 
 
+MAX_ARCHIVED_SESSIONS_PER_SLOT = 5
+
+
+def _prune_old_session_dirs(project: str, slot: str, keep: int = MAX_ARCHIVED_SESSIONS_PER_SLOT) -> None:
+    try:
+        dirs = sorted(OUT_ROOT.glob(f"{project}_{slot}_*"))
+        if len(dirs) > keep:
+            for old_dir in dirs[: len(dirs) - keep]:
+                shutil.rmtree(old_dir, ignore_errors=True)
+    except Exception:
+        pass
+
+
 def _init_session_dir(sess: Session) -> Path:
+    _prune_old_session_dirs(sess.project, sess.slot, keep=MAX_ARCHIVED_SESSIONS_PER_SLOT - 1)
     sid = (
         f"{sess.project}_{sess.slot}_"
         + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1414,8 +1441,13 @@ def _init_session_dir(sess: Session) -> Path:
 
 def _cleanup_slot(sess: Session, stop_pw_if_idle: bool = True) -> None:
     if sess.attached:
-        # Connected to a real user browser over CDP: only disconnect, never close
-        # its context/pages/process. Closing here would kill the user's Chrome.
+        # Close ONLY the capture tab created by our attach session before disconnecting CDP
+        # so repeated Worker attaches never accumulate leaked tabs (#12.3).
+        try:
+            if sess.page is not None:
+                sess.page.close()
+        except Exception:
+            pass
         try:
             if sess.browser:
                 sess.browser.close()  # CDP disconnect; leaves the real browser running
@@ -1576,31 +1608,37 @@ def _redact_headers(headers: dict) -> dict:
 
 
 def _load_jsonl_events(sess: Session, limit: int = 0) -> list[dict]:
-    """Read captured events from disk. Memory ring ⊂ current-launch jsonl;
-    historical launches live in sibling OUT_ROOT/<project>_<slot>_* dirs."""
+    """Read captured events from disk with bounded history (latest 5 session dirs, tail 2 MB each)."""
     paths: list[Path] = []
-    if sess.jsonl_path and Path(sess.jsonl_path).exists():
-        paths.append(Path(sess.jsonl_path))
     try:
         glob_pat = f"{sess.project}_{sess.slot}_*"
-        for d in sorted(OUT_ROOT.glob(glob_pat)):
+        recent_dirs = sorted(OUT_ROOT.glob(glob_pat))[-MAX_ARCHIVED_SESSIONS_PER_SLOT:]
+        for d in recent_dirs:
             j = d / "network.jsonl"
             if j.exists() and (not sess.jsonl_path or j.resolve() != Path(sess.jsonl_path).resolve()):
                 paths.append(j)
     except Exception:
         pass
+    if sess.jsonl_path and Path(sess.jsonl_path).exists():
+        paths.append(Path(sess.jsonl_path))
     out: list[dict] = []
+    max_tail_bytes = 2 * 1024 * 1024
     for p in paths:
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        out.append(json.loads(line))
-                    except Exception:
-                        continue
+            sz = p.stat().st_size
+            with open(p, "rb") as f:
+                if sz > max_tail_bytes:
+                    f.seek(sz - max_tail_bytes)
+                    _ = f.readline()  # discard partial first line
+                raw_lines = f.read().decode("utf-8", "replace").splitlines()
+            for line in raw_lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    continue
         except Exception:
             continue
     if limit and len(out) > limit:
@@ -1609,25 +1647,32 @@ def _load_jsonl_events(sess: Session, limit: int = 0) -> list[dict]:
 
 
 def _find_event(sess: Session, event_id: str) -> Optional[dict]:
-    """Find a captured event by id/reqId prefix (memory ring first, then disk
-    history). Prefers the `resp` event over its `req` twin."""
+    """Find a captured event by id/reqId prefix (check memory ring FIRST without touching disk,
+    falling back to bounded jsonl history only on a cache miss). Prefers `resp` over `req`."""
     pref = (event_id or "").strip()
     if not pref:
         return None
-    candidates = list(sess.network) + _load_jsonl_events(sess)
-    best_resp = None
-    first_any = None
-    for ev in candidates:
-        if not isinstance(ev, dict):
-            continue
-        ids = {str(ev.get("id") or ""), str(ev.get("reqId") or "")}
-        if not any(i.startswith(pref) for i in ids if i):
-            continue
-        if first_any is None:
-            first_any = ev
-        if ev.get("dir") == "resp" and best_resp is None:
-            best_resp = ev
-    return best_resp or first_any
+
+    def _scan(pool: list[dict]) -> Optional[dict]:
+        best_resp = None
+        first_any = None
+        for ev in reversed(pool):
+            if not isinstance(ev, dict):
+                continue
+            ids = {str(ev.get("id") or ""), str(ev.get("reqId") or "")}
+            if not any(i.startswith(pref) for i in ids if i):
+                continue
+            if first_any is None:
+                first_any = ev
+            if ev.get("dir") == "resp":
+                best_resp = ev
+                break
+        return best_resp or first_any
+
+    hit = _scan(sess.network)
+    if hit is not None:
+        return hit
+    return _scan(_load_jsonl_events(sess, limit=2000))
 
 
 def _event_resp_body(ev: dict) -> str:
@@ -1903,7 +1948,10 @@ def _jev_compact(state: dict, max_actions: int = 120, max_text: int = 2500) -> d
         if a.get("role"):
             row["role"] = a["role"]
         if a.get("value"):
-            row["value"] = str(a["value"])[:40]
+            if str(a.get("input_type") or "").lower() == "password":
+                row["value"] = "********"
+            else:
+                row["value"] = str(a["value"])[:40]
         for k in ("checked", "expanded", "selected"):
             if a.get(k) is not None:
                 row[k] = a[k]
@@ -2506,34 +2554,58 @@ def browser_open_real(
     if not binp:
         return json.dumps({"ok": False, "error": f"{kind} browser binary not found"})
 
-    # Distinct default port per slot so a+b can run side by side.
-    if port == 9222 and name != "a":
-        port = 9222 + (ord(name[0]) - ord("a")) % 20
+    # Distinct default port derived from stable hash of `project::slot` so `worker-1`,
+    # `worker-2`, and sibling Case slots never collide on port 9224 (#12.2).
+    session_key = f"{proj}::{name}"
+    if port == 9222:
+        if proj == "default" and name == "a":
+            port = 9222
+        else:
+            digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()
+            port = 9230 + (int(digest[:8], 16) % 400)
 
     # Per-browser dedicated profile; chrome keeps the original path for back-compat.
     default_prof = REAL_CHROME_ROOT / proj / (name if kind == "chrome" else f"{name}-{kind}")
     prof = (user_data_dir or "").strip() or str(default_prof)
+    owner_marker = Path(prof) / ".holmes-cdp-owner.json"
 
-    # A live CDP endpoint on this port means a previous open_real browser is
-    # still running on this slot — reuse it instead of spawning a duplicate
-    # (the spawn would silently hand off to it and exit).
-    if _cdp_alive(port):
-        return json.dumps(
-            {
-                "ok": True,
-                "reused": True,
-                "project": proj,
-                "slot": name,
-                "browser": kind,
-                "port": int(port),
-                "cdp_url": f"http://127.0.0.1:{int(port)}",
-                "user_data_dir": prof,
-                "note": "A debug browser already answers on this port; reused it. "
-                "Verify user_data_dir matches, then browser_attach.",
-                **_isolated_app_note(kind),
-            },
-            ensure_ascii=False,
-        )
+    def _port_owned_by_this_slot(check_port: int) -> bool:
+        try:
+            if not owner_marker.is_file():
+                return False
+            meta = json.loads(owner_marker.read_text(encoding="utf-8"))
+            return (
+                meta.get("project") == proj
+                and meta.get("slot") == name
+                and int(meta.get("port") or 0) == int(check_port)
+            )
+        except Exception:
+            return False
+
+    # If a live CDP endpoint answers on `port`, only reuse it when the profile marker proves
+    # THIS `project::slot` launched it; otherwise step to the next free port!
+    for _step in range(16):
+        if _cdp_alive(port):
+            if _port_owned_by_this_slot(port):
+                cdp_u = f"http://127.0.0.1:{int(port)}"
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "reused": True,
+                        "project": proj,
+                        "slot": name,
+                        "browser": kind,
+                        "port": int(port),
+                        "cdp_url": cdp_u,
+                        "user_data_dir": prof,
+                        "note": f"Reused existing debug browser for {session_key}. Attach via browser_attach(slot='{name}', cdp_url='{cdp_u}').",
+                        **_isolated_app_note(kind),
+                    },
+                    ensure_ascii=False,
+                )
+            port += 1
+        else:
+            break
     if fresh and _profile_in_use(prof):
         return json.dumps(
             {
@@ -2612,6 +2684,14 @@ def browser_open_real(
             },
             ensure_ascii=False,
         )
+    _REAL_BROWSER_PIDS[session_key] = (proc.pid, int(port), prof)
+    try:
+        owner_marker.write_text(
+            json.dumps({"pid": proc.pid, "project": proj, "slot": name, "port": int(port)}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
     return json.dumps(
         {
             "ok": True,
@@ -2627,7 +2707,7 @@ def browser_open_real(
             "proxy": proxy_server,
             **_isolated_app_note(kind),
             "next": f"Solve the challenge in the opened window, then call "
-            f"browser_attach(project='{proj}', slot='{name}', port={int(port)}).",
+            f"browser_attach(project='{proj}', slot='{name}', cdp_url='{cdp_url}').",
         },
         ensure_ascii=False,
     )
@@ -2712,27 +2792,34 @@ def browser_restore(slot: str = "", path: str = "", start_url: str = "") -> str:
     return json.dumps(info, ensure_ascii=False, default=str)
 
 
-@mcp.tool()
-@pw_thread
-def browser_close(slot: str = "", all_slots: bool = False, persist: bool = True) -> str:
-    """Close one slot (default active) or all slots. Auto-saves auth by default.
+def _terminate_real_browser(session_key: str) -> Optional[int]:
+    rec = _REAL_BROWSER_PIDS.pop(session_key, None)
+    if not rec:
+        return None
+    pid, _port, prof = rec
+    try:
+        owner_marker = Path(prof) / ".holmes-cdp-owner.json"
+        if owner_marker.exists():
+            owner_marker.unlink(missing_ok=True)
+    except Exception:
+        pass
+    try:
+        import signal
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=5)
+        else:
+            os.kill(pid, signal.SIGTERM)
+        return pid
+    except Exception:
+        return None
 
-    Args:
-        slot: Slot to close; empty = active slot.
-        all_slots: If True, close every launched browser.
-        persist: Save storage_state before close (default True if auto_save).
-    """
-    if all_slots:
-        results = []
-        for name in list(REG.sessions.keys()):
-            results.append(
-                json.loads(browser_close(slot=name, all_slots=False, persist=persist))
-            )
-        return json.dumps({"ok": True, "closed_all": True, "results": results})
 
-    sess = REG.get(slot if slot else None, create=True)
+def _close_one_session(sess: Session, persist: bool = True, close_real: bool = False) -> dict:
+    was_launched = bool(sess.page is not None or sess.context is not None or sess.browser is not None)
+    skey = REG.session_key(sess.project, sess.slot)
     info = {
         **_slot_meta(sess),
+        "was_launched": was_launched,
         "session_dir": str(sess.session_dir) if sess.session_dir else None,
         "network_jsonl": str(sess.jsonl_path) if sess.jsonl_path else None,
         "events_memory": len(sess.network),
@@ -2740,7 +2827,7 @@ def browser_close(slot: str = "", all_slots: bool = False, persist: bool = True)
     }
     if persist and sess.auto_save and sess.page is not None:
         info["persist"] = _persist_session(sess)
-    if sess.jsonl_path:
+    if sess.jsonl_path and was_launched:
         _append_jsonl(sess, {"ts": _utc(), "dir": "meta", "event": "session_end"})
     if sess.har_entries and sess.session_dir:
         har_path = str(sess.session_dir / "network.har")
@@ -2750,7 +2837,65 @@ def browser_close(slot: str = "", all_slots: bool = False, persist: bool = True)
         except Exception as e:
             info["har_error"] = str(e)
     _cleanup_slot(sess)
-    return json.dumps({"ok": True, "closed": True, **info})
+    _prune_old_session_dirs(sess.project, sess.slot)
+    if close_real:
+        killed_pid = _terminate_real_browser(skey)
+        if killed_pid is not None:
+            info["terminated_real_pid"] = killed_pid
+    return {"ok": True, "closed": was_launched, **info}
+
+
+@mcp.tool()
+@pw_thread
+def browser_close(
+    slot: str = "",
+    all_slots: bool = False,
+    persist: bool = True,
+    close_real: bool = False,
+) -> str:
+    """Close one slot (default active) or all slots. Auto-saves auth by default.
+
+    Args:
+        slot: Slot to close; empty = active slot (accepts 'slot' or 'project::slot').
+        all_slots: If True, close every launched browser across all projects/slots.
+        persist: Save storage_state before close (default True if auto_save).
+        close_real: Also terminate any detached browser_open_real process for the slot(s).
+    """
+    if all_slots:
+        results = []
+        for skey in list(REG.sessions.keys()):
+            sess_obj = REG.sessions.get(skey)
+            if sess_obj is None:
+                continue
+            results.append(_close_one_session(sess_obj, persist=persist, close_real=True))
+        for skey in list(_REAL_BROWSER_PIDS.keys()):
+            killed = _terminate_real_browser(skey)
+            if killed is not None:
+                results.append({"session_key": skey, "terminated_real_pid": killed, "closed": True})
+        return json.dumps({"ok": True, "closed_all": True, "results": results})
+
+    raw_slot = (slot or "").strip()
+    if "::" in raw_slot:
+        proj_part, slot_part = raw_slot.split("::", 1)
+        skey = REG.session_key(proj_part, slot_part)
+    else:
+        skey = REG.session_key(REG.active_project, raw_slot if raw_slot else None)
+    sess = REG.sessions.get(skey)
+    if sess is None:
+        killed_pid = _terminate_real_browser(skey) if close_real else None
+        proj_p, slot_p = skey.split("::", 1)
+        return json.dumps(
+            {
+                "ok": True,
+                "closed": bool(killed_pid),
+                "was_launched": False,
+                "project": proj_p,
+                "slot": slot_p,
+                "session_key": skey,
+                **({"terminated_real_pid": killed_pid} if killed_pid else {}),
+            }
+        )
+    return json.dumps(_close_one_session(sess, persist=persist, close_real=close_real))
 
 
 @mcp.tool()
@@ -2760,14 +2905,15 @@ def browser_navigate(url: str, wait_ms: int = 2000, slot: str = "") -> str:
 
     Args:
         url: Absolute URL.
-        wait_ms: Extra wait after load (milliseconds).
+        wait_ms: Extra wait after load (milliseconds, capped at 15000).
         slot: Browser slot (empty = active).
     """
     sess = REG.get(slot if slot else None)
     page = _ensure_page(sess)
-    page.goto(url, wait_until="domcontentloaded")
-    if wait_ms > 0:
-        page.wait_for_timeout(wait_ms)
+    page.goto(url, wait_until="domcontentloaded", timeout=25000)
+    capped_wait = max(0, min(int(wait_ms), 15000))
+    if capped_wait > 0:
+        page.wait_for_timeout(capped_wait)
     return json.dumps(
         {"ok": True, **_slot_meta(sess), "url": page.url, "title": page.title()}
     )
@@ -2786,7 +2932,7 @@ def browser_snapshot(max_text: int = 3000, slot: str = "") -> str:
           type: e.type || '',
           name: e.name || '',
           id: e.id || '',
-          text: (e.innerText || e.value || e.placeholder || '').trim().slice(0, 80),
+          text: (e.type === 'password' ? (e.value ? '********' : '') : (e.innerText || e.value || e.placeholder || '')).trim().slice(0, 80),
           visible: !!(e.offsetParent || e.getClientRects().length)
         })).filter(x => x.visible || x.type === 'hidden')""",
     )
@@ -2948,16 +3094,8 @@ def browser_action(
             "url_before": url_before,
             "url": page.url,
         }
-        if observe:
-            state = _jev_observe(sess, page)
-            if state:
-                out["page_changed"] = state.get("marker") != old_marker
-                out["next"] = _jev_compact(state)
-            else:
-                out["page_changed"] = True
-                out["next"] = None
-                out["hint"] = "page navigating — re-run browser_snapshot_actions"
-        # evidence trail: what was acted on, when, and (masked) what was typed
+        # Record `act` evidence event BEFORE `_jev_observe` so an observation error on a
+        # navigating page never hides an already-executed click/submit (#16.5).
         act_ev = {
             "id": str(uuid.uuid4()),
             "t": time.time(),
@@ -2967,13 +3105,33 @@ def browser_action(
             "action_id": aid,
             "kind": out.get("kind"),
             "label": out.get("label"),
-            "page_changed": out.get("page_changed"),
+            "url_before": url_before,
             "url": page.url,
         }
         if action.get("kind") == "fill":
-            act_ev["text"] = _jev_mask_text(action.get("label"), text)
+            if str(action.get("input_type") or "").lower() == "password":
+                act_ev["text"] = "***REDACTED***"
+            else:
+                act_ev["text"] = _jev_mask_text(action.get("label"), text)
         _push_memory(sess, act_ev)
         _append_jsonl(sess, act_ev)
+
+        if observe:
+            try:
+                state = _jev_observe(sess, page)
+                if state:
+                    out["page_changed"] = state.get("marker") != old_marker
+                    out["next"] = _jev_compact(state)
+                    out["url"] = state.get("url") or page.url
+                else:
+                    out["page_changed"] = True
+                    out["next"] = None
+                    out["hint"] = "page navigating — re-run browser_snapshot_actions"
+            except Exception as oe:
+                out["page_changed"] = True
+                out["next"] = None
+                out["observe_error"] = str(oe)
+                out["hint"] = "action executed, post-action snapshot failed — re-run browser_snapshot_actions"
         return json.dumps(out, ensure_ascii=False)
     except Exception as e:
         return json.dumps({"ok": False, **_slot_meta(sess), "action_id": aid, "error": str(e)})
@@ -3027,11 +3185,12 @@ def browser_press(key: str, slot: str = "") -> str:
 @mcp.tool()
 @pw_thread
 def browser_wait(ms: int = 1000, slot: str = "") -> str:
-    """Wait for milliseconds."""
+    """Wait for milliseconds (capped at 15000 ms to protect shared Playwright worker)."""
     sess = REG.get(slot if slot else None)
     page = _ensure_page(sess)
-    page.wait_for_timeout(ms)
-    return json.dumps({"ok": True, **_slot_meta(sess), "waited_ms": ms})
+    capped_ms = max(0, min(int(ms), 15000))
+    page.wait_for_timeout(capped_ms)
+    return json.dumps({"ok": True, **_slot_meta(sess), "waited_ms": capped_ms})
 
 
 @mcp.tool()
@@ -3045,7 +3204,7 @@ def browser_screenshot(path: str = "", slot: str = "") -> str:
         path = str(base / f"shot_{sess.slot}_{int(time.time())}.png")
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    page.screenshot(path=str(p), full_page=False)
+    page.screenshot(path=str(p), full_page=False, timeout=20000)
     return json.dumps(
         {"ok": True, **_slot_meta(sess), "path": str(p), "url": page.url}
     )
@@ -3053,17 +3212,33 @@ def browser_screenshot(path: str = "", slot: str = "") -> str:
 
 @mcp.tool()
 @pw_thread
-def browser_eval(js: str, slot: str = "", isolated_context: bool = False) -> str:
-    """Evaluate JavaScript in the page (main world by default so runtime JS hooks & globals work under patchright)."""
+def browser_eval(
+    js: str,
+    slot: str = "",
+    isolated_context: bool = False,
+    timeout_ms: int = 20000,
+) -> str:
+    """Evaluate JavaScript in the page (main world by default so runtime JS hooks & globals work under patchright), bounded by timeout_ms."""
     sess = REG.get(slot if slot else None)
     page = _ensure_page(sess)
-    if DRIVER == "patchright":
-        result = page.evaluate(js, isolated_context=isolated_context)
-    else:
-        result = page.evaluate(js)
-    # Pump Playwright's event loop: network events triggered by the eval'd JS
-    # (fetch/XHR) are otherwise dispatched lazily on the NEXT Playwright call,
-    # leaving capture/jsonl incomplete right after this tool returns.
+    cap_ms = max(500, min(int(timeout_ms), 25000))
+    wrapped_js = (
+        f"(() => {{ const __u = () => (0, eval)({json.dumps(js)}); "
+        f"return Promise.race(["
+        f"Promise.resolve().then(__u), "
+        f"new Promise((_, rej) => setTimeout(() => rej(new Error('browser_eval timed out after {cap_ms}ms')), {cap_ms}))"
+        f"]); }})()"
+    )
+    try:
+        if DRIVER == "patchright":
+            result = page.evaluate(wrapped_js, isolated_context=isolated_context)
+        else:
+            result = page.evaluate(wrapped_js)
+    except Exception as e:
+        return json.dumps(
+            {"ok": False, **_slot_meta(sess), "error": str(e)},
+            ensure_ascii=False,
+        )
     try:
         page.wait_for_timeout(150)
     except Exception:
@@ -3627,6 +3802,7 @@ def browser_replay(
     replace_with: str = "",
     diff_with: str = "",
     slot: str = "",
+    resolve_only: bool = False,
 ) -> str:
     """Replay a captured request through the slot's live cookie jar
     (HuntProxy 'Reply' style) and diff against the original response.
@@ -3684,6 +3860,22 @@ def browser_replay(
         return json.dumps({"ok": False, "error": f"headers_json invalid: {e}"})
     r_headers.update({str(k): str(v) for k, v in extra.items()})
     r_headers = _strip_replay_headers(r_headers)
+
+    if resolve_only:
+        return json.dumps(
+            {
+                "ok": True,
+                "resolved_only": True,
+                **_slot_meta(sess),
+                "source_event": (ev or {}).get("id"),
+                "method": r_method,
+                "effective_method": r_method,
+                "url": r_url,
+                "effective_url": r_url,
+                "body_preview": r_body[:2048],
+            },
+            ensure_ascii=False,
+        )
 
     started = time.time()
     try:
@@ -3779,6 +3971,13 @@ def browser_fuzz(
         )
     if (payloads or "").strip().startswith("@"):
         wl = Path(payloads.strip()[1:]).expanduser()
+        allowed_ws = (os.environ.get("HOLMES_ALLOWED_WORKSPACE") or "").strip()
+        if allowed_ws:
+            try:
+                if not wl.resolve().is_relative_to(Path(allowed_ws).resolve()):
+                    return json.dumps({"ok": False, "error": f"wordlist path '{wl}' escapes allowed workspace"})
+            except Exception as e:
+                return json.dumps({"ok": False, "error": f"wordlist path check failed: {e}"})
         try:
             plist = [l.strip() for l in wl.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
         except Exception as e:
@@ -3936,8 +4135,9 @@ def browser_request_dual(
             )
     except Exception:
         pass
+    any_ok = bool(out.get("a", {}).get("ok") or out.get("b", {}).get("ok"))
     return json.dumps(
-        {"ok": True, "url": url, "method": method_u, "slots": out, "diff": diff},
+        {"ok": any_ok, "url": url, "method": method_u, "slots": out, "diff": diff},
         ensure_ascii=False,
         default=str,
     )

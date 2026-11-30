@@ -29,7 +29,8 @@ pub use approval::ApprovalHub;
 pub use broker::{
     FileSearchHit, HttpBatchItemOutcome, HttpBatchResponse, HttpProbeRequest, HttpProbeResponse,
     MAX_HTTP_BATCH_ITEMS, RuntimeBroker, SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV,
-    ShellExecRequest, ShellExecResponse, endpoint_role,
+    ShellExecRequest, ShellExecResponse, classify_http_action, endpoint_role,
+    is_forbidden_non_public_ip, normalize_workspace_rel_path,
 };
 pub use browser_bundle::{
     BundledBrowserRuntime, discover_driver_python, ensure_bundled_browser_runtime,
@@ -38,6 +39,7 @@ pub use browser_bundle::{
 pub use proxy::EgressProxy;
 pub use sandbox::{
     CommandOutput, CommandSpec, DockerSandbox, HOLMES_HTTP_PY, LocalWorkspaceSandbox,
+    resolve_jailed_path,
 };
 pub use telemetry::{
     HttpTelemetryOutcome, detect_spa_soft_404, detect_waf_or_ratelimit, harvest_http_telemetry,

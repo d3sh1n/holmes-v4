@@ -1,16 +1,233 @@
-//! Multi-format report generator: SRC-grade Markdown (with inline raw HTTP/Shell packets),
+//! Multi-format report generator: SRC-grade Markdown (with inline redacted HTTP/Shell packets),
 //! consolidated AssetProgram reports, JSON, and SARIF 2.1.0.
 
 use holmes_kernel::{
-    AssetProgram, CaseState, CaseStore, Finding, FindingStatus, SeverityCandidate,
+    AssetProgram, CaseState, CaseStore, Finding, FindingStatus, SeverityCandidate, VerificationSpec,
 };
 use serde_json::{Value, json};
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReportExportOptions {
+    /// When false (default), sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, API keys)
+    /// and inline bearer/cookie tokens are masked before export (`#6`).
+    pub include_secrets: bool,
+    /// When false (default), `FindingStatus::Rejected` entries are excluded across Markdown, JSON,
+    /// and SARIF reports (`#6`).
+    pub include_rejected: bool,
+}
+
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    matches!(
+        lc.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "apikey"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+    ) || lc.contains("token")
+        || lc.contains("secret")
+        || lc.contains("session")
+        || lc.contains("cookie")
+        || lc.contains("auth")
+        || lc.contains("apikey")
+        || lc.contains("api_key")
+        || lc.contains("jwt")
+        || lc.contains("credential")
+        || lc.contains("password")
+        || lc.contains("passwd")
+}
+
+pub fn mask_header_value(header_name: &str, raw: &str) -> String {
+    let lc = header_name.trim().to_ascii_lowercase();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if lc == "cookie" {
+        return trimmed
+            .split(';')
+            .map(|pair| {
+                let p = pair.trim();
+                match p.split_once('=') {
+                    Some((k, v)) => format!("{}={}", k.trim(), mask_token_atom(v.trim())),
+                    None => "<redacted>".to_string(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
+    if lc == "set-cookie" {
+        let mut segments = trimmed.split(';');
+        let Some(first) = segments.next() else {
+            return "<redacted>".into();
+        };
+        let head = match first.trim().split_once('=') {
+            Some((k, v)) => format!("{}={}", k.trim(), mask_token_atom(v.trim())),
+            None => "<redacted>".to_string(),
+        };
+        let attrs: Vec<String> = segments
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return if attrs.is_empty() {
+            head
+        } else {
+            format!("{head}; {}", attrs.join("; "))
+        };
+    }
+    if let Some((scheme, rest)) = trimmed.split_once(' ')
+        && matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "bearer" | "basic" | "token" | "digest" | "apikey"
+        )
+    {
+        return format!("{scheme} {}", mask_token_atom(rest.trim()));
+    }
+    mask_token_atom(trimmed)
+}
+
+fn mask_token_atom(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() >= 12 {
+        let prefix: String = chars[..3].iter().collect();
+        let suffix: String = chars[chars.len() - 2..].iter().collect();
+        format!("{prefix}...<redacted>...{suffix}")
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+pub fn redact_inline_credentials_in_text(raw: &str) -> String {
+    // Redact `Bearer <tok>` and inline curl `-H 'Cookie: ...'` / `Authorization: ...` patterns.
+    let mut out = raw.to_string();
+    for scheme in ["Bearer ", "bearer ", "Basic ", "basic "] {
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(scheme) {
+            let start = cursor + rel + scheme.len();
+            let rest = &out[start..];
+            let tok_len = rest
+                .bytes()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                })
+                .count();
+            if tok_len >= 6 {
+                let masked = mask_token_atom(&out[start..start + tok_len]);
+                out.replace_range(start..start + tok_len, &masked);
+                cursor = start + masked.len();
+            } else {
+                cursor = start;
+            }
+        }
+    }
+    for hdr in [
+        "Cookie:",
+        "cookie:",
+        "Set-Cookie:",
+        "set-cookie:",
+        "Authorization:",
+        "authorization:",
+        "Proxy-Authorization:",
+        "X-Api-Key:",
+        "x-api-key:",
+    ] {
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(hdr) {
+            let val_start = cursor + rel + hdr.len();
+            let rest = &out[val_start..];
+            let end_rel = rest.find(['\r', '\n', '"', '\'']).unwrap_or(rest.len());
+            let replaced = format!(
+                " {}",
+                mask_header_value(hdr.trim_end_matches(':'), &rest[..end_rel])
+            );
+            out.replace_range(val_start..val_start + end_rel, &replaced);
+            cursor = val_start + replaced.len();
+        }
+    }
+    out
+}
+
+pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secrets: bool) -> Value {
+    let mut val = serde_json::to_value(spec).unwrap_or(Value::Null);
+    if include_secrets {
+        return val;
+    }
+    if let Some(obj) = val.as_object_mut() {
+        for hdr_field in ["headers", "negative_control_headers"] {
+            if let Some(hmap) = obj.get_mut(hdr_field).and_then(Value::as_object_mut) {
+                let keys: Vec<String> = hmap.keys().cloned().collect();
+                for k in keys {
+                    if is_sensitive_header_name(&k)
+                        && let Some(raw_v) =
+                            hmap.get(&k).and_then(Value::as_str).map(ToOwned::to_owned)
+                    {
+                        hmap.insert(k.clone(), Value::String(mask_header_value(&k, &raw_v)));
+                    }
+                }
+            }
+        }
+        for txt_field in [
+            "body",
+            "negative_control_body",
+            "command",
+            "harness_command",
+        ] {
+            if let Some(raw_s) = obj
+                .get(txt_field)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            {
+                obj.insert(
+                    txt_field.into(),
+                    Value::String(redact_inline_credentials_in_text(&raw_s)),
+                );
+            }
+        }
+        for arr_field in ["args", "steps"] {
+            if let Some(arr) = obj.get_mut(arr_field).and_then(Value::as_array_mut) {
+                for elem in arr.iter_mut() {
+                    if let Some(raw_s) = elem.as_str().map(ToOwned::to_owned) {
+                        *elem = Value::String(redact_inline_credentials_in_text(&raw_s));
+                    }
+                }
+            }
+        }
+    }
+    val
+}
+
+pub fn finding_for_json_export(f: &Finding, include_secrets: bool) -> Value {
+    let mut val = serde_json::to_value(f).unwrap_or(Value::Null);
+    if !include_secrets && let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "verification".into(),
+            serialize_verification_for_export(&f.verification, false),
+        );
+    }
+    val
+}
+
 pub fn markdown_report(state: &CaseState) -> String {
-    markdown_report_with_store(state, None)
+    markdown_report_with_options(state, None, ReportExportOptions::default())
 }
 
 pub fn markdown_report_with_store(state: &CaseState, store: Option<&CaseStore>) -> String {
+    markdown_report_with_options(state, store, ReportExportOptions::default())
+}
+
+pub fn markdown_report_with_options(
+    state: &CaseState,
+    store: Option<&CaseStore>,
+    opts: ReportExportOptions,
+) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# Holmes v4 Security Research Report — `{}`\n\n",
@@ -30,10 +247,18 @@ pub fn markdown_report_with_store(state: &CaseState, store: Option<&CaseStore>) 
         "- **Targets**: {}\n",
         state.targets.keys().cloned().collect::<Vec<_>>().join(", ")
     ));
+    out.push_str(&format!(
+        "- **Credential Redaction**: {}\n",
+        if opts.include_secrets {
+            "DISABLED (`include_secrets=true` — contains live session material)"
+        } else {
+            "ENABLED (sensitive headers & tokens masked)"
+        }
+    ));
     let active_findings: Vec<&Finding> = state
         .findings
         .values()
-        .filter(|f| f.status != FindingStatus::Rejected)
+        .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
         .collect();
     out.push_str(&format!(
         "- **Stats**: {} executions · {} immutable artifacts · {} primitives · {} findings\n\n",
@@ -53,7 +278,7 @@ pub fn markdown_report_with_store(state: &CaseState, store: Option<&CaseStore>) 
     findings.sort_by_key(|f| (f.severity_candidate, f.id.clone()));
 
     for f in findings {
-        render_finding_markdown(&mut out, f, store);
+        render_finding_markdown(&mut out, f, store, opts);
     }
     out
 }
@@ -61,6 +286,14 @@ pub fn markdown_report_with_store(state: &CaseState, store: Option<&CaseStore>) 
 pub fn program_markdown_report(
     program: &AssetProgram,
     child_cases: &[(CaseState, CaseStore)],
+) -> String {
+    program_markdown_report_with_options(program, child_cases, ReportExportOptions::default())
+}
+
+pub fn program_markdown_report_with_options(
+    program: &AssetProgram,
+    child_cases: &[(CaseState, CaseStore)],
+    opts: ReportExportOptions,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -102,7 +335,7 @@ pub fn program_markdown_report(
         .map(|(s, _)| {
             s.findings
                 .values()
-                .filter(|f| f.status != FindingStatus::Rejected)
+                .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
                 .count()
         })
         .sum();
@@ -116,7 +349,7 @@ pub fn program_markdown_report(
         let mut findings: Vec<&Finding> = state
             .findings
             .values()
-            .filter(|f| f.status != FindingStatus::Rejected)
+            .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
             .collect();
         if findings.is_empty() {
             continue;
@@ -127,13 +360,18 @@ pub fn program_markdown_report(
         ));
         findings.sort_by_key(|f| (f.severity_candidate, f.id.clone()));
         for f in findings {
-            render_finding_markdown(&mut out, f, Some(store));
+            render_finding_markdown(&mut out, f, Some(store), opts);
         }
     }
     out
 }
 
-fn render_finding_markdown(out: &mut String, f: &Finding, store: Option<&CaseStore>) {
+fn render_finding_markdown(
+    out: &mut String,
+    f: &Finding,
+    store: Option<&CaseStore>,
+    opts: ReportExportOptions,
+) {
     out.push_str(&format!(
         "### [{}] {} (`{:?}` / `{:?}`)\n\n",
         status_label(f.status),
@@ -160,7 +398,7 @@ fn render_finding_markdown(out: &mut String, f: &Finding, store: Option<&CaseSto
             .join(", ")
     ));
 
-    // Inline raw HTTP Request / Response or Shell PoC packets for direct SRC submission!
+    // Inline raw HTTP Request / Response or Shell PoC packets (redacted by default unless `include_secrets=true`).
     if let Some(st) = store {
         let mut expanded = 0usize;
         for hash in &f.artifact_hashes {
@@ -202,7 +440,13 @@ fn render_finding_markdown(out: &mut String, f: &Finding, store: Option<&CaseSto
                         if !hk.eq_ignore_ascii_case("host")
                             && let Some(s) = hv.as_str()
                         {
-                            out.push_str(&format!("{hk}: {s}\n"));
+                            let rendered = if !opts.include_secrets && is_sensitive_header_name(hk)
+                            {
+                                mask_header_value(hk, s)
+                            } else {
+                                s.to_string()
+                            };
+                            out.push_str(&format!("{hk}: {rendered}\n"));
                         }
                     }
                 }
@@ -212,9 +456,14 @@ fn render_finding_markdown(out: &mut String, f: &Finding, store: Option<&CaseSto
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    let body_txt = if opts.include_secrets {
+                        b.to_string()
+                    } else {
+                        redact_inline_credentials_in_text(b)
+                    };
                     out.push('\n');
-                    out.push_str(&b.chars().take(2000).collect::<String>());
-                    if !b.ends_with('\n') {
+                    out.push_str(&body_txt.chars().take(2000).collect::<String>());
+                    if !body_txt.ends_with('\n') {
                         out.push('\n');
                     }
                 }
@@ -224,7 +473,30 @@ fn render_finding_markdown(out: &mut String, f: &Finding, store: Option<&CaseSto
                 if let Some(hmap) = resp["headers"].as_object() {
                     for (hk, hv) in hmap.iter().take(16) {
                         if let Some(s) = hv.as_str() {
-                            out.push_str(&format!("{hk}: {}\n", s.replace('\n', "; ")));
+                            let clean = s.replace('\n', "; ");
+                            let rendered = if !opts.include_secrets && is_sensitive_header_name(hk)
+                            {
+                                mask_header_value(hk, &clean)
+                            } else {
+                                clean
+                            };
+                            out.push_str(&format!("{hk}: {rendered}\n"));
+                        }
+                    }
+                }
+                if !opts.include_secrets {
+                    if let Some(sc_arr) = resp.get("set_cookies").and_then(Value::as_array) {
+                        for sc in sc_arr.iter().take(4) {
+                            if let Some(s) = sc.as_str()
+                                && resp["headers"].as_object().is_none_or(|m| {
+                                    !m.keys().any(|k| k.eq_ignore_ascii_case("set-cookie"))
+                                })
+                            {
+                                out.push_str(&format!(
+                                    "Set-Cookie: {}\n",
+                                    mask_header_value("set-cookie", s)
+                                ));
+                            }
                         }
                     }
                 }
@@ -243,18 +515,29 @@ fn render_finding_markdown(out: &mut String, f: &Finding, store: Option<&CaseSto
                 out.push_str("```\n");
             } else if let Some(cmd) = val.get("command").and_then(Value::as_str) {
                 expanded += 1;
+                let cmd_txt = if opts.include_secrets {
+                    cmd.to_string()
+                } else {
+                    redact_inline_credentials_in_text(cmd)
+                };
                 let stdout = val["stdout"].as_str().unwrap_or("");
+                let stdout_txt = if opts.include_secrets {
+                    stdout.to_string()
+                } else {
+                    redact_inline_credentials_in_text(stdout)
+                };
                 out.push_str(&format!(
-                    "\n#### Command PoC Evidence (`{}`)\n\n```sh\n$ {cmd}\n{}\n```\n",
+                    "\n#### Command PoC Evidence (`{}`)\n\n```sh\n$ {cmd_txt}\n{}\n```\n",
                     &hash[..12.min(hash.len())],
-                    stdout.chars().take(2000).collect::<String>()
+                    stdout_txt.chars().take(2000).collect::<String>()
                 ));
             }
         }
     }
 
+    let exported_spec = serialize_verification_for_export(&f.verification, opts.include_secrets);
     out.push_str("\n#### Verification Specification\n\n```json\n");
-    out.push_str(&serde_json::to_string_pretty(&f.verification).unwrap_or_default());
+    out.push_str(&serde_json::to_string_pretty(&exported_spec).unwrap_or_default());
     out.push_str("\n```\n\n");
     if !f.verifications.is_empty() {
         out.push_str("#### Independent Verification Receipts\n\n");
@@ -277,6 +560,16 @@ fn render_finding_markdown(out: &mut String, f: &Finding, store: Option<&CaseSto
 }
 
 pub fn json_report(state: &CaseState) -> String {
+    json_report_with_options(state, ReportExportOptions::default())
+}
+
+pub fn json_report_with_options(state: &CaseState, opts: ReportExportOptions) -> String {
+    let findings: Vec<Value> = state
+        .findings
+        .values()
+        .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
+        .map(|f| finding_for_json_export(f, opts.include_secrets))
+        .collect();
     serde_json::to_string_pretty(&json!({
         "schema": "holmes-v4-report",
         "case_id": state.case_id,
@@ -284,8 +577,10 @@ pub fn json_report(state: &CaseState) -> String {
         "objective": state.objective,
         "revision": state.revision,
         "head_hash": state.head_hash,
+        "secrets_redacted": !opts.include_secrets,
+        "rejected_included": opts.include_rejected,
         "targets": state.targets,
-        "findings": state.findings.values().collect::<Vec<_>>(),
+        "findings": findings,
         "primitives": state.primitives.values().collect::<Vec<_>>(),
         "gaps": state.gaps.values().collect::<Vec<_>>(),
     }))
@@ -294,10 +589,14 @@ pub fn json_report(state: &CaseState) -> String {
 
 /// SARIF 2.1.0 compliant export for CI/CD, GitHub Code Scanning, and enterprise GRC ingestion.
 pub fn sarif_report(state: &CaseState) -> String {
+    sarif_report_with_options(state, ReportExportOptions::default())
+}
+
+pub fn sarif_report_with_options(state: &CaseState, opts: ReportExportOptions) -> String {
     let results: Vec<_> = state
         .findings
         .values()
-        .filter(|f| f.status != FindingStatus::Rejected)
+        .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
         .map(|f| {
             let level = match f.severity_candidate {
                 SeverityCandidate::Critical | SeverityCandidate::High => "error",
@@ -335,7 +634,7 @@ pub fn sarif_report(state: &CaseState) -> String {
             "tool": {
                 "driver": {
                     "name": "Holmes v4",
-                    "version": "4.0.0",
+                    "version": crate::VERSION,
                     "informationUri": "https://holmes.local/v4"
                 }
             },

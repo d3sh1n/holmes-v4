@@ -2,27 +2,34 @@
 //!
 //! Enforces `BoundaryPolicy` at the network boundary for any tool or script
 //! running inside the Case sandbox (`HTTP_PROXY` / `HTTPS_PROXY`):
-//! - Out-of-scope hosts are blocked immediately with `403 Forbidden` and logged.
-//! - Mutating methods (`POST/PUT/PATCH/DELETE`) hit `ApprovalHub` when policy
-//!   requires `Approve`, pausing the live connection until resolved.
-//! - Every plain HTTP exchange is captured as an immutable BLAKE3 artifact
-//!   (`application/vnd.holmes.http+json`) and pushed over `RuntimeEvent::TrafficCaptured`.
+//! - Case `operational_state` (`Active`), `max_executions` budget, host/port Scope,
+//!   DNS/private-IP SSRF checks, operator `deny_rules`, `rate_limit_ms`, and real-phone
+//!   SMS flood protection are enforced before forwarding.
+//! - Plain `http://` exchanges inspect method/path/body, trigger `ApprovalHub` on
+//!   mutating methods when policy requires `Approve`, stream bounded response bodies
+//!   (never reading unbounded GB streams into memory), and capture immutable BLAKE3
+//!   artifacts (`application/vnd.holmes.http+json`).
+//! - `HTTPS CONNECT` tunnels gate host/port Scope, DNS/private-IP SSRF, host-level
+//!   operator bans, and `NetworkRead` risk tiers; because the inner TLS stream is
+//!   end-to-end encrypted without MITM interception, inner HTTP methods/paths/bodies
+//!   inside a `CONNECT` tunnel are opaque to `EgressProxy`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use holmes_kernel::{
-    ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, CaseStore, EndpointObservation,
-    EndpointSignal, ExecutionRecord, ExecutionStatus, RiskActionClass, RiskTier,
-    endpoint_path_template, endpoint_vector,
+    ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, CaseOperationalState, CaseStore,
+    EndpointObservation, EndpointSignal, ExecutionRecord, ExecutionStatus, RiskActionClass,
+    RiskTier, endpoint_path_template, endpoint_vector,
 };
 use reqwest::Method;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
+use tokio::sync::{Semaphore, broadcast};
+use tokio::task::{AbortHandle, JoinHandle};
 use url::Url;
 use uuid::Uuid;
 
@@ -31,11 +38,18 @@ use crate::{Result, RuntimeEvent, now_ms};
 
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROXY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACTIVE_PROXY_CONNECTIONS: usize = 64;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct EgressProxy {
     addr: SocketAddr,
+    auth_token: Option<String>,
     task: JoinHandle<()>,
+    active_conns: Arc<Mutex<HashMap<u64, AbortHandle>>>,
 }
 
 impl EgressProxy {
@@ -44,72 +58,163 @@ impl EgressProxy {
         approvals: ApprovalHub,
         events: broadcast::Sender<RuntimeEvent>,
     ) -> Result<Self> {
-        Self::start_with_bind(store, approvals, events, false).await
+        Self::start_with_shared(
+            store,
+            approvals,
+            events,
+            false,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashSet::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+        .await
     }
 
-    /// Start the transparent egress proxy. When `allow_docker_bridge` is true (used ONLY for
-    /// `SandboxMode::Docker { network_enabled: true }`), binds on `0.0.0.0:0` so Linux containers
-    /// reaching `host.docker.internal:<port>` over the Docker bridge can connect; otherwise binds
-    /// strictly to loopback `127.0.0.1:0`. Every connection still passes full `BoundaryPolicy` gating.
     pub async fn start_with_bind(
         store: CaseStore,
         approvals: ApprovalHub,
         events: broadcast::Sender<RuntimeEvent>,
         allow_docker_bridge: bool,
     ) -> Result<Self> {
-        let bind_addr = if allow_docker_bridge {
-            "0.0.0.0:0"
+        Self::start_with_shared(
+            store,
+            approvals,
+            events,
+            allow_docker_bridge,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashSet::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+        .await
+    }
+
+    /// Start the transparent egress proxy sharing rate-limit, SMS guard, and DNS override state
+    /// with `RuntimeBroker`. When `allow_docker_bridge` is true (`SandboxMode::Docker { network_enabled: true }`),
+    /// prefers `HOLMES_DOCKER_PROXY_BIND` (or loopback on macOS Docker Desktop) and requires a
+    /// random per-Case `Proxy-Authorization` token on any non-loopback peer connection when bound
+    /// beyond `127.0.0.1`.
+    pub(crate) async fn start_with_shared(
+        store: CaseStore,
+        approvals: ApprovalHub,
+        events: broadcast::Sender<RuntimeEvent>,
+        allow_docker_bridge: bool,
+        host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
+        sms_dispatches: Arc<Mutex<HashSet<String>>>,
+        dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+    ) -> Result<Self> {
+        let (bind_addr, auth_token) = if allow_docker_bridge {
+            let custom_bind = std::env::var("HOLMES_DOCKER_PROXY_BIND")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let bind = if let Some(b) = custom_bind {
+                if b.contains(':') { b } else { format!("{b}:0") }
+            } else if cfg!(target_os = "macos") {
+                // On macOS Docker Desktop, `host.docker.internal` routes directly to host loopback.
+                "127.0.0.1:0".to_string()
+            } else {
+                "0.0.0.0:0".to_string()
+            };
+            let tok = format!("px-{}", Uuid::new_v4().simple());
+            (bind, Some(tok))
         } else {
-            "127.0.0.1:0"
+            ("127.0.0.1:0".to_string(), None)
         };
-        let listener = TcpListener::bind(bind_addr).await?;
+        let listener = TcpListener::bind(&bind_addr).await?;
         let mut addr = listener.local_addr()?;
         if addr.ip().is_unspecified() {
-            addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            addr.set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(true)
             .no_proxy()
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(30))
             .build()?;
+        let active_conns: Arc<Mutex<HashMap<u64, AbortHandle>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let conn_sem = Arc::new(Semaphore::new(MAX_ACTIVE_PROXY_CONNECTIONS));
         let shared = Arc::new(ProxyState {
             store,
             approvals,
             events,
             client,
+            auth_token: auth_token.clone(),
+            host_last_req,
+            sms_dispatches,
+            dns_overrides,
         });
+        let conns_for_loop = Arc::clone(&active_conns);
         let task = tokio::spawn(async move {
+            let mut seq: u64 = 0;
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok((mut stream, peer_addr)) = listener.accept().await else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    write_simple_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "egress proxy connection limit reached",
+                    )
+                    .await;
+                    continue;
+                };
+                seq = seq.wrapping_add(1);
+                let conn_id = seq;
                 let st = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    let _ = handle_client(stream, st).await;
+                let conns_inner = Arc::clone(&conns_for_loop);
+                let jh = tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = handle_client(stream, peer_addr, st).await;
+                    if let Ok(mut g) = conns_inner.lock() {
+                        g.remove(&conn_id);
+                    }
                 });
+                if let Ok(mut g) = conns_for_loop.lock() {
+                    g.insert(conn_id, jh.abort_handle());
+                }
             }
         });
-        Ok(Self { addr, task })
+        Ok(Self {
+            addr,
+            auth_token,
+            task,
+            active_conns,
+        })
     }
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
+    }
+
     pub fn proxy_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
+    pub fn abort_active_connections(&self) {
+        if let Ok(mut g) = self.active_conns.lock() {
+            for (_, handle) in g.drain() {
+                handle.abort();
+            }
+        }
+    }
+
     pub fn shutdown(self) {
         self.task.abort();
+        self.abort_active_connections();
     }
 }
 
 impl Drop for EgressProxy {
     fn drop(&mut self) {
         self.task.abort();
+        self.abort_active_connections();
     }
 }
 
@@ -118,15 +223,118 @@ struct ProxyState {
     approvals: ApprovalHub,
     events: broadcast::Sender<RuntimeEvent>,
     client: reqwest::Client,
+    auth_token: Option<String>,
+    host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
+    sms_dispatches: Arc<Mutex<HashSet<String>>>,
+    dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
 }
 
-async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> Result<()> {
-    let mut buf = Vec::with_capacity(2048);
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+fn check_proxy_auth_header(expected_token: &str, raw_header: Option<&str>) -> bool {
+    let Some(hdr) = raw_header else {
+        return false;
+    };
+    let Some(b64) = hdr
+        .trim()
+        .strip_prefix("Basic ")
+        .or_else(|| hdr.trim().strip_prefix("basic "))
+    else {
+        return false;
+    };
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return false;
+    };
+    let Ok(creds) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let expected = format!("holmes:{expected_token}");
+    creds == expected
+}
+
+async fn enforce_proxy_rate_limit(
+    host_last_req: &Mutex<HashMap<String, Instant>>,
+    host: &str,
+    min_interval_ms: Option<u64>,
+) {
+    let Some(min_ms) = min_interval_ms.filter(|m| *m > 0) else {
+        return;
+    };
+    let min_dur = Duration::from_millis(min_ms);
+    let sleep_for = {
+        let mut map = host_last_req.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(last) = map.get(host) {
+            let elapsed = now.saturating_duration_since(*last);
+            if elapsed < min_dur {
+                let wait = min_dur - elapsed;
+                map.insert(host.to_string(), now + wait);
+                Some(wait)
+            } else {
+                map.insert(host.to_string(), now);
+                None
+            }
+        } else {
+            map.insert(host.to_string(), now);
+            None
         }
-        if buf.len() >= MAX_PROXY_HEADER_BYTES {
+    };
+    if let Some(wait) = sleep_for {
+        tokio::time::sleep(wait).await;
+    }
+}
+
+fn ensure_case_proxy_runnable(
+    state: &ProxyState,
+) -> std::result::Result<Arc<holmes_kernel::CaseState>, String> {
+    if !state.store.ledger_path().is_file() {
+        return Err("Case ledger no longer exists".into());
+    }
+    let case = state
+        .store
+        .read_arc()
+        .map_err(|e| format!("Case ledger unreadable: {e}"))?;
+    if case.operational_state != CaseOperationalState::Active {
+        return Err(format!(
+            "Case '{}' is {:?}; execution blocked",
+            case.case_id, case.operational_state
+        ));
+    }
+    if let Some(max) = case.policy.max_executions
+        && case.executions.len() as u64 >= max
+    {
+        return Err(format!(
+            "Case execution budget ({max}) exhausted; execution blocked"
+        ));
+    }
+    Ok(case)
+}
+
+async fn handle_client(
+    mut client_stream: TcpStream,
+    peer_addr: SocketAddr,
+    state: Arc<ProxyState>,
+) -> Result<()> {
+    let mut buf = Vec::with_capacity(2048);
+    let header_end = match tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok::<Option<usize>, std::io::Error>(Some(pos + 4));
+            }
+            if buf.len() >= MAX_PROXY_HEADER_BYTES {
+                return Ok(None);
+            }
+            let mut chunk = [0u8; 2048];
+            let n = client_stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(Some(0));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    {
+        Ok(Ok(Some(0))) => return Ok(()),
+        Ok(Ok(Some(end))) => end,
+        Ok(Ok(None)) => {
             write_simple_response(
                 &mut client_stream,
                 "431 Request Header Fields Too Large",
@@ -135,12 +343,16 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
             .await;
             return Ok(());
         }
-        let mut chunk = [0u8; 2048];
-        let n = client_stream.read(&mut chunk).await?;
-        if n == 0 {
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => {
+            write_simple_response(
+                &mut client_stream,
+                "408 Request Timeout",
+                "header read timed out",
+            )
+            .await;
             return Ok(());
         }
-        buf.extend_from_slice(&chunk[..n]);
     };
 
     let head = String::from_utf8_lossy(&buf[..header_end - 4]).into_owned();
@@ -172,14 +384,44 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
             .map(|(_, v)| v.as_str())
     };
 
+    // Enforce per-Case proxy token on any non-loopback client (e.g. Linux Docker bridge).
+    if !peer_addr.ip().is_loopback()
+        && let Some(ref tok) = state.auth_token
+        && !check_proxy_auth_header(tok, find_header("proxy-authorization"))
+    {
+        let body = "proxy authentication required";
+        let resp = format!(
+            "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"holmes-egress\"\r\nX-Holmes-Proxy-Error: 1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = client_stream.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    let case = match ensure_case_proxy_runnable(&state) {
+        Ok(c) => c,
+        Err(_msg) => {
+            write_proxy_blocked_response(&mut client_stream).await;
+            return Ok(());
+        }
+    };
+
     // 1. HTTPS CONNECT tunnel handling.
     if method_str.eq_ignore_ascii_case("CONNECT") {
-        let (host, port) = match target_raw.rsplit_once(':') {
-            Some((h, p)) => (h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(443)),
-            None => (target_raw, 443),
+        let (host, port) = if let Some(rest) = target_raw.strip_prefix('[')
+            && let Some((ipv6, after)) = rest.split_once(']')
+        {
+            let p = after
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(443);
+            (ipv6, p)
+        } else {
+            match target_raw.rsplit_once(':') {
+                Some((h, p)) => (h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(443)),
+                None => (target_raw, 443),
+            }
         };
-        let case = state.store.read_arc()?;
-        // A tunnel hides its paths, but an operator host-wide ban is still enforced here.
         if let Some(rule) = case.policy.denies_host(host) {
             refuse_proxy_request(
                 &state,
@@ -218,130 +460,176 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
         )
         .await
         {
-            let _ = state.store.record_execution(ExecutionRecord {
-                id: exec_id,
-                actor: ActorRole::Runtime,
-                actor_id: "egress-proxy".into(),
-                tool: "proxy_connect".into(),
-                target: Some(format!("{host}:{port}")),
-                args_preview: pattern,
-                status: ExecutionStatus::Denied,
-                exit_code: None,
-                artifact_hashes: BTreeSet::new(),
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &exec_id,
+                "proxy_connect",
+                format!("{host}:{port}"),
+                pattern,
                 started_at_ms,
-                finished_at_ms: Some(now_ms()),
-                intent_id: None,
-                error: Some("blocked by boundary policy".into()),
-                endpoint: None,
-            });
-            write_proxy_blocked_response(&mut client_stream).await;
+                "blocked by boundary policy",
+                None,
+            )
+            .await;
             return Ok(());
         }
 
-        let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+        // Re-read fresh Case state after approval wait (#53.6).
+        let case = match ensure_case_proxy_runnable(&state) {
+            Ok(c) => c,
+            Err(_) => {
+                write_proxy_blocked_response(&mut client_stream).await;
+                return Ok(());
+            }
+        };
+        if let Some(rule) = case.policy.denies_host(host) {
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &exec_id,
+                "proxy_connect",
+                format!("{host}:{port}"),
+                pattern,
+                started_at_ms,
+                &format!("blocked by operator ban `{}`", rule.label),
+                None,
+            )
+            .await;
+            return Ok(());
+        }
+        if !case.is_network_in_scope(host, Some(port)) && !case.policy.is_osint_host(host) {
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &exec_id,
+                "proxy_connect",
+                format!("{host}:{port}"),
+                pattern,
+                started_at_ms,
+                "target removed from scope while awaiting approval",
+                None,
+            )
+            .await;
+            return Ok(());
+        }
+
+        let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
         let upstream_opt = if is_loopback {
             None
         } else {
-            crate::broker::RuntimeBroker::effective_upstream_proxy(&case)
-        };
-
-        if let Some(ref up_raw) = upstream_opt
-            && let Ok(up_url) = Url::parse(up_raw)
-            && matches!(up_url.scheme(), "http" | "https")
-            && let Some(up_host) = up_url.host_str()
-        {
-            let up_port = up_url.port_or_known_default().unwrap_or(8080);
-            match TcpStream::connect((up_host, up_port)).await {
-                Ok(mut upstream) => {
-                    let connect_req = format!(
-                        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
-                    );
-                    if upstream.write_all(connect_req.as_bytes()).await.is_ok() {
-                        let mut resp_buf = Vec::with_capacity(512);
-                        let mut tmp = [0u8; 512];
-                        let mut header_done = None;
-                        while resp_buf.len() < 8192 {
-                            let Ok(n) = upstream.read(&mut tmp).await else {
-                                break;
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            resp_buf.extend_from_slice(&tmp[..n]);
-                            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_done = Some(pos + 4);
-                                break;
-                            }
-                        }
-                        if let Some(hdr_end) = header_done {
-                            let status_line = String::from_utf8_lossy(&resp_buf[..hdr_end]);
-                            if status_line
-                                .lines()
-                                .next()
-                                .is_some_and(|l| l.contains(" 200"))
-                            {
-                                client_stream
-                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                                    .await?;
-                                if hdr_end < resp_buf.len() {
-                                    client_stream.write_all(&resp_buf[hdr_end..]).await?;
-                                }
-                                let _ = tokio::io::copy_bidirectional(
-                                    &mut client_stream,
-                                    &mut upstream,
-                                )
-                                .await;
-                                return Ok(());
-                            }
-                        }
-                    }
-                    write_simple_response(
-                        &mut client_stream,
-                        "502 Bad Gateway",
-                        "upstream proxy CONNECT rejected",
-                    )
-                    .await;
-                    return Ok(());
-                }
+            match crate::broker::RuntimeBroker::effective_upstream_proxy_checked(&case) {
+                Ok(up) => up,
                 Err(err) => {
                     write_simple_response(
                         &mut client_stream,
                         "502 Bad Gateway",
-                        &format!("upstream proxy connect error: {err}"),
+                        &format!("upstream proxy invalid: {err}"),
                     )
                     .await;
                     return Ok(());
                 }
             }
+        };
+
+        let pinned_addrs = match crate::broker::resolve_and_validate_target_addrs(
+            &case,
+            host,
+            port,
+            &state.dns_overrides,
+            upstream_opt.is_some(),
+        )
+        .await
+        {
+            Ok(addrs) => addrs,
+            Err(crate::RuntimeError::Denied(msg)) => {
+                refuse_proxy_request(
+                    &state,
+                    &mut client_stream,
+                    &exec_id,
+                    "proxy_connect",
+                    format!("{host}:{port}"),
+                    pattern,
+                    started_at_ms,
+                    &msg,
+                    None,
+                )
+                .await;
+                return Ok(());
+            }
+            Err(err) => {
+                write_simple_response(&mut client_stream, "502 Bad Gateway", &err.to_string())
+                    .await;
+                return Ok(());
+            }
+        };
+
+        enforce_proxy_rate_limit(&state.host_last_req, host, case.policy.rate_limit_ms).await;
+
+        if let Some(ref up_raw) = upstream_opt {
+            if let Err(err_msg) =
+                connect_via_upstream_proxy(&mut client_stream, up_raw, host, port).await
+            {
+                write_simple_response(&mut client_stream, "502 Bad Gateway", &err_msg).await;
+            }
+            return Ok(());
         }
 
-        match TcpStream::connect((host, port)).await {
-            Ok(mut upstream) => {
+        let connect_res = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            TcpStream::connect(&pinned_addrs[..]),
+        )
+        .await;
+        match connect_res {
+            Ok(Ok(mut upstream)) => {
                 client_stream
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
                 let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 write_simple_response(&mut client_stream, "502 Bad Gateway", &err.to_string())
                     .await;
+            }
+            Err(_) => {
+                write_simple_response(
+                    &mut client_stream,
+                    "504 Gateway Timeout",
+                    "upstream connect timed out",
+                )
+                .await;
             }
         }
         return Ok(());
     }
 
-    // 2. Plain HTTP forward proxy request (supports both Content-Length and Transfer-Encoding: chunked).
+    // 2. Plain HTTP forward proxy request (supports Content-Length and Transfer-Encoding: chunked).
     let is_chunked = req_headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
     let req_body = if is_chunked {
-        match read_chunked_request_body(&mut client_stream, &mut buf, header_end).await? {
-            Some(decoded) => decoded,
-            None => {
+        match tokio::time::timeout(
+            BODY_READ_TIMEOUT,
+            read_chunked_request_body(&mut client_stream, &mut buf, header_end),
+        )
+        .await
+        {
+            Ok(Ok(Some(decoded))) => decoded,
+            Ok(Ok(None)) => {
                 write_simple_response(
                     &mut client_stream,
                     "413 Payload Too Large",
                     "chunked body too large",
+                )
+                .await;
+                return Ok(());
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                write_simple_response(
+                    &mut client_stream,
+                    "408 Request Timeout",
+                    "chunked body read timed out",
                 )
                 .await;
                 return Ok(());
@@ -360,13 +648,32 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
             .await;
             return Ok(());
         }
-        while buf.len() - header_end < content_length {
-            let mut chunk = [0u8; 4096];
-            let n = client_stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
+        if buf.len() - header_end < content_length {
+            let read_more = tokio::time::timeout(BODY_READ_TIMEOUT, async {
+                while buf.len() - header_end < content_length {
+                    let mut chunk = [0u8; 4096];
+                    let n = client_stream.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Ok::<(), std::io::Error>(())
+            })
+            .await;
+            match read_more {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => {
+                    write_simple_response(
+                        &mut client_stream,
+                        "408 Request Timeout",
+                        "request body read timed out",
+                    )
+                    .await;
+                    return Ok(());
+                }
             }
-            buf.extend_from_slice(&chunk[..n]);
         }
         let body_end = (header_end + content_length).min(buf.len());
         buf[header_end..body_end].to_vec()
@@ -385,23 +692,26 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
         write_simple_response(&mut client_stream, "400 Bad Request", "invalid URL").await;
         return Ok(());
     };
-    let Some(host) = parsed.host_str() else {
+    let Some(host_str) = parsed.host_str() else {
         write_simple_response(&mut client_stream, "400 Bad Request", "missing host").await;
         return Ok(());
     };
+    let host = host_str.to_string();
     let port = parsed.port_or_known_default();
+    let canonical_url = parsed.as_str().to_string();
     let method_upper = method_str.to_ascii_uppercase();
-    let case = state.store.read_arc()?;
+    let pattern_key = format!("{method_upper} {canonical_url}");
+    let body_text_preview = String::from_utf8_lossy(&req_body);
+
     // Operator bans bind on proxied traffic exactly like on native `http_request`.
-    if let Some(rule) = case.policy.denied_by(host, parsed.path()) {
-        let pattern_key = format!("{method_upper} {url_str}");
+    if let Some(rule) = case.policy.denied_by(&host, parsed.path()) {
         let refused_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
         refuse_proxy_request(
             &state,
             &mut client_stream,
             &refused_id,
             "proxy_http",
-            host.to_string(),
+            host,
             pattern_key,
             now_ms(),
             &format!("blocked by operator ban `{}`", rule.label),
@@ -414,24 +724,60 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
                 None,
                 0,
                 None,
+                false,
             ),
         )
         .await;
         return Ok(());
     }
-    let in_scope = case.is_network_in_scope(host, port);
-    let class = if in_scope {
-        if matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS") {
-            RiskActionClass::NetworkRead
-        } else {
-            RiskActionClass::NetworkWrite
+
+    let (in_scope, _is_osint, is_sms_endpoint, class) = crate::broker::classify_http_action(
+        &case,
+        &host,
+        port,
+        parsed.path(),
+        parsed.query().unwrap_or(""),
+        &method_upper,
+    );
+
+    // Real-phone SMS flood guard check BEFORE risk gate (#38.1, #39).
+    let pending_sms_key = match crate::broker::check_sms_flood_guard(
+        state.store.directory(),
+        &state.sms_dispatches,
+        in_scope,
+        is_sms_endpoint,
+        &parsed,
+        Some(body_text_preview.as_ref()),
+    ) {
+        Ok(k) => k,
+        Err(err) => {
+            let refused_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &refused_id,
+                "proxy_http",
+                host,
+                pattern_key,
+                now_ms(),
+                &err.to_string(),
+                proxy_observation(
+                    &refused_id,
+                    &method_upper,
+                    &parsed,
+                    None,
+                    EndpointSignal::Denied,
+                    None,
+                    0,
+                    None,
+                    false,
+                ),
+            )
+            .await;
+            return Ok(());
         }
-    } else if case.policy.is_osint_host(host) {
-        RiskActionClass::OsintQuery
-    } else {
-        RiskActionClass::OutOfScopeEgress
     };
-    let pattern_key = format!("{method_upper} {url_str}");
+
     let tier = case.policy.evaluate_risk(class, Some(&pattern_key));
     let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let started_at_ms = now_ms();
@@ -440,27 +786,22 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
         &state,
         &exec_id,
         class,
-        Some(host.to_string()),
+        Some(host.clone()),
         &pattern_key,
         tier,
     )
     .await
     {
-        let _ = state.store.record_execution(ExecutionRecord {
-            id: exec_id.clone(),
-            actor: ActorRole::Runtime,
-            actor_id: "egress-proxy".into(),
-            tool: "proxy_http".into(),
-            target: Some(host.to_string()),
-            args_preview: pattern_key,
-            status: ExecutionStatus::Denied,
-            exit_code: None,
-            artifact_hashes: BTreeSet::new(),
+        refuse_proxy_request(
+            &state,
+            &mut client_stream,
+            &exec_id,
+            "proxy_http",
+            host,
+            pattern_key,
             started_at_ms,
-            finished_at_ms: Some(now_ms()),
-            intent_id: None,
-            error: Some("blocked by boundary policy".into()),
-            endpoint: proxy_observation(
+            "blocked by boundary policy",
+            proxy_observation(
                 &exec_id,
                 &method_upper,
                 &parsed,
@@ -469,12 +810,88 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
                 None,
                 0,
                 None,
+                false,
             ),
-        });
-        write_simple_response(
+        )
+        .await;
+        return Ok(());
+    }
+
+    // Re-read fresh Case state after approval wait (#53.6).
+    let case = match ensure_case_proxy_runnable(&state) {
+        Ok(c) => c,
+        Err(msg) => {
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &exec_id,
+                "proxy_http",
+                host,
+                pattern_key,
+                started_at_ms,
+                &msg,
+                proxy_observation(
+                    &exec_id,
+                    &method_upper,
+                    &parsed,
+                    None,
+                    EndpointSignal::Denied,
+                    None,
+                    0,
+                    None,
+                    false,
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    if let Some(rule) = case.policy.denied_by(&host, parsed.path()) {
+        refuse_proxy_request(
+            &state,
             &mut client_stream,
-            "403 Forbidden",
-            "blocked by Holmes boundary policy",
+            &exec_id,
+            "proxy_http",
+            host,
+            pattern_key,
+            started_at_ms,
+            &format!("blocked by operator ban `{}`", rule.label),
+            proxy_observation(
+                &exec_id,
+                &method_upper,
+                &parsed,
+                None,
+                EndpointSignal::Denied,
+                None,
+                0,
+                None,
+                false,
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+    if !case.is_network_in_scope(&host, port) && !case.policy.is_osint_host(&host) {
+        refuse_proxy_request(
+            &state,
+            &mut client_stream,
+            &exec_id,
+            "proxy_http",
+            host,
+            pattern_key,
+            started_at_ms,
+            "target removed from scope while awaiting approval",
+            proxy_observation(
+                &exec_id,
+                &method_upper,
+                &parsed,
+                None,
+                EndpointSignal::Denied,
+                None,
+                0,
+                None,
+                false,
+            ),
         )
         .await;
         return Ok(());
@@ -484,22 +901,152 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
         write_simple_response(&mut client_stream, "400 Bad Request", "invalid method").await;
         return Ok(());
     };
-    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
-    let forward_client = if !is_loopback
-        && let Some(up_proxy) = crate::broker::RuntimeBroker::effective_upstream_proxy(&case)
-        && let Ok(px) = reqwest::Proxy::all(&up_proxy)
-        && let Ok(c) = reqwest::Client::builder()
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    let up_proxy_opt = if is_loopback {
+        None
+    } else {
+        match crate::broker::RuntimeBroker::effective_upstream_proxy_checked(&case) {
+            Ok(up) => up,
+            Err(err) => {
+                write_simple_response(
+                    &mut client_stream,
+                    "502 Bad Gateway",
+                    &format!("upstream proxy invalid: {err}"),
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    };
+
+    let target_port = port.unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+    let pinned_addrs = match crate::broker::resolve_and_validate_target_addrs(
+        &case,
+        &host,
+        target_port,
+        &state.dns_overrides,
+        up_proxy_opt.is_some(),
+    )
+    .await
+    {
+        Ok(addrs) => addrs,
+        Err(crate::RuntimeError::Denied(msg)) => {
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &exec_id,
+                "proxy_http",
+                host,
+                pattern_key,
+                started_at_ms,
+                &msg,
+                proxy_observation(
+                    &exec_id,
+                    &method_upper,
+                    &parsed,
+                    None,
+                    EndpointSignal::Denied,
+                    None,
+                    0,
+                    None,
+                    false,
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+        Err(err) => {
+            write_simple_response(&mut client_stream, "502 Bad Gateway", &err.to_string()).await;
+            return Ok(());
+        }
+    };
+
+    let forward_client = if let Some(ref up_proxy) = up_proxy_opt {
+        let px = match reqwest::Proxy::all(up_proxy) {
+            Ok(p) => p,
+            Err(err) => {
+                write_simple_response(
+                    &mut client_stream,
+                    "502 Bad Gateway",
+                    &format!("upstream proxy build error: {err}"),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        match reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(true)
             .proxy(px)
+            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(30))
             .build()
-    {
-        c
-    } else {
+        {
+            Ok(c) => c,
+            Err(err) => {
+                write_simple_response(
+                    &mut client_stream,
+                    "502 Bad Gateway",
+                    &format!("upstream proxy client error: {err}"),
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    } else if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() || pinned_addrs.is_empty() {
         state.client.clone()
+    } else {
+        match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .resolve_to_addrs(host.trim_matches(['[', ']']), &pinned_addrs)
+            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(30))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => state.client.clone(),
+        }
     };
-    let mut outbound = forward_client.request(method, url_str.clone());
+
+    // Commit SMS quota ONLY after all risk/scope/DNS gates pass (#39).
+    if let Some(ref sms_key) = pending_sms_key
+        && let Err(err) = crate::broker::commit_sms_dispatch(
+            state.store.directory(),
+            &state.sms_dispatches,
+            sms_key,
+            parsed.path(),
+        )
+    {
+        refuse_proxy_request(
+            &state,
+            &mut client_stream,
+            &exec_id,
+            "proxy_http",
+            host,
+            pattern_key,
+            started_at_ms,
+            &err.to_string(),
+            proxy_observation(
+                &exec_id,
+                &method_upper,
+                &parsed,
+                None,
+                EndpointSignal::Denied,
+                None,
+                0,
+                None,
+                false,
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+
+    enforce_proxy_rate_limit(&state.host_last_req, &host, case.policy.rate_limit_ms).await;
+
+    let mut outbound = forward_client.request(method, canonical_url.clone());
     for (k, v) in &req_headers {
         let lower = k.to_ascii_lowercase();
         if matches!(
@@ -513,8 +1060,6 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
         ) {
             continue;
         }
-        // Preserve custom client Host headers (needed for VHost fuzzing / Host header injection)
-        // as well as repeated headers (e.g. multiple Cookie / X-Forwarded-For headers).
         outbound = outbound.header(k.as_str(), v.as_str());
     }
     if !req_body.is_empty() {
@@ -544,11 +1089,59 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
                     })
                     .or_insert_with(|| v.clone());
             }
-            let resp_bytes = resp.bytes().await.unwrap_or_default().to_vec();
+            let (resp_bytes, total_body_len, _truncated) =
+                match crate::broker::read_bounded_response_body(resp, MAX_PROXY_RESPONSE_BYTES)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if state.store.directory().join("events.jsonl").is_file() {
+                            let _ = state.store.record_execution(ExecutionRecord {
+                                id: exec_id.clone(),
+                                actor: ActorRole::Runtime,
+                                actor_id: "egress-proxy".into(),
+                                tool: "proxy_http".into(),
+                                target: Some(host),
+                                args_preview: pattern_key,
+                                status: ExecutionStatus::Failed,
+                                exit_code: None,
+                                artifact_hashes: BTreeSet::new(),
+                                started_at_ms,
+                                finished_at_ms: Some(now_ms()),
+                                intent_id: None,
+                                error: Some(format!("upstream response body error: {err}")),
+                                endpoint: proxy_observation(
+                                    &exec_id,
+                                    &method_upper,
+                                    &parsed,
+                                    None,
+                                    EndpointSignal::TransportError,
+                                    None,
+                                    0,
+                                    None,
+                                    true,
+                                ),
+                            });
+                        }
+                        write_simple_response(
+                            &mut client_stream,
+                            "502 Bad Gateway",
+                            &format!("upstream response body error: {err}"),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
 
-            // Capture complete exchange into immutable BLAKE3 artifact.
+            if !state.store.directory().join("events.jsonl").is_file() {
+                return Ok(());
+            }
+
             let mut req_headers_map: BTreeMap<String, String> = BTreeMap::new();
             for (k, v) in &req_headers {
+                if k.eq_ignore_ascii_case("proxy-authorization") {
+                    continue;
+                }
                 req_headers_map
                     .entry(k.to_ascii_lowercase())
                     .and_modify(|existing| {
@@ -560,7 +1153,7 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
             let capture = serde_json::json!({
                 "request": {
                     "method": method_upper,
-                    "url": url_str,
+                    "url": canonical_url,
                     "headers": req_headers_map,
                     "body_preview": String::from_utf8_lossy(&req_body[..req_body.len().min(65536)]),
                 },
@@ -568,7 +1161,7 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
                     "status": status.as_u16(),
                     "headers": resp_headers,
                     "set_cookies": set_cookies,
-                    "body_len": resp_bytes.len(),
+                    "body_len": total_body_len,
                     "body_preview": String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(262144)]),
                 }
             });
@@ -590,7 +1183,7 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
                     ActorRole::Runtime,
                     "egress-proxy",
                     &method_upper,
-                    &url_str,
+                    &canonical_url,
                     status.as_u16(),
                     &resp_headers,
                     &set_cookies,
@@ -603,7 +1196,7 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
                     case_id: case.case_id.clone(),
                     execution_id: exec_id.clone(),
                     method: method_upper.clone(),
-                    url: url_str.clone(),
+                    url: canonical_url.clone(),
                     status: status.as_u16(),
                     artifact_hash: meta.hash,
                 });
@@ -613,7 +1206,7 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
                 actor: ActorRole::Runtime,
                 actor_id: "egress-proxy".into(),
                 tool: "proxy_http".into(),
-                target: Some(host.to_string()),
+                target: Some(host),
                 args_preview: pattern_key,
                 status: ExecutionStatus::Succeeded,
                 exit_code: Some(status.as_u16() as i32),
@@ -636,12 +1229,12 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                         .map(|(_, v)| v.chars().take(128).collect()),
-                    resp_bytes.len() as u64,
-                    cap_hash.clone(),
+                    total_body_len as u64,
+                    cap_hash,
+                    true,
                 ),
             });
 
-            // Forward exact status, headers, and bytes to sandbox client.
             let no_body = matches!(status.as_u16(), 204 | 304) || method_upper == "HEAD";
             let mut raw_resp = if no_body {
                 format!(
@@ -673,10 +1266,336 @@ async fn handle_client(mut client_stream: TcpStream, state: Arc<ProxyState>) -> 
             }
         }
         Err(err) => {
+            if state.store.directory().join("events.jsonl").is_file() {
+                let _ = state.store.record_execution(ExecutionRecord {
+                    id: exec_id.clone(),
+                    actor: ActorRole::Runtime,
+                    actor_id: "egress-proxy".into(),
+                    tool: "proxy_http".into(),
+                    target: Some(host),
+                    args_preview: pattern_key,
+                    status: ExecutionStatus::Failed,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms,
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: None,
+                    error: Some(err.to_string()),
+                    endpoint: proxy_observation(
+                        &exec_id,
+                        &method_upper,
+                        &parsed,
+                        None,
+                        EndpointSignal::TransportError,
+                        None,
+                        0,
+                        None,
+                        false,
+                    ),
+                });
+            }
             write_simple_response(&mut client_stream, "502 Bad Gateway", &err.to_string()).await;
         }
     }
     Ok(())
+}
+
+async fn connect_via_upstream_proxy(
+    client_stream: &mut TcpStream,
+    up_raw: &str,
+    target_host: &str,
+    target_port: u16,
+) -> std::result::Result<(), String> {
+    let up_url =
+        Url::parse(up_raw).map_err(|e| format!("invalid upstream proxy URL '{up_raw}': {e}"))?;
+    let up_host = up_url
+        .host_str()
+        .ok_or_else(|| format!("upstream proxy '{up_raw}' missing host"))?;
+    let default_port = match up_url.scheme() {
+        "https" => 443,
+        "socks5" | "socks5h" => 1080,
+        _ => 8080,
+    };
+    let up_port = up_url.port().unwrap_or(default_port);
+
+    let tcp = tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        TcpStream::connect((up_host.trim_matches(['[', ']']), up_port)),
+    )
+    .await
+    .map_err(|_| "upstream proxy TCP connect timed out".to_string())?
+    .map_err(|e| format!("upstream proxy connect error: {e}"))?;
+
+    let user = percent_decode_simple(up_url.username());
+    let pass = up_url.password().map(percent_decode_simple);
+
+    match up_url.scheme() {
+        "http" => {
+            let mut stream = tcp;
+            http_connect_tunnel(
+                client_stream,
+                &mut stream,
+                target_host,
+                target_port,
+                (!user.is_empty() || pass.is_some())
+                    .then(|| (user.as_str(), pass.as_deref().unwrap_or(""))),
+            )
+            .await
+        }
+        "https" => {
+            let tls_connector = build_upstream_tls_connector()?;
+            let clean_up_host = up_host.trim_matches(['[', ']']).to_string();
+            let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(clean_up_host)
+                .map_err(|e| format!("invalid upstream TLS server name: {e}"))?;
+            let mut tls_stream = tokio::time::timeout(
+                UPSTREAM_CONNECT_TIMEOUT,
+                tls_connector.connect(server_name, tcp),
+            )
+            .await
+            .map_err(|_| "upstream proxy TLS handshake timed out".to_string())?
+            .map_err(|e| format!("upstream proxy TLS handshake failed: {e}"))?;
+            http_connect_tunnel(
+                client_stream,
+                &mut tls_stream,
+                target_host,
+                target_port,
+                (!user.is_empty() || pass.is_some())
+                    .then(|| (user.as_str(), pass.as_deref().unwrap_or(""))),
+            )
+            .await
+        }
+        "socks5" | "socks5h" => {
+            let mut stream = tcp;
+            socks5_connect_tunnel(
+                client_stream,
+                &mut stream,
+                target_host,
+                target_port,
+                (!user.is_empty() || pass.is_some())
+                    .then(|| (user.as_str(), pass.as_deref().unwrap_or(""))),
+            )
+            .await
+        }
+        other => Err(format!("unsupported upstream proxy scheme '{other}'")),
+    }
+}
+
+async fn http_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
+    client_stream: &mut TcpStream,
+    upstream: &mut S,
+    host: &str,
+    port: u16,
+    creds: Option<(&str, &str)>,
+) -> std::result::Result<(), String> {
+    let host_authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut connect_req = format!(
+        "CONNECT {host_authority} HTTP/1.1\r\nHost: {host_authority}\r\nProxy-Connection: Keep-Alive\r\n"
+    );
+    if let Some((u, p)) = creds {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+        connect_req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+    }
+    connect_req.push_str("\r\n");
+
+    upstream
+        .write_all(connect_req.as_bytes())
+        .await
+        .map_err(|e| format!("upstream proxy CONNECT write failed: {e}"))?;
+
+    let mut resp_buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+    let header_done = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+        while resp_buf.len() < 8192 {
+            let n = upstream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            resp_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok::<Option<usize>, std::io::Error>(Some(pos + 4));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|_| "upstream proxy CONNECT response timed out".to_string())?
+    .map_err(|e| format!("upstream proxy CONNECT read failed: {e}"))?;
+
+    let Some(hdr_end) = header_done else {
+        return Err("upstream proxy closed connection before CONNECT response".into());
+    };
+    let status_line = String::from_utf8_lossy(&resp_buf[..hdr_end]);
+    if !status_line
+        .lines()
+        .next()
+        .is_some_and(|l| l.contains(" 200"))
+    {
+        return Err(format!(
+            "upstream proxy CONNECT rejected: {}",
+            status_line.lines().next().unwrap_or("non-200")
+        ));
+    }
+    client_stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    if hdr_end < resp_buf.len() {
+        client_stream
+            .write_all(&resp_buf[hdr_end..])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = tokio::io::copy_bidirectional(client_stream, upstream).await;
+    Ok(())
+}
+
+async fn socks5_connect_tunnel(
+    client_stream: &mut TcpStream,
+    upstream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    creds: Option<(&str, &str)>,
+) -> std::result::Result<(), String> {
+    let handshake = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
+        if creds.is_some() {
+            upstream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+        } else {
+            upstream.write_all(&[0x05, 0x01, 0x00]).await?;
+        }
+        let mut method_reply = [0u8; 2];
+        upstream.read_exact(&mut method_reply).await?;
+        if method_reply[0] != 0x05 || method_reply[1] == 0xff {
+            return Err(std::io::Error::other(
+                "SOCKS5 proxy rejected authentication methods",
+            ));
+        }
+        if method_reply[1] == 0x02 {
+            let Some((u, p)) = creds else {
+                return Err(std::io::Error::other(
+                    "SOCKS5 proxy requires username/password authentication",
+                ));
+            };
+            if u.len() > 255 || p.len() > 255 {
+                return Err(std::io::Error::other("SOCKS5 credentials exceed 255 bytes"));
+            }
+            let mut auth_pkt = Vec::with_capacity(3 + u.len() + p.len());
+            auth_pkt.push(0x01);
+            auth_pkt.push(u.len() as u8);
+            auth_pkt.extend_from_slice(u.as_bytes());
+            auth_pkt.push(p.len() as u8);
+            auth_pkt.extend_from_slice(p.as_bytes());
+            upstream.write_all(&auth_pkt).await?;
+            let mut auth_reply = [0u8; 2];
+            upstream.read_exact(&mut auth_reply).await?;
+            if auth_reply[1] != 0x00 {
+                return Err(std::io::Error::other("SOCKS5 authentication failed"));
+            }
+        } else if method_reply[1] != 0x00 {
+            return Err(std::io::Error::other(format!(
+                "unsupported SOCKS5 auth method 0x{:02x}",
+                method_reply[1]
+            )));
+        }
+
+        let clean_host = host.trim_matches(['[', ']']);
+        let mut req = vec![0x05, 0x01, 0x00];
+        if let Ok(v4) = clean_host.parse::<Ipv4Addr>() {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        } else if let Ok(v6) = clean_host.parse::<std::net::Ipv6Addr>() {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        } else {
+            if clean_host.len() > 255 {
+                return Err(std::io::Error::other("SOCKS5 domain exceeds 255 bytes"));
+            }
+            req.push(0x03);
+            req.push(clean_host.len() as u8);
+            req.extend_from_slice(clean_host.as_bytes());
+        }
+        req.extend_from_slice(&port.to_be_bytes());
+        upstream.write_all(&req).await?;
+
+        let mut head = [0u8; 4];
+        upstream.read_exact(&mut head).await?;
+        if head[0] != 0x05 || head[1] != 0x00 {
+            return Err(std::io::Error::other(format!(
+                "SOCKS5 CONNECT failed with reply code 0x{:02x}",
+                head[1]
+            )));
+        }
+        match head[3] {
+            0x01 => {
+                let mut skip = [0u8; 6];
+                upstream.read_exact(&mut skip).await?;
+            }
+            0x04 => {
+                let mut skip = [0u8; 18];
+                upstream.read_exact(&mut skip).await?;
+            }
+            0x03 => {
+                let mut dlen = [0u8; 1];
+                upstream.read_exact(&mut dlen).await?;
+                let mut skip = vec![0u8; dlen[0] as usize + 2];
+                upstream.read_exact(&mut skip).await?;
+            }
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "SOCKS5 unknown ATYP 0x{other:02x}"
+                )));
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| "SOCKS5 handshake timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let _ = handshake;
+    client_stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = tokio::io::copy_bidirectional(client_stream, upstream).await;
+    Ok(())
+}
+
+fn build_upstream_tls_connector() -> std::result::Result<tokio_rustls::TlsConnector, String> {
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode an HTTP/1.1 `Transfer-Encoding: chunked` request body up to `MAX_PROXY_BODY_BYTES`.
@@ -687,7 +1606,6 @@ async fn read_chunked_request_body(
 ) -> Result<Option<Vec<u8>>> {
     let mut decoded = Vec::new();
     loop {
-        // Ensure we have the chunk-size line ending in `\r\n`.
         let line_end = loop {
             if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
                 break pos + rel;
@@ -767,8 +1685,6 @@ async fn authorize_proxy_action(
     }
 }
 
-/// Observation for a proxied request. The proxy cannot see which identity a script
-/// used, so the role is always `proxy`; `None` when it cannot be represented.
 #[allow(clippy::too_many_arguments)]
 fn proxy_observation(
     exec_id: &str,
@@ -779,6 +1695,7 @@ fn proxy_observation(
     content_type: Option<String>,
     body_len: u64,
     artifact_hash: Option<String>,
+    on_wire: bool,
 ) -> Option<EndpointObservation> {
     let observation = EndpointObservation {
         method: method_upper.to_string(),
@@ -795,14 +1712,13 @@ fn proxy_observation(
         execution_id: Some(exec_id.to_string()),
         artifact_hash,
         intent_id: None,
-        on_wire: true,
+        on_wire,
         observed_at_ms: now_ms(),
     };
     observation.validate().ok()?;
     Some(observation)
 }
 
-/// Record a request the runtime refused and answer `403` (operator ban or boundary policy).
 #[allow(clippy::too_many_arguments)]
 async fn refuse_proxy_request(
     state: &ProxyState,
@@ -815,29 +1731,31 @@ async fn refuse_proxy_request(
     error: &str,
     endpoint: Option<EndpointObservation>,
 ) {
-    let _ = state.store.record_execution(ExecutionRecord {
-        id: exec_id.to_string(),
-        actor: ActorRole::Runtime,
-        actor_id: "egress-proxy".into(),
-        tool: tool.into(),
-        target: Some(target),
-        args_preview: pattern_key,
-        status: ExecutionStatus::Denied,
-        exit_code: None,
-        artifact_hashes: BTreeSet::new(),
-        started_at_ms,
-        finished_at_ms: Some(now_ms()),
-        intent_id: None,
-        error: Some(error.to_string()),
-        endpoint,
-    });
+    if state.store.directory().join("events.jsonl").is_file() {
+        let _ = state.store.record_execution(ExecutionRecord {
+            id: exec_id.to_string(),
+            actor: ActorRole::Runtime,
+            actor_id: "egress-proxy".into(),
+            tool: tool.into(),
+            target: Some(target),
+            args_preview: pattern_key,
+            status: ExecutionStatus::Denied,
+            exit_code: None,
+            artifact_hashes: BTreeSet::new(),
+            started_at_ms,
+            finished_at_ms: Some(now_ms()),
+            intent_id: None,
+            error: Some(error.to_string()),
+            endpoint,
+        });
+    }
     write_proxy_blocked_response(client_stream).await;
 }
 
 async fn write_proxy_blocked_response(stream: &mut TcpStream) {
     let body = "blocked by Holmes boundary policy";
     let resp = format!(
-        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Holmes-Proxy-Blocked: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Holmes-Proxy-Blocked: 1\r\nX-Holmes-Proxy-Error: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes()).await;
@@ -845,7 +1763,7 @@ async fn write_proxy_blocked_response(stream: &mut TcpStream) {
 
 async fn write_simple_response(stream: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Holmes-Proxy-Error: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes()).await;

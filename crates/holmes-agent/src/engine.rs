@@ -49,7 +49,6 @@ const MAX_TOOL_OUTPUT_CHARS: usize = 12_000;
 const MAX_SHARED_RECON_CHARS: usize = 6_000;
 const MAX_COMPACT_BLACKBOARD_CHARS: usize = 28_000;
 const WORKER_INTENT_LEASE_MS: u64 = 300_000;
-const WORKER_LEASE_RENEW_INTERVAL_MS: u64 = 120_000;
 
 /// Cumulative token consumption snapshot exposed to `holmes-server` and live UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,7 +447,8 @@ pub struct AblationSwitches {
     pub endpoint_ledger: bool,
     /// Native concurrent `http_batch` tool (and the SOP text that points agents at it).
     pub http_batch: bool,
-    /// Cross-Intent hot-context capsule injected into continuation / escalated intents.
+    /// Cross-Intent hot-context capsule injected into continuation / escalated intents
+    /// (also governs Sticky Branch Worker hot-context continuation & warm browser slot retention).
     pub lineage_capsule: bool,
     /// 0-Token stall circuit breaker (script-error streak, zero-yield queue parking).
     pub stall_guard: bool,
@@ -517,16 +517,27 @@ impl MissionConfig {
     }
 }
 
+struct CancelOnDrop(watch::Sender<bool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 /// Live control handle owned by `holmes-server` or tests for a running Case mission.
 #[derive(Clone)]
 pub struct MissionHandle {
     broker: RuntimeBroker,
     chat_tx: mpsc::Sender<String>,
     steer_tx: mpsc::Sender<String>,
-    cancel_tx: Arc<watch::Sender<bool>>,
+    cancel_guard: Arc<CancelOnDrop>,
     verifier_model_label: Option<String>,
     usage: Arc<UsageTracker>,
     lead_inflight: Arc<AtomicUsize>,
+    strategist_inflight: Arc<AtomicUsize>,
+    resume_pending: Arc<std::sync::atomic::AtomicBool>,
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl MissionHandle {
@@ -577,7 +588,9 @@ impl MissionHandle {
     /// Wake Lead immediately when a paused Case transitions back to `Active` so queued operator
     /// guidance and interrupted reasoning resume live in the console without requiring manual chat.
     pub async fn notify_resumed(&self) {
-        self.dispatch_unrecorded(RESUME_SIGNAL_TOKEN).await;
+        if !self.resume_pending.swap(true, Ordering::SeqCst) {
+            self.dispatch_unrecorded(RESUME_SIGNAL_TOKEN).await;
+        }
     }
 
     /// Inject mid-run steering guidance absorbed by Lead on its very next turn without restart.
@@ -637,11 +650,37 @@ impl MissionHandle {
     }
 
     pub fn stop(&self) {
-        let _ = self.cancel_tx.send(true);
+        let _ = self.cancel_guard.0.send(true);
+    }
+
+    /// Signal stop and wait up to `timeout` for spawned Lead / Worker / Strategist tasks to exit,
+    /// aborting any stragglers after `timeout` so an immediate `start()` never overlaps engines (#48.3).
+    pub async fn stop_and_wait(&self, timeout: Duration) {
+        self.stop();
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(5));
+        for mut h in handles {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                h.abort();
+                continue;
+            }
+            if tokio::time::timeout(rem, &mut h).await.is_err() {
+                h.abort();
+            }
+        }
     }
 
     pub fn is_stopped(&self) -> bool {
-        *self.cancel_tx.borrow()
+        *self.cancel_guard.0.borrow()
     }
 
     pub fn usage(&self) -> UsageSnapshot {
@@ -651,6 +690,11 @@ impl MissionHandle {
     /// True while Lead Investigator is actively processing a turn batch (or has a queued chat).
     pub fn is_lead_busy(&self) -> bool {
         self.lead_inflight.load(Ordering::SeqCst) > 0
+    }
+
+    /// True while Async Strategist is actively running a planning synthesis turn (#36).
+    pub fn is_strategist_busy(&self) -> bool {
+        self.strategist_inflight.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -679,9 +723,13 @@ impl MissionEngine {
         let (chat_tx, chat_rx) = mpsc::channel::<String>(32);
         let (steer_tx, steer_rx) = mpsc::channel::<String>(32);
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let cancel_tx = Arc::new(cancel_tx);
+        let cancel_guard = Arc::new(CancelOnDrop(cancel_tx));
         let usage = Arc::new(UsageTracker::default());
         let lead_inflight = Arc::new(AtomicUsize::new(0));
+        let strategist_inflight = Arc::new(AtomicUsize::new(0));
+        let resume_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut spawned_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let run_tag = Uuid::new_v4().simple().to_string()[..6].to_string();
         let initial_prompt = config
             .initial_prompt
             .clone()
@@ -694,7 +742,8 @@ impl MissionEngine {
             let lead_cancel = cancel_rx.clone();
             let lead_usage = Arc::clone(&usage);
             let lead_inflight_cnt = Arc::clone(&lead_inflight);
-            tokio::spawn(async move {
+            let lead_resume_pending = Arc::clone(&resume_pending);
+            spawned_tasks.push(tokio::spawn(async move {
                 run_lead_loop(
                     lead_exec,
                     lead_cfg,
@@ -703,9 +752,10 @@ impl MissionEngine {
                     lead_cancel,
                     lead_usage,
                     lead_inflight_cnt,
+                    lead_resume_pending,
                 )
                 .await;
-            });
+            }));
         }
 
         // 2. Spawn Fast-Frequency Swarm Workers (respecting BoundaryPolicy::max_concurrent_workers).
@@ -721,7 +771,7 @@ impl MissionEngine {
                 std::sync::Mutex::new(crate::stall_guard::GuardCache::default()),
             );
             for idx in 1..=worker_count {
-                let worker_id = format!("worker-{idx}");
+                let worker_id = format!("worker-{run_tag}-{idx}");
                 let w_exec = executor.clone();
                 let w_cfg = config.clone();
                 let w_cancel = cancel_rx.clone();
@@ -729,7 +779,7 @@ impl MissionEngine {
                 let w_failures = Arc::clone(&intent_failures);
                 let w_lead_inflight = Arc::clone(&lead_inflight);
                 let w_guard = Arc::clone(&guard);
-                tokio::spawn(async move {
+                spawned_tasks.push(tokio::spawn(async move {
                     run_swarm_worker(
                         worker_id,
                         w_exec,
@@ -741,7 +791,7 @@ impl MissionEngine {
                         w_guard,
                     )
                     .await;
-                });
+                }));
             }
         }
 
@@ -752,19 +802,31 @@ impl MissionEngine {
             let s_cancel = cancel_rx.clone();
             let s_usage = Arc::clone(&usage);
             let s_lead_inflight = Arc::clone(&lead_inflight);
-            tokio::spawn(async move {
-                run_async_strategist(s_exec, s_cfg, s_cancel, s_usage, s_lead_inflight).await;
-            });
+            let s_inflight = Arc::clone(&strategist_inflight);
+            spawned_tasks.push(tokio::spawn(async move {
+                run_async_strategist(
+                    s_exec,
+                    s_cfg,
+                    s_cancel,
+                    s_usage,
+                    s_lead_inflight,
+                    s_inflight,
+                )
+                .await;
+            }));
         }
 
         let handle = MissionHandle {
             broker,
             chat_tx,
             steer_tx,
-            cancel_tx,
+            cancel_guard,
             verifier_model_label: config.models.verifier_model_label,
             usage,
             lead_inflight,
+            strategist_inflight,
+            resume_pending,
+            tasks: Arc::new(std::sync::Mutex::new(spawned_tasks)),
         };
 
         if let Some(prompt) = initial_prompt
@@ -1025,11 +1087,14 @@ async fn run_lead_loop(
     mut cancel_rx: watch::Receiver<bool>,
     usage: Arc<UsageTracker>,
     lead_inflight: Arc<AtomicUsize>,
+    resume_pending: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let broker = executor.broker().clone();
     // Hydrate prior completed Operator <-> Lead turns from the Case ledger so stopping and
     // restarting a mission preserves conversational continuity without duplicating any
     // trailing unanswered Operator message that is about to be dispatched.
+    // Filter `System` messages BEFORE windowing and drop any leading `Assistant` turns so
+    // `history` ALWAYS starts with `LlmMessage::User` as required by Anthropic (#48.5)!
     let mut history: Vec<LlmMessage> = broker
         .store()
         .read_arc()
@@ -1042,8 +1107,7 @@ async fn run_lead_loop(
                 Some(idx) => &s.chat_messages[..=idx],
                 None => &[],
             };
-            let start = slice.len().saturating_sub(16);
-            slice[start..]
+            let filtered: Vec<LlmMessage> = slice
                 .iter()
                 .filter_map(|m| match m.role {
                     ChatRole::Operator => Some(LlmMessage::User {
@@ -1055,7 +1119,13 @@ async fn run_lead_loop(
                     }),
                     ChatRole::System => None,
                 })
-                .collect()
+                .collect();
+            let start = filtered.len().saturating_sub(16);
+            let mut tail: Vec<LlmMessage> = filtered[start..].to_vec();
+            while matches!(tail.first(), Some(LlmMessage::Assistant { .. })) {
+                tail.remove(0);
+            }
+            tail
         })
         .unwrap_or_default();
     let mut last_injected_recon = String::new();
@@ -1097,8 +1167,8 @@ async fn run_lead_loop(
     loop {
         let can_auto_check = config.enable_swarm && has_engaged && auto_wakeups_this_cycle < 2;
         let incoming = tokio::select! {
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
                     lead_inflight.store(0, Ordering::SeqCst);
                     break;
                 }
@@ -1110,15 +1180,18 @@ async fn run_lead_loop(
                 format!("[OPERATOR STEERING] {steer}")
             }
             Some(chat) = chat_rx.recv() => {
+                if chat == RESUME_SIGNAL_TOKEN {
+                    resume_pending.store(false, Ordering::SeqCst);
+                }
                 auto_wakeups_this_cycle = 0;
                 chat
             }
-            _ = tokio::time::sleep(Duration::from_millis(400)), if !paused_inbox.is_empty() => {
+            _ = tokio::time::sleep(Duration::from_millis(400)), if !paused_inbox.is_empty() && !resume_pending.load(Ordering::SeqCst) => {
                 let is_active = broker
                     .store()
                     .read_arc()
                     .is_ok_and(|s| s.operational_state == CaseOperationalState::Active);
-                if !is_active {
+                if !is_active || resume_pending.load(Ordering::SeqCst) {
                     continue;
                 }
                 auto_wakeups_this_cycle = 0;
@@ -1249,6 +1322,7 @@ async fn run_lead_loop(
             while let Ok(chat_mid) = chat_rx.try_recv() {
                 absorbed_chat_guards.push(InFlightGuard(Arc::clone(&lead_inflight)));
                 if chat_mid == RESUME_SIGNAL_TOKEN {
+                    resume_pending.store(false, Ordering::SeqCst);
                     continue;
                 }
                 auto_wakeups_this_cycle = 0;
@@ -1403,6 +1477,11 @@ async fn run_lead_loop(
                     });
                     continue;
                 }
+                record_system_reply(
+                    &broker,
+                    "Lead LLM returned empty content across 3 attempts (provider filter or reasoning token exhaustion). Please retry or adjust model settings."
+                        .into(),
+                );
                 lead_replied_or_aborted = true;
                 break;
             }
@@ -1419,7 +1498,20 @@ async fn run_lead_loop(
                 break;
             }
 
-            for tc in &resp.tool_calls {
+            let mut cancelled_in_batch = false;
+            for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
+                if *cancel_rx.borrow() {
+                    for skipped in &resp.tool_calls[tc_idx..] {
+                        history.push(LlmMessage::ToolResult {
+                            tool_call_id: skipped.id.clone(),
+                            name: skipped.name.clone(),
+                            content: "{\"error\":\"mission stopped before tool execution\"}".into(),
+                            is_error: true,
+                        });
+                    }
+                    cancelled_in_batch = true;
+                    break;
+                }
                 emit_tool_call_started(&broker, &ctx.actor_id, tc);
                 let tool_started = Instant::now();
                 let out = if tc.name == "dispatch_curator" {
@@ -1460,6 +1552,7 @@ async fn run_lead_loop(
                         ));
                         let ver_label_bg = config.models.verifier_model_label.clone();
                         let usage_bg = Arc::clone(&usage);
+                        let claimed_cid = (!case_id_now.is_empty()).then_some(case_id_now);
                         tokio::spawn(async move {
                             let _ = run_curator_pass_internal(
                                 broker_bg,
@@ -1470,6 +1563,7 @@ async fn run_lead_loop(
                                 focus,
                                 Some(usage_bg),
                                 true,
+                                claimed_cid,
                             )
                             .await;
                         });
@@ -1525,6 +1619,10 @@ async fn run_lead_loop(
                     content: folded_content,
                     is_error: out.is_error,
                 });
+            }
+            if cancelled_in_batch {
+                lead_replied_or_aborted = true;
+                break;
             }
         }
 
@@ -1867,7 +1965,7 @@ async fn run_swarm_worker(
                 *cache = crate::stall_guard::GuardCache::default();
             }
             tokio::select! {
-                _ = cancel_rx.changed() => { if *cancel_rx.borrow() { break; } }
+                changed = cancel_rx.changed() => { if changed.is_err() || *cancel_rx.borrow() { break; } }
                 _ = tokio::time::sleep(Duration::from_millis(400)) => {}
             }
             continue;
@@ -1882,7 +1980,7 @@ async fn run_swarm_worker(
             };
             if !matches!(action, crate::stall_guard::GuardAction::Proceed) {
                 tokio::select! {
-                    _ = cancel_rx.changed() => { if *cancel_rx.borrow() { break; } }
+                    changed = cancel_rx.changed() => { if changed.is_err() || *cancel_rx.borrow() { break; } }
                     _ = tokio::time::sleep(Duration::from_millis(400)) => {}
                 }
                 continue;
@@ -1890,14 +1988,65 @@ async fn run_swarm_worker(
         }
 
         // Atomic CAS claim prevents two workers taking the same intent.
-        if broker
+        // Back off on non-Conflict storage errors so disk-full / read-only ledgers never spin at 100% CPU (#54.13).
+        match broker
             .store()
             .claim_intent(rev, &intent.id, &worker_id, WORKER_INTENT_LEASE_MS)
-            .is_err()
         {
-            continue;
+            Ok(_) => {}
+            Err(holmes_kernel::Error::Conflict { .. }) => continue,
+            Err(err) => {
+                tracing::warn!(worker = %worker_id, intent_id = %intent.id, error = %err, "claim_intent storage error; backing off");
+                tokio::select! {
+                    changed = cancel_rx.changed() => { if changed.is_err() || *cancel_rx.borrow() { break; } }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                continue;
+            }
         }
-        let mut last_lease_renew_ms = now_ms();
+
+        // Spawn a background lease-renewal heartbeat across the ENTIRE attempt (including Lead yield,
+        // 180s LLM calls, 600s shell/approval waits, Paused sleeps, and Mandatory Settlement) (#48.1).
+        let lease_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lease_task = {
+            let l_store = broker.store().clone();
+            let l_intent_id = intent.id.clone();
+            let l_worker_id = worker_id.clone();
+            let l_lost = Arc::clone(&lease_lost);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    match l_store.renew_intent_lease(
+                        &l_intent_id,
+                        &l_worker_id,
+                        WORKER_INTENT_LEASE_MS,
+                    ) {
+                        Ok(_) => {}
+                        Err(_) => {
+                            let still_ours = l_store
+                                .read_arc()
+                                .ok()
+                                .and_then(|st| st.intents.get(&l_intent_id).cloned())
+                                .is_some_and(|ci| {
+                                    ci.status != IntentStatus::Claimed
+                                        || ci.claimed_by.as_deref() == Some(l_worker_id.as_str())
+                                });
+                            if !still_ours {
+                                l_lost.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _lease_guard = AbortOnDrop(lease_task);
 
         // Tiered Compute Routing + Escalation Ladder:
         // Breadth Explore uses Tier 1 fast model initially, and automatically escalates to
@@ -2031,8 +2180,33 @@ async fn run_swarm_worker(
         let mut stall_break: Option<String> = None;
 
         for turn in 0..config.max_worker_turns_per_intent {
-            if *cancel_rx.borrow() {
-                aborted_by_error = true;
+            if *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
+                aborted_by_error = *cancel_rx.borrow();
+                break;
+            }
+            // Wait cleanly while Case is Paused (background lease task keeps the claim alive!)
+            // instead of burning turns on broker `Paused` errors or tripping StallGuard (#48.2).
+            let mut stopped_externally = false;
+            while let Ok(st_op) = broker.store().read_arc() {
+                if st_op.operational_state == CaseOperationalState::Active {
+                    break;
+                }
+                if st_op.operational_state != CaseOperationalState::Paused {
+                    stopped_externally = true;
+                    break;
+                }
+                tokio::select! {
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            stopped_externally = true;
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+            if stopped_externally || *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
+                aborted_by_error = *cancel_rx.borrow() || stopped_externally;
                 break;
             }
             // An operator ban issued while this intent was already running stops it now.
@@ -2042,17 +2216,6 @@ async fn run_swarm_worker(
             {
                 aborted_by_ban = Some(reason);
                 break;
-            }
-            // Periodically renew our lease during long multi-turn runs so no other worker
-            // steals this intent mid-flight.
-            let now_epoch = now_ms();
-            if now_epoch.saturating_sub(last_lease_renew_ms) >= WORKER_LEASE_RENEW_INTERVAL_MS {
-                let _ = broker.store().renew_intent_lease(
-                    &intent.id,
-                    &worker_id,
-                    WORKER_INTENT_LEASE_MS,
-                );
-                last_lease_renew_ms = now_epoch;
             }
             let mut worker_compacted = false;
             if messages.len() >= COMPACTION_THRESHOLD_MESSAGES
@@ -2105,6 +2268,9 @@ async fn run_swarm_worker(
             {
                 Ok(r) => {
                     consecutive_errors = 0;
+                    if let Ok(mut g) = intent_failures.lock() {
+                        g.remove(&intent.id);
+                    }
                     record_and_emit_usage(&broker, &usage, &r.usage);
                     let tc_names: Vec<&str> =
                         r.tool_calls.iter().map(|t| t.name.as_str()).collect();
@@ -2181,7 +2347,21 @@ async fn run_swarm_worker(
                 worker_finished_cleanly = true;
                 break;
             }
-            for tc in &resp.tool_calls {
+            let mut cancelled_in_batch = false;
+            for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
+                if *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
+                    for skipped in &resp.tool_calls[tc_idx..] {
+                        messages.push(LlmMessage::ToolResult {
+                            tool_call_id: skipped.id.clone(),
+                            name: skipped.name.clone(),
+                            content: "{\"error\":\"skipped: mission stopped or lease lost\"}"
+                                .into(),
+                            is_error: true,
+                        });
+                    }
+                    cancelled_in_batch = true;
+                    break;
+                }
                 emit_tool_call_started(&broker, &worker_id, tc);
                 let tool_started = Instant::now();
                 let out = executor.execute(&ctx, &tc.name, tc.arguments.clone()).await;
@@ -2229,6 +2409,9 @@ async fn run_swarm_worker(
                 });
                 // In-intent StallGuard (0 tokens): a loop that keeps crashing or keeps
                 // re-learning the same answer ends the probing now.
+                // Emit synthetic ToolResult blocks for any remaining unexecuted tool_calls in this
+                // assistant batch BEFORE appending the user prompt so OpenAI/Anthropic/Gemini settlement
+                // requests NEVER fail with unmatched tool_call_id / tool_use_id HTTP 400 (#44.1)!
                 if config.ablation.stall_guard
                     && let Some(reason) = crate::stall_guard::note_tool_result(
                         Some(&broker),
@@ -2238,6 +2421,15 @@ async fn run_swarm_worker(
                         &mut attempt_stall,
                     )
                 {
+                    for skipped in &resp.tool_calls[(tc_idx + 1)..] {
+                        messages.push(LlmMessage::ToolResult {
+                            tool_call_id: skipped.id.clone(),
+                            name: skipped.name.clone(),
+                            content: "{\"error\":\"skipped: StallGuard tripped earlier in batch\"}"
+                                .into(),
+                            is_error: true,
+                        });
+                    }
                     messages.push(LlmMessage::User {
                         content: format!(
                             "[STALLGUARD] {reason} Do not repeat this line: move to something different or wrap up."
@@ -2246,6 +2438,10 @@ async fn run_swarm_worker(
                     stall_break = Some(reason);
                     break;
                 }
+            }
+            if cancelled_in_batch {
+                aborted_by_error = *cancel_rx.borrow();
+                break;
             }
             if stall_break.is_some() {
                 break;
@@ -2288,7 +2484,29 @@ async fn run_swarm_worker(
                 ),
             });
             for settle_turn in 0..2usize {
-                if *cancel_rx.borrow() {
+                if *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut stopped_in_settle = false;
+                while let Ok(st_op) = broker.store().read_arc() {
+                    if st_op.operational_state == CaseOperationalState::Active {
+                        break;
+                    }
+                    if st_op.operational_state != CaseOperationalState::Paused {
+                        stopped_in_settle = true;
+                        break;
+                    }
+                    tokio::select! {
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                stopped_in_settle = true;
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                }
+                if stopped_in_settle || *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
                     break;
                 }
                 if let Ok(state) = broker.store().read_arc() {
@@ -2303,7 +2521,7 @@ async fn run_swarm_worker(
                 yield_to_active_lead(&lead_inflight, &mut cancel_rx).await;
                 let prompt_chars = system.len() + estimate_history_chars(&messages);
                 let call_started = Instant::now();
-                let Ok(resp) = provider
+                let resp = match provider
                     .complete(ChatRequest {
                         model: model.clone(),
                         system: system.clone(),
@@ -2313,11 +2531,66 @@ async fn run_swarm_worker(
                         max_tokens: Some(4096),
                     })
                     .await
-                else {
-                    break;
+                {
+                    Ok(r) => {
+                        record_and_emit_usage(&broker, &usage, &r.usage);
+                        let tc_names: Vec<&str> =
+                            r.tool_calls.iter().map(|t| t.name.as_str()).collect();
+                        append_case_trace(
+                            &broker,
+                            &json!({
+                                "ts_ms": now_ms(),
+                                "kind": "llm_call",
+                                "actor": "worker",
+                                "actor_id": worker_id,
+                                "intent_id": intent.id,
+                                "model": model,
+                                "phase": "settlement",
+                                "turn": settle_turn + 1,
+                                "latency_ms": call_started.elapsed().as_millis() as u64,
+                                "input_tokens": r.usage.input_tokens,
+                                "output_tokens": r.usage.output_tokens,
+                                "prompt_chars": prompt_chars,
+                                "tool_calls": tc_names,
+                                "text_preview": preview_chars(r.text.trim(), 160),
+                                "compacted": false,
+                                "error": null,
+                            }),
+                        );
+                        r
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        tracing::warn!(
+                            worker = %worker_id,
+                            intent_id = %intent.id,
+                            error = %err_str,
+                            "Worker settlement LLM call failed"
+                        );
+                        append_case_trace(
+                            &broker,
+                            &json!({
+                                "ts_ms": now_ms(),
+                                "kind": "llm_call",
+                                "actor": "worker",
+                                "actor_id": worker_id,
+                                "intent_id": intent.id,
+                                "model": model,
+                                "phase": "settlement",
+                                "turn": settle_turn + 1,
+                                "latency_ms": call_started.elapsed().as_millis() as u64,
+                                "input_tokens": 0,
+                                "output_tokens": 0,
+                                "prompt_chars": prompt_chars,
+                                "tool_calls": [],
+                                "text_preview": "",
+                                "compacted": false,
+                                "error": err_str,
+                            }),
+                        );
+                        break;
+                    }
                 };
-                let _ = usage.record(&resp.usage);
-                let _ = (prompt_chars, call_started);
                 if resp.tool_calls.is_empty() {
                     if !resp.text.trim().is_empty() {
                         settlement_summary = Some(resp.text.clone());
@@ -2334,10 +2607,39 @@ async fn run_swarm_worker(
                     final_worker_text = resp.text;
                 }
                 for tc in resp.tool_calls {
+                    emit_tool_call_started(&broker, &worker_id, &tc);
+                    let tool_started = Instant::now();
                     let out = executor
                         .execute_settlement_only(&ctx, &tc.name, tc.arguments.clone())
                         .await;
-                    attempt_trace.record(&tc.name, &tc.arguments, &out.content, out.is_error, 0);
+                    let folded_content = fold_tool_output(&out.content, MAX_TOOL_OUTPUT_CHARS);
+                    let was_folded = folded_content.len() < out.content.len();
+                    append_case_trace(
+                        &broker,
+                        &json!({
+                            "ts_ms": now_ms(),
+                            "kind": "tool_exec",
+                            "actor": "worker",
+                            "actor_id": worker_id,
+                            "intent_id": intent.id,
+                            "phase": "settlement",
+                            "tool_name": tc.name,
+                            "args_preview": preview_chars(&tc.arguments.to_string(), 160),
+                            "duration_ms": tool_started.elapsed().as_millis() as u64,
+                            "is_error": out.is_error,
+                            "output_chars": out.content.len(),
+                            "folded": was_folded,
+                            "artifact_hash": extract_artifact_hash(&out.content),
+                            "error_preview": if out.is_error { Some(preview_chars(&out.content, 200)) } else { None },
+                        }),
+                    );
+                    attempt_trace.record(
+                        &tc.name,
+                        &tc.arguments,
+                        &out.content,
+                        out.is_error,
+                        tool_started.elapsed().as_millis() as u64,
+                    );
                     if tc.name == "complete_intent" && !out.is_error {
                         worker_finished_cleanly = true;
                     }
@@ -2353,7 +2655,7 @@ async fn run_swarm_worker(
                     messages.push(LlmMessage::ToolResult {
                         tool_call_id: tc.id.clone(),
                         name: tc.name.clone(),
-                        content: fold_tool_output(&out.content, MAX_TOOL_OUTPUT_CHARS),
+                        content: folded_content,
                         is_error: out.is_error,
                     });
                 }
@@ -2390,38 +2692,62 @@ async fn run_swarm_worker(
             }
         };
 
-        // A banned intent is pruned (not reopened, not completed) — ONLY if we still own the lease.
+        let settle_with_cas = |mut build_next: Box<dyn FnMut(&Intent) -> Intent>| -> bool {
+            matches!(
+                broker
+                    .store()
+                    .settle_claimed_intent_cas(&worker_id, &intent.id, |ci| {
+                        let updated = build_next(ci);
+                        *ci = updated;
+                    }),
+                Ok(Some(_))
+            )
+        };
+
+        // A banned intent is pruned (not reopened, not completed) — ONLY if we still own the lease (#55.8).
         if let Some(ref reason) = aborted_by_ban
             && let Ok(cur_st) = broker.store().read_arc()
             && let Some(cur_int) = cur_st.intents.get(&intent.id)
             && cur_int.status == IntentStatus::Claimed
             && cur_int.claimed_by.as_deref() == Some(worker_id.as_str())
         {
-            let mut pruned = cur_int.clone();
-            pruned.status = IntentStatus::Pruned;
-            pruned.claimed_by = None;
-            pruned.lease_expires_at_ms = None;
-            pruned.prune_reason = Some(preview_chars(reason, 240));
-            // Whatever the attempt did before the ban is still worth handing on.
-            attach_capsule(&mut pruned, IntentStatus::Pruned, None);
-            let _ = broker
-                .store()
-                .upsert_intent(ActorRole::Worker, &worker_id, pruned);
-            record_system_reply(
-                &broker,
-                format!(
-                    "🚫 Worker `{worker_id}` stopped intent `{}`: {reason}",
-                    intent.id
-                ),
-            );
+            let mut probe_pruned = cur_int.clone();
+            attach_capsule(&mut probe_pruned, IntentStatus::Pruned, None);
+            let cap_hash = probe_pruned.lineage_capsule_hash.clone();
+            let prune_note = preview_chars(reason, 240);
+            if settle_with_cas(Box::new(move |ci| {
+                let mut pruned = ci.clone();
+                pruned.status = IntentStatus::Pruned;
+                pruned.claimed_by = None;
+                pruned.lease_expires_at_ms = None;
+                pruned.parked_by_guard = false;
+                pruned.prune_reason = Some(prune_note.clone());
+                if cap_hash.is_some() {
+                    pruned.lineage_capsule_hash = cap_hash.clone();
+                }
+                pruned
+            })) {
+                record_system_reply(
+                    &broker,
+                    format!(
+                        "🚫 Worker `{worker_id}` stopped intent `{}`: {reason}",
+                        intent.id
+                    ),
+                );
+            }
         }
 
-        // Atomically finalize, prune (on repeated LLM failures), or reopen ONLY if we still own the lease:
+        // Atomically finalize, prune (on repeated consecutive LLM failures), or reopen ONLY if we still own the lease:
         if *cancel_rx.borrow() {
-            let _ =
-                broker
-                    .store()
-                    .finish_or_reopen_intent(&worker_id, &intent.id, IntentStatus::Open);
+            // Release lease back to Open WITHOUT incrementing attempt_count / escalation_tier!
+            let _ = settle_with_cas(Box::new(|ci| {
+                let mut reopened = ci.clone();
+                reopened.status = IntentStatus::Open;
+                reopened.claimed_by = None;
+                reopened.lease_expires_at_ms = None;
+                reopened.parked_by_guard = false;
+                reopened
+            }));
             break;
         }
         if aborted_by_error {
@@ -2434,19 +2760,26 @@ async fn run_swarm_worker(
             };
             if fail_count >= 3 {
                 let err_msg = last_llm_error.unwrap_or_else(|| "LLM provider error".into());
-                let mut pruned = intent.clone();
-                pruned.status = IntentStatus::Pruned;
-                pruned.claimed_by = None;
-                pruned.lease_expires_at_ms = None;
-                pruned.prune_reason = Some(preview_chars(
+                let mut probe_pruned = intent.clone();
+                attach_capsule(&mut probe_pruned, IntentStatus::Pruned, None);
+                let cap_hash = probe_pruned.lineage_capsule_hash.clone();
+                let prune_note = preview_chars(
                     &format!("Paused after {fail_count} consecutive LLM errors: {err_msg}"),
                     240,
-                ));
-                attach_capsule(&mut pruned, IntentStatus::Pruned, None);
-                let _ = broker
-                    .store()
-                    .upsert_intent(ActorRole::Worker, &worker_id, pruned);
-                if fail_count == 3 {
+                );
+                let settled_ok = settle_with_cas(Box::new(move |ci| {
+                    let mut pruned = ci.clone();
+                    pruned.status = IntentStatus::Pruned;
+                    pruned.claimed_by = None;
+                    pruned.lease_expires_at_ms = None;
+                    pruned.parked_by_guard = false;
+                    pruned.prune_reason = Some(prune_note.clone());
+                    if cap_hash.is_some() {
+                        pruned.lineage_capsule_hash = cap_hash.clone();
+                    }
+                    pruned
+                }));
+                if settled_ok && fail_count == 3 {
                     record_system_reply(
                         &broker,
                         format!(
@@ -2456,11 +2789,15 @@ async fn run_swarm_worker(
                     );
                 }
             } else {
-                let _ = broker.store().finish_or_reopen_intent(
-                    &worker_id,
-                    &intent.id,
-                    IntentStatus::Open,
-                );
+                // Reopen without escalating `escalation_tier` on transient LLM/network error (#54.9)!
+                let _ = settle_with_cas(Box::new(|ci| {
+                    let mut reopened = ci.clone();
+                    reopened.status = IntentStatus::Open;
+                    reopened.claimed_by = None;
+                    reopened.lease_expires_at_ms = None;
+                    reopened.parked_by_guard = false;
+                    reopened
+                }));
             }
 
             let backoff_ms = match consecutive_errors {
@@ -2470,7 +2807,7 @@ async fn run_swarm_worker(
                 _ => 30_000,
             };
             tokio::select! {
-                _ = cancel_rx.changed() => { if *cancel_rx.borrow() { break; } }
+                changed = cancel_rx.changed() => { if changed.is_err() || *cancel_rx.borrow() { break; } }
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
             }
         } else {
@@ -2480,67 +2817,77 @@ async fn run_swarm_worker(
                 && cur_int.status == IntentStatus::Claimed
                 && cur_int.claimed_by.as_deref() == Some(worker_id.as_str())
             {
-                let mut next = cur_int.clone();
-                next.claimed_by = None;
-                next.lease_expires_at_ms = None;
-                if !worker_finished_cleanly && !use_strong && cur_int.escalation_tier < 2 {
-                    // Worker hit `max_worker_turns_per_intent` mid-exploitation on T1 fast model!
-                    // Reopen and escalate to Tier-2 Strong "General" instead of falsely marking Completed!
-                    next.status = IntentStatus::Open;
-                    next.attempt_count = cur_int.attempt_count.saturating_add(1);
-                    next.escalation_tier = 2;
-                    let checkpoint = settlement_summary
-                        .as_deref()
-                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                        .map(|l| preview_chars(l.trim(), 180));
-                    next.outcome_summary = Some(match checkpoint {
-                        Some(cp) => format!(
-                            "Tier-1 worker `{worker_id}` exhausted {}-turn budget ({cp}); escalated to Tier-2 General model.",
-                            config.max_worker_turns_per_intent
-                        ),
-                        None => format!(
-                            "Tier-1 worker `{worker_id}` exhausted {}-turn budget while actively probing; escalated to Tier-2 General model for continuation.",
-                            config.max_worker_turns_per_intent
-                        ),
-                    });
-                } else if !worker_finished_cleanly {
-                    // Tier-2 (or strong) Worker ALSO hit turn budget without calling `complete_intent`!
-                    // Mark `Exhausted` (NEVER falsely `Completed`) so Strategist schedules continuation!
-                    next.status = IntentStatus::Exhausted;
-                    next.attempt_count = cur_int.attempt_count.saturating_add(1);
-                    let checkpoint = settlement_summary
-                        .as_deref()
-                        .or_else(|| {
-                            (!final_worker_text.trim().is_empty())
-                                .then_some(final_worker_text.as_str())
-                        })
-                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                        .map(|l| preview_chars(l.trim(), 240));
-                    next.outcome_summary = Some(match checkpoint {
-                        Some(cp) => format!(
-                            "[EXHAUSTED after {} turns] {cp}",
-                            config.max_worker_turns_per_intent
-                        ),
-                        None => format!(
-                            "Exhausted {}-turn worker budget before completion; inspect RECON_STATE.md & artifacts and dispatch continuation intent.",
-                            config.max_worker_turns_per_intent
-                        ),
-                    });
-                } else {
-                    next.status = IntentStatus::Completed;
-                    if next.outcome_summary.is_none() && !final_worker_text.is_empty() {
-                        let first_line = final_worker_text
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or(&final_worker_text);
-                        next.outcome_summary = Some(preview_chars(first_line.trim(), 280));
+                let mut probe_next = cur_int.clone();
+                let planned_status =
+                    if !worker_finished_cleanly && !use_strong && cur_int.escalation_tier < 2 {
+                        IntentStatus::Open
+                    } else if !worker_finished_cleanly {
+                        IntentStatus::Exhausted
+                    } else {
+                        IntentStatus::Completed
+                    };
+                attach_capsule(
+                    &mut probe_next,
+                    planned_status,
+                    settlement_summary.as_deref(),
+                );
+                let cap_hash = probe_next.lineage_capsule_hash.clone();
+                let settle_sum_cl = settlement_summary.clone();
+                let final_txt_cl = final_worker_text.clone();
+                let worker_id_cl = worker_id.clone();
+                let budget_turns = config.max_worker_turns_per_intent;
+                let _ = settle_with_cas(Box::new(move |ci| {
+                    let mut next = ci.clone();
+                    next.claimed_by = None;
+                    next.lease_expires_at_ms = None;
+                    next.parked_by_guard = false;
+                    if !worker_finished_cleanly && !use_strong && ci.escalation_tier < 2 {
+                        next.status = IntentStatus::Open;
+                        next.attempt_count = ci.attempt_count.saturating_add(1);
+                        next.escalation_tier = 2;
+                        let checkpoint = settle_sum_cl
+                            .as_deref()
+                            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                            .map(|l| preview_chars(l.trim(), 180));
+                        next.outcome_summary = Some(match checkpoint {
+                            Some(cp) => format!(
+                                "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget ({cp}); escalated to Tier-2 General model."
+                            ),
+                            None => format!(
+                                "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget while actively probing; escalated to Tier-2 General model for continuation."
+                            ),
+                        });
+                    } else if !worker_finished_cleanly {
+                        next.status = IntentStatus::Exhausted;
+                        next.attempt_count = ci.attempt_count.saturating_add(1);
+                        let checkpoint = settle_sum_cl
+                            .as_deref()
+                            .or_else(|| {
+                                (!final_txt_cl.trim().is_empty()).then_some(final_txt_cl.as_str())
+                            })
+                            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                            .map(|l| preview_chars(l.trim(), 240));
+                        next.outcome_summary = Some(match checkpoint {
+                            Some(cp) => format!("[EXHAUSTED after {budget_turns} turns] {cp}"),
+                            None => format!(
+                                "Exhausted {budget_turns}-turn worker budget before completion; inspect RECON_STATE.md & artifacts and dispatch continuation intent."
+                            ),
+                        });
+                    } else {
+                        next.status = IntentStatus::Completed;
+                        if next.outcome_summary.is_none() && !final_txt_cl.is_empty() {
+                            let first_line = final_txt_cl
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or(&final_txt_cl);
+                            next.outcome_summary = Some(preview_chars(first_line.trim(), 280));
+                        }
                     }
-                }
-                let settled_status = next.status;
-                attach_capsule(&mut next, settled_status, settlement_summary.as_deref());
-                let _ = broker
-                    .store()
-                    .upsert_intent(ActorRole::Worker, &worker_id, next);
+                    if cap_hash.is_some() {
+                        next.lineage_capsule_hash = cap_hash.clone();
+                    }
+                    next
+                }));
             }
         }
         // The intent may have been closed from inside the attempt (`complete_intent`):
@@ -2820,7 +3167,7 @@ fn build_worker_tactical_playbook_and_context(
     {
         blocks.push(
             "[TACTICAL PLAYBOOK — CLIENT-SIDE CRYPTO & AUTH BUNDLE REVERSE]\n\
-             1. Inspect JS bundles or `chrome-hook` XHR/crypto hooks (`browser_network_dump(dump_hooks=true)`) for hardcoded AES/HMAC/RSA keys, IVs, signature formulas, or hidden debug/admin endpoints.\n\
+             1. Inspect JS bundles or `chrome-hook` XHR/crypto hooks (`browser_eval(dump_hooks=true)`) for hardcoded AES/HMAC/RSA keys, IVs, signature formulas, or hidden debug/admin endpoints.\n\
              2. Crystallize a reusable signer/encryptor helper via `crystallize_tool` or `tools/holmes_http.py` so downstream intents can send valid signed requests directly without repeating bundle archaeology."
                 .into(),
         );
@@ -2872,6 +3219,11 @@ pub(crate) fn build_strategist_compact_digest(
     let goals: Vec<serde_json::Value> = state
         .goals
         .values()
+        .rev()
+        .take(24)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
         .map(|g| {
             json!({
                 "id": g.id,
@@ -2884,6 +3236,11 @@ pub(crate) fn build_strategist_compact_digest(
     let prims: Vec<serde_json::Value> = state
         .primitives
         .values()
+        .rev()
+        .take(32)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
         .map(|p| {
             json!({
                 "id": p.id,
@@ -2947,6 +3304,7 @@ async fn run_async_strategist(
     mut cancel_rx: watch::Receiver<bool>,
     usage: Arc<UsageTracker>,
     lead_inflight: Arc<AtomicUsize>,
+    strategist_inflight: Arc<AtomicUsize>,
 ) {
     let broker = executor.broker().clone();
     let initial_state = broker.store().read_arc().ok();
@@ -2965,6 +3323,7 @@ async fn run_async_strategist(
         .unwrap_or(0);
     drop(initial_state);
     let mut last_run_at = Instant::now() - Duration::from_secs(30);
+    let mut consecutive_strat_errors = 0u32;
     let cadence = config.strategist_cadence_revisions.max(1);
     let ctx = ToolContext {
         actor: ActorRole::Strategist,
@@ -2974,7 +3333,7 @@ async fn run_async_strategist(
 
     loop {
         tokio::select! {
-            _ = cancel_rx.changed() => { if *cancel_rx.borrow() { break; } }
+            changed = cancel_rx.changed() => { if changed.is_err() || *cancel_rx.borrow() { break; } }
             _ = tokio::time::sleep(Duration::from_millis(600)) => {}
         }
         let Ok(state) = broker.store().read_arc() else {
@@ -3106,10 +3465,10 @@ async fn run_async_strategist(
         if !cadence_hit && !reactive_wakeup {
             continue;
         }
-        last_reviewed_rev = state.revision;
-        last_prim_count = state.primitives.len();
-        last_cog_sig = cur_cog_sig;
-        last_recon_len = cur_recon_len;
+        strategist_inflight.fetch_add(1, Ordering::SeqCst);
+        let _strat_guard = InFlightGuard(Arc::clone(&strategist_inflight));
+        let candidate_rev = state.revision;
+        let candidate_prim_count = state.primitives.len();
         last_run_at = Instant::now();
 
         let compact_digest = build_strategist_compact_digest(
@@ -3193,6 +3552,8 @@ async fn run_async_strategist(
         // - Turn 1 (Commit Turn): `fs_read` is stripped; also triggered if Turn 0 burned high output tokens
         //   in reasoning without emitting `tool_calls`!
         let mut emitted_graph_mutation = false;
+        let mut strat_call_succeeded = false;
+        let mut strat_last_err: Option<String> = None;
         for strat_turn in 0..2usize {
             if *cancel_rx.borrow() {
                 break;
@@ -3219,6 +3580,8 @@ async fn run_async_strategist(
             });
             let resp = match tokio::time::timeout(Duration::from_secs(150), completion_fut).await {
                 Ok(Ok(r)) => {
+                    strat_call_succeeded = true;
+                    consecutive_strat_errors = 0;
                     record_and_emit_usage(&broker, &usage, &r.usage);
                     let tc_names: Vec<&str> =
                         r.tool_calls.iter().map(|t| t.name.as_str()).collect();
@@ -3244,6 +3607,7 @@ async fn run_async_strategist(
                     r
                 }
                 Ok(Err(err)) => {
+                    let err_msg = err.to_string();
                     append_case_trace(
                         &broker,
                         &json!({
@@ -3258,12 +3622,14 @@ async fn run_async_strategist(
                             "tool_calls": [],
                             "text_preview": "",
                             "compacted": false,
-                            "error": err.to_string(),
+                            "error": err_msg,
                         }),
                     );
+                    strat_last_err = Some(err_msg);
                     break;
                 }
                 Err(_) => {
+                    let err_msg = "strategist LLM call timed out after 150s".to_string();
                     append_case_trace(
                         &broker,
                         &json!({
@@ -3278,9 +3644,10 @@ async fn run_async_strategist(
                             "tool_calls": [],
                             "text_preview": "",
                             "compacted": false,
-                            "error": "strategist LLM call timed out after 135s",
+                            "error": err_msg,
                         }),
                     );
+                    strat_last_err = Some(err_msg);
                     break;
                 }
             };
@@ -3336,6 +3703,32 @@ async fn run_async_strategist(
                     content: folded,
                     is_error: out.is_error,
                 });
+            }
+        }
+        if strat_call_succeeded {
+            last_reviewed_rev = candidate_rev;
+            last_prim_count = candidate_prim_count;
+            last_cog_sig = cur_cog_sig;
+            last_recon_len = cur_recon_len;
+        } else {
+            // Keep `last_reviewed_rev` / `last_cog_sig` at their prior baseline so a transient
+            // timeout or 429/5xx is retried with bounded exponential backoff instead of leaving
+            // unmet Goals stranded forever (#48.4)!
+            consecutive_strat_errors = consecutive_strat_errors.saturating_add(1);
+            if consecutive_strat_errors == 2
+                && let Some(ref err_msg) = strat_last_err
+            {
+                record_system_reply(
+                    &broker,
+                    format!(
+                        "⚠ Async Strategist failed twice consecutively ({err_msg}); retrying with backoff."
+                    ),
+                );
+            }
+            let backoff_secs = (4u64 << consecutive_strat_errors.min(4)).min(60);
+            tokio::select! {
+                changed = cancel_rx.changed() => { if changed.is_err() || *cancel_rx.borrow() { break; } }
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
             }
         }
     }
@@ -3652,6 +4045,7 @@ pub async fn run_curator_pass(
         focus_instructions,
         None,
         false,
+        None,
     )
     .await
 }
@@ -3676,6 +4070,7 @@ pub async fn run_curator_pass_tracked(
         focus_instructions,
         None,
         already_claimed,
+        None,
     )
     .await
 }
@@ -3690,7 +4085,27 @@ async fn run_curator_pass_internal(
     focus_instructions: Option<String>,
     usage_tracker: Option<Arc<UsageTracker>>,
     already_claimed: bool,
+    claimed_case_id: Option<String>,
 ) -> Result<CuratorRunSummary> {
+    let fallback_case_id = claimed_case_id.or_else(|| {
+        broker
+            .store()
+            .directory()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned)
+    });
+    // Establish CuratorJobGuard BEFORE `read_arc()?` when `already_claimed` is true so an early
+    // ledger read error can NEVER strand `running = true` until server restart (#54.10)!
+    let mut pre_guard = if already_claimed {
+        fallback_case_id.as_deref().map(|cid| CuratorJobGuard {
+            slot: curator_status_slot(cid),
+            finalized: false,
+        })
+    } else {
+        None
+    };
+
     let state0 = broker.store().read_arc()?;
     let case_id = state0.case_id.clone();
 
@@ -3699,6 +4114,9 @@ async fn run_curator_pass_internal(
         return Err(crate::AgentError::Tool(
             "漏洞编审官 Curator 正在后台运行中，请等待当前批次完成".into(),
         ));
+    }
+    if let Some(mut g) = pre_guard.take() {
+        g.finalized = true;
     }
     let mut job_guard = CuratorJobGuard {
         slot: curator_status_slot(&case_id),
@@ -4145,10 +4563,8 @@ async fn run_curator_pass_internal(
         .filter(|f| f.status != holmes_kernel::FindingStatus::Rejected)
         .count();
     summary.reverify_triggered = reverify_set.into_iter().collect();
-    if final_st.operational_state == CaseOperationalState::Active {
-        for fid in &summary.reverify_triggered {
-            spawn_independent_verifier(broker.clone(), verifier_model_label.clone(), fid.clone());
-        }
+    for fid in &summary.reverify_triggered {
+        spawn_independent_verifier(broker.clone(), verifier_model_label.clone(), fid.clone());
     }
 
     summary.curator_summary = format!(

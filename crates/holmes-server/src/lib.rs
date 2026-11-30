@@ -8,16 +8,21 @@ pub mod routes;
 mod tests;
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use holmes_agent::{McpRegistry, McpServerConfig, MissionHandle, ProviderConfig, ProviderKind};
 use holmes_kernel::{ActorRole, AssetProgramStore, CaseStore, derive_program_seed_from_case};
 use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent};
+use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast};
 
 pub const VERSION: &str = "4.0.0";
+
+static PLATFORM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Per-Case live runtime state (broker, approval waiters, SSE broadcast channel, active mission).
 pub struct LiveCase {
@@ -82,7 +87,7 @@ impl AppState {
     }
 
     /// Ensure every readable Case on disk is linked to an `AssetProgram` and syncs its
-    /// Scope + Cognition into `platform/programs/<program_id>/program.json`.
+    /// Scope + Cognition + shared vault (`auth_profiles.json` / `RECON_STATE.md`) non-destructively.
     pub fn sync_programs_and_migrate_orphans(&self) {
         let pstore = self.program_store();
         for (_case_id, dir) in self.list_case_dirs() {
@@ -107,19 +112,19 @@ impl AppState {
                 }
             };
             let _ = pstore.sync_from_case(&pid, &st);
-            // Carry over existing Case auth_profiles.json if Program shared vault is empty.
+            // Non-destructively merge Case `auth_profiles.json` (array or legacy object format)
+            // upward into Program shared vault (`#4`).
             let case_auth = dir.join("workspace/auth_profiles.json");
             if case_auth.is_file()
-                && pstore
-                    .read_shared_file(&pid, "auth_profiles.json")
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
                 && let Ok(raw) = fs::read_to_string(&case_auth)
                 && !raw.trim().is_empty()
             {
-                let _ = pstore.write_shared_file(&pid, "auth_profiles.json", &raw);
+                let existing_prog_auth = pstore.read_shared_file(&pid, "auth_profiles.json");
+                if let Ok(merged) = merge_auth_profiles_json(existing_prog_auth.as_deref(), &raw)
+                    && existing_prog_auth.as_deref() != Some(merged.as_str())
+                {
+                    let _ = pstore.write_shared_file(&pid, "auth_profiles.json", &merged);
+                }
             }
         }
     }
@@ -172,25 +177,13 @@ impl AppState {
     pub fn save_providers_disk(&self, list: &[ProviderConfig]) -> std::io::Result<()> {
         let path = self.root_dir.join("platform/providers.json");
         let bytes = serde_json::to_vec_pretty(list).unwrap_or_else(|_| b"[]".to_vec());
-        fs::write(&path, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        atomic_write_0600(&path, &bytes)
     }
 
     pub fn save_mcp_configs_disk(&self, list: &[McpServerConfig]) -> std::io::Result<()> {
         let path = self.root_dir.join("platform/mcp.json");
         let bytes = serde_json::to_vec_pretty(list).unwrap_or_else(|_| b"[]".to_vec());
-        fs::write(&path, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        atomic_write_0600(&path, &bytes)
     }
 
     /// Best-effort reconnect of bundled `chrome-hook` browser engine + persisted MCP servers on startup.
@@ -225,7 +218,7 @@ impl AppState {
             }
         }
         for cfg in configs {
-            if !cfg.enabled {
+            if !cfg.is_active() {
                 continue;
             }
             match self.mcp_registry.connect_server(&cfg).await {
@@ -256,21 +249,236 @@ pub fn valid_case_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+fn profile_entry_key(obj: &Map<String, Value>) -> Option<String> {
+    for field in ["role", "name", "id"] {
+        if let Some(s) = obj.get(field).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Normalize either `[ { "role"|"name": ... }, ... ]` or legacy `{ "role_a": { ... } }` into a
+/// canonical `Vec<Value>` of profile objects preserving both Web Console (`role`/`header_name`/`header_value`)
+/// and Agent (`name`/`bearer`/`cookies`/`headers`) schemas.
+pub fn parse_auth_profiles_list(raw: &str) -> Result<Vec<Value>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("invalid auth_profiles.json JSON: {e}"))?;
+    match parsed {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Value::Object(mut obj) = item
+                    && let Some(key) = profile_entry_key(&obj)
+                {
+                    if !obj.contains_key("name") {
+                        obj.insert("name".into(), Value::String(key.clone()));
+                    }
+                    if !obj.contains_key("role") {
+                        obj.insert("role".into(), Value::String(key));
+                    }
+                    out.push(Value::Object(obj));
+                }
+            }
+            Ok(out)
+        }
+        Value::Object(mut map) => {
+            // Single profile object vs legacy map `{ "user_a": { ... } }`.
+            if let Some(key) = profile_entry_key(&map)
+                && (map.contains_key("cookies")
+                    || map.contains_key("headers")
+                    || map.contains_key("bearer")
+                    || map.contains_key("token")
+                    || map.contains_key("header_name")
+                    || map.contains_key("header_value"))
+            {
+                if !map.contains_key("name") {
+                    map.insert("name".into(), Value::String(key.clone()));
+                }
+                if !map.contains_key("role") {
+                    map.insert("role".into(), Value::String(key));
+                }
+                return Ok(vec![Value::Object(map)]);
+            }
+            let mut out = Vec::with_capacity(map.len());
+            for (role_name, val) in map {
+                let rname = role_name.trim().to_string();
+                if rname.is_empty() {
+                    continue;
+                }
+                match val {
+                    Value::Object(mut inner) => {
+                        inner.insert("name".into(), Value::String(rname.clone()));
+                        inner.insert("role".into(), Value::String(rname));
+                        out.push(Value::Object(inner));
+                    }
+                    Value::String(tok) => {
+                        let mut inner = Map::new();
+                        inner.insert("name".into(), Value::String(rname.clone()));
+                        inner.insert("role".into(), Value::String(rname));
+                        if tok.contains('=') {
+                            inner.insert("cookies".into(), Value::String(tok));
+                        } else {
+                            inner.insert("bearer".into(), Value::String(tok));
+                        }
+                        out.push(Value::Object(inner));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("auth_profiles.json must be a JSON array or role object".into()),
+    }
+}
+
+/// Non-destructively merge `incoming` `auth_profiles.json` onto `existing` by profile `role`/`name` (`#4`).
+pub fn merge_auth_profiles_json(existing: Option<&str>, incoming: &str) -> Result<String, String> {
+    let mut merged = existing
+        .map(parse_auth_profiles_list)
+        .transpose()?
+        .unwrap_or_default();
+    let incoming_list = parse_auth_profiles_list(incoming)?;
+    for entry in incoming_list {
+        let Some(name) = entry.as_object().and_then(profile_entry_key) else {
+            continue;
+        };
+        if let Some(slot) = merged.iter_mut().find(|e| {
+            e.as_object()
+                .and_then(profile_entry_key)
+                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+        }) {
+            *slot = entry;
+        } else {
+            merged.push(entry);
+        }
+    }
+    serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())
+}
+
+/// Non-destructively merge `RECON_STATE.md` edits so saving in Program view or Case view
+/// never wipes lines concurrently appended by Swarm Workers or sibling Cases (`#4`).
+pub fn merge_recon_markdown(existing: Option<&str>, incoming: &str) -> String {
+    let old_txt = existing.unwrap_or("").trim();
+    let new_txt = incoming.trim();
+    if new_txt.is_empty() {
+        return if old_txt.is_empty() {
+            String::new()
+        } else {
+            format!("{old_txt}\n")
+        };
+    }
+    if old_txt.is_empty() || new_txt == old_txt || new_txt.contains(old_txt) {
+        return format!("{new_txt}\n");
+    }
+    let new_lines: std::collections::HashSet<&str> = new_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut preserved_tail = Vec::new();
+    for line in old_txt.lines() {
+        let t = line.trim();
+        if !t.is_empty() && !t.starts_with('#') && !new_lines.contains(t) {
+            preserved_tail.push(line);
+        }
+    }
+    if preserved_tail.is_empty() {
+        format!("{new_txt}\n")
+    } else {
+        format!("{new_txt}\n\n{}\n", preserved_tail.join("\n"))
+    }
+}
+
+fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PLATFORM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let tmp = parent.join(format!(".tmp.{}.{ts}.{seq}.{fname}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn backup_corrupt_platform_file(path: &Path, label: &str, raw: &[u8], err: &dyn std::fmt::Display) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bak = path.with_extension(format!("json.corrupt-{ts}.bak"));
+    let _ = atomic_write_0600(&bak, raw);
+    tracing::warn!(
+        file = %path.display(),
+        backup = %bak.display(),
+        error = %err,
+        "Failed to parse {label}; backed up corrupt file instead of silently overwriting"
+    );
+}
+
 fn load_mcp_configs(root_dir: &Path) -> Vec<McpServerConfig> {
     let path = root_dir.join("platform/mcp.json");
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<McpServerConfig>>(&bytes).ok())
-        .unwrap_or_default()
+    let Ok(bytes) = fs::read(&path) else {
+        return Vec::new();
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Vec::new();
+    }
+    match serde_json::from_slice::<Vec<McpServerConfig>>(&bytes) {
+        Ok(list) => list,
+        Err(err) => {
+            backup_corrupt_platform_file(&path, "platform/mcp.json", &bytes, &err);
+            Vec::new()
+        }
+    }
 }
 
 fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
     let path = root_dir.join("platform/providers.json");
     if let Ok(bytes) = fs::read(&path)
-        && let Ok(list) = serde_json::from_slice::<Vec<ProviderConfig>>(&bytes)
-        && !list.is_empty()
+        && !bytes.iter().all(|b| b.is_ascii_whitespace())
     {
-        return list;
+        match serde_json::from_slice::<Vec<ProviderConfig>>(&bytes) {
+            Ok(list) if !list.is_empty() => return list,
+            Ok(_) => {}
+            Err(err) => {
+                backup_corrupt_platform_file(&path, "platform/providers.json", &bytes, &err);
+            }
+        }
     }
     let mut seeded = Vec::new();
     if let Ok(key) = std::env::var("OPENAI_API_KEY")
@@ -334,6 +542,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             fast_model: Some("gemini-2.5-flash".into()),
         });
     }
+    let _ = json!({}); // keep json macro used cleanly
     seeded
 }
 

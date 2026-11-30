@@ -43,7 +43,7 @@ flowchart TB
         Palace["MindPalace 跨项目脱敏机制卡片库 (mind_palace.rs)"]
     end
 
-    SPA <-->|"HTTP REST + EventSource SSE"| Auth
+    SPA <-->|"HTTP REST + Fetch SSE (Bearer Header)"| Auth
     Auth --> Routes
     Routes --> Report
     Routes --> Engine
@@ -150,12 +150,12 @@ stateDiagram-v2
    - **真实手机号短信防轰炸**：`RuntimeBroker` 自动识别发往短信/OTP 发送端点的请求，限制同一真实手机号在案例周期内的触发次数，强制引导使用 `10000000000` 等不可路由测试号测速率逻辑；
    - **路径监禁（Path Jail）**：`LocalWorkspaceSandbox` 校验所有相对路径并拒绝符号链接逃逸（Symlink Escape），强制每个 Worker 在 `workspace/intents/<id>/` 内读写临时文件。
 4. **操作员硬禁令（`BoundaryPolicy.deny_rules`）**
-   - 由操作员经 API / 控制台登记，或从操作员对话里点名的两级以上路径自动派生；在 `RuntimeBroker::http_request` / `http_batch` 预检 / `browser_render`、`EgressProxy` 与 shell 命令文本四处强制执行，先于 Scope 与风险分级；
+   - 由操作员经 API / 控制台登记，或从操作员对话里点名的两级以上路径自动派生；路径比对前统一执行百分号解码（含 `%2f`）、点段规约与重复斜杠折叠，并在 `RuntimeBroker::http_request` / `http_batch` 预检 / `browser_render`、`chrome-hook` 导航与 `browser_replay`（`resolve_only=true` 预解析实际请求 URL/Method）、`EgressProxy` 以及 shell 命令文本处强制执行，先于 Scope 与风险分级；
    - 约束所有 actor，包括 `Verifier` 重放与操作员自己的重放；解除后规则保留为 `active = false` 的历史，不会被旧对话重新激活。
 5. **强制执行的边界（如实声明）**
-   - `LocalWorkspace` 沙箱就是在宿主机上执行。脚本用原始 socket、或用 `--noproxy` 这类不遵守代理环境变量的方式发出的流量，不经过 `EgressProxy`；沙箱固定的 `NO_PROXY` 含回环地址；
-   - 内嵌 `chrome-hook` 浏览器的流量不经 Case 的 `EgressProxy`，其桥接参数（`user_data_dir` / `path` / `host` / `proxy`）原样透传；
-   - 这两处已登记为 `P4-SHELL-SCOPE-ADVISORY` 与 `P4-CHROMEHOOK-PARAM-GUARD`，未修复前不要把“所有出站都受控”当作保证。
+   - `EgressProxy` 对明文 HTTP 请求校验完整 URL/路径，对 `HTTPS CONNECT` 隧道强制执行主机级 Scope、DNS 解析防内网逃逸（`validate_resolved_target_addrs` 阻断未授权回环/私网/链路本地 IP）以及整站 `/*` 禁令；由于代理不对目标 TLS 做默认 MITM 解密，加密隧道内的子路径禁令由原生 `http_request`/`http_batch`、命令文本预检与 `holmes_http.py` 禁令过滤共同保障；
+   - `LocalWorkspace` 沙箱在宿主机用户态运行，脚本若使用原始 TCP socket 或显式 `--noproxy` 则不经过 `EgressProxy`；
+   - 内嵌 `chrome-hook` 已通过 `P4-CHROMEHOOK-PARAM-GUARD` 剥离高危启动参数并校验工具层传入的导航/重放 URL，但页面加载后由目标站点自身前端脚本发起的第三方子资源请求仍由 Chromium 直接发出（或经所配 `upstream_proxy`）。
 
 ---
 
@@ -191,12 +191,12 @@ flowchart LR
 ## 6. 安全控制面与报告引擎（`holmes-server`）
 
 1. **控制台自身安全基线（`auth.rs`）**
-   - 仅监听 `127.0.0.1:<PORT>`；中间件强制校验 `Host` 头匹配回环地址与绑定端口，阻断恶意网页通过浏览器发起 DNS Rebinding 攻击；
-   - 所有 `/api/*` 路由强制执行常量时间（Constant-Time）Bearer Token 比对（支持 `Authorization` 头与受限 SSE `token` 参数）。
-2. **多格式可交付报告生成（`report.rs`）**
-   - 自动过滤已归并或驳回（`FindingStatus::Rejected`）的条目；
-   - **SRC 级 Markdown 报告**：按严重度排序，输出漏洞摘要、业务危害、修复建议、复现契约，并直接从 `artifacts/` 读取并内联展开脱敏截断后的原始 **HTTP Request / Response 报文代码块** 或命令输出，可直接复制提交至各大 SRC 平台；
-   - 同时支持结构化 **JSON** 与标准 **SARIF 2.1.0** 导出，以及跨子案件汇总的 **`AssetProgram` 资产全景评估报告**。
+   - 默认仅监听回环地址 `127.0.0.1:<PORT>`（支持 IPv6 `[::1]:<PORT>`）；中间件强制校验 `Host` 头匹配绑定主机与端口，阻断恶意网页通过浏览器发起 DNS Rebinding 攻击；
+   - 所有 `/api/*` 路由（含基于 `fetch` 流式读取的 `/api/cases/{id}/stream` SSE 端点）统一强制执行常量时间（Constant-Time）`Authorization: Bearer <token>` 请求头比对，绝不通过 URL Query 参数传递 Token，防止凭据落入代理或历史日志。
+2. **多格式可交付报告生成与脱敏隔离（`report.rs` & `mind_palace.rs`）**
+   - 默认自动过滤已归并或驳回（`FindingStatus::Rejected`）的条目（可通过 `?include_rejected=1` 显式包含），并在 Markdown 与 JSON 导出的原始 HTTP 报文、命令 PoC 输出及 `VerificationSpec` 中默认脱敏 `Cookie`、`Authorization`、Bearer/JWT、API Key 等敏感凭据（仅在显式指定 `?include_secrets=1` 时保留原始值）；
+   - **SRC 级 Markdown 报告**：按严重度排序，输出漏洞摘要、业务危害、修复建议、复现契约，并直接从 `artifacts/` 读取并内联展开脱敏截断后的原始 **HTTP Request / Response 报文代码块** 或命令输出；
+   - 同时支持结构化 **JSON** 与标准 **SARIF 2.1.0**（携带精确引擎版本号）导出，以及跨子案件汇总的 **`AssetProgram` 资产全景评估报告**；签字沉淀入 `Mind Palace` 的卡片自动擦除客户主机名、邮箱、手机号与内联凭据，并默认将 `allowed_case_ids` 限定于同一 `AssetProgram` 内的关联案件。
 
 ---
 
@@ -234,4 +234,4 @@ flowchart LR
 
 ### 7.5 消融开关
 
-`MissionConfig.ablation`（`AblationSwitches`）有四个开关：`endpoint_ledger`、`http_batch`、`lineage_capsule`、`stall_guard`，常规任务全开。关掉的子系统对 agent 不可见：工具不在工具集里、执行期也会被拒、提示词里没有对应段落。全关时 Worker 系统提示词与改造前逐字节一致。
+`MissionConfig.ablation`（`AblationSwitches`）有四个开关：`endpoint_ledger`、`http_batch`、`lineage_capsule`、`stall_guard`，常规任务全开。关掉的子系统对 agent 不可见：工具不在工具集里、执行期也会被拒、提示词里没有对应段落（其中关闭 `lineage_capsule` 时也会同步关闭 Worker 进程内的 `StickyBranchState` 热上下文延续，杜绝跨尝试记忆侧信道）。全关时 Worker 系统提示词与改造前逐字节一致。

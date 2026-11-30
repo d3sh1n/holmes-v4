@@ -253,9 +253,11 @@ impl MindPalaceStore {
             bytes.len() <= MAX_INDEX_BYTES,
             "Mind Palace index exceeds size limit",
         )?;
-        let tmp = self
-            .directory
-            .join(format!(".index.tmp.{}", std::process::id()));
+        let tmp = self.directory.join(format!(
+            ".index.tmp.{}.{}",
+            std::process::id(),
+            unix_millis()
+        ));
         let mut opts = OpenOptions::new();
         opts.create(true).truncate(true).write(true);
         #[cfg(unix)]
@@ -264,13 +266,20 @@ impl MindPalaceStore {
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-        fs::rename(&tmp, self.index_path())?;
+        if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_data()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp, self.index_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
     /// Publish an `EpisodicCard` into the Mind Palace with explicit ACL and retention TTL.
+    /// Automatically prunes expired or revoked entries before checking capacity, and refuses
+    /// to silently resurrect a previously revoked entry ID.
     pub fn publish(
         &self,
         kind: MindPalaceKind,
@@ -287,11 +296,23 @@ impl MindPalaceStore {
         let lock = self.open_lock()?;
         lock.lock_exclusive()?;
         let mut doc = self.load_unlocked()?;
+        let now = unix_millis();
+        if let Some(existing) = doc.entries.get(&card.id)
+            && existing.revoked
+        {
+            return Err(Error::Denied(format!(
+                "Mind Palace entry '{}' was previously revoked; publish under a new card id",
+                card.id
+            )));
+        }
+        // Reclaim expired and revoked slots (excluding the incoming id already checked above)
+        // so long-running deployments do not hit the 1024-entry ceiling on dead entries.
+        doc.entries
+            .retain(|_, e| !e.revoked && e.expires_at_ms > now);
         ensure(
-            doc.entries.len() < MAX_ENTRIES,
+            doc.entries.contains_key(&card.id) || doc.entries.len() < MAX_ENTRIES,
             "Mind Palace entry limit reached",
         )?;
-        let now = unix_millis();
         let expires_at_ms = now.saturating_add(ttl_days.saturating_mul(DAY_MS));
         let entry = MindPalaceEntry {
             id: card.id.clone(),
@@ -362,7 +383,9 @@ impl MindPalaceStore {
             .filter(|e| {
                 !e.revoked
                     && e.expires_at_ms > now
-                    && (e.allowed_case_ids.is_empty() || e.allowed_case_ids.contains(case_id))
+                    && (case_id == "*"
+                        || e.allowed_case_ids.is_empty()
+                        || e.allowed_case_ids.contains(case_id))
             })
             .filter(|e| query.class.is_none_or(|c| e.card.class == c))
             .filter(|e| query.tag.as_deref().is_none_or(|t| e.card.tags.contains(t)))

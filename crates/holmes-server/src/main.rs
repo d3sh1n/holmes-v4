@@ -109,13 +109,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             let root = root.unwrap_or_else(default_platform_root);
-            let token = explicit_token
-                .or_else(|| {
-                    std::env::var("HOLMES_OPERATOR_TOKEN")
-                        .ok()
-                        .filter(|s| s.len() >= 16)
-                })
-                .unwrap_or_else(generate_operator_token);
+            let (token, token_generated) = match explicit_token {
+                Some(tok) => (tok, false),
+                None => match std::env::var("HOLMES_OPERATOR_TOKEN") {
+                    Ok(env_tok) if !env_tok.is_empty() => {
+                        if env_tok.len() < 16 {
+                            return Err(
+                                "HOLMES_OPERATOR_TOKEN must be at least 16 characters".into()
+                            );
+                        }
+                        (env_tok, false)
+                    }
+                    _ => (generate_operator_token(), true),
+                },
+            };
 
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -128,7 +135,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Holmes v{VERSION} — AI-Native Security Research Platform");
             println!("Platform root : {}", root.display());
             println!("Console URL   : http://{bound}/");
-            println!("Operator Token: {token}");
+            if token_generated {
+                println!("Operator Token: {token}");
+            } else {
+                println!(
+                    "Operator Token: (supplied via --token / HOLMES_OPERATOR_TOKEN; hidden from stdout)"
+                );
+            }
             println!(
                 "(Loopback-only bind · Host DNS-Rebinding guard · Bearer Auth enforced on all /api/* routes)"
             );
@@ -192,11 +205,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .next()
                 .ok_or("usage: holmes report <CASE_DIR> [md|json|sarif]")?;
             let fmt = args.next().unwrap_or_else(|| "md".into());
-            let state = CaseStore::new(case_dir).read_arc()?;
+            let store = CaseStore::new(case_dir);
+            let state = store.read_arc()?;
             match fmt.as_str() {
                 "json" => println!("{}", report::json_report(&state)),
                 "sarif" => println!("{}", report::sarif_report(&state)),
-                _ => println!("{}", report::markdown_report(&state)),
+                _ => println!(
+                    "{}",
+                    report::markdown_report_with_store(&state, Some(&store))
+                ),
             }
         }
         "open" => {
@@ -219,8 +236,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--org" => {
                         i += 1;
                         let name = rest.get(i).ok_or("--org requires a name")?.clone();
+                        let slug = holmes_kernel::sanitize_slug(&name);
+                        let id = if slug.is_empty() {
+                            format!("org-{}", targets.len() + 1)
+                        } else {
+                            format!("org-{slug}")
+                        };
                         targets.push(TargetSpec::Organization {
-                            id: format!("org-{}", targets.len() + 1),
+                            id,
                             name,
                             aliases: Vec::new(),
                             icp_or_asn: None,
@@ -252,9 +275,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--host" => {
                         i += 1;
                         let val = rest.get(i).ok_or("--host requires host[:port]")?;
-                        let (host, port) = match val.rsplit_once(':') {
-                            Some((h, p)) if !h.contains(':') => (h.to_string(), p.parse().ok()),
-                            _ => (val.clone(), None),
+                        let trimmed = val.trim();
+                        let (host, port) = if let Some(rest_v6) = trimmed.strip_prefix('[') {
+                            if let Some((v6, p_str)) = rest_v6.split_once("]:") {
+                                let p = p_str
+                                    .parse::<u16>()
+                                    .map_err(|_| format!("invalid port in --host '{val}'"))?;
+                                (v6.to_string(), Some(p))
+                            } else if let Some(v6) = rest_v6.strip_suffix(']') {
+                                (v6.to_string(), None)
+                            } else {
+                                return Err(format!("invalid bracketed IPv6 --host '{val}'").into());
+                            }
+                        } else {
+                            match trimmed.rsplit_once(':') {
+                                Some((h, p)) if !h.contains(':') => {
+                                    let parsed_p = p
+                                        .parse::<u16>()
+                                        .map_err(|_| format!("invalid port in --host '{val}'"))?;
+                                    (h.to_string(), Some(parsed_p))
+                                }
+                                _ => (trimmed.to_string(), None),
+                            }
                         };
                         targets.push(TargetSpec::HostPort {
                             host,
@@ -632,6 +674,13 @@ async fn run_eval_ablation_cli(flags: Vec<String>) -> Result<(), Box<dyn std::er
     println!("\n=== Ablation Summary ===");
     println!("{}", render_markdown(&report));
     println!("Full report   : {}", json_path.display());
+    if !report.run_errors.is_empty() {
+        eprintln!(
+            "eval-ablation encountered {} run error(s); refusing exit 0.",
+            report.run_errors.len()
+        );
+        std::process::exit(1);
+    }
     Ok(())
 }
 

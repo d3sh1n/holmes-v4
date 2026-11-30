@@ -111,16 +111,16 @@ sequenceDiagram
 ### 4.2 自动预埋 JS Hook 与 Worker 槽位隔离
 当 `Worker` 调用精选的 13 个 `mcp__chrome-hook__*` 工具之一（如 `browser_launch`）时，`ToolExecutor` 在底层自动完成四项透明注入：
 1. **命名空间与代理绑定**：强制注入 `project = <case_id>` 与案件当前 `upstream_proxy`（如 Burp `127.0.0.1:8080`）；
-2. **每 Worker 私有会话槽位**：将 `slot` 自动重写为 `worker-N`（及双账号对比槽位 `worker-N-b`），并在该 Worker 结束当前 `Intent` 时自动调用 `browser_close` 回收 Chromium 标签与内存；
-3. **主世界（Main-World）JS 加解密与网络 Hook 自动预载**：启动页面前自动将 `tools/hooks/{crypto_log.js, xhr_log.js, fetch_log.js}` 作为 `init_script` 注入，Hook `CryptoJS`、`WebCrypto subtle`、`JSEncrypt`、`JSON.stringify`、`XMLHttpRequest` 与 `fetch`；Worker 只需调用 `browser_eval(dump_hooks=true)`（以 `isolated_context=False` 运行于页面主世界）即可直接读取明文入参、密钥、IV 与调用栈；
-4. **登录态零配置入库唤醒**：每当 `browser_action` / `browser_storage_save` 捕获到目标域的新有效 Cookie 或 `Authorization` JWT 时，`sync_chrome_hook_session_to_case` 自动将其归一化合并写入 `workspace/auth_profiles.json` 并登记 `auth_session` 原语，瞬间唤醒所有挂起的鉴权后任务。
+2. **每 Worker 私有会话槽位与重放预检**：将 `slot` 自动重写为 `worker-N`（及双账号对比槽位 `worker-N-b`），并在该 Worker 结束当前 `Intent` 时自动调用 `browser_close` 回收 Chromium 标签与内存；调用 `browser_replay` 时先通过 `resolve_only=true` 提取实际待发 URL 与 HTTP Method，经过 Scope、操作员硬禁令与 Risk Gate #1 审批通过后才允许浏览器真正发包；
+3. **主世界（Main-World）JS 加解密与网络 Hook 自动预载**：启动页面前自动将 `tools/hooks/{crypto_log.js, xhr_log.js, fetch_log.js}` 作为 `init_script` 注入，原生 Hook `CryptoJS`、`WebCrypto crypto.subtle.{encrypt,decrypt,sign,importKey}`、`JSEncrypt`、`JSON.stringify`、`XMLHttpRequest` 与 `fetch`；Worker 只需调用 `browser_eval(dump_hooks=true)`（以 `isolated_context=False` 运行于页面主世界）即可直接读取 UTF-8 明文入参、密钥、IV 与调用栈；
+4. **登录态精准鉴别与入库唤醒**：每当 `browser_action` / `browser_storage_save` 捕获到目标域的新有效认证 Cookie（自动排除 `_ga`、`csrf_token`、`locale` 等匿名追踪/CSRF 辅助 Cookie）或真实 `Authorization` JWT/Bearer 令牌时，`sync_chrome_hook_session_to_case` 才将其归一化合并写入 `workspace/auth_profiles.json` 并登记 `auth_session` 原语，瞬间唤醒所有挂起的鉴权后任务。
 
 ---
 
 ## 5. 协议级实战战法手册（Playbooks）与受控凭证保险箱
 
 ### 5.1 按意图自动挂载协议 Playbook 与驻留分支热上下文（`build_worker_tactical_playbook_and_context` + `StickyBranchState`）
-- **同分支驻留热上下文延续（Sticky Branch Worker）**：当同一 `Worker` 结束前序意图并产生新 `Primitive`、续接意图（`parent_intent_id`）或同目标下游 `Chain` / `DeepDive` 任务时，优先认领关联下游节点，自动携带前一步提取的原语摘要、结论与工具轨迹，并在同目标连续攻坚期间保持隔离浏览器会话槽位不断开，打通“前端逆向提取密钥 → 加密登录 → 鉴权后深挖”与“配置泄露 → 内网 SSRF”等多步攻击链。
+- **同分支驻留热上下文延续（Sticky Branch Worker）**：当同一 `Worker` 结束前序意图并产生新 `Primitive`、续接意图（`parent_intent_id`）或同目标下游 `Chain` / `DeepDive` 任务时（且消融开关 `ablation.lineage_capsule` 开启），优先认领关联下游节点，自动携带前一步提取的原语摘要、结论与工具轨迹，并在同目标连续攻坚期间保持隔离浏览器会话槽位不断开，打通“前端逆向提取密钥 → 加密登录 → 鉴权后深挖”与“配置泄露 → 内网 SSRF”等多步攻击链。
 - **GraphQL / 批量数据导出战法**：当任务命中 `graphql` 或 `batchExport` 时，自动挂载四步实战规程（① 明确区分破坏性写操作与 `pageSize: 1` / `limit: 1` 最小化只读查询，严禁自我阉割为只发缺参报错包；② 探测 `__schema` / `__type` 内省与近似字段名错误回显；③ 测试未授权敏感字段投影、关联对象嵌套穿透与跨租户过滤条件篡改；④ 结合 `auth_diff_probe` 做多主体差分与查询参数注入）。
 - **批量赋值与对象状态提权战法**：当任务涉及 `profile` / `account` / `role` / `user` / `setting` 等状态接口时，对比 `GET` 返回的权限/归属字段并测试在 `POST`/`PUT`/`PATCH` 中注入 `role` / `isAdmin` / `tenantId` 等敏感属性，随后二次 `GET` 验证状态持久化。
 - **前端 JS 包与客户端加解密逆向战法**：当任务涉及登录加密、签名或前端 Bundle 时，自动引导定位硬编码 AES/RSA/HMAC 密钥与 IV，编写 `holmes_http` 脚本复现加签登录并通过 `save_auth_profile` 落盘新会话。
@@ -128,9 +128,9 @@ sequenceDiagram
 - **布尔/差分注入与后台 XSS 战法**：对搜索/过滤参数对比永真与永假布尔条件响应长度差异；对 XSS 候选点强制验证真实 HTML/DOM 渲染上下文，排除纯 `application/json` 转义回显误报。
 - **反工作区考古预算**：启动时直接向 Worker 注入已注册 `crystallized_tools` 清单，硬性规定本地文件读取 `<= 2` 轮，立即进入实网探测或复用结晶脚本。
 
-### 5.2 受控凭证保险箱（Controlled Credential Vault）
+### 5.2 受控凭证保险箱与侦察板无损合并（Controlled Credential Vault & Recon Merge）
 - 提供一等工具 `save_auth_profile(role, header_name, header_value, headers?, notes?)`；
-- 对任何经由 `fs_write("auth_profiles.json")` 写入的旧式对象字典（如 `{"_comment": ..., "profiles": {"user_a": ...}}`）自动执行递归解包、剥离 `_` 前缀元字段，并与既有角色无损合并为统一的 **标准 JSON 数组 Schema**，确保前端「凭证保险箱」面板、`auth_diff_probe` 与 `Verifier` 会话轮换始终 100% 兼容。
+- 对任何经由 `fs_write("auth_profiles.json")` 或 Web 控制台写入的多形态结构（前端 `role`/`header_name`/`header_value`、Agent `name`/`bearer`/`cookies` 以及旧式对象字典）统一在服务端锁保护下执行无损归一化合并（显式删除时才传 `replace: true`），并对 `RECON_STATE.md` 按章节段落去重合并，杜绝控制台陈旧草稿覆盖后台 Worker 刚写入的侦察成果。
 
 ---
 

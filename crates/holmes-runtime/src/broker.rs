@@ -4,9 +4,10 @@
 //! stateful target slots, enforces per-host rate limits, supports Gen-4 tool
 //! crystallization, and runs multi-domain Truth Gate #2 verifications.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,11 +29,15 @@ use uuid::Uuid;
 
 use crate::approval::ApprovalHub;
 use crate::proxy::EgressProxy;
-use crate::sandbox::{CommandSpec, DockerSandbox, LocalWorkspaceSandbox, safe_join_relative};
+use crate::sandbox::{
+    CommandSpec, DockerSandbox, LocalWorkspaceSandbox, open_nofollow_read, resolve_jailed_path,
+    write_nofollow_file,
+};
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
 
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_READ_BYTES: usize = 512 * 1024;
+const MAX_HTTP_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_SEARCH_HITS_PER_LINE: usize = 6;
@@ -190,7 +195,8 @@ pub struct RuntimeBroker {
     host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
     slot_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     slot_cookies: Arc<Mutex<HashMap<String, BTreeMap<String, String>>>>,
-    sms_real_phone_dispatches: Arc<Mutex<std::collections::HashSet<String>>>,
+    sms_real_phone_dispatches: Arc<Mutex<HashSet<String>>>,
+    dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
     fs_write_lock: Arc<Mutex<()>>,
     proxy: Arc<tokio::sync::Mutex<Option<EgressProxy>>>,
     approval_timeout: Duration,
@@ -216,6 +222,7 @@ impl RuntimeBroker {
         {
             let _ = LocalWorkspaceSandbox::new(store.workspace_dir()).prepare();
         }
+        let persisted_sms = load_persisted_sms_dispatches(store.directory());
         Ok(Self {
             store,
             approvals,
@@ -224,7 +231,8 @@ impl RuntimeBroker {
             host_last_req: Arc::new(Mutex::new(HashMap::new())),
             slot_locks: Arc::new(Mutex::new(HashMap::new())),
             slot_cookies: Arc::new(Mutex::new(HashMap::new())),
-            sms_real_phone_dispatches: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            sms_real_phone_dispatches: Arc::new(Mutex::new(persisted_sms)),
+            dns_overrides: Arc::new(Mutex::new(HashMap::new())),
             fs_write_lock: Arc::new(Mutex::new(())),
             proxy: Arc::new(tokio::sync::Mutex::new(None)),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
@@ -234,6 +242,55 @@ impl RuntimeBroker {
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
         self.approval_timeout = timeout;
         self
+    }
+
+    /// Inject deterministic hostname -> IP resolution overrides (used by loopback security tests).
+    pub fn set_dns_override(&self, host: &str, ips: Vec<IpAddr>) {
+        if let Ok(mut g) = self.dns_overrides.lock() {
+            g.insert(
+                host.trim().trim_matches(['[', ']']).to_ascii_lowercase(),
+                ips,
+            );
+        }
+    }
+
+    /// Validate an effective HTTP/HTTPS URL against Case Scope, operator bans, and DNS/private-IP
+    /// SSRF guards (used by MCP `browser_replay` preflight as well as native runtime gates).
+    pub async fn validate_effective_url_target(
+        &self,
+        state: &CaseState,
+        url_str: &str,
+    ) -> Result<Url> {
+        let parsed = Url::parse(url_str.trim())
+            .map_err(|e| RuntimeError::Denied(format!("invalid URL '{url_str}': {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(RuntimeError::Denied(
+                "only http/https URLs are supported".into(),
+            ));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| RuntimeError::Denied("URL is missing host".into()))?;
+        let port = parsed.port_or_known_default();
+        if let Some(rule) = state.policy.denied_by(host, parsed.path()) {
+            return Err(operator_ban_error(rule));
+        }
+        if !state.is_network_in_scope(host, port) {
+            return Err(RuntimeError::Denied(format!(
+                "target '{host}' is outside authorized Case Scope"
+            )));
+        }
+        let has_up = Self::effective_upstream_proxy_checked(state)?.is_some();
+        let target_port = port.unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+        let _ = resolve_and_validate_target_addrs(
+            state,
+            host,
+            target_port,
+            &self.dns_overrides,
+            has_up,
+        )
+        .await?;
+        Ok(parsed)
     }
 
     pub fn store(&self) -> &CaseStore {
@@ -252,9 +309,10 @@ impl RuntimeBroker {
         self.events.subscribe()
     }
 
-    /// Resolve effective upstream proxy (`CaseState.policy.upstream_proxy` or `HOLMES_UPSTREAM_PROXY` env).
-    pub fn effective_upstream_proxy(state: &CaseState) -> Option<String> {
-        state.policy.normalized_upstream_proxy().or_else(|| {
+    /// Fail-closed validation of `CaseState.policy.upstream_proxy` or `HOLMES_UPSTREAM_PROXY`.
+    /// Never silently drops a malformed or unsupported proxy URL back to direct egress.
+    pub fn effective_upstream_proxy_checked(state: &CaseState) -> Result<Option<String>> {
+        let candidate = state.policy.normalized_upstream_proxy().or_else(|| {
             std::env::var("HOLMES_UPSTREAM_PROXY")
                 .ok()
                 .map(|v| v.trim().to_string())
@@ -266,7 +324,28 @@ impl RuntimeBroker {
                         format!("http://{}", raw.trim_end_matches('/'))
                     }
                 })
-        })
+        });
+        let Some(raw) = candidate else {
+            return Ok(None);
+        };
+        let parsed = Url::parse(&raw).map_err(|e| {
+            RuntimeError::Denied(format!(
+                "invalid upstream proxy '{raw}' (fail-closed, refusing direct egress): {e}"
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+            || parsed.host_str().is_none()
+        {
+            return Err(RuntimeError::Denied(format!(
+                "unsupported upstream proxy '{raw}' (expected http://, https://, socks5://, or socks5h:// with host)"
+            )));
+        }
+        Ok(Some(raw))
+    }
+
+    /// Resolve effective upstream proxy (`CaseState.policy.upstream_proxy` or `HOLMES_UPSTREAM_PROXY` env).
+    pub fn effective_upstream_proxy(state: &CaseState) -> Option<String> {
+        Self::effective_upstream_proxy_checked(state).ok().flatten()
     }
 
     /// Ensure per-intent isolated directory `workspace/intents/<safe_intent_id>` exists on disk
@@ -297,7 +376,7 @@ impl RuntimeBroker {
     }
 
     /// Start (or reuse) the Case's transparent `EgressProxy`.
-    /// Uses loopback-only bind for `LocalWorkspace` and bridge-reachable bind for networked Docker sandboxes.
+    /// Uses loopback-only bind for `LocalWorkspace` and authenticated bridge bind for networked Docker sandboxes.
     pub async fn ensure_proxy(&self) -> Result<String> {
         let mut guard = self.proxy.lock().await;
         if let Some(existing) = guard.as_ref() {
@@ -312,11 +391,14 @@ impl RuntimeBroker {
                 }
             )
         });
-        let proxy = EgressProxy::start_with_bind(
+        let proxy = EgressProxy::start_with_shared(
             self.store.clone(),
             self.approvals.clone(),
             self.events.clone(),
             allow_docker_bridge,
+            Arc::clone(&self.host_last_req),
+            Arc::clone(&self.sms_real_phone_dispatches),
+            Arc::clone(&self.dns_overrides),
         )
         .await?;
         let url = proxy.proxy_url();
@@ -327,6 +409,34 @@ impl RuntimeBroker {
     pub async fn proxy_info(&self) -> Option<(String, u16)> {
         let guard = self.proxy.lock().await;
         guard.as_ref().map(|p| (p.proxy_url(), p.addr().port()))
+    }
+
+    async fn proxy_full_info(&self) -> Option<(String, u16, Option<String>)> {
+        let guard = self.proxy.lock().await;
+        guard.as_ref().map(|p| {
+            (
+                p.proxy_url(),
+                p.addr().port(),
+                p.auth_token().map(ToOwned::to_owned),
+            )
+        })
+    }
+
+    /// Abort any in-flight EgressProxy client tunnels (e.g. on Pause or new host ban).
+    pub async fn abort_proxy_connections(&self) {
+        let guard = self.proxy.lock().await;
+        if let Some(p) = guard.as_ref() {
+            p.abort_active_connections();
+        }
+    }
+
+    /// Shut down the Case `EgressProxy` listener and abort all active client/tunnel tasks
+    /// (invoked on mission Stop and Case deletion so background tasks never recreate deleted ledgers).
+    pub async fn shutdown_proxy(&self) {
+        let mut guard = self.proxy.lock().await;
+        if let Some(p) = guard.take() {
+            p.shutdown();
+        }
     }
 
     pub fn resolve_approval(
@@ -350,15 +460,18 @@ impl RuntimeBroker {
     // Guardrails: operational state, budget, slot lock, rate limit, risk gate
     // -----------------------------------------------------------------------
 
-    fn ensure_runnable(&self) -> Result<Arc<CaseState>> {
+    fn ensure_runnable(&self, actor: ActorRole) -> Result<Arc<CaseState>> {
         let state = self.store.read_arc()?;
-        if state.operational_state != CaseOperationalState::Active {
+        let allowed_state =
+            actor == ActorRole::Verifier || state.operational_state == CaseOperationalState::Active;
+        if !allowed_state {
             return Err(RuntimeError::Denied(format!(
                 "Case '{}' is {:?}; execution blocked",
                 state.case_id, state.operational_state
             )));
         }
-        if let Some(max) = state.policy.max_executions
+        if actor != ActorRole::Verifier
+            && let Some(max) = state.policy.max_executions
             && state.executions.len() as u64 >= max
         {
             return Err(RuntimeError::Denied(format!(
@@ -403,6 +516,33 @@ impl RuntimeBroker {
         if let Some(wait) = sleep_for {
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// Public Risk Gate #1 entry point for out-of-broker network/browser actions
+    /// (such as `mcp:chrome-hook:browser_replay` after effective URL resolution).
+    pub async fn enforce_external_risk_gate(
+        &self,
+        state: &CaseState,
+        exec_id: &str,
+        actor: ActorRole,
+        actor_id: &str,
+        action_class: RiskActionClass,
+        target: Option<String>,
+        pattern_key: &str,
+        summary: &str,
+    ) -> Result<()> {
+        self.enforce_risk_gate(
+            state,
+            exec_id,
+            actor,
+            actor_id,
+            action_class,
+            target,
+            pattern_key,
+            summary,
+            false,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -471,7 +611,7 @@ impl RuntimeBroker {
         actor_id: &str,
         req: ShellExecRequest,
     ) -> Result<ShellExecResponse> {
-        let state = self.ensure_runnable()?;
+        let state = self.ensure_runnable(actor)?;
         let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let args_preview = format!("{} {}", req.command, req.args.join(" "))
             .trim()
@@ -529,6 +669,36 @@ impl RuntimeBroker {
             return Err(err);
         }
 
+        // Re-read fresh Case state after slot-lock and approval wait (#53.6).
+        let state = match self.ensure_runnable(actor).and_then(|fresh| {
+            if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&full_command_text) {
+                Err(operator_ban_error(rule))
+            } else {
+                Ok(fresh)
+            }
+        }) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "shell_exec".into(),
+                    target: req.target,
+                    args_preview,
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now_ms(),
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: req.intent_id,
+                    error: Some(err.to_string()),
+                    endpoint: None,
+                });
+                return Err(err);
+            }
+        };
+
         let started_at_ms = now_ms();
         let _ = self.events.send(RuntimeEvent::ExecutionStarted {
             case_id: state.case_id.clone(),
@@ -554,10 +724,6 @@ impl RuntimeBroker {
             stdin: req.stdin.as_ref().map(|s| s.as_bytes().to_vec()),
             timeout_secs: req.timeout_secs,
         };
-        // Scripts that use `tools/holmes_http.py` append one JSON line per request to the
-        // intent's receipt file; only the lines this execution writes are harvested.
-        // Pass an absolute workspace/container path so non-root `cwd` or `os.chdir()` inside
-        // scripts still writes to the exact file `harvest_script_receipts` reads.
         let receipts_rel = req
             .intent_id
             .as_deref()
@@ -587,18 +753,18 @@ impl RuntimeBroker {
             .map(|meta| meta.len())
             .unwrap_or(0);
 
-        let mut proxy_info = self.proxy_info().await;
-        if proxy_info.is_none() && actor == ActorRole::Operator {
+        let mut proxy_full = self.proxy_full_info().await;
+        if proxy_full.is_none() && matches!(actor, ActorRole::Operator | ActorRole::Verifier) {
             let _ = self.ensure_proxy().await;
-            proxy_info = self.proxy_info().await;
+            proxy_full = self.proxy_full_info().await;
         }
-        let upstream_proxy = Self::effective_upstream_proxy(&state);
+        let upstream_proxy = Self::effective_upstream_proxy_checked(&state)?;
         let output = match &state.policy.sandbox {
             SandboxMode::LocalWorkspace => {
                 LocalWorkspaceSandbox::new(self.store.workspace_dir())
                     .run(
                         &cmd_spec,
-                        proxy_info.as_ref().map(|(u, _)| u.as_str()),
+                        proxy_full.as_ref().map(|(u, _, _)| u.as_str()),
                         upstream_proxy.as_deref(),
                     )
                     .await?
@@ -608,6 +774,8 @@ impl RuntimeBroker {
                 network_enabled,
             } => {
                 let targets: Vec<TargetSpec> = state.targets.values().cloned().collect();
+                let p_port = proxy_full.as_ref().map(|(_, port, _)| *port);
+                let p_tok = proxy_full.as_ref().and_then(|(_, _, tok)| tok.as_deref());
                 DockerSandbox::new(
                     &state.case_id,
                     self.store.workspace_dir(),
@@ -618,7 +786,9 @@ impl RuntimeBroker {
                     &exec_id,
                     &cmd_spec,
                     &targets,
-                    proxy_info.map(|(_, port)| port),
+                    p_port,
+                    p_tok,
+                    upstream_proxy.as_deref(),
                 )
                 .await?
             }
@@ -713,7 +883,7 @@ impl RuntimeBroker {
         actor_id: &str,
         req: HttpProbeRequest,
     ) -> Result<HttpProbeResponse> {
-        let state = self.ensure_runnable()?;
+        let state = self.ensure_runnable(actor)?;
         let parsed = Url::parse(&req.url)
             .map_err(|e| RuntimeError::Denied(format!("invalid URL '{}': {e}", req.url)))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -729,14 +899,14 @@ impl RuntimeBroker {
         let method_upper = req.method.to_ascii_uppercase();
         let method = Method::from_bytes(method_upper.as_bytes())
             .map_err(|_| RuntimeError::Denied(format!("invalid HTTP method '{}'", req.method)))?;
+        let canonical_req_url = parsed.as_str().to_string();
+        let pattern_key = format!("{method_upper} {canonical_req_url}");
 
         // Operator bans come before scope and risk tiers and bind on every actor, so a
         // `Verifier` replay or the operator's own repeater cannot reach a banned endpoint.
         if let Some(rule) = state.policy.denied_by(&host, parsed.path()) {
             let err = operator_ban_error(rule);
             let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-            // The refusal is part of the coverage picture: the operator sees the agent
-            // aimed at a banned endpoint and was stopped.
             let endpoint = denied_observation(
                 &denied_id,
                 &method_upper,
@@ -752,7 +922,7 @@ impl RuntimeBroker {
                 actor_id: actor_id.to_string(),
                 tool: "http_request".into(),
                 target: Some(host),
-                args_preview: format!("{method_upper} {}", req.url),
+                args_preview: pattern_key,
                 status: ExecutionStatus::Denied,
                 exit_code: None,
                 artifact_hashes: BTreeSet::new(),
@@ -765,53 +935,27 @@ impl RuntimeBroker {
             return Err(err);
         }
 
-        let in_scope = state.is_network_in_scope(&host, port);
-        let is_osint = !in_scope && state.policy.is_osint_host(&host);
-        let is_sms_endpoint = is_sms_dispatch_path(parsed.path());
-        let action_class = if in_scope {
-            if is_sms_endpoint {
-                RiskActionClass::NetworkWrite
-            } else if matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS") {
-                RiskActionClass::NetworkRead
-            } else if method_upper == "DELETE" {
-                RiskActionClass::ExploitDelivery
-            } else {
-                RiskActionClass::NetworkWrite
-            }
-        } else if is_osint {
-            RiskActionClass::OsintQuery
-        } else {
-            RiskActionClass::OutOfScopeEgress
-        };
+        let (in_scope, is_osint, is_sms_endpoint, action_class) = classify_http_action(
+            &state,
+            &host,
+            port,
+            parsed.path(),
+            parsed.query().unwrap_or(""),
+            &method_upper,
+        );
 
-        // Real-phone SMS/OTP flood guard: prevent agents from triggering repeated real SMS
-        // dispatches against an operator-provided mobile number during rate-limit/branch tests.
-        if in_scope && is_sms_endpoint && actor != ActorRole::Verifier {
-            let inspect_blob = format!(
-                "{} {}",
-                parsed.query().unwrap_or(""),
-                req.body.as_deref().unwrap_or("")
-            );
-            if let Some(real_phone) = extract_real_mobile_number(&inspect_blob) {
-                let key = format!("{}:{real_phone}", parsed.path().to_ascii_lowercase());
-                let already_sent = {
-                    let mut g = self
-                        .sms_real_phone_dispatches
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    !g.insert(key)
-                };
-                if already_sent {
-                    return Err(RuntimeError::Denied(format!(
-                        "SMS flood guard: real mobile number '{real_phone}' was already contacted on '{}'. Use synthetic non-routable test numbers (e.g. '10000000000' or '13800138000') for rate-limit / branch differential probes so the operator's account/phone is never flooded.",
-                        parsed.path()
-                    )));
-                }
-            }
-        }
+        // Real-phone SMS/OTP flood guard: check BEFORE risk gate, commit AFTER risk gate + DNS check,
+        // binding on ALL actors (including Verifier) and persisted per Case (#39).
+        let pending_sms_key = check_sms_flood_guard(
+            self.store.directory(),
+            &self.sms_real_phone_dispatches,
+            in_scope,
+            is_sms_endpoint,
+            &parsed,
+            req.body.as_deref(),
+        )?;
 
         let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let pattern_key = format!("{method_upper} {}", req.url);
 
         let _slot_guard = if let Some(slot) = &req.session_slot {
             let lock = self.slot_mutex(&format!("{host}:{slot}"));
@@ -820,8 +964,9 @@ impl RuntimeBroker {
             None
         };
 
-        // Only idempotent reads may skip interactive approval when replayed by a Verifier.
-        let verifier_bypass_allowed = matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS");
+        // Only idempotent non-SMS reads may skip interactive approval when replayed by a Verifier.
+        let verifier_bypass_allowed =
+            matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS") && !is_sms_endpoint;
         let gate_summary = if actor == ActorRole::Verifier {
             format!("verification replay {pattern_key}")
         } else {
@@ -869,6 +1014,136 @@ impl RuntimeBroker {
             return Err(err);
         }
 
+        // Re-read fresh Case state after slot-lock and approval wait (#53.6).
+        let state = match self.ensure_runnable(actor).and_then(|fresh| {
+            if let Some(rule) = fresh.policy.denied_by(&host, parsed.path()) {
+                return Err(operator_ban_error(rule));
+            }
+            if !fresh.is_network_in_scope(&host, port) && !fresh.policy.is_osint_host(&host) {
+                return Err(RuntimeError::Denied(format!(
+                    "target '{host}' is no longer in Case Scope"
+                )));
+            }
+            Ok(fresh)
+        }) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                let endpoint = denied_observation(
+                    &exec_id,
+                    &method_upper,
+                    &parsed,
+                    req.auth_role.as_deref(),
+                    req.body.as_deref(),
+                    req.intent_id.clone(),
+                    actor,
+                );
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "http_request".into(),
+                    target: Some(host),
+                    args_preview: pattern_key,
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now_ms(),
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: req.intent_id,
+                    error: Some(err.to_string()),
+                    endpoint,
+                });
+                return Err(err);
+            }
+        };
+
+        let is_loopback_literal =
+            matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+        let up_proxy_opt = if is_loopback_literal {
+            None
+        } else {
+            Self::effective_upstream_proxy_checked(&state)?
+        };
+
+        let initial_port = port.unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+        let mut current_pinned_addrs = match resolve_and_validate_target_addrs(
+            &state,
+            &host,
+            initial_port,
+            &self.dns_overrides,
+            up_proxy_opt.is_some(),
+        )
+        .await
+        {
+            Ok(addrs) => addrs,
+            Err(RuntimeError::Denied(msg)) => {
+                let err = RuntimeError::Denied(msg);
+                let endpoint = denied_observation(
+                    &exec_id,
+                    &method_upper,
+                    &parsed,
+                    req.auth_role.as_deref(),
+                    req.body.as_deref(),
+                    req.intent_id.clone(),
+                    actor,
+                );
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "http_request".into(),
+                    target: Some(host),
+                    args_preview: pattern_key,
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now_ms(),
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: req.intent_id,
+                    error: Some(err.to_string()),
+                    endpoint,
+                });
+                return Err(err);
+            }
+            Err(err) => {
+                let endpoint = transport_error_observation(
+                    &exec_id,
+                    &method_upper,
+                    &parsed,
+                    req.auth_role.as_deref(),
+                    req.body.as_deref(),
+                    req.intent_id.clone(),
+                    actor,
+                );
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "http_request".into(),
+                    target: Some(host),
+                    args_preview: pattern_key,
+                    status: ExecutionStatus::Failed,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now_ms(),
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: req.intent_id,
+                    error: Some(err.to_string()),
+                    endpoint,
+                });
+                return Err(err);
+            }
+        };
+
+        if let Some(ref sms_key) = pending_sms_key {
+            commit_sms_dispatch(
+                self.store.directory(),
+                &self.sms_real_phone_dispatches,
+                sms_key,
+                parsed.path(),
+            )?;
+        }
+
         self.enforce_rate_limit(&host, state.policy.rate_limit_ms)
             .await;
 
@@ -889,35 +1164,69 @@ impl RuntimeBroker {
         let mut current_body = req.body.clone();
         let mut hops = 0usize;
 
-        let http_client_for_req = {
-            let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
-            if !is_loopback
-                && let Some(up_proxy) = Self::effective_upstream_proxy(&state)
-                && let Ok(px) = reqwest::Proxy::all(&up_proxy)
-                && let Ok(proxied_client) = reqwest::Client::builder()
+        let proxied_client_opt = if let Some(ref up_proxy) = up_proxy_opt {
+            let px = reqwest::Proxy::all(up_proxy).map_err(|e| {
+                RuntimeError::Denied(format!(
+                    "upstream proxy '{up_proxy}' failed to initialize (fail-closed, refusing direct egress): {e}"
+                ))
+            })?;
+            let c = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .danger_accept_invalid_certs(true)
+                .proxy(px)
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| {
+                    RuntimeError::Denied(format!(
+                        "upstream proxy client build failed (fail-closed): {e}"
+                    ))
+                })?;
+            Some(c)
+        } else {
+            None
+        };
+
+        let (
+            status_code,
+            resp_headers,
+            set_cookies,
+            resp_bytes,
+            total_body_len,
+            redirect_location,
+            final_url,
+        ) = loop {
+            let cur_host_str = current_url.host_str().unwrap_or(&host).to_string();
+            if let Some(ref slot) = req.session_slot {
+                self.inject_slot_cookies(&cur_host_str, slot, &mut current_headers);
+            }
+
+            let cur_is_loopback = matches!(
+                cur_host_str.as_str(),
+                "127.0.0.1" | "localhost" | "::1" | "[::1]"
+            );
+            let hop_client = if !cur_is_loopback && let Some(ref pc) = proxied_client_opt {
+                pc.clone()
+            } else if cur_host_str
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok()
+                || current_pinned_addrs.is_empty()
+            {
+                self.http_client.clone()
+            } else {
+                reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .danger_accept_invalid_certs(true)
-                    .proxy(px)
+                    .no_proxy()
+                    .resolve_to_addrs(cur_host_str.trim_matches(['[', ']']), &current_pinned_addrs)
                     .connect_timeout(Duration::from_secs(15))
                     .timeout(Duration::from_secs(30))
                     .build()
-            {
-                proxied_client
-            } else {
-                self.http_client.clone()
-            }
-        };
+                    .unwrap_or_else(|_| self.http_client.clone())
+            };
 
-        let (status_code, resp_headers, set_cookies, resp_bytes, redirect_location, final_url) = loop {
-            // Inject stored `session_slot` cookies for the current host if `session_slot` is active.
-            if let Some(ref slot) = req.session_slot
-                && let Some(cur_host) = current_url.host_str()
-            {
-                self.inject_slot_cookies(cur_host, slot, &mut current_headers);
-            }
-
-            let mut builder =
-                http_client_for_req.request(current_method.clone(), current_url.as_str());
+            let mut builder = hop_client.request(current_method.clone(), current_url.as_str());
             if let Some(secs) = req.timeout_secs {
                 builder = builder.timeout(Duration::from_secs(secs.clamp(1, 120)));
             }
@@ -928,7 +1237,37 @@ impl RuntimeBroker {
                 builder = builder.body(body.clone());
             }
 
-            let resp = builder.send().await?;
+            let resp = match builder.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let endpoint = transport_error_observation(
+                        &exec_id,
+                        current_method.as_str(),
+                        &current_url,
+                        req.auth_role.as_deref(),
+                        current_body.as_deref(),
+                        req.intent_id.clone(),
+                        actor,
+                    );
+                    let _ = self.store.record_execution(ExecutionRecord {
+                        id: exec_id,
+                        actor,
+                        actor_id: actor_id.to_string(),
+                        tool: "http_request".into(),
+                        target: Some(cur_host_str),
+                        args_preview: pattern_key,
+                        status: ExecutionStatus::Failed,
+                        exit_code: None,
+                        artifact_hashes: BTreeSet::new(),
+                        started_at_ms,
+                        finished_at_ms: Some(now_ms()),
+                        intent_id: req.intent_id,
+                        error: Some(e.to_string()),
+                        endpoint,
+                    });
+                    return Err(RuntimeError::Http(e));
+                }
+            };
             let status_code = resp.status().as_u16();
             let mut resp_headers: BTreeMap<String, String> = BTreeMap::new();
             let mut set_cookies: Vec<String> = Vec::new();
@@ -950,56 +1289,221 @@ impl RuntimeBroker {
                     .or_insert(val);
             }
 
-            // Persist `Set-Cookie` updates into the stateful `(host, session_slot)` Cookie Jar!
             if let Some(ref slot) = req.session_slot
                 && !set_cookies.is_empty()
-                && let Some(cur_host) = current_url.host_str()
             {
-                self.store_slot_cookies(cur_host, slot, &set_cookies);
+                self.store_slot_cookies(&cur_host_str, slot, &set_cookies);
             }
 
-            // Follow redirects only when explicitly requested AND the redirect destination
-            // stays strictly inside the authorized Case network scope!
+            // Follow redirects only when explicitly requested AND every hop passes full gates (#1, #8).
             if req.follow_redirects
                 && matches!(status_code, 301 | 302 | 303 | 307 | 308)
                 && hops < MAX_REDIRECT_HOPS
                 && let Some(ref loc) = location
                 && let Ok(next_url) = current_url.join(loc)
                 && matches!(next_url.scheme(), "http" | "https")
-                && let Some(next_host) = next_url.host_str()
-                // Never follow a redirect into an operator-banned path.
-                && state.policy.denied_by(next_host, next_url.path()).is_none()
-                && (state.is_network_in_scope(next_host, next_url.port_or_known_default())
-                    || (is_osint && state.policy.is_osint_host(next_host)))
+                && let Some(next_host_ref) = next_url.host_str()
             {
+                let next_host = next_host_ref.to_string();
+                let next_port = next_url.port_or_known_default();
+                let fresh_state = self.ensure_runnable(actor)?;
+
+                if let Some(rule) = fresh_state.policy.denied_by(&next_host, next_url.path()) {
+                    let err = operator_ban_error(rule);
+                    let hop_denied_id =
+                        format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                    let endpoint = denied_observation(
+                        &hop_denied_id,
+                        current_method.as_str(),
+                        &next_url,
+                        req.auth_role.as_deref(),
+                        current_body.as_deref(),
+                        req.intent_id.clone(),
+                        actor,
+                    );
+                    let _ = self.store.record_execution(ExecutionRecord {
+                        id: hop_denied_id,
+                        actor,
+                        actor_id: actor_id.to_string(),
+                        tool: "http_request".into(),
+                        target: Some(next_host),
+                        args_preview: format!("{} {}", current_method.as_str(), next_url.as_str()),
+                        status: ExecutionStatus::Denied,
+                        exit_code: None,
+                        artifact_hashes: BTreeSet::new(),
+                        started_at_ms: now_ms(),
+                        finished_at_ms: Some(now_ms()),
+                        intent_id: req.intent_id,
+                        error: Some(err.to_string()),
+                        endpoint,
+                    });
+                    return Err(err);
+                }
+
+                let mut next_method = current_method.clone();
+                let mut next_body = current_body.clone();
+                if matches!(status_code, 301 | 302 | 303)
+                    && next_method != Method::GET
+                    && next_method != Method::HEAD
+                {
+                    next_method = Method::GET;
+                    next_body = None;
+                }
                 let same_origin = next_url.scheme() == current_url.scheme()
                     && next_url.host_str() == current_url.host_str()
                     && next_url.port_or_known_default() == current_url.port_or_known_default();
                 if !same_origin {
-                    current_headers.retain(|k, _| {
-                        !k.eq_ignore_ascii_case("authorization")
-                            && !k.eq_ignore_ascii_case("cookie")
-                    });
+                    next_body = None;
                 }
-                if matches!(status_code, 301 | 302 | 303)
-                    && current_method != Method::GET
-                    && current_method != Method::HEAD
-                {
-                    current_method = Method::GET;
-                    current_body = None;
-                    current_headers.retain(|k, _| {
-                        !k.eq_ignore_ascii_case("content-length")
-                            && !k.eq_ignore_ascii_case("content-type")
+                let next_method_upper = next_method.as_str().to_ascii_uppercase();
+                let (next_in_scope, next_is_osint, next_is_sms, next_action_class) =
+                    classify_http_action(
+                        &fresh_state,
+                        &next_host,
+                        next_port,
+                        next_url.path(),
+                        next_url.query().unwrap_or(""),
+                        &next_method_upper,
+                    );
+
+                // Out-of-scope hostname redirects stop cleanly at the 3xx response.
+                if next_in_scope || (is_osint && next_is_osint) {
+                    // Record intermediate redirect hop observation before advancing (#8).
+                    if let Some(hop_obs) = wire_observation(
+                        &exec_id,
+                        current_method.as_str(),
+                        &current_url,
+                        req.auth_role.as_deref(),
+                        current_body.as_deref(),
+                        req.intent_id.clone(),
+                        actor,
+                        Some(status_code),
+                        EndpointSignal::classify(Some(status_code), false, false),
+                        resp_headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, v)| v.chars().take(128).collect()),
+                        0,
+                        None,
+                    ) {
+                        let _ = self.store.append_latest(
+                            ActorRole::Runtime,
+                            "runtime-broker",
+                            Event::EndpointsObserved {
+                                observations: vec![hop_obs],
+                                source: "redirect-hop".into(),
+                            },
+                        );
+                    }
+
+                    // Drop redirect response stream immediately without buffering unbounded body (#7).
+                    drop(resp);
+
+                    let hop_sms_key = check_sms_flood_guard(
+                        self.store.directory(),
+                        &self.sms_real_phone_dispatches,
+                        next_in_scope,
+                        next_is_sms,
+                        &next_url,
+                        next_body.as_deref(),
+                    )?;
+
+                    let hop_pattern_key = format!("{next_method_upper} {}", next_url.as_str());
+                    let hop_verifier_bypass =
+                        matches!(next_method_upper.as_str(), "GET" | "HEAD" | "OPTIONS")
+                            && !next_is_sms;
+                    let hop_summary = format!("redirect hop {hop_pattern_key}");
+                    self.enforce_risk_gate(
+                        &fresh_state,
+                        &exec_id,
+                        actor,
+                        actor_id,
+                        next_action_class,
+                        Some(next_host.clone()),
+                        &hop_pattern_key,
+                        &hop_summary,
+                        hop_verifier_bypass,
+                    )
+                    .await?;
+
+                    let hop_target_port = next_port.unwrap_or(if next_url.scheme() == "https" {
+                        443
+                    } else {
+                        80
                     });
+                    let hop_is_loopback = matches!(
+                        next_host.as_str(),
+                        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+                    );
+                    current_pinned_addrs = resolve_and_validate_target_addrs(
+                        &fresh_state,
+                        &next_host,
+                        hop_target_port,
+                        &self.dns_overrides,
+                        !hop_is_loopback && proxied_client_opt.is_some(),
+                    )
+                    .await?;
+
+                    if let Some(ref sk) = hop_sms_key {
+                        commit_sms_dispatch(
+                            self.store.directory(),
+                            &self.sms_real_phone_dispatches,
+                            sk,
+                            next_url.path(),
+                        )?;
+                    }
+
+                    if !same_origin {
+                        current_headers.retain(|k, _| !is_credential_header_name(k));
+                    }
+                    if next_body.is_none() {
+                        current_headers.retain(|k, _| {
+                            !k.eq_ignore_ascii_case("content-length")
+                                && !k.eq_ignore_ascii_case("content-type")
+                        });
+                    }
+                    self.enforce_rate_limit(&next_host, fresh_state.policy.rate_limit_ms)
+                        .await;
+                    current_method = next_method;
+                    current_body = next_body;
+                    current_url = next_url;
+                    hops += 1;
+                    continue;
                 }
-                // Consume small redirect body cleanly before next hop.
-                let _ = resp.bytes().await;
-                current_url = next_url;
-                hops += 1;
-                continue;
             }
 
-            let resp_bytes = resp.bytes().await?.to_vec();
+            let (resp_bytes, total_body_len, _truncated) =
+                match read_bounded_response_body(resp, MAX_HTTP_CAPTURE_BYTES).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        let endpoint = transport_error_observation(
+                            &exec_id,
+                            current_method.as_str(),
+                            &current_url,
+                            req.auth_role.as_deref(),
+                            current_body.as_deref(),
+                            req.intent_id.clone(),
+                            actor,
+                        );
+                        let _ = self.store.record_execution(ExecutionRecord {
+                            id: exec_id,
+                            actor,
+                            actor_id: actor_id.to_string(),
+                            tool: "http_request".into(),
+                            target: Some(cur_host_str),
+                            args_preview: pattern_key,
+                            status: ExecutionStatus::Failed,
+                            exit_code: None,
+                            artifact_hashes: BTreeSet::new(),
+                            started_at_ms,
+                            finished_at_ms: Some(now_ms()),
+                            intent_id: req.intent_id,
+                            error: Some(e.to_string()),
+                            endpoint,
+                        });
+                        return Err(RuntimeError::Http(e));
+                    }
+                };
             let redir = if (300..400).contains(&status_code) {
                 location
             } else {
@@ -1015,12 +1519,13 @@ impl RuntimeBroker {
                 resp_headers,
                 set_cookies,
                 resp_bytes,
+                total_body_len,
                 redir,
                 final_u,
             );
         };
 
-        let body_len = resp_bytes.len();
+        let body_len = total_body_len;
         let is_binary = detect_binary_response(&resp_headers, &resp_bytes);
         let body_full = if is_binary {
             format!(
@@ -1033,9 +1538,7 @@ impl RuntimeBroker {
                     .unwrap_or("unknown")
             )
         } else {
-            // Capture up to 2 MB of UTF-8 text so large minified SPA bundles (e.g. 1 MB `main.js`)
-            // retain offsets past 512 KB for `VerificationSpec::HttpReplay` substring checks.
-            String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(2 * 1024 * 1024)])
+            String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(MAX_HTTP_CAPTURE_BYTES)])
                 .into_owned()
         };
 
@@ -1184,7 +1687,7 @@ impl RuntimeBroker {
                 items.len()
             )));
         }
-        let state = self.ensure_runnable()?;
+        let state = self.ensure_runnable(actor)?;
 
         // Fail fast on anything a batch must not do, before the first packet leaves.
         let mut seen = BTreeSet::new();
@@ -1214,22 +1717,44 @@ impl RuntimeBroker {
                 ))
             })?;
             if let Some(rule) = state.policy.denied_by(host, parsed.path()) {
-                return Err(operator_ban_error(rule));
+                let err = operator_ban_error(rule);
+                let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                let endpoint = denied_observation(
+                    &denied_id,
+                    &method_upper,
+                    &parsed,
+                    item.auth_role.as_deref(),
+                    item.body.as_deref(),
+                    item.intent_id.clone(),
+                    actor,
+                );
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: denied_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "http_batch".into(),
+                    target: Some(host.to_string()),
+                    args_preview: format!("{method_upper} {}", parsed.as_str()),
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now_ms(),
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: item.intent_id,
+                    error: Some(err.to_string()),
+                    endpoint,
+                });
+                return Err(err);
             }
-            let class = if state.is_network_in_scope(host, parsed.port_or_known_default()) {
-                if matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS") {
-                    RiskActionClass::NetworkRead
-                } else if method_upper == "DELETE" {
-                    RiskActionClass::ExploitDelivery
-                } else {
-                    RiskActionClass::NetworkWrite
-                }
-            } else if state.policy.is_osint_host(host) {
-                RiskActionClass::OsintQuery
-            } else {
-                RiskActionClass::OutOfScopeEgress
-            };
-            let pattern_key = format!("{method_upper} {}", item.url);
+            let (_in_scope, _is_osint, _is_sms, class) = classify_http_action(
+                &state,
+                host,
+                parsed.port_or_known_default(),
+                parsed.path(),
+                parsed.query().unwrap_or(""),
+                &method_upper,
+            );
+            let pattern_key = format!("{method_upper} {}", parsed.as_str());
             match state.policy.evaluate_risk(class, Some(&pattern_key)) {
                 RiskTier::Auto => {}
                 RiskTier::Deny => {
@@ -1543,7 +2068,7 @@ impl RuntimeBroker {
             return if rel.is_empty() {
                 Ok(base)
             } else {
-                safe_join_relative(&base, rel)
+                resolve_jailed_path(&base, rel, false)
             };
         }
         if let Some(bin_id) = spec.strip_prefix("binary:") {
@@ -1560,14 +2085,14 @@ impl RuntimeBroker {
             LocalWorkspaceSandbox::new(self.store.workspace_dir()).prepare()?;
             return Ok(self.store.workspace_dir());
         }
-        let primary = safe_join_relative(&self.store.workspace_dir(), norm)?;
+        let primary = resolve_jailed_path(&self.store.workspace_dir(), norm, true)?;
         if !primary.exists() {
             // Backward-compatible fallback for legacy Cases that wrote into a real nested
             // `workspace/workspace/<norm>` directory before the self-symlink guard.
             let legacy_nested_root = self.store.workspace_dir().join("workspace");
             if fs::symlink_metadata(&legacy_nested_root)
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-                && let Ok(fallback) = safe_join_relative(&legacy_nested_root, norm)
+                && let Ok(fallback) = resolve_jailed_path(&legacy_nested_root, norm, false)
                 && fallback.exists()
             {
                 return Ok(fallback);
@@ -1584,10 +2109,14 @@ impl RuntimeBroker {
     ) -> Result<String> {
         let state = self.store.read_arc()?;
         let path = self.resolve_readable_path(&state, path_spec)?;
-        let bytes = fs::read(&path)?;
-        let total_bytes = bytes.len();
-        let was_truncated = total_bytes > MAX_READ_BYTES;
-        let slice = &bytes[..total_bytes.min(MAX_READ_BYTES)];
+        let file = open_nofollow_read(&path)?;
+        let declared_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(declared_len.min(MAX_READ_BYTES + 1).max(256));
+        file.take(MAX_READ_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        let was_truncated = bytes.len() > MAX_READ_BYTES || declared_len > MAX_READ_BYTES;
+        let total_bytes = declared_len.max(bytes.len());
+        let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
         let text = String::from_utf8_lossy(slice);
         if start_line.is_none() && end_line.is_none() {
             let mut out = text.into_owned();
@@ -1635,11 +2164,13 @@ impl RuntimeBroker {
                 "cannot write directly to workspace root directory".into(),
             ));
         }
-        let dest = safe_join_relative(sandbox.workspace_dir(), norm_rel)?;
+        let dest = resolve_jailed_path(sandbox.workspace_dir(), norm_rel, true)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&dest, content)?;
+        // Re-verify jailed path after creating intermediate directories to prevent symlink race.
+        let verified_dest = resolve_jailed_path(sandbox.workspace_dir(), norm_rel, true)?;
+        write_nofollow_file(&verified_dest, content)?;
         let meta = self.store.store_artifact(
             actor,
             actor_id,
@@ -1668,24 +2199,46 @@ impl RuntimeBroker {
                 "cannot append directly to workspace root directory".into(),
             ));
         }
-        let dest = safe_join_relative(sandbox.workspace_dir(), norm_rel)?;
+        let dest = resolve_jailed_path(sandbox.workspace_dir(), norm_rel, true)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
+        let dest = resolve_jailed_path(sandbox.workspace_dir(), norm_rel, true)?;
         let is_recon_md = dest
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("RECON_STATE.md"));
 
         if is_recon_md {
-            let existing = fs::read_to_string(&dest).unwrap_or_default();
+            let existing = open_nofollow_read(&dest)
+                .ok()
+                .and_then(|mut f| {
+                    let mut s = String::new();
+                    f.read_to_string(&mut s).ok().map(|_| s)
+                })
+                .unwrap_or_default();
             let incoming = String::from_utf8_lossy(content);
             let merged = merge_dedup_recon_markdown(&existing, &incoming, 24_000);
-            fs::write(&dest, merged.as_bytes())?;
+            write_nofollow_file(&dest, merged.as_bytes())?;
         } else {
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(RuntimeError::Denied(format!(
+                    "refusing to append to symlink '{}'",
+                    dest.display()
+                )));
+            }
             let needs_leading_newline = fs::metadata(&dest).ok().is_some_and(|m| m.len() > 0)
                 && !content.starts_with(b"\n");
-            let mut file = OpenOptions::new().create(true).append(true).open(&dest)?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = opts.open(&dest)?;
             if needs_leading_newline {
                 file.write_all(b"\n")?;
             }
@@ -1861,11 +2414,12 @@ impl RuntimeBroker {
         let sandbox = LocalWorkspaceSandbox::new(self.store.workspace_dir());
         sandbox.prepare()?;
         let tools_dir = sandbox.workspace_dir().join("tools");
-        let dest = safe_join_relative(&tools_dir, rel_entrypoint)?;
+        let dest = resolve_jailed_path(&tools_dir, rel_entrypoint, false)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&dest, script_bytes)?;
+        let dest = resolve_jailed_path(&tools_dir, rel_entrypoint, false)?;
+        write_nofollow_file(&dest, script_bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1999,8 +2553,9 @@ impl RuntimeBroker {
             .get(finding_id)
             .ok_or_else(|| RuntimeError::Denied(format!("unknown finding '{finding_id}'")))?
             .clone();
+        let spec_hash = finding.verification.canonical_hash();
 
-        let (outcome, summary, raw_report) = match &finding.verification {
+        let (mut outcome, mut summary, raw_report) = match &finding.verification {
             VerificationSpec::HttpReplay {
                 method,
                 url,
@@ -2037,37 +2592,33 @@ impl RuntimeBroker {
                         let msg = format!(
                             "http_replay transport error for {url} (verify upstream_proxy if behind VPN/Burp): {e}"
                         );
-                        let report_meta = self.store.store_artifact(
-                            ActorRole::Verifier,
+                        return self.record_inconclusive_receipt(
                             verifier_id,
-                            "application/json",
-                            format!("verify:{finding_id}"),
-                            &serde_json::to_vec_pretty(&serde_json::json!({
+                            verifier_model,
+                            finding_id,
+                            Some(spec_hash),
+                            msg.clone(),
+                            serde_json::json!({
                                 "kind": "http_replay",
                                 "status": "inconclusive",
                                 "error": msg,
-                            }))?,
-                        )?;
-                        let receipt = VerificationReceipt {
-                            id: format!("ver-{}", &Uuid::new_v4().simple().to_string()[..12]),
-                            finding_id: finding_id.to_string(),
-                            verifier_id: verifier_id.to_string(),
-                            verifier_model,
-                            outcome: VerificationOutcome::Inconclusive,
-                            summary: msg,
-                            artifact_hashes: [report_meta.hash].into(),
-                            verified_at_ms: now_ms(),
-                        };
-                        let updated = self.store.verify_finding(
-                            ActorRole::Verifier,
+                            }),
+                        );
+                    }
+                    Err(RuntimeError::Io(e)) => {
+                        let msg = format!("http_replay DNS/transport error for {url}: {e}");
+                        return self.record_inconclusive_receipt(
                             verifier_id,
-                            receipt.clone(),
-                        )?;
-                        let _ = self.events.send(RuntimeEvent::CaseUpdated {
-                            case_id: updated.case_id.clone(),
-                            revision: updated.revision,
-                        });
-                        return Ok(receipt);
+                            verifier_model,
+                            finding_id,
+                            Some(spec_hash),
+                            msg.clone(),
+                            serde_json::json!({
+                                "kind": "http_replay",
+                                "status": "inconclusive",
+                                "error": msg,
+                            }),
+                        );
                     }
                     // A replay the runtime refused to send (operator ban, policy, or an
                     // approval nobody granted) proves nothing either way.
@@ -2077,6 +2628,7 @@ impl RuntimeBroker {
                                 verifier_id,
                                 verifier_model,
                                 finding_id,
+                                Some(spec_hash),
                                 format!("verification replay was not executed: {why}"),
                                 serde_json::json!({
                                     "kind": "http_replay",
@@ -2092,15 +2644,13 @@ impl RuntimeBroker {
                     .load_captured_json_str(&pos.artifact_hash, "/response/body")
                     .unwrap_or_else(|| pos.body_preview.clone());
 
-                // Single-principal session rotation recovery: if a post-auth finding carried an older
-                // `ssoSessionId` / `Cookie` / `Authorization` token that rotated when another worker
-                // re-authenticated (returning HTTP 401 or a short `"用户未登录"` JSON wall), retry once
-                // against live profiles in `workspace/auth_profiles.json` before judging!
+                let had_credential_headers = headers.keys().any(|k| is_credential_header_name(k));
                 let mut hit_expired_auth_wall = is_expired_auth_wall_response(
                     pos.status,
                     &pos_full_body,
                     *expect_status,
                     expect_body_contains.as_deref(),
+                    had_credential_headers,
                 );
                 let mut refreshed_profile_used: Option<String> = None;
                 if hit_expired_auth_wall {
@@ -2135,6 +2685,7 @@ impl RuntimeBroker {
                                 &retry_body,
                                 *expect_status,
                                 expect_body_contains.as_deref(),
+                                true,
                             );
                             pos = retry_resp;
                             pos_full_body = retry_body;
@@ -2171,13 +2722,14 @@ impl RuntimeBroker {
                 }
                 if !ok && hit_expired_auth_wall {
                     notes.push(
-                        "authentication session expired during replay (got login/401 wall); refresh `workspace/auth_profiles.json` and re-verify"
+                        "authentication session expired during replay (got login/401/403 wall); refresh `workspace/auth_profiles.json` and re-verify"
                             .into(),
                     );
                     return self.record_inconclusive_receipt(
                         verifier_id,
                         verifier_model,
                         finding_id,
+                        Some(spec_hash),
                         notes.join("; "),
                         serde_json::json!({
                             "kind": "http_replay",
@@ -2187,10 +2739,6 @@ impl RuntimeBroker {
                         }),
                     );
                 }
-                // Non-vacuous assertion contract: a bare HTTP status code (`expect_status: 200`)
-                // without asserting either response body evidence (`expect_body_contains`) or a
-                // differential negative control (`negative_control_url` + `negative_control_must_not_contain`)
-                // proves only that an endpoint responded, never a security defect.
                 let has_positive_needle = expect_body_contains
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty());
@@ -2209,7 +2757,7 @@ impl RuntimeBroker {
                 }
 
                 // Reflected/HTTP CrossSiteScripting contract: JSON / plain-text responses and
-                // HTML/Unicode-escaped reflections (`\u003c`, `&lt;`) are not executable XSS.
+                // HTML/Unicode-escaped reflections (`\u003c`, `&lt;`) are not executable XSS (#40).
                 if ok && finding.class == holmes_kernel::FindingClass::CrossSiteScripting {
                     let resp_ct = pos
                         .headers
@@ -2223,7 +2771,7 @@ impl RuntimeBroker {
                         || resp_ct.contains("text/csv")
                         || resp_ct.contains("application/octet-stream");
                     let body_lc = pos_full_body.to_ascii_lowercase();
-                    let has_unescaped_xss_sink = [
+                    let xss_sinks = [
                         "<script",
                         "<svg",
                         "<img",
@@ -2239,25 +2787,36 @@ impl RuntimeBroker {
                         "ontoggle=",
                         "onmouseover=",
                         "javascript:",
-                    ]
-                    .iter()
-                    .any(|sink| body_lc.contains(sink));
+                    ];
+                    let has_unescaped_xss_sink =
+                        xss_sinks.iter().any(|sink| body_lc.contains(sink));
                     let needle_only_escaped = expect_body_contains.as_deref().is_some_and(|n| {
                         let n_lc = n.to_ascii_lowercase();
                         (n_lc.contains("\\u003c") || n_lc.contains("&lt;") || n_lc.contains("%3c"))
                             && !n_lc.contains('<')
                     });
-                    if non_renderable_ct || needle_only_escaped || !has_unescaped_xss_sink {
+                    let reflection_escaped_around_needle =
+                        expect_body_contains.as_deref().is_some_and(|needle| {
+                            !needle.trim().is_empty()
+                                && !xss_needle_has_unescaped_reflection_context(
+                                    &pos_full_body,
+                                    needle,
+                                    &xss_sinks,
+                                )
+                        });
+                    if non_renderable_ct
+                        || needle_only_escaped
+                        || !has_unescaped_xss_sink
+                        || reflection_escaped_around_needle
+                    {
                         ok = false;
                         notes.push(format!(
-                            "falsified by CrossSiteScripting contract: content-type='{}', unescaped_sink={has_unescaped_xss_sink}",
+                            "falsified by CrossSiteScripting contract: content-type='{}', unescaped_sink={has_unescaped_xss_sink}, escaped_reflection={reflection_escaped_around_needle}",
                             if resp_ct.is_empty() { "(none)" } else { &resp_ct }
                         ));
                     }
                 }
 
-                // Guard against SPA Soft-404 HTML catch-all false positives unless the finding
-                // explicitly asserts HTML/XSS payload reflection!
                 let asserts_html = expect_body_contains.as_deref().is_some_and(|n| {
                     let lc = n.to_ascii_lowercase();
                     lc.contains("<script")
@@ -2312,6 +2871,7 @@ impl RuntimeBroker {
                                     verifier_id,
                                     verifier_model,
                                     finding_id,
+                                    Some(spec_hash),
                                     format!("negative control was not executed: {why}"),
                                     serde_json::json!({
                                         "kind": "http_replay",
@@ -2345,27 +2905,11 @@ impl RuntimeBroker {
                             | holmes_kernel::FindingClass::PrivilegeEscalation
                     )
                     && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
-                    && headers.keys().any(|k| {
-                        let kl = k.to_ascii_lowercase();
-                        kl == "authorization"
-                            || kl == "cookie"
-                            || kl.contains("token")
-                            || kl.contains("session")
-                    })
+                    && headers.keys().any(|k| is_credential_header_name(k))
                 {
-                    // Public-resource decoy guard (`D2` / `D4`): when an authenticated GET replay
-                    // claims BrokenAccessControl / PrivilegeEscalation without an explicit negative
-                    // control, automatically check whether an unauthenticated baseline returns the
-                    // exact same 2xx resource!
                     let anon_headers: BTreeMap<String, String> = headers
                         .iter()
-                        .filter(|(k, _)| {
-                            let kl = k.to_ascii_lowercase();
-                            kl != "authorization"
-                                && kl != "cookie"
-                                && !kl.contains("token")
-                                && !kl.contains("session")
-                        })
+                        .filter(|(k, _)| !is_credential_header_name(k))
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     if let Ok(anon_resp) = self
@@ -2433,6 +2977,12 @@ impl RuntimeBroker {
                     .map(normalize_workspace_rel_path)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
+                let cmd_action_class = verifier_command_action_class(
+                    self.store.workspace_dir().as_path(),
+                    command,
+                    args,
+                );
+                let poc_started_ms = now_ms();
                 let res = match self
                     .exec_shell(
                         ActorRole::Verifier,
@@ -2444,7 +2994,7 @@ impl RuntimeBroker {
                             env: BTreeMap::new(),
                             stdin: None,
                             timeout_secs: *timeout_secs,
-                            action_class: RiskActionClass::LocalAnalysis,
+                            action_class: cmd_action_class,
                             target: Some(finding.target.clone()),
                             intent_id: None,
                             session_slot: None,
@@ -2453,13 +3003,13 @@ impl RuntimeBroker {
                     .await
                 {
                     Ok(res) => res,
-                    // e.g. the PoC command names an operator-banned path.
                     Err(err) => match verification_not_executed_reason(&err) {
                         Some(why) => {
                             return self.record_inconclusive_receipt(
                                 verifier_id,
                                 verifier_model,
                                 finding_id,
+                                Some(spec_hash),
                                 format!("PoC was not executed: {why}"),
                                 serde_json::json!({
                                     "kind": "command_poc",
@@ -2512,31 +3062,37 @@ impl RuntimeBroker {
                 }
                 let cmd_lc = command.trim().to_ascii_lowercase();
                 let full_inline = format!("{} {}", command, args.join(" "));
-                let inline_lc = full_inline.to_ascii_lowercase();
-                let touches_external_or_target = [
-                    "http://",
-                    "https://",
-                    "urllib",
-                    "requests",
-                    "httpx",
-                    "holmes_http",
-                    "curl",
-                    "socket",
-                    "openssl",
-                    "/targets/",
-                    "repo:",
-                    "binary:",
-                ]
-                .iter()
-                .any(|kw| inline_lc.contains(kw))
-                    || args
-                        .iter()
-                        .any(|a| a.ends_with(".py") || a.ends_with(".sh") || a.ends_with(".js"));
+                let observed_proxy_wire = self.store.read_arc().ok().is_some_and(|after| {
+                    after.executions.values().any(|ex| {
+                        ex.started_at_ms >= poc_started_ms
+                            && matches!(ex.tool.as_str(), "proxy_http" | "proxy_connect")
+                            && ex.status == ExecutionStatus::Succeeded
+                    })
+                });
+                let inline_contains_needle = expect_stdout_contains
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty() && full_inline.contains(n));
+                let inline_prints_literal = {
+                    let uncommented: String = full_inline
+                        .lines()
+                        .map(|l| l.split('#').next().unwrap_or(l))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .to_ascii_lowercase();
+                    uncommented.contains("echo ")
+                        || uncommented.contains("printf ")
+                        || uncommented.contains("print(")
+                        || uncommented.contains("sys.stdout.write")
+                        || uncommented.contains("console.log(")
+                };
+                let touches_local_target = ["/targets/", "repo:", "binary:"]
+                    .iter()
+                    .any(|kw| full_inline.contains(kw));
                 let self_echoing = matches!(cmd_lc.as_str(), "echo" | "printf" | "true")
-                    || (expect_stdout_contains
-                        .as_deref()
-                        .is_some_and(|n| full_inline.contains(n))
-                        && !touches_external_or_target);
+                    || (inline_contains_needle
+                        && !observed_proxy_wire
+                        && res.receipts_harvested == 0
+                        && (!touches_local_target || inline_prints_literal));
                 if ok && self_echoing {
                     ok = false;
                     notes.push(
@@ -2584,35 +3140,80 @@ impl RuntimeBroker {
                 harness_command,
                 ..
             } => {
-                let excerpt = self.fs_read(
+                let excerpt = match self.fs_read(
                     &format!("repo:{repo_target_id}/{file_path}"),
                     Some(*start_line as usize),
                     Some(*end_line as usize),
-                )?;
+                ) {
+                    Ok(s) => s,
+                    Err(err) => match verification_not_executed_reason(&err) {
+                        Some(why) => {
+                            return self.record_inconclusive_receipt(
+                                verifier_id,
+                                verifier_model,
+                                finding_id,
+                                Some(spec_hash),
+                                format!("static_code_proof was not executed: {why}"),
+                                serde_json::json!({
+                                    "kind": "static_code_proof",
+                                    "status": "inconclusive_not_executed",
+                                    "reason": why,
+                                }),
+                            );
+                        }
+                        None => return Err(err),
+                    },
+                };
                 let mut ok = !excerpt.trim().is_empty();
                 let mut notes = vec![format!(
                     "verified source slice {file_path}:{start_line}-{end_line} ({} bytes)",
                     excerpt.len()
                 )];
                 if ok && let Some(cmd_str) = harness_command {
-                    let res = self
+                    let harness_args = vec!["-c".to_string(), cmd_str.clone()];
+                    let harness_class = verifier_command_action_class(
+                        self.store.workspace_dir().as_path(),
+                        "sh",
+                        &harness_args,
+                    );
+                    let res = match self
                         .exec_shell(
                             ActorRole::Verifier,
                             verifier_id,
                             ShellExecRequest {
                                 command: "sh".into(),
-                                args: vec!["-c".into(), cmd_str.clone()],
+                                args: harness_args,
                                 cwd: None,
                                 env: BTreeMap::new(),
                                 stdin: None,
                                 timeout_secs: 60,
-                                action_class: RiskActionClass::LocalAnalysis,
+                                action_class: harness_class,
                                 target: Some(finding.target.clone()),
                                 intent_id: None,
                                 session_slot: None,
                             },
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => match verification_not_executed_reason(&err) {
+                            Some(why) => {
+                                return self.record_inconclusive_receipt(
+                                    verifier_id,
+                                    verifier_model,
+                                    finding_id,
+                                    Some(spec_hash),
+                                    format!("static_code_proof harness was not executed: {why}"),
+                                    serde_json::json!({
+                                        "kind": "static_code_proof",
+                                        "status": "inconclusive_not_executed",
+                                        "reason": why,
+                                    }),
+                                );
+                            }
+                            None => return Err(err),
+                        },
+                    };
                     if res.exit_code != Some(0) {
                         ok = false;
                         notes.push(format!("harness failed exit={:?}", res.exit_code));
@@ -2640,26 +3241,70 @@ impl RuntimeBroker {
             } => {
                 let seed_bytes = self.store.read_artifact(input_artifact_hash)?;
                 let rel_seed = format!("scratch/verify_{}.bin", &input_artifact_hash[..12]);
-                let _ = self.fs_write(ActorRole::Verifier, verifier_id, &rel_seed, &seed_bytes)?;
+                if let Err(err) =
+                    self.fs_write(ActorRole::Verifier, verifier_id, &rel_seed, &seed_bytes)
+                {
+                    if let Some(why) = verification_not_executed_reason(&err) {
+                        return self.record_inconclusive_receipt(
+                            verifier_id,
+                            verifier_model,
+                            finding_id,
+                            Some(spec_hash),
+                            format!("crash_trace setup was not executed: {why}"),
+                            serde_json::json!({
+                                "kind": "crash_trace",
+                                "status": "inconclusive_not_executed",
+                                "reason": why,
+                            }),
+                        );
+                    }
+                    return Err(err);
+                }
                 let cmd_line = runner_command.replace("{INPUT}", &rel_seed);
-                let res = self
+                let runner_args = vec!["-c".to_string(), cmd_line];
+                let runner_class = verifier_command_action_class(
+                    self.store.workspace_dir().as_path(),
+                    "sh",
+                    &runner_args,
+                );
+                let res = match self
                     .exec_shell(
                         ActorRole::Verifier,
                         verifier_id,
                         ShellExecRequest {
                             command: "sh".into(),
-                            args: vec!["-c".into(), cmd_line],
+                            args: runner_args,
                             cwd: None,
                             env: BTreeMap::new(),
                             stdin: None,
                             timeout_secs: 60,
-                            action_class: RiskActionClass::LocalAnalysis,
+                            action_class: runner_class,
                             target: Some(finding.target.clone()),
                             intent_id: None,
                             session_slot: None,
                         },
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => match verification_not_executed_reason(&err) {
+                        Some(why) => {
+                            return self.record_inconclusive_receipt(
+                                verifier_id,
+                                verifier_model,
+                                finding_id,
+                                Some(spec_hash),
+                                format!("crash_trace was not executed: {why}"),
+                                serde_json::json!({
+                                    "kind": "crash_trace",
+                                    "status": "inconclusive_not_executed",
+                                    "reason": why,
+                                }),
+                            );
+                        }
+                        None => return Err(err),
+                    },
+                };
                 let combined = format!("{}\n{}", res.stdout_preview, res.stderr_preview);
                 let matched = combined.contains(expected_signal_or_sanitizer);
                 let verdict = if matched {
@@ -2710,9 +3355,35 @@ impl RuntimeBroker {
                     format!("headless browser binary not found on host for {start_url}"),
                     serde_json::json!({ "kind": "browser_check", "status": "inconclusive" }),
                 ),
-                Err(err) => return Err(err),
+                Err(err) => match verification_not_executed_reason(&err) {
+                    Some(why) => {
+                        return self.record_inconclusive_receipt(
+                            verifier_id,
+                            verifier_model,
+                            finding_id,
+                            Some(spec_hash),
+                            format!("browser_check was not executed: {why}"),
+                            serde_json::json!({
+                                "kind": "browser_check",
+                                "status": "inconclusive_not_executed",
+                                "reason": why,
+                            }),
+                        );
+                    }
+                    None => return Err(err),
+                },
             },
         };
+
+        // Re-read current finding spec before committing receipt (#47.1 race guard).
+        if outcome != VerificationOutcome::Inconclusive
+            && let Ok(latest) = self.store.read_arc()
+            && let Some(cur_finding) = latest.findings.get(finding_id)
+            && cur_finding.verification.canonical_hash() != spec_hash
+        {
+            outcome = VerificationOutcome::Inconclusive;
+            summary.push_str(" [inconclusive: finding verification spec changed concurrently]");
+        }
 
         let report_meta = self.store.store_artifact(
             ActorRole::Verifier,
@@ -2726,6 +3397,7 @@ impl RuntimeBroker {
             finding_id: finding_id.to_string(),
             verifier_id: verifier_id.to_string(),
             verifier_model,
+            verification_hash: Some(spec_hash),
             outcome,
             summary,
             artifact_hashes: [report_meta.hash].into(),
@@ -2764,6 +3436,7 @@ impl RuntimeBroker {
         verifier_id: &str,
         verifier_model: Option<String>,
         finding_id: &str,
+        verification_hash: Option<String>,
         summary: String,
         report_json: serde_json::Value,
     ) -> Result<VerificationReceipt> {
@@ -2779,6 +3452,7 @@ impl RuntimeBroker {
             finding_id: finding_id.to_string(),
             verifier_id: verifier_id.to_string(),
             verifier_model,
+            verification_hash,
             outcome: VerificationOutcome::Inconclusive,
             summary,
             artifact_hashes: [report_meta.hash].into(),
@@ -2868,7 +3542,8 @@ impl RuntimeBroker {
     }
 
     /// Render a scope-validated Web/SPA page via local headless Chromium/Chrome (`--headless=new --dump-dom`),
-    /// capturing the post-JavaScript live DOM into an immutable BLAKE3 artifact.
+    /// routing all browser navigations & subresources through the Case `EgressProxy` (#29) and resolving
+    /// the browser binary strictly from `<platform_root>` (never inside writable `workspace/`, #30).
     pub async fn browser_render(
         &self,
         actor: ActorRole,
@@ -2876,7 +3551,7 @@ impl RuntimeBroker {
         url_str: &str,
         wait_ms: u64,
     ) -> Result<HttpProbeResponse> {
-        let state = self.ensure_runnable()?;
+        let state = self.ensure_runnable(actor)?;
         let parsed = Url::parse(url_str)
             .map_err(|e| RuntimeError::Denied(format!("invalid URL '{url_str}': {e}")))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -2889,16 +3564,47 @@ impl RuntimeBroker {
             .ok_or_else(|| RuntimeError::Denied("URL is missing host".into()))?
             .to_string();
         let port = parsed.port_or_known_default();
+        let canonical_url = parsed.as_str().to_string();
+        let pattern_key = format!("BROWSER_RENDER {canonical_url}");
+        if let Some(rule) = state.policy.denied_by(&host, parsed.path()) {
+            let err = operator_ban_error(rule);
+            let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let endpoint = denied_observation(&denied_id, "GET", &parsed, None, None, None, actor);
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: denied_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "browser_render".into(),
+                target: Some(host),
+                args_preview: pattern_key,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id: None,
+                error: Some(err.to_string()),
+                endpoint,
+            });
+            return Err(err);
+        }
         if !state.is_network_in_scope(&host, port) {
             return Err(RuntimeError::Denied(format!(
                 "browser_render target '{host}' is out of Case Scope"
             )));
         }
-        if let Some(rule) = state.policy.denied_by(&host, parsed.path()) {
-            return Err(operator_ban_error(rule));
-        }
+        let has_up = Self::effective_upstream_proxy_checked(&state)?.is_some();
+        let target_port = port.unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+        let _ = resolve_and_validate_target_addrs(
+            &state,
+            &host,
+            target_port,
+            &self.dns_overrides,
+            has_up,
+        )
+        .await?;
+
         let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let pattern_key = format!("BROWSER_RENDER {url_str}");
         self.enforce_risk_gate(
             &state,
             &exec_id,
@@ -2912,13 +3618,30 @@ impl RuntimeBroker {
         )
         .await?;
 
-        let Some(chrome_bin) =
-            locate_headless_browser_binary(Some(self.store.workspace_dir().as_path()))
-        else {
+        // Re-read fresh Case state after approval wait (#53.6).
+        let state = self.ensure_runnable(actor)?;
+        if let Some(rule) = state.policy.denied_by(&host, parsed.path()) {
+            return Err(operator_ban_error(rule));
+        }
+        if !state.is_network_in_scope(&host, port) {
+            return Err(RuntimeError::Denied(format!(
+                "browser_render target '{host}' is no longer in Case Scope"
+            )));
+        }
+
+        // Resolve browser binary strictly under `<platform_root>` (parent of `<root>/cases/<case>/workspace`),
+        // NEVER under the agent-writable `workspace_dir` (#30)!
+        let platform_root = self.store.directory().parent().map(Path::to_path_buf);
+        let Some(chrome_bin) = locate_headless_browser_binary(platform_root.as_deref()) else {
             return Err(RuntimeError::Sandbox(
                 "no headless browser binary (Chrome/Chromium/Brave/Edge) installed on host".into(),
             ));
         };
+
+        // Route headless Chrome through the Case `EgressProxy` (`<-loopback>` disables Chrome's
+        // default loopback/link-local bypass) so every redirect hop and subresource is Scope-,
+        // DNS-IP-, and operator-ban-checked (#29).
+        let egress_proxy_url = self.ensure_proxy().await?;
 
         let started_at_ms = now_ms();
         let started_inst = Instant::now();
@@ -2929,22 +3652,51 @@ impl RuntimeBroker {
         ));
         let _ = fs::create_dir_all(&profile_dir);
 
+        let no_sandbox_opted_in = std::env::var("HOLMES_CHROME_NO_SANDBOX")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            })
+            || {
+                #[cfg(unix)]
+                {
+                    unsafe { libc::geteuid() == 0 }
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+
         let mut cmd = tokio::process::Command::new(&chrome_bin);
+        cmd.env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+            )
+            .env("HOME", &profile_dir)
+            .env("TMPDIR", &profile_dir)
+            .env("LANG", "C.UTF-8")
+            .kill_on_drop(true);
+        if let Ok(disp) = std::env::var("DISPLAY") {
+            cmd.env("DISPLAY", disp);
+        }
         cmd.args([
             "--headless=new",
             "--disable-gpu",
-            "--no-sandbox",
             "--no-first-run",
             "--no-default-browser-check",
             "--ignore-certificate-errors",
             "--disable-extensions",
+            &format!("--proxy-server={egress_proxy_url}"),
+            "--proxy-bypass-list=<-loopback>",
             &format!("--virtual-time-budget={budget}"),
             &format!("--user-data-dir={}", profile_dir.display()),
         ]);
-        if let Some(up) = Self::effective_upstream_proxy(&state) {
-            cmd.arg(format!("--proxy-server={up}"));
+        if no_sandbox_opted_in {
+            cmd.arg("--no-sandbox");
         }
-        cmd.args(["--dump-dom", url_str])
+        cmd.args(["--dump-dom", canonical_url.as_str()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -2956,9 +3708,31 @@ impl RuntimeBroker {
             .map_err(|_| RuntimeError::Sandbox("headless browser render timed out".into()))?
             .map_err(RuntimeError::Io)?;
         let dom = String::from_utf8_lossy(&output.stdout).into_owned();
+        if dom.contains("blocked by Holmes boundary policy") {
+            let err = RuntimeError::Denied(
+                "browser_render navigation or redirect blocked by Holmes boundary policy".into(),
+            );
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: exec_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "browser_render".into(),
+                target: Some(host),
+                args_preview: pattern_key,
+                status: ExecutionStatus::Denied,
+                exit_code: output.status.code(),
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms,
+                finished_at_ms: Some(now_ms()),
+                intent_id: None,
+                error: Some(err.to_string()),
+                endpoint: None,
+            });
+            return Err(err);
+        }
         let dom_len = dom.len();
         let capture = serde_json::json!({
-            "url": url_str,
+            "url": canonical_url,
             "browser": chrome_bin,
             "virtual_time_budget_ms": budget,
             "exit_code": output.status.code(),
@@ -3256,7 +4030,7 @@ fn denied_observation(
     intent_id: Option<String>,
     actor: ActorRole,
 ) -> Option<EndpointObservation> {
-    wire_observation(
+    let mut obs = wire_observation(
         exec_id,
         method_upper,
         parsed,
@@ -3269,7 +4043,36 @@ fn denied_observation(
         None,
         0,
         None,
-    )
+    )?;
+    obs.on_wire = false;
+    Some(obs)
+}
+
+fn transport_error_observation(
+    exec_id: &str,
+    method_upper: &str,
+    parsed: &Url,
+    auth_role: Option<&str>,
+    body: Option<&str>,
+    intent_id: Option<String>,
+    actor: ActorRole,
+) -> Option<EndpointObservation> {
+    let mut obs = wire_observation(
+        exec_id,
+        method_upper,
+        parsed,
+        auth_role,
+        body,
+        intent_id,
+        actor,
+        None,
+        EndpointSignal::TransportError,
+        None,
+        0,
+        None,
+    )?;
+    obs.on_wire = false;
+    Some(obs)
 }
 
 /// Workspace-relative receipt file an intent's scripts append to.
@@ -3295,12 +4098,6 @@ fn operator_ban_error(rule: &holmes_kernel::DenyRule) -> RuntimeError {
     ))
 }
 
-/// Why a verification request was not sent, when the runtime itself refused it.
-///
-/// An operator ban, a policy denial, a rejected approval, or an approval that timed out
-/// says nothing about whether the finding is real: the receipt must be `Inconclusive`
-/// instead of `Falsified`, and must be recorded instead of vanishing into a spawned
-/// task's ignored `Err`.
 fn verification_not_executed_reason(err: &RuntimeError) -> Option<String> {
     match err {
         RuntimeError::Denied(msg) => Some(format!("denied by runtime policy: {msg}")),
@@ -3349,48 +4146,645 @@ fn normalize_shell_command_and_args(command: &str, args: &[String]) -> (String, 
     }
 }
 
-fn is_sms_dispatch_path(path: &str) -> bool {
-    let lc = path.to_ascii_lowercase();
-    lc.contains("sendcheckcode")
-        || lc.contains("loginsendcheckcode")
-        || lc.contains("sendsms")
-        || lc.contains("sendotp")
-        || lc.contains("sendverifycode")
-        || lc.contains("getverifycode")
-        || lc.contains("send_sms")
-        || lc.contains("send_code")
+fn percent_decode_multi(raw: &str) -> String {
+    let mut cur = raw.to_string();
+    for _ in 0..2 {
+        let bytes = cur.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                )
+            {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let next = String::from_utf8_lossy(&out).into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
-fn extract_real_mobile_number(blob: &str) -> Option<String> {
-    let bytes = blob.as_bytes();
+pub fn classify_http_action(
+    state: &CaseState,
+    host: &str,
+    port: Option<u16>,
+    path: &str,
+    query: &str,
+    method_upper: &str,
+) -> (bool, bool, bool, RiskActionClass) {
+    let in_scope = state.is_network_in_scope(host, port);
+    let is_osint = !in_scope && state.policy.is_osint_host(host);
+    let is_sms = is_sms_dispatch_path(path, query);
+    let class = if in_scope {
+        if method_upper == "DELETE" {
+            RiskActionClass::ExploitDelivery
+        } else if is_sms || !matches!(method_upper, "GET" | "HEAD" | "OPTIONS") {
+            RiskActionClass::NetworkWrite
+        } else {
+            RiskActionClass::NetworkRead
+        }
+    } else if is_osint {
+        RiskActionClass::OsintQuery
+    } else {
+        RiskActionClass::OutOfScopeEgress
+    };
+    (in_scope, is_osint, is_sms, class)
+}
+
+pub(crate) fn is_sms_dispatch_path(path: &str, query: &str) -> bool {
+    let decoded_path = percent_decode_multi(path).to_ascii_lowercase();
+    let decoded_query = percent_decode_multi(query).to_ascii_lowercase();
+    let direct = [
+        "sendcheckcode",
+        "loginsendcheckcode",
+        "sendsms",
+        "sendotp",
+        "sendverifycode",
+        "getverifycode",
+        "sendverificationcode",
+        "getverificationcode",
+        "verificationcode",
+        "verify_code",
+        "send_sms",
+        "send_code",
+        "send_otp",
+        "smscode",
+        "mobilecode",
+        "phonecode",
+        "/sms/send",
+        "/otp/send",
+    ]
+    .iter()
+    .any(|kw| decoded_path.contains(kw) || decoded_query.contains(kw));
+    if direct {
+        return true;
+    }
+    let has_channel = ["sms", "otp", "vcode", "checkcode"]
+        .iter()
+        .any(|k| decoded_path.contains(k));
+    let has_verb = ["send", "dispatch", "request", "trigger"]
+        .iter()
+        .any(|k| decoded_path.contains(k));
+    has_channel && has_verb
+}
+
+fn is_synthetic_mobile_number(cand: &str) -> bool {
+    matches!(
+        cand,
+        "13800138000"
+            | "13800000000"
+            | "13000000000"
+            | "13900000000"
+            | "11111111111"
+            | "12345678901"
+            | "10000000000"
+    ) || cand.ends_with("00000000")
+}
+
+pub(crate) fn extract_real_mobile_number(blob: &str) -> Option<String> {
+    let decoded = percent_decode_multi(blob);
+    let bytes = decoded.as_bytes();
     let mut i = 0usize;
-    while i + 11 <= bytes.len() {
-        if bytes[i] == b'1'
-            && matches!(bytes[i + 1], b'3'..=b'9')
-            && bytes[i..i + 11].iter().all(|b| b.is_ascii_digit())
-            && (i == 0 || !bytes[i - 1].is_ascii_digit())
-            && (i + 11 == bytes.len() || !bytes[i + 11].is_ascii_digit())
-        {
-            let cand = &blob[i..i + 11];
-            // Ignore well-known synthetic / dummy test numbers.
-            if !matches!(
-                cand,
-                "13800138000"
-                    | "13800000000"
-                    | "13000000000"
-                    | "13900000000"
-                    | "11111111111"
-                    | "12345678901"
-            ) && !cand.ends_with("00000000")
+    while i < bytes.len() {
+        if bytes[i] == b'1' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'3'..=b'9') {
+            // Allow bare boundary OR explicit `+86` / `0086` / `86-` / `86 ` prefix (#39).
+            let valid_left_boundary = if i == 0 || !bytes[i - 1].is_ascii_digit() {
+                true
+            } else if i >= 3 && (&bytes[i - 3..i] == b"+86" || &bytes[i - 3..i] == b" 86") {
+                true
+            } else if i >= 2
+                && &bytes[i - 2..i] == b"86"
+                && (i == 2 || !bytes[i - 3].is_ascii_digit())
             {
-                return Some(cand.to_string());
+                true
+            } else if i >= 4
+                && &bytes[i - 4..i] == b"0086"
+                && (i == 4 || !bytes[i - 5].is_ascii_digit())
+            {
+                true
+            } else {
+                false
+            };
+            if valid_left_boundary {
+                let mut digits = String::with_capacity(11);
+                let mut j = i;
+                while j < bytes.len() && digits.len() < 11 {
+                    let b = bytes[j];
+                    if b.is_ascii_digit() {
+                        digits.push(b as char);
+                        j += 1;
+                    } else if matches!(b, b'-' | b' ')
+                        && matches!(digits.len(), 3 | 7)
+                        && j + 1 < bytes.len()
+                        && bytes[j + 1].is_ascii_digit()
+                    {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let valid_right_boundary =
+                    digits.len() == 11 && (j == bytes.len() || !bytes[j].is_ascii_digit());
+                if valid_right_boundary {
+                    if !is_synthetic_mobile_number(&digits) {
+                        return Some(digits);
+                    }
+                    i = j;
+                    continue;
+                }
             }
-            i += 11;
-            continue;
         }
         i += 1;
     }
     None
+}
+
+fn load_persisted_sms_dispatches(case_dir: &Path) -> HashSet<String> {
+    let path = case_dir.join("sms_guard.json");
+    fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn canonical_sms_path_key(raw_path: &str) -> String {
+    let variants = holmes_kernel::model::canonical_path_variants(raw_path);
+    let canon = variants
+        .last()
+        .cloned()
+        .unwrap_or_else(|| raw_path.to_ascii_lowercase());
+    endpoint_path_template(&canon).to_ascii_lowercase()
+}
+
+pub(crate) fn check_sms_flood_guard(
+    case_dir: &Path,
+    mem_set: &Mutex<HashSet<String>>,
+    in_scope: bool,
+    is_sms_endpoint: bool,
+    parsed: &Url,
+    body: Option<&str>,
+) -> Result<Option<String>> {
+    if !in_scope || !is_sms_endpoint {
+        return Ok(None);
+    }
+    let inspect_blob = format!(
+        "{} {} {}",
+        parsed.path(),
+        parsed.query().unwrap_or(""),
+        body.unwrap_or("")
+    );
+    let Some(real_phone) = extract_real_mobile_number(&inspect_blob) else {
+        return Ok(None);
+    };
+    let origin_lc = parsed.origin().ascii_serialization().to_ascii_lowercase();
+    let path_tpl = canonical_sms_path_key(parsed.path());
+    let key = format!("{origin_lc}|{path_tpl}|{real_phone}");
+    let already = {
+        let mut g = mem_set.lock().unwrap_or_else(|e| e.into_inner());
+        for k in load_persisted_sms_dispatches(case_dir) {
+            g.insert(k);
+        }
+        g.contains(&key)
+    };
+    if already {
+        return Err(RuntimeError::Denied(format!(
+            "SMS flood guard: real mobile number '{real_phone}' was already contacted on '{}'. Use synthetic non-routable test numbers (e.g. '10000000000' or '13800138000') for rate-limit / branch differential probes so the operator's account/phone is never flooded.",
+            parsed.path()
+        )));
+    }
+    Ok(Some(key))
+}
+
+pub(crate) fn commit_sms_dispatch(
+    case_dir: &Path,
+    mem_set: &Mutex<HashSet<String>>,
+    key: &str,
+    raw_path: &str,
+) -> Result<()> {
+    let all_keys: Vec<String> = {
+        let mut g = mem_set.lock().unwrap_or_else(|e| e.into_inner());
+        for k in load_persisted_sms_dispatches(case_dir) {
+            g.insert(k);
+        }
+        if !g.insert(key.to_string()) {
+            let phone = key.rsplit('|').next().unwrap_or("unknown");
+            return Err(RuntimeError::Denied(format!(
+                "SMS flood guard: real mobile number '{phone}' was already contacted on '{raw_path}'."
+            )));
+        }
+        let mut sorted: Vec<String> = g.iter().cloned().collect();
+        sorted.sort();
+        sorted
+    };
+    if case_dir.is_dir()
+        && let Ok(bytes) = serde_json::to_vec(&all_keys)
+    {
+        let tmp = case_dir.join(format!(
+            ".tmp.sms_guard.{}.json",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp, case_dir.join("sms_guard.json"));
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `ip` is loopback, RFC1918 private, link-local (including cloud metadata
+/// `169.254.169.254`), CGNAT (`100.64.0.0/10`, including `100.100.100.200`), unspecified,
+/// multicast/broadcast, benchmarking/reserved, IPv6 ULA/link-local/loopback, or an IPv4-mapped
+/// / NAT64 form of any of those ranges (#1).
+pub fn is_forbidden_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_v4(mapped);
+            }
+            let segs = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 embeds IPv4 in the final 32 bits.
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|&s| s == 0) {
+                let v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_forbidden_v4(v4);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
+                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // documentation
+        }
+    }
+}
+
+fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || oct[0] == 0
+        || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT / Aliyun metadata
+        || (oct[0] == 198 && matches!(oct[1], 18 | 19)) // 198.18.0.0/15 benchmarking
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+        || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+        || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
+        || oct[0] >= 240
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+fn is_non_public_ip_explicitly_authorized(
+    state: &CaseState,
+    requested_host: &str,
+    port: u16,
+    resolved_ip: IpAddr,
+) -> bool {
+    let norm_ip = normalize_ip(resolved_ip);
+    let ip_str = norm_ip.to_string();
+    let req_host_lc = requested_host
+        .trim()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    for target in state.targets.values() {
+        match target {
+            TargetSpec::Cidr { .. } => {
+                if target.matches_network(&ip_str, Some(port)) {
+                    return true;
+                }
+            }
+            TargetSpec::WebOrigin { origin, .. } => {
+                if let Ok(u) = Url::parse(origin)
+                    && let Some(th) = u.host_str()
+                {
+                    let th_clean = th.trim_matches(['[', ']']);
+                    if th_clean.eq_ignore_ascii_case("localhost")
+                        && req_host_lc == "localhost"
+                        && norm_ip.is_loopback()
+                        && target.matches_network("localhost", Some(port))
+                    {
+                        return true;
+                    }
+                    if let Ok(declared_ip) = th_clean.parse::<IpAddr>()
+                        && req_host_lc == th_clean.to_ascii_lowercase()
+                        && normalize_ip(declared_ip) == norm_ip
+                        && target.matches_network(th_clean, Some(port))
+                    {
+                        return true;
+                    }
+                }
+            }
+            TargetSpec::HostPort { host: th, .. } => {
+                let th_clean = th.trim().trim_matches(['[', ']']);
+                if th_clean.eq_ignore_ascii_case("localhost")
+                    && req_host_lc == "localhost"
+                    && norm_ip.is_loopback()
+                    && target.matches_network("localhost", Some(port))
+                {
+                    return true;
+                }
+                if let Ok(declared_ip) = th_clean.parse::<IpAddr>()
+                    && normalize_ip(declared_ip) == norm_ip
+                    && target.matches_network(th_clean, Some(port))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) async fn resolve_and_validate_target_addrs(
+    state: &CaseState,
+    host: &str,
+    port: u16,
+    dns_overrides: &Mutex<HashMap<String, Vec<IpAddr>>>,
+    has_upstream_proxy: bool,
+) -> Result<Vec<SocketAddr>> {
+    let clean_host = host.trim().trim_matches(['[', ']']);
+    let override_ips = dns_overrides
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&clean_host.to_ascii_lowercase()).cloned());
+
+    if let Some(ips) = override_ips {
+        if ips.is_empty() {
+            return Err(RuntimeError::Denied(format!(
+                "DNS override for '{clean_host}' resolved to zero addresses"
+            )));
+        }
+        for &ip in &ips {
+            if is_forbidden_non_public_ip(ip)
+                && !is_non_public_ip_explicitly_authorized(state, clean_host, port, ip)
+            {
+                return Err(RuntimeError::Denied(format!(
+                    "DNS SSRF guard: '{clean_host}' resolved to private/loopback/metadata IP {ip}, which is not explicitly authorized in Case Scope"
+                )));
+            }
+        }
+        return Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect());
+    }
+
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_forbidden_non_public_ip(ip)
+            && !is_non_public_ip_explicitly_authorized(state, clean_host, port, ip)
+        {
+            return Err(RuntimeError::Denied(format!(
+                "SSRF guard: non-public IP '{ip}' is not explicitly authorized in Case Scope"
+            )));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    if clean_host.eq_ignore_ascii_case("localhost") {
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        if !is_non_public_ip_explicitly_authorized(state, clean_host, port, lo) {
+            return Err(RuntimeError::Denied(
+                "SSRF guard: 'localhost' loopback is not explicitly authorized in Case Scope"
+                    .into(),
+            ));
+        }
+        return Ok(vec![SocketAddr::new(lo, port)]);
+    }
+
+    let lookup_timeout = if has_upstream_proxy {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(8)
+    };
+    match tokio::time::timeout(lookup_timeout, tokio::net::lookup_host((clean_host, port))).await {
+        Ok(Ok(iter)) => {
+            let addrs: Vec<SocketAddr> = iter.collect();
+            if addrs.is_empty() {
+                if has_upstream_proxy {
+                    return Ok(Vec::new());
+                }
+                return Err(RuntimeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("DNS resolution returned no addresses for '{clean_host}'"),
+                )));
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                if is_forbidden_non_public_ip(ip)
+                    && !is_non_public_ip_explicitly_authorized(state, clean_host, port, ip)
+                {
+                    return Err(RuntimeError::Denied(format!(
+                        "DNS SSRF guard: '{clean_host}' resolved to private/loopback/metadata IP {ip}, which is not explicitly authorized in Case Scope"
+                    )));
+                }
+            }
+            Ok(addrs)
+        }
+        Ok(Err(e)) => {
+            if has_upstream_proxy {
+                Ok(Vec::new())
+            } else {
+                Err(RuntimeError::Io(e))
+            }
+        }
+        Err(_) => {
+            if has_upstream_proxy {
+                Ok(Vec::new())
+            } else {
+                Err(RuntimeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("DNS lookup timed out for '{clean_host}'"),
+                )))
+            }
+        }
+    }
+}
+
+pub(crate) async fn read_bounded_response_body(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<(Vec<u8>, usize, bool), reqwest::Error> {
+    let declared_len = resp.content_length().map(|n| n as usize);
+    let init_cap = declared_len.unwrap_or(4096).min(max_bytes).min(65_536);
+    let mut buf = Vec::with_capacity(init_cap);
+    let mut seen_bytes = 0usize;
+    let mut truncated = false;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        seen_bytes = seen_bytes.saturating_add(chunk.len());
+        let rem = max_bytes.saturating_sub(buf.len());
+        if rem > 0 {
+            let take = rem.min(chunk.len());
+            buf.extend_from_slice(&chunk[..take]);
+        }
+        if buf.len() >= max_bytes {
+            truncated = true;
+            break;
+        }
+    }
+    let total_len = declared_len
+        .map(|d| d.max(seen_bytes))
+        .unwrap_or(seen_bytes);
+    Ok((buf, total_len, truncated))
+}
+
+fn is_credential_header_name(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    matches!(
+        lc.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "cookie2"
+    ) || lc.contains("token")
+        || lc.contains("secret")
+        || lc.contains("apikey")
+        || lc.contains("api-key")
+        || lc.contains("api_key")
+        || lc.contains("auth")
+        || lc.contains("session")
+        || lc.contains("jwt")
+}
+
+fn xss_needle_has_unescaped_reflection_context(
+    body: &str,
+    needle: &str,
+    xss_sinks: &[&str],
+) -> bool {
+    let needle_lc = needle.to_ascii_lowercase();
+    if xss_sinks.iter().any(|s| needle_lc.contains(s)) {
+        return true;
+    }
+    for (idx, _) in body.match_indices(needle) {
+        let mut left = idx.saturating_sub(180);
+        while left > 0 && !body.is_char_boundary(left) {
+            left -= 1;
+        }
+        let mut right = (idx + needle.len() + 180).min(body.len());
+        while right < body.len() && !body.is_char_boundary(right) {
+            right += 1;
+        }
+        let before_lc = body[left..idx].to_ascii_lowercase();
+        let window_lc = body[left..right].to_ascii_lowercase();
+        if !xss_sinks.iter().any(|s| window_lc.contains(s)) {
+            continue;
+        }
+        let last_raw_lt = before_lc.rfind('<');
+        let last_esc_lt = ["&lt;", "\\u003c", "%3c"]
+            .iter()
+            .filter_map(|esc| before_lc.rfind(esc))
+            .max();
+        let enclosed_in_escaped_tag = match (last_raw_lt, last_esc_lt) {
+            (_, None) => false,
+            (None, Some(esc_pos)) => !before_lc[esc_pos..].contains("&gt;"),
+            (Some(raw_pos), Some(esc_pos)) => {
+                esc_pos > raw_pos && !before_lc[esc_pos..].contains("&gt;")
+            }
+        };
+        if !enclosed_in_escaped_tag {
+            return true;
+        }
+    }
+    false
+}
+
+fn verifier_command_action_class(
+    workspace_dir: &Path,
+    command: &str,
+    args: &[String],
+) -> RiskActionClass {
+    let mut inspect = format!("{command} {}", args.join(" "));
+    for tok in std::iter::once(command).chain(args.iter().map(String::as_str)) {
+        for cand in tok.split_whitespace() {
+            let trimmed = cand.trim_matches(['\'', '"', ';', ')', '(']);
+            if (trimmed.ends_with(".py") || trimmed.ends_with(".sh") || trimmed.ends_with(".js"))
+                && let Ok(p) =
+                    resolve_jailed_path(workspace_dir, normalize_workspace_rel_path(trimmed), true)
+                && let Ok(f) = open_nofollow_read(&p)
+            {
+                let mut buf = Vec::with_capacity(4096);
+                if f.take(16_384).read_to_end(&mut buf).is_ok() {
+                    inspect.push('\n');
+                    inspect.push_str(&String::from_utf8_lossy(&buf));
+                }
+            }
+        }
+    }
+    let lc = inspect.to_ascii_lowercase();
+    if lc.contains("-x delete")
+        || lc.contains("-xdelete")
+        || lc.contains("--request delete")
+        || lc.contains(".delete(")
+        || lc.contains("method=\"delete\"")
+        || lc.contains("method='delete'")
+    {
+        return RiskActionClass::ExploitDelivery;
+    }
+    let has_mutating_http = lc.contains("-x post")
+        || lc.contains("-x put")
+        || lc.contains("-x patch")
+        || lc.contains("--request post")
+        || lc.contains("--request put")
+        || lc.contains("--request patch")
+        || lc.contains(" --data")
+        || lc.contains(" -d ")
+        || lc.contains(" -f ")
+        || lc.contains(".post(")
+        || lc.contains(".put(")
+        || lc.contains(".patch(")
+        || lc.contains("holmes_post")
+        || lc.contains("method=\"post\"")
+        || lc.contains("method='post'")
+        || lc.contains("nc ")
+        || lc.contains("ncat ")
+        || lc.contains("socat ")
+        || lc.contains("socket.");
+    if has_mutating_http {
+        return RiskActionClass::NetworkWrite;
+    }
+    let has_network_read = lc.contains("http://")
+        || lc.contains("https://")
+        || lc.contains("curl ")
+        || lc.contains("wget ")
+        || lc.contains("urllib")
+        || lc.contains("requests.")
+        || lc.contains("httpx.")
+        || lc.contains("holmes_http")
+        || lc.contains("holmes_get");
+    if has_network_read {
+        RiskActionClass::NetworkRead
+    } else {
+        RiskActionClass::LocalAnalysis
+    }
 }
 
 fn is_expired_auth_wall_response(
@@ -3398,34 +4792,47 @@ fn is_expired_auth_wall_response(
     body: &str,
     expect_status: Option<u16>,
     expect_body_contains: Option<&str>,
+    had_credential_headers: bool,
 ) -> bool {
-    if expect_status == Some(401) {
+    if matches!(expect_status, Some(401 | 403)) {
         return false;
     }
     if let Some(exp) = expect_body_contains
         && (exp.contains("未登录")
             || exp.contains("401")
-            || exp.to_ascii_lowercase().contains("unauthorized"))
+            || exp.contains("403")
+            || exp.to_ascii_lowercase().contains("unauthorized")
+            || exp.to_ascii_lowercase().contains("forbidden"))
     {
         return false;
     }
     if status == 401 {
         return true;
     }
-    if body.len() <= 320 {
-        let lc = body.to_ascii_lowercase();
-        if body.contains("用户未登录")
-            || body.contains("请先登录")
-            || body.contains("登录已过期")
-            || body.contains("会话已过期")
-            || lc.contains("\"code\":401")
-            || lc.contains("\"code\":\"401\"")
-            || lc.contains("token expired")
-            || lc.contains("invalid token")
-            || lc.contains("session expired")
-        {
-            return true;
-        }
+    let lc = body
+        .chars()
+        .take(16_384)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let has_login_or_expiry_marker = body.contains("用户未登录")
+        || body.contains("请先登录")
+        || body.contains("登录已过期")
+        || body.contains("会话已过期")
+        || lc.contains("\"code\":401")
+        || lc.contains("\"code\":\"401\"")
+        || lc.contains("token expired")
+        || lc.contains("invalid token")
+        || lc.contains("session expired")
+        || lc.contains("please sign in")
+        || lc.contains("please log in")
+        || (lc.contains("<form") && (lc.contains("password") || lc.contains("login")));
+    if status == 403
+        && (had_credential_headers || body.trim().is_empty() || has_login_or_expiry_marker)
+    {
+        return true;
+    }
+    if body.len() <= 512 && has_login_or_expiry_marker {
+        return true;
     }
     false
 }
@@ -3453,7 +4860,6 @@ fn merge_refreshed_session_headers(
             out.insert(pk.clone(), pv.clone());
         }
     }
-    // Also refresh standalone `ssoSessionId` custom header when synced browser Cookie holds a newer token!
     if let Some(sid) = cookie_sso_sid
         && let Some(existing_sid_key) = out
             .keys()
@@ -3465,16 +4871,24 @@ fn merge_refreshed_session_headers(
     out
 }
 
-fn normalize_workspace_rel_path(spec: &str) -> &str {
+/// Canonical workspace-relative path stripper shared by `RuntimeBroker` and `ToolExecutor`:
+/// iteratively peels leading `./` and `workspace/` prefixes so `workspace/./auth_profiles.json`
+/// and `./workspace/auth_profiles.json` normalize identically to `auth_profiles.json` (#54.16).
+pub fn normalize_workspace_rel_path(spec: &str) -> &str {
     let mut s = spec.trim();
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
-    }
-    if s == "." || s == "workspace" || s == "workspace/" {
-        return "";
-    }
-    if let Some(rest) = s.strip_prefix("workspace/") {
-        return rest;
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest.trim_start_matches('/');
+            continue;
+        }
+        if s == "." || s == "workspace" || s == "workspace/" {
+            return "";
+        }
+        if let Some(rest) = s.strip_prefix("workspace/") {
+            s = rest.trim_start_matches('/');
+            continue;
+        }
+        break;
     }
     s
 }

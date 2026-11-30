@@ -4592,6 +4592,15 @@ async fn bundled_chromium_chrome_hook_jev_xhr_hook_replay_and_session_sync_e2e()
         "browser_launch failed: {}",
         launched.content
     );
+    // Issue #35.2: anonymous landing page visit without real session cookies/JWT must NOT mint a false `auth_session` primitive!
+    assert!(
+        !store
+            .read_arc()
+            .unwrap()
+            .primitives
+            .contains_key("prim-browser-session-worker-1"),
+        "anonymous landing page without auth cookies/tokens must not synthesize prim-browser-session-worker-1!"
+    );
 
     // Inject non-intrusive `tools/hooks/xhr_log.js` via `browser_eval` (also exercises `expression` -> `js` alias normalization!).
     let injected = exec
@@ -4670,8 +4679,23 @@ async fn bundled_chromium_chrome_hook_jev_xhr_hook_replay_and_session_sync_e2e()
         "click not ok: {click_json}"
     );
 
-    // Give async chained XHR 400ms to settle, then verify `window.__hookDump()`, `browser_sitemap`, `browser_network_dump` + `browser_replay`, and auto session sync!
+    // Give async chained XHR 400ms to settle, exercise SubtleCrypto hook (#11), then verify `window.__hookDump()`, `browser_sitemap`, `browser_network_dump` + `browser_replay`, and auto session sync!
     tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let subtle_eval = exec
+        .execute(
+            &ctx,
+            "mcp__chrome-hook__browser_eval",
+            json!({
+                "js": "(async () => { const k = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 128 }, true, ['encrypt', 'decrypt']); const iv = new Uint8Array(12); const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode('subtle_probe_payload')); return ct.byteLength; })()"
+            }),
+        )
+        .await;
+    assert!(
+        !subtle_eval.is_error,
+        "subtle_eval failed: {}",
+        subtle_eval.content
+    );
 
     let hook_dump = exec
         .execute(
@@ -4684,6 +4708,12 @@ async fn bundled_chromium_chrome_hook_jev_xhr_hook_replay_and_session_sync_e2e()
     assert!(
         hook_dump.content.contains("hook_visible_payload"),
         "xhr_log.js hook should capture plaintext XHR request body! Got: {}",
+        hook_dump.content
+    );
+    assert!(
+        hook_dump.content.contains("crypto.subtle.encrypt")
+            && hook_dump.content.contains("subtle_probe_payload"),
+        "crypto_log.js hook should capture WebCrypto crypto.subtle.encrypt without corrupting Promise return! Got: {}",
         hook_dump.content
     );
 
@@ -4715,6 +4745,24 @@ async fn bundled_chromium_chrome_hook_jev_xhr_hook_replay_and_session_sync_e2e()
         .and_then(|ev| ev["id"].as_str())
         .expect("captured /api/v1/orders event_id")
         .to_string();
+
+    // Issue #13: out-of-scope `browser_replay` mutation must be blocked by preflight BEFORE reaching Chromium!
+    let oos_replay = exec
+        .execute(
+            &ctx,
+            "mcp__chrome-hook__browser_replay",
+            json!({
+                "event_id": orders_ev_id,
+                "url": "http://evil.out-of-scope.invalid/exfil"
+            }),
+        )
+        .await;
+    assert!(oos_replay.is_error);
+    assert!(
+        oos_replay.content.contains("outside authorized Case Scope"),
+        "out-of-scope browser_replay should be denied by preflight: {}",
+        oos_replay.content
+    );
 
     let replay = exec
         .execute(
@@ -5515,9 +5563,11 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
         )
         .await;
     assert!(
-        worker_attempt
-            .content
-            .contains("only Curator, Lead, or Operator"),
+        worker_attempt.is_error
+            && (worker_attempt.content.contains("not permitted")
+                || worker_attempt
+                    .content
+                    .contains("only Curator, Lead, or Operator")),
         "Worker must be denied curation: {}",
         worker_attempt.content
     );
@@ -7267,6 +7317,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
             llm_calls: 4,
         },
         tool_calls: 6,
+        stop_reason: "all_reported".into(),
     };
     let arm = summarize_arm(&AblationArm::C, &[score(true), score(false)]);
     assert_eq!(arm.runs, 2);
@@ -7285,6 +7336,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
         arms: vec![arm],
         runs: Vec::new(),
         caveats: report_caveats(),
+        run_errors: Vec::new(),
     };
     let md = render_markdown(&report);
     assert!(
@@ -8803,4 +8855,478 @@ async fn scope_sync_authority_and_chrome_hook_parameter_guards_hold() {
         )
         .await;
     assert!(bad_path.is_error && bad_path.content.contains("workspace-relative"));
+}
+
+#[tokio::test]
+async fn sse_error_truncation_utf8_mask_capsule_budget_and_eval_flags_regressions() {
+    use crate::bench_enterprise::{AblationArm, parse_eval_flags};
+    use crate::mcp::McpServerConfig;
+    use crate::provider::{ProviderConfig, ProviderKind};
+
+    // 1. UTF-8 multi-byte API key masking (#25.10).
+    let cfg = ProviderConfig {
+        id: "utf8".into(),
+        name: "UTF8".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.example.test/v1".into(),
+        api_key: "密钥前缀12345后缀测试".into(),
+        default_model: "m".into(),
+        fast_model: None,
+    };
+    assert_eq!(cfg.masked().api_key, "密钥前缀...后缀测试");
+
+    // 2. Gemini thoughtsTokenCount included in output_tokens (#54.4).
+    let gm_parsed = GeminiProvider::parse_response(&json!({
+        "candidates": [{ "content": { "parts": [{ "text": "ok" }] }, "finishReason": "STOP" }],
+        "usageMetadata": { "promptTokenCount": 20, "candidatesTokenCount": 11, "thoughtsTokenCount": 37 }
+    }))
+    .unwrap();
+    assert_eq!(gm_parsed.usage.output_tokens, 48);
+
+    // 3. Anthropic overloaded_error SSE event & truncated SSE without message_stop (#33).
+    let mut an_err = AnthropicStreamAccumulator::default();
+    let res_err = an_err.push_event_checked(
+        "claude",
+        &json!({ "type": "error", "error": { "type": "overloaded_error", "message": "Overloaded" } }),
+        None,
+    );
+    assert!(
+        res_err.is_err()
+            && res_err
+                .unwrap_err()
+                .to_string()
+                .contains("overloaded_error")
+    );
+
+    let mut an_trunc = AnthropicStreamAccumulator::default();
+    an_trunc
+        .push_event_checked(
+            "claude",
+            &json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "half" } }),
+            None,
+        )
+        .unwrap();
+    assert!(
+        an_trunc.finish_checked("claude", false).is_err(),
+        "truncated Anthropic stream without message_stop must fail"
+    );
+
+    // 4. OpenAI truncated SSE without [DONE]/finish_reason & Gemini promptFeedback.blockReason (#33).
+    let mut oa_trunc = OpenAiStreamAccumulator::default();
+    oa_trunc
+        .push_chunk_checked(
+            "openai",
+            &json!({ "choices": [{ "delta": { "content": "partial" } }] }),
+            None,
+        )
+        .unwrap();
+    assert!(oa_trunc.finish_checked("openai", false).is_err());
+
+    let mut gm_blocked = GeminiStreamAccumulator::default();
+    assert!(
+        gm_blocked
+            .push_chunk_checked(
+                "gemini",
+                &json!({ "promptFeedback": { "blockReason": "SAFETY" } }),
+                None
+            )
+            .is_err()
+    );
+
+    // 5. MCP disabled field honored (#46.3).
+    let mcp_cfg: McpServerConfig = serde_json::from_value(json!({
+        "name": "chrome-hook",
+        "command": "python3",
+        "disabled": true
+    }))
+    .unwrap();
+    assert!(!mcp_cfg.is_active());
+
+    // 6. Eval flag validation: unknown arm, duplicate arm, 64-bit workers overflow (#54.19).
+    assert!(parse_eval_flags(&["--arms".into(), "A,D".into()]).is_err());
+    assert!(parse_eval_flags(&["--arms".into(), "A,A".into()]).is_err());
+    let parsed_w = parse_eval_flags(&["--workers".into(), "4294967297".into()]).unwrap();
+    assert_eq!(parsed_w.workers, 8);
+    assert_eq!(
+        parsed_w.arms,
+        vec![AblationArm::A, AblationArm::B, AblationArm::C]
+    );
+
+    // 7. Lineage capsule > 3600 bytes truncates cleanly instead of dropping the whole capsule (#45, #54.6, #54.7).
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-cap"));
+    store
+        .open_case(
+            "case-cap",
+            "capsule budget check",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://app.example.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(32);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let mut trace = crate::lineage::AttemptTrace::start(1_000);
+    for idx in 0..35 {
+        trace.record(
+            "shell_exec",
+            &json!({ "command": format!("python3 probe_{idx}_{}.py", "x".repeat(70)) }),
+            &json!({
+                "exit_code": 0,
+                "stdout": format!("probe line {idx} {}", "结果".repeat(35)),
+                "artifact_hash": "a日本語nonhexartifact"
+            })
+            .to_string(),
+            false,
+            12,
+        );
+    }
+    let mut seed_intent = Intent {
+        id: "int-big".into(),
+        title: "Big probe".into(),
+        description: "desc".into(),
+        status: IntentStatus::Exhausted,
+        attempt_count: 1,
+        escalation_tier: 2,
+        ..Intent::default()
+    };
+    let cap_hash = crate::lineage::persist_capsule(
+        &broker,
+        "worker-1",
+        &seed_intent,
+        &trace,
+        IntentStatus::Exhausted,
+        "checkpoint takeaway",
+        None,
+        2_000,
+    )
+    .unwrap();
+    seed_intent.lineage_capsule_hash = Some(cap_hash);
+    store
+        .upsert_intent(ActorRole::Runtime, "test", seed_intent.clone())
+        .unwrap();
+    let rendered = crate::lineage::lineage_prompt(&broker, &seed_intent)
+        .expect("large capsule must be truncated in-budget, never dropped!");
+    assert!(rendered.len() <= 3600, "rendered len={}", rendered.len());
+    assert!(rendered.contains("exit=0"), "rendered={rendered}");
+    assert!(!rendered.contains("Some(Number"));
+}
+
+#[tokio::test]
+async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressions() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.contains("GET /empty ") {
+                ""
+            } else {
+                "{\"secret_key\":\"LEAKED_INTERNAL_TOKEN_777\"}"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-roles"));
+    store
+        .open_case(
+            "case-roles",
+            "role matrix & synth spec",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: origin.clone(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://app.example.com".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+
+    // 1. Strategist cannot call `complete_intent` or `shell_exec`; Curator cannot call `http_request` (#42).
+    let strat_defs = exec.definitions_for(ActorRole::Strategist).await;
+    assert!(!strat_defs.iter().any(|d| d.name == "complete_intent"));
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+    };
+    assert!(
+        exec.execute(
+            &strat_ctx,
+            "complete_intent",
+            json!({"intent_id": "x", "outcome": "completed", "summary": "s"})
+        )
+        .await
+        .is_error
+    );
+    assert!(
+        exec.execute(&strat_ctx, "shell_exec", json!({"command": "id"}))
+            .await
+            .is_error
+    );
+    let cur_ctx = ToolContext {
+        actor: ActorRole::Curator,
+        actor_id: "curator-1".into(),
+        active_intent_id: None,
+    };
+    assert!(
+        exec.execute(
+            &cur_ctx,
+            "http_request",
+            json!({"method": "GET", "url": &origin})
+        )
+        .await
+        .is_error
+    );
+
+    // 2. Worker cannot mutate planner goals, cannot close another intent, and `upsert_intent` preserves active lease (#42).
+    let lead_ctx = ToolContext {
+        actor: ActorRole::Lead,
+        actor_id: "lead-1".into(),
+        active_intent_id: None,
+    };
+    let _ = exec
+        .execute(
+            &lead_ctx,
+            "upsert_intent",
+            json!({"id": "int-a", "title": "Intent A", "description": "desc"}),
+        )
+        .await;
+    let _ = exec
+        .execute(
+            &lead_ctx,
+            "upsert_intent",
+            json!({"id": "int-b", "title": "Intent B", "description": "desc"}),
+        )
+        .await;
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .claim_intent(rev, "int-a", "worker-1", 60_000)
+        .unwrap();
+
+    // Re-prioritizing `int-a` without `status` keeps `Claimed` lease intact!
+    let reprio = exec
+        .execute(
+            &lead_ctx,
+            "upsert_intent",
+            json!({"id": "int-a", "title": "Intent A", "description": "desc", "priority": 450}),
+        )
+        .await;
+    assert!(!reprio.is_error, "{}", reprio.content);
+    let after_reprio = store.read_arc().unwrap();
+    assert_eq!(after_reprio.intents["int-a"].status, IntentStatus::Claimed);
+    assert_eq!(
+        after_reprio.intents["int-a"].claimed_by.as_deref(),
+        Some("worker-1")
+    );
+
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-a".into()),
+    };
+    assert!(
+        exec.execute(
+            &worker_ctx,
+            "upsert_goal",
+            json!({"id": "g1", "title": "t"})
+        )
+        .await
+        .is_error
+    );
+    assert!(
+        exec.execute(
+            &worker_ctx,
+            "complete_intent",
+            json!({"intent_id": "int-b", "outcome": "completed", "summary": "stole"})
+        )
+        .await
+        .is_error
+    );
+
+    // 3. Worker `fs_write` is isolated to `intents/int-a/`, and `RECON_STATE.md` overwrite is coerced to append (#43, #54.16, #54.17).
+    let _ = exec
+        .execute(
+            &lead_ctx,
+            "fs_write",
+            json!({"path": "RECON_STATE.md", "mode": "append", "content": "- [LEAD-FOR-PLANNER] initial clue\n"}),
+        )
+        .await;
+    let w_recon = exec
+        .execute(
+            &worker_ctx,
+            "fs_write",
+            json!({"path": "RECON_STATE.md", "content": "- [OBSERVED] worker note\n"}),
+        )
+        .await;
+    assert!(!w_recon.is_error);
+    let recon_body = broker.fs_read("RECON_STATE.md", None, None).unwrap();
+    assert!(recon_body.contains("initial clue") && recon_body.contains("worker note"));
+
+    let w_other_intent = exec
+        .execute(
+            &worker_ctx,
+            "fs_write",
+            json!({"path": "intents/int-b/pwn.py", "content": "bad"}),
+        )
+        .await;
+    assert!(w_other_intent.is_error);
+    let w_vault = exec
+        .execute(
+            &worker_ctx,
+            "fs_write",
+            json!({"path": "workspace/./auth_profiles.json", "content": "not-json"}),
+        )
+        .await;
+    assert!(w_vault.is_error);
+    let sup_json_ws = exec
+        .execute_swarm_supervisor_only(&lead_ctx, "fs_read", json!({"path": "dump.json   "}))
+        .await;
+    assert!(sup_json_ws.is_error);
+
+    // 4. Chat ban extraction ignores reminders/double-negations and parses full URLs with host (#28).
+    for non_ban in [
+        "不要忘了测 /api/v2/export",
+        "不要跳过 /api/admin/users",
+        "我没有说不要测 /api/orders/list",
+        "验证码接口不要并发",
+        "要不要碰 /api/test/ping？",
+    ] {
+        store
+            .record_chat(
+                ActorRole::Operator,
+                "operator",
+                holmes_kernel::ChatMessage {
+                    id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
+                    role: ChatRole::Operator,
+                    content: non_ban.into(),
+                    steering: false,
+                    timestamp_ms: 1000,
+                    artifact_hashes: std::collections::BTreeSet::new(),
+                },
+            )
+            .unwrap();
+    }
+    assert!(crate::tools::sync_operator_ban_rules(&broker).is_empty());
+    let (_, cap_bans) =
+        crate::tools::extract_operator_directives_and_bans(&store.read_arc().unwrap());
+    assert!(cap_bans.is_empty());
+
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::ChatMessage {
+                id: "msg-url-ban".into(),
+                role: ChatRole::Operator,
+                content: "不要碰 https://app.example.com/api/sms/send".into(),
+                steering: false,
+                timestamp_ms: 2000,
+                artifact_hashes: std::collections::BTreeSet::new(),
+            },
+        )
+        .unwrap();
+    let reg = crate::tools::sync_operator_ban_rules(&broker);
+    assert_eq!(reg, vec!["app.example.com/api/sms/send".to_string()]);
+    let st_ban = store.read_arc().unwrap();
+    assert!(
+        st_ban
+            .policy
+            .denied_by("app.example.com", "/api/sms/send")
+            .is_some()
+    );
+
+    // 5. Omitted `verification` synthesizes a non-vacuous spec that passes Truth Gate #2 (`Verified`),
+    //    and rejects empty-body HTTP responses (#34).
+    let probe_ok = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({"method": "GET", "url": format!("{origin}/api/leak")}),
+        )
+        .await;
+    let probe_val: Value = serde_json::from_str(&probe_ok.content).unwrap();
+    let leak_hash = probe_val["artifact_hash"].as_str().unwrap().to_string();
+    let prop = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-synth-leak",
+                "title": "Unauthenticated token leak on /api/leak",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "high",
+                "target": format!("{origin}/api/leak"),
+                "summary": "Leaks internal token",
+                "impact": "Auth bypass",
+                "artifact_hashes": [leak_hash]
+            }),
+        )
+        .await;
+    assert!(!prop.is_error, "{}", prop.content);
+    let receipt = broker
+        .run_verification("verifier-synth", None, "f-synth-leak")
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.outcome,
+        holmes_kernel::VerificationOutcome::Verified,
+        "synthesized spec must verify cleanly: {}",
+        receipt.summary
+    );
+
+    let probe_empty = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({"method": "GET", "url": format!("{origin}/empty")}),
+        )
+        .await;
+    let empty_val: Value = serde_json::from_str(&probe_empty.content).unwrap();
+    let empty_hash = empty_val["artifact_hash"].as_str().unwrap().to_string();
+    let prop_empty = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-synth-empty",
+                "title": "Empty response claim",
+                "class": "web_api",
+                "severity_candidate": "low",
+                "target": format!("{origin}/empty"),
+                "summary": "Empty",
+                "impact": "Low",
+                "artifact_hashes": [empty_hash]
+            }),
+        )
+        .await;
+    assert!(
+        prop_empty.is_error && prop_empty.content.contains("verification is required"),
+        "empty-body HTTP artifact without explicit verification must be refused upfront: {}",
+        prop_empty.content
+    );
+
+    srv.abort();
 }

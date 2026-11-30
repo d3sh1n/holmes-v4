@@ -1,14 +1,12 @@
-// crypto_log.js — crypto.subtle / CryptoJS 采样 hook（JSReverser 移植 P0-4）
-// 用途：签名/token/加密参数生成点定位。记录算法名 + 输入预览 + 调用栈。
-// 用法：chrome-hook browser_eval 注入本文件全文；之后 eval window.__hookDump()
-// 取回 JSON 数组（并清空缓冲），追加到 evidence/<feature>/hooks/crypto_log.jsonl
-// 只记录，不修改加解密行为。
+// crypto_log.js — crypto.subtle / CryptoJS / JSEncrypt / JSON.stringify 采样 hook
+// 用途：签名/token/加密参数生成点定位。记录算法名 + 明文输入预览 + 调用栈。
+// 只记录，不修改加解密行为。支持在 add_init_script 预载阶段惰性捕获后续加载的库。
 (() => {
-  if (window.__cryptoHookInstalled) return "crypto-hook: already installed";
-  window.__cryptoHookInstalled = true;
   window.__hookLog = window.__hookLog || [];
   const MAX_EVENTS = 2000;
   const INPUT_PREVIEW = 512;
+  let inHook = false;
+  const origStringify = JSON.stringify.bind(JSON);
 
   const push = (e) => {
     try {
@@ -21,14 +19,17 @@
       return (new Error().stack || "").split("\n").slice(2, 8).join("\n");
     } catch (_) { return ""; }
   };
-  const hexPreview = (buf) => {
+  const bytesPreview = (u8) => {
     try {
-      const bytes = new Uint8Array(buf).slice(0, 64);
-      let s = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
-      // also try utf8 — most signing inputs are JSON/text
+      const hexBytes = u8.subarray(0, 64);
+      let s = Array.from(hexBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
       try {
-        const txt = new TextDecoder().decode(bytes);
-        if (/^[\x20-\x7e{}\[\]":,.\-_+=/@\w]*$/.test(txt)) s += " | utf8: " + txt.slice(0, INPUT_PREVIEW);
+        const txtSlice = u8.subarray(0, INPUT_PREVIEW);
+        const txt = new TextDecoder("utf-8", { fatal: false }).decode(txtSlice);
+        const printable = txt.replace(/[^\x09\x0a\x0d\x20-\x7e\u00a0-\uffff]/g, "");
+        if (printable.length > 0 && printable.length * 4 >= txt.length * 3) {
+          s += " | utf8: " + printable.slice(0, INPUT_PREVIEW);
+        }
       } catch (_) {}
       return s;
     } catch (_) { return "[unreadable]"; }
@@ -36,66 +37,213 @@
   const argPreview = (a) => {
     if (a == null) return "";
     if (typeof a === "string") return a.slice(0, INPUT_PREVIEW);
-    if (a instanceof ArrayBuffer || ArrayBuffer.isView(a)) return hexPreview(a.buffer ? a.buffer : a);
-    try { return JSON.stringify(a).slice(0, INPUT_PREVIEW); } catch (_) { return String(a).slice(0, 200); }
+    if (ArrayBuffer.isView(a)) {
+      return bytesPreview(new Uint8Array(a.buffer, a.byteOffset, Math.min(a.byteLength, INPUT_PREVIEW)));
+    }
+    if (a instanceof ArrayBuffer) {
+      return bytesPreview(new Uint8Array(a, 0, Math.min(a.byteLength, INPUT_PREVIEW)));
+    }
+    try { return origStringify(a).slice(0, INPUT_PREVIEW); } catch (_) { return String(a).slice(0, 200); }
   };
 
-  // --- crypto.subtle ---
-  try {
-    const subtle = window.crypto && window.crypto.subtle;
-    if (subtle) {
-      for (const name of ["digest", "sign", "verify", "encrypt", "decrypt", "deriveBits", "importKey"]) {
-        const orig = subtle[name] && subtle[name].bind(subtle);
-        if (!orig) continue;
-        subtle[name] = function (...args) {
-          try {
-            push({
-              type: "crypto.subtle." + name, ts: new Date().toISOString(),
-              algorithm: argPreview(args[0]),
-              input: name === "importKey" ? "[" + args[0] + "] " + argPreview(args[1]) : argPreview(args[1]),
-              page: location.href,
-              stack: stackTop(),
-            });
-          } catch (_) {}
+  // --- 1. WebCrypto crypto.subtle ---
+  const installSubtleHook = () => {
+    try {
+      const subtle = window.crypto && window.crypto.subtle;
+      if (!subtle) return;
+      for (const name of ["digest", "sign", "verify", "encrypt", "decrypt", "deriveBits", "deriveKey", "importKey"]) {
+        const fn = subtle[name];
+        if (!fn || fn.__holmesWrapped) continue;
+        const orig = fn.bind(subtle);
+        const wrapped = function (...args) {
+          if (!inHook) {
+            inHook = true;
+            try {
+              let input = "";
+              if (name === "importKey") {
+                input = "[" + args[0] + "] " + argPreview(args[1]);
+              } else if (name === "digest") {
+                input = argPreview(args[1]);
+              } else if (name === "sign" || name === "encrypt" || name === "decrypt") {
+                input = argPreview(args[2]);
+              } else if (name === "verify") {
+                input = argPreview(args[3]) + " | sig: " + argPreview(args[2]);
+              } else {
+                input = argPreview(args[0]);
+              }
+              push({
+                type: "crypto.subtle." + name,
+                ts: new Date().toISOString(),
+                algorithm: argPreview(args[0]),
+                input,
+                page: location.href,
+                stack: stackTop(),
+              });
+            } catch (_) {} finally {
+              inHook = false;
+            }
+          }
           return orig(...args);
         };
+        wrapped.__holmesWrapped = true;
+        subtle[name] = wrapped;
       }
-    }
-  } catch (_) {}
+    } catch (_) {}
+  };
 
-  // --- CryptoJS（注入时已加载才有效） ---
-  try {
-    const C = window.CryptoJS;
-    if (C) {
-      for (const ns of ["HmacSHA256", "HmacSHA1", "HmacMD5", "SHA256", "SHA1", "MD5", "AES"]) {
-        const target = C[ns];
-        const fn = target && (typeof target === "function" ? target : target.encrypt);
-        if (!fn) continue;
-        const wrap = (obj, key) => {
-          const orig = obj[key].bind(obj);
-          obj[key] = function (...args) {
+  // --- 2. CryptoJS (immediate + lazy setter + poll) ---
+  const installCryptoJsHook = (C) => {
+    if (!C || typeof C !== "object") return;
+    try {
+      const namespaces = [
+        "AES", "DES", "TripleDES", "RC4", "Rabbit",
+        "HmacSHA256", "HmacSHA512", "HmacSHA1", "HmacMD5",
+        "SHA256", "SHA512", "SHA384", "SHA1", "MD5",
+      ];
+      const wrapMethod = (obj, key, label) => {
+        const fn = obj && obj[key];
+        if (typeof fn !== "function" || fn.__holmesWrapped) return;
+        const orig = fn.bind(obj);
+        const wrapped = function (...args) {
+          if (!inHook) {
+            inHook = true;
             try {
               push({
-                type: "CryptoJS." + ns + "." + key, ts: new Date().toISOString(),
+                type: label,
+                ts: new Date().toISOString(),
                 input: args.map(argPreview).join(" | ").slice(0, INPUT_PREVIEW),
                 page: location.href,
                 stack: stackTop(),
               });
-            } catch (_) {}
-            return orig(...args);
-          };
+            } catch (_) {} finally {
+              inHook = false;
+            }
+          }
+          return orig(...args);
         };
-        if (typeof target === "function") wrap(C, ns);
-        else if (target.encrypt) wrap(target, "encrypt");
+        wrapped.__holmesWrapped = true;
+        obj[key] = wrapped;
+      };
+      for (const ns of namespaces) {
+        const target = C[ns];
+        if (!target) continue;
+        if (typeof target === "function") {
+          wrapMethod(C, ns, "CryptoJS." + ns);
+        }
+        if (typeof target === "object" || typeof target === "function") {
+          wrapMethod(target, "encrypt", "CryptoJS." + ns + ".encrypt");
+          wrapMethod(target, "decrypt", "CryptoJS." + ns + ".decrypt");
+        }
       }
+    } catch (_) {}
+  };
+
+  // --- 3. JSEncrypt (RSA public-key encryption / signing) ---
+  const installJsEncryptHook = (Ctor) => {
+    const proto = Ctor && Ctor.prototype;
+    if (!proto) return;
+    for (const m of ["encrypt", "decrypt", "sign", "setPublicKey", "setPrivateKey"]) {
+      const fn = proto[m];
+      if (typeof fn !== "function" || fn.__holmesWrapped) continue;
+      const wrapped = function (...args) {
+        if (!inHook) {
+          inHook = true;
+          try {
+            push({
+              type: "JSEncrypt." + m,
+              ts: new Date().toISOString(),
+              input: args.map(argPreview).join(" | ").slice(0, INPUT_PREVIEW),
+              page: location.href,
+              stack: stackTop(),
+            });
+          } catch (_) {} finally {
+            inHook = false;
+          }
+        }
+        return fn.apply(this, args);
+      };
+      wrapped.__holmesWrapped = true;
+      proto[m] = wrapped;
     }
-  } catch (_) {}
+  };
+
+  // --- 4. JSON.stringify (bounded pre-encryption payload capture) ---
+  const installJsonHook = () => {
+    try {
+      if (JSON.stringify && !JSON.stringify.__holmesWrapped) {
+        const rawStringify = JSON.stringify.bind(JSON);
+        const wrapped = function (value, ...rest) {
+          const out = rawStringify(value, ...rest);
+          if (!inHook && typeof out === "string" && out.length >= 8 && out.length <= 16384 && value && typeof value === "object") {
+            inHook = true;
+            try {
+              push({
+                type: "JSON.stringify",
+                ts: new Date().toISOString(),
+                input: out.slice(0, INPUT_PREVIEW),
+                page: location.href,
+                stack: stackTop(),
+              });
+            } catch (_) {} finally {
+              inHook = false;
+            }
+          }
+          return out;
+        };
+        wrapped.__holmesWrapped = true;
+        JSON.stringify = wrapped;
+      }
+    } catch (_) {}
+  };
+
+  const watchGlobal = (prop, installer) => {
+    try {
+      if (window[prop]) installer(window[prop]);
+      const desc = Object.getOwnPropertyDescriptor(window, prop);
+      if (!desc || desc.configurable) {
+        let cur = window[prop];
+        Object.defineProperty(window, prop, {
+          configurable: true,
+          enumerable: true,
+          get() { return cur; },
+          set(v) {
+            cur = v;
+            try { installer(v); } catch (_) {}
+          },
+        });
+      }
+    } catch (_) {}
+  };
+
+  installSubtleHook();
+  installJsonHook();
+  if (!window.__cryptoHookInstalled) {
+    window.__cryptoHookInstalled = true;
+    watchGlobal("CryptoJS", installCryptoJsHook);
+    watchGlobal("JSEncrypt", installJsEncryptHook);
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+      if (window.CryptoJS) installCryptoJsHook(window.CryptoJS);
+      if (window.JSEncrypt) installJsEncryptHook(window.JSEncrypt);
+      if (ticks >= 60) clearInterval(timer);
+    }, 250);
+  } else {
+    if (window.CryptoJS) installCryptoJsHook(window.CryptoJS);
+    if (window.JSEncrypt) installJsEncryptHook(window.JSEncrypt);
+  }
 
   if (!window.__hookDump) {
     window.__hookDump = () => {
-      const out = window.__hookLog.splice(0, window.__hookLog.length);
-      return JSON.stringify(out);
+      const prev = inHook;
+      inHook = true;
+      try {
+        const out = window.__hookLog.splice(0, window.__hookLog.length);
+        return origStringify(out);
+      } finally {
+        inHook = prev;
+      }
     };
   }
-  return "crypto-hook: installed (" + (window.__hookLog.length) + " buffered)";
+  return "crypto-hook: installed (" + window.__hookLog.length + " buffered)";
 })();

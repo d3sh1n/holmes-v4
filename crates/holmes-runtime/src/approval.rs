@@ -100,23 +100,47 @@ impl ApprovalHub {
         }
     }
 
-    /// Operator resolution entry point: validates CAS + Operator authority on
-    /// `CaseStore`, notifies SSE clients, and wakes the paused waiter in place.
+    /// Operator resolution entry point: appends resolution at latest Case revision
+    /// (idempotent by `request_id` so concurrent Worker executions never cause spurious
+    /// `409 Conflict`), notifies SSE clients, and wakes the paused waiter in place.
+    /// If the process restarted and no live runtime task is waiting on `request_id`,
+    /// expires the orphaned request and reports the stale state explicitly.
     pub fn resolve(
         &self,
         store: &CaseStore,
         events: &broadcast::Sender<RuntimeEvent>,
-        expected_revision: u64,
+        _expected_revision: u64,
         request_id: &str,
         decision: ApprovalDecision,
         operator_note: Option<String>,
     ) -> Result<Arc<CaseState>> {
-        let state = store.resolve_approval(
-            expected_revision,
-            request_id,
-            decision.clone(),
-            operator_note,
-        )?;
+        let has_waiter = self
+            .pending
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.contains_key(request_id));
+        if !has_waiter
+            && let Ok(snap) = store.read_arc()
+            && snap
+                .approvals
+                .get(request_id)
+                .is_some_and(|r| r.status == holmes_kernel::ApprovalStatus::Pending)
+        {
+            if let Ok(updated) = store.expire_approval(
+                request_id,
+                "stale pending approval expired (no active runtime waiter after restart)",
+            ) {
+                let _ = events.send(RuntimeEvent::CaseUpdated {
+                    case_id: updated.case_id.clone(),
+                    revision: updated.revision,
+                });
+            }
+            return Err(RuntimeError::Denied(format!(
+                "approval request '{request_id}' has no active runtime waiter (process restarted or request already cancelled); marked expired"
+            )));
+        }
+
+        let state = store.resolve_approval_latest(request_id, decision.clone(), operator_note)?;
         let sender = self
             .pending
             .lock()
@@ -135,6 +159,37 @@ impl ApprovalHub {
             revision: state.revision,
         });
         Ok(state)
+    }
+
+    /// Expire any orphaned `Pending` approvals left in `store` from a prior server process
+    /// that has no live waiter in this `ApprovalHub`.
+    pub fn expire_stale_pending(&self, store: &CaseStore) -> usize {
+        let Ok(snap) = store.read_arc() else {
+            return 0;
+        };
+        let live_ids: std::collections::HashSet<String> = self
+            .pending
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
+        let stale_ids: Vec<String> = snap
+            .approvals
+            .values()
+            .filter(|r| {
+                r.status == holmes_kernel::ApprovalStatus::Pending && !live_ids.contains(&r.id)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        let mut expired = 0usize;
+        for id in stale_ids {
+            if store
+                .expire_approval(&id, "expired on startup (no active runtime waiter)")
+                .is_ok()
+            {
+                expired += 1;
+            }
+        }
+        expired
     }
 
     pub fn active_waiters(&self) -> usize {

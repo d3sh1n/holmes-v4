@@ -18,7 +18,10 @@ target does not need custom signing, encryption, or multi-step stateful logic.
     print(r.status_code, r.text[:200])
 
 Only the standard library is used. Proxy settings (``HTTP_PROXY`` / ``HTTPS_PROXY`` /
-``NO_PROXY``) are honoured, so the Case EgressProxy still gates and captures traffic.
+``NO_PROXY``) are honoured: the Case EgressProxy gates host/port Scope, DNS/private-IP
+SSRF, and host bans on all traffic, and additionally inspects method/path/body and
+captures full HTTP artifacts on plain ``http://`` exchanges (``HTTPS CONNECT`` tunnels
+remain end-to-end encrypted and opaque at the method/path layer).
 """
 
 import json
@@ -102,10 +105,11 @@ def request(method, url, headers=None, body=None, role="none", timeout=15):
     except urllib.error.HTTPError as err:
         raw = err.read()
         text = raw.decode("utf-8", "replace")
-        # Local refusal from Holmes EgressProxy never reached the target and is already
-        # recorded as `Denied` on the ledger; do not misreport it as a target 403 AuthWall.
+        # Local refusal or proxy-side 502/413/400 error from Holmes EgressProxy never
+        # reached the target; do not misreport it as a target response on the ledger.
         blocked_by_proxy = (
             err.headers.get("X-Holmes-Proxy-Blocked") == "1"
+            or err.headers.get("X-Holmes-Proxy-Error") == "1"
             or (err.code == 403 and b"blocked by Holmes boundary policy" in raw)
         )
         if not blocked_by_proxy:

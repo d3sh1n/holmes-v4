@@ -98,14 +98,21 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
-    /// Return a UI-safe clone with `api_key` masked.
+    /// Return a UI-safe clone with `api_key` masked (UTF-8 character boundary safe).
     pub fn masked(&self) -> Self {
-        let masked = if self.api_key.len() > 8 {
-            format!(
-                "{}...{}",
-                &self.api_key[..4],
-                &self.api_key[self.api_key.len() - 4..]
-            )
+        let char_count = self.api_key.chars().count();
+        let masked = if char_count > 8 {
+            let prefix: String = self.api_key.chars().take(4).collect();
+            let suffix: String = self
+                .api_key
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{prefix}...{suffix}")
         } else if self.api_key.is_empty() {
             String::new()
         } else {
@@ -265,7 +272,12 @@ where
                 attempt += 1;
             }
             Err(err) => {
-                if attempt >= MAX_TRANSIENT_RETRIES
+                let max_retries = if err.is_timeout() {
+                    1
+                } else {
+                    MAX_TRANSIENT_RETRIES
+                };
+                if attempt >= max_retries
                     || (!err.is_timeout() && !err.is_connect() && !err.is_body())
                 {
                     return Err(err.into());
@@ -300,7 +312,12 @@ where
         match resp.text().await {
             Ok(text) => return Ok((status, text)),
             Err(err) => {
-                if attempt >= MAX_TRANSIENT_RETRIES {
+                let max_retries = if err.is_timeout() {
+                    1
+                } else {
+                    MAX_TRANSIENT_RETRIES
+                };
+                if attempt >= max_retries {
                     return Err(err.into());
                 }
                 let delay = (1u64 << attempt).min(MAX_RETRY_DELAY_SECS);
@@ -348,17 +365,34 @@ fn parse_tool_args_json(raw: &str) -> Value {
     }
 }
 
+struct SseStreamSummary {
+    saw_data_frame: bool,
+    saw_done_marker: bool,
+    non_sse_preview: String,
+}
+
 /// Drive a raw byte stream through an SSE line parser, accumulating raw bytes up to `\n`
 /// before UTF-8 decoding so multi-byte characters (e.g. CJK/emoji) split across TCP chunks
 /// are NEVER corrupted into U+FFFD replacement characters.
-async fn read_sse_data_stream<F>(resp: reqwest::Response, mut on_data: F) -> Result<()>
+async fn read_sse_data_stream<F>(
+    resp: reqwest::Response,
+    mut on_data: F,
+) -> Result<SseStreamSummary>
 where
-    F: FnMut(&str),
+    F: FnMut(&str) -> Result<()>,
 {
     let mut stream = resp.bytes_stream();
     let mut raw_buf: Vec<u8> = Vec::new();
+    let mut saw_data_frame = false;
+    let mut saw_done_marker = false;
+    let mut non_sse_bytes: Vec<u8> = Vec::new();
+
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
+        if !saw_data_frame && non_sse_bytes.len() < 262_144 {
+            let take = bytes.len().min(262_144 - non_sse_bytes.len());
+            non_sse_bytes.extend_from_slice(&bytes[..take]);
+        }
         raw_buf.extend_from_slice(&bytes);
         while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
             let mut line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
@@ -370,9 +404,12 @@ where
             }
             let line = String::from_utf8_lossy(&line_bytes);
             if let Some(data) = line.strip_prefix("data:") {
+                saw_data_frame = true;
                 let trimmed = data.trim();
-                if !trimmed.is_empty() && trimmed != "[DONE]" {
-                    on_data(trimmed);
+                if trimmed == "[DONE]" {
+                    saw_done_marker = true;
+                } else if !trimmed.is_empty() {
+                    on_data(trimmed)?;
                 }
             }
         }
@@ -380,13 +417,36 @@ where
     if !raw_buf.is_empty() {
         let line = String::from_utf8_lossy(&raw_buf);
         if let Some(data) = line.trim().strip_prefix("data:") {
+            saw_data_frame = true;
             let trimmed = data.trim();
-            if !trimmed.is_empty() && trimmed != "[DONE]" {
-                on_data(trimmed);
+            if trimmed == "[DONE]" {
+                saw_done_marker = true;
+            } else if !trimmed.is_empty() {
+                on_data(trimmed)?;
             }
         }
     }
-    Ok(())
+    let non_sse_preview = if saw_data_frame {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&non_sse_bytes).into_owned()
+    };
+    Ok(SseStreamSummary {
+        saw_data_frame,
+        saw_done_marker,
+        non_sse_preview,
+    })
+}
+
+fn is_retryable_stream_error_message(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    lc.contains("overloaded")
+        || lc.contains("rate_limit")
+        || lc.contains("too many requests")
+        || lc.contains("429")
+        || lc.contains("1305")
+        || lc.contains("503")
+        || lc.contains("502")
 }
 
 // ---------------------------------------------------------------------------
@@ -407,10 +467,21 @@ pub struct OpenAiStreamAccumulator {
     text: String,
     tool_calls: BTreeMap<usize, (String, String, String)>,
     usage: TokenUsage,
+    saw_finish: bool,
+    stream_error: Option<String>,
 }
 
 impl OpenAiStreamAccumulator {
     pub fn push_chunk(&mut self, val: &Value, on_delta: Option<&DeltaCallback>) {
+        if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+            let msg = err_val
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| err_val.to_string());
+            self.stream_error = Some(msg.chars().take(500).collect());
+            return;
+        }
         if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
             if let Some(i) = u.get("prompt_tokens").and_then(Value::as_u64) {
                 self.usage.input_tokens = i;
@@ -418,6 +489,12 @@ impl OpenAiStreamAccumulator {
             if let Some(o) = u.get("completion_tokens").and_then(Value::as_u64) {
                 self.usage.output_tokens = o;
             }
+        }
+        if val
+            .pointer("/choices/0/finish_reason")
+            .is_some_and(|v| !v.is_null())
+        {
+            self.saw_finish = true;
         }
         let Some(delta) = val.pointer("/choices/0/delta") else {
             return;
@@ -471,6 +548,21 @@ impl OpenAiStreamAccumulator {
         }
     }
 
+    pub fn push_chunk_checked(
+        &mut self,
+        provider_name: &str,
+        val: &Value,
+        on_delta: Option<&DeltaCallback>,
+    ) -> Result<()> {
+        self.push_chunk(val, on_delta);
+        if let Some(ref err) = self.stream_error {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE error event: {err}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn finish(self) -> LlmResponse {
         let tool_calls = self
             .tool_calls
@@ -488,11 +580,26 @@ impl OpenAiStreamAccumulator {
             usage: self.usage,
         }
     }
+
+    pub fn finish_checked(self, provider_name: &str, saw_done_marker: bool) -> Result<LlmResponse> {
+        if let Some(err) = self.stream_error {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE error event: {err}"
+            )));
+        }
+        if !saw_done_marker && !self.saw_finish {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE stream ended prematurely before [DONE] or finish_reason"
+            )));
+        }
+        Ok(self.finish())
+    }
 }
 
 impl OpenAiCompatibleProvider {
     pub fn new(name: String, base_url: String, api_key: String) -> Result<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(180))
             .build()?;
@@ -716,7 +823,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let emitted = Arc::new(AtomicBool::new(false));
         let tracked_cb = wrap_delta_tracker(on_delta.as_ref(), &emitted);
 
-        for stream_attempt in 0..=2usize {
+        for stream_attempt in 0..=3usize {
             emitted.store(false, Ordering::Relaxed);
             let resp = send_with_retry(&self.name, || {
                 let mut r = self.client.post(&url).json(&payload);
@@ -729,8 +836,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                let preview: String = text.chars().take(600).collect();
                 return Err(AgentError::Provider(format!(
-                    "{} returned HTTP {status}: {text}",
+                    "{} returned HTTP {status}: {preview}",
                     self.name
                 )));
             }
@@ -752,22 +860,62 @@ impl LlmProvider for OpenAiCompatibleProvider {
             }
 
             let mut acc = OpenAiStreamAccumulator::default();
-            match read_sse_data_stream(resp, |data| {
-                if let Ok(val) = serde_json::from_str::<Value>(data) {
-                    acc.push_chunk(&val, tracked_cb.as_ref());
-                }
+            let stream_outcome = read_sse_data_stream(resp, |data| {
+                let val = serde_json::from_str::<Value>(data).map_err(|e| {
+                    let preview: String = data.chars().take(300).collect();
+                    AgentError::Provider(format!(
+                        "invalid JSON in {} SSE frame ({e}): {preview}",
+                        self.name
+                    ))
+                })?;
+                acc.push_chunk_checked(&self.name, &val, tracked_cb.as_ref())
             })
-            .await
-            {
-                Ok(()) => return Ok(acc.finish()),
-                Err(err) if stream_attempt < 2 && !emitted.load(Ordering::Relaxed) => {
+            .await;
+
+            let final_res = match stream_outcome {
+                Ok(summary) => {
+                    if !summary.saw_data_frame {
+                        let trimmed = summary.non_sse_preview.trim();
+                        if trimmed.starts_with('{')
+                            && let Ok(body) = serde_json::from_str::<Value>(trimmed)
+                            && let Ok(parsed) = Self::parse_response(&body)
+                        {
+                            if let Some(cb) = &tracked_cb
+                                && !parsed.text.is_empty()
+                            {
+                                cb(&parsed.text);
+                            }
+                            return Ok(parsed);
+                        }
+                        let preview: String = trimmed.chars().take(300).collect();
+                        Err(AgentError::Provider(format!(
+                            "{} returned non-SSE HTTP 200 payload: {preview}",
+                            self.name
+                        )))
+                    } else {
+                        acc.finish_checked(&self.name, summary.saw_done_marker)
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
+            match final_res {
+                Ok(done) => return Ok(done),
+                Err(err) if stream_attempt < 3 && !emitted.load(Ordering::Relaxed) => {
+                    let msg = err.to_string();
+                    let delay_secs = if is_retryable_stream_error_message(&msg) {
+                        (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)
+                    } else {
+                        1u64 << stream_attempt
+                    };
                     tracing::warn!(
                         provider = %self.name,
                         attempt = stream_attempt + 1,
+                        delay_secs = delay_secs,
                         error = %err,
-                        "SSE stream broke before any delta; retrying"
+                        "SSE stream failed before any delta; retrying"
                     );
-                    tokio::time::sleep(Duration::from_secs(1u64 << stream_attempt)).await;
+                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
                 }
                 Err(err) => return Err(err),
             }
@@ -794,11 +942,27 @@ pub struct AnthropicStreamAccumulator {
     text: String,
     blocks: BTreeMap<usize, (String, String, String)>,
     usage: TokenUsage,
+    saw_finish: bool,
+    stream_error: Option<String>,
 }
 
 impl AnthropicStreamAccumulator {
     pub fn push_event(&mut self, val: &Value, on_delta: Option<&DeltaCallback>) {
         match val.get("type").and_then(Value::as_str) {
+            Some("error") => {
+                let msg = val
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(|m| {
+                        let ty = val
+                            .pointer("/error/type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error");
+                        format!("{ty}: {m}")
+                    })
+                    .unwrap_or_else(|| val.to_string());
+                self.stream_error = Some(msg.chars().take(500).collect());
+            }
             Some("message_start") => {
                 if let Some(i) = val
                     .pointer("/message/usage/input_tokens")
@@ -851,9 +1015,37 @@ impl AnthropicStreamAccumulator {
                 if let Some(o) = val.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                     self.usage.output_tokens = o;
                 }
+                if val
+                    .pointer("/delta/stop_reason")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    self.saw_finish = true;
+                }
             }
-            _ => {}
+            Some("message_stop") => {
+                self.saw_finish = true;
+            }
+            _ => {
+                if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+                    self.stream_error = Some(err_val.to_string().chars().take(500).collect());
+                }
+            }
         }
+    }
+
+    pub fn push_event_checked(
+        &mut self,
+        provider_name: &str,
+        val: &Value,
+        on_delta: Option<&DeltaCallback>,
+    ) -> Result<()> {
+        self.push_event(val, on_delta);
+        if let Some(ref err) = self.stream_error {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE error event: {err}"
+            )));
+        }
+        Ok(())
     }
 
     pub fn finish(self) -> LlmResponse {
@@ -873,11 +1065,26 @@ impl AnthropicStreamAccumulator {
             usage: self.usage,
         }
     }
+
+    pub fn finish_checked(self, provider_name: &str, saw_done_marker: bool) -> Result<LlmResponse> {
+        if let Some(err) = self.stream_error {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE error event: {err}"
+            )));
+        }
+        if !saw_done_marker && !self.saw_finish {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE stream ended prematurely before message_stop"
+            )));
+        }
+        Ok(self.finish())
+    }
 }
 
 impl AnthropicProvider {
     pub fn new(name: String, base_url: String, api_key: String) -> Result<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(180))
             .build()?;
@@ -1091,7 +1298,7 @@ impl LlmProvider for AnthropicProvider {
         let emitted = Arc::new(AtomicBool::new(false));
         let tracked_cb = wrap_delta_tracker(on_delta.as_ref(), &emitted);
 
-        for stream_attempt in 0..=2usize {
+        for stream_attempt in 0..=3usize {
             emitted.store(false, Ordering::Relaxed);
             let resp = send_with_retry(&self.name, || {
                 self.client
@@ -1104,28 +1311,69 @@ impl LlmProvider for AnthropicProvider {
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                let preview: String = text.chars().take(600).collect();
                 return Err(AgentError::Provider(format!(
-                    "{} returned HTTP {status}: {text}",
+                    "{} returned HTTP {status}: {preview}",
                     self.name
                 )));
             }
             let mut acc = AnthropicStreamAccumulator::default();
-            match read_sse_data_stream(resp, |data| {
-                if let Ok(val) = serde_json::from_str::<Value>(data) {
-                    acc.push_event(&val, tracked_cb.as_ref());
-                }
+            let stream_outcome = read_sse_data_stream(resp, |data| {
+                let val = serde_json::from_str::<Value>(data).map_err(|e| {
+                    let preview: String = data.chars().take(300).collect();
+                    AgentError::Provider(format!(
+                        "invalid JSON in {} SSE frame ({e}): {preview}",
+                        self.name
+                    ))
+                })?;
+                acc.push_event_checked(&self.name, &val, tracked_cb.as_ref())
             })
-            .await
-            {
-                Ok(()) => return Ok(acc.finish()),
-                Err(err) if stream_attempt < 2 && !emitted.load(Ordering::Relaxed) => {
+            .await;
+
+            let final_res = match stream_outcome {
+                Ok(summary) => {
+                    if !summary.saw_data_frame {
+                        let trimmed = summary.non_sse_preview.trim();
+                        if trimmed.starts_with('{')
+                            && let Ok(body) = serde_json::from_str::<Value>(trimmed)
+                            && let Ok(parsed) = Self::parse_response(&body)
+                        {
+                            if let Some(cb) = &tracked_cb
+                                && !parsed.text.is_empty()
+                            {
+                                cb(&parsed.text);
+                            }
+                            return Ok(parsed);
+                        }
+                        let preview: String = trimmed.chars().take(300).collect();
+                        Err(AgentError::Provider(format!(
+                            "{} returned non-SSE HTTP 200 payload: {preview}",
+                            self.name
+                        )))
+                    } else {
+                        acc.finish_checked(&self.name, summary.saw_done_marker)
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
+            match final_res {
+                Ok(done) => return Ok(done),
+                Err(err) if stream_attempt < 3 && !emitted.load(Ordering::Relaxed) => {
+                    let msg = err.to_string();
+                    let delay_secs = if is_retryable_stream_error_message(&msg) {
+                        (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)
+                    } else {
+                        1u64 << stream_attempt
+                    };
                     tracing::warn!(
                         provider = %self.name,
                         attempt = stream_attempt + 1,
+                        delay_secs = delay_secs,
                         error = %err,
-                        "Anthropic SSE stream broke before any delta; retrying"
+                        "Anthropic SSE stream failed before any delta; retrying"
                     );
-                    tokio::time::sleep(Duration::from_secs(1u64 << stream_attempt)).await;
+                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
                 }
                 Err(err) => return Err(err),
             }
@@ -1152,21 +1400,51 @@ pub struct GeminiStreamAccumulator {
     text: String,
     tool_calls: Vec<ToolCall>,
     usage: TokenUsage,
+    saw_finish: bool,
+    stream_error: Option<String>,
 }
 
 impl GeminiStreamAccumulator {
     pub fn push_chunk(&mut self, val: &Value, on_delta: Option<&DeltaCallback>) {
+        if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+            let msg = err_val
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| err_val.to_string());
+            self.stream_error = Some(msg.chars().take(500).collect());
+            return;
+        }
+        if let Some(reason) = val
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.stream_error = Some(format!("blocked by promptFeedback.blockReason={reason}"));
+            return;
+        }
         if let Some(i) = val
             .pointer("/usageMetadata/promptTokenCount")
             .and_then(Value::as_u64)
         {
             self.usage.input_tokens = i;
         }
-        if let Some(o) = val
+        let candidates_tok = val
             .pointer("/usageMetadata/candidatesTokenCount")
-            .and_then(Value::as_u64)
+            .and_then(Value::as_u64);
+        let thoughts_tok = val
+            .pointer("/usageMetadata/thoughtsTokenCount")
+            .and_then(Value::as_u64);
+        if candidates_tok.is_some() || thoughts_tok.is_some() {
+            self.usage.output_tokens = candidates_tok
+                .unwrap_or(0)
+                .saturating_add(thoughts_tok.unwrap_or(0));
+        }
+        if val
+            .pointer("/candidates/0/finishReason")
+            .is_some_and(|v| !v.is_null())
         {
-            self.usage.output_tokens = o;
+            self.saw_finish = true;
         }
         if let Some(parts) = val
             .pointer("/candidates/0/content/parts")
@@ -1217,6 +1495,21 @@ impl GeminiStreamAccumulator {
         }
     }
 
+    pub fn push_chunk_checked(
+        &mut self,
+        provider_name: &str,
+        val: &Value,
+        on_delta: Option<&DeltaCallback>,
+    ) -> Result<()> {
+        self.push_chunk(val, on_delta);
+        if let Some(ref err) = self.stream_error {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE error event: {err}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn finish(self) -> LlmResponse {
         LlmResponse {
             text: self.text,
@@ -1224,11 +1517,26 @@ impl GeminiStreamAccumulator {
             usage: self.usage,
         }
     }
+
+    pub fn finish_checked(self, provider_name: &str, saw_done_marker: bool) -> Result<LlmResponse> {
+        if let Some(err) = self.stream_error {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE error event: {err}"
+            )));
+        }
+        if !saw_done_marker && !self.saw_finish {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE stream ended prematurely before finishReason"
+            )));
+        }
+        Ok(self.finish())
+    }
 }
 
 impl GeminiProvider {
     pub fn new(name: String, base_url: String, api_key: String) -> Result<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(180))
             .build()?;
@@ -1373,7 +1681,12 @@ impl GeminiProvider {
             output_tokens: val
                 .pointer("/usageMetadata/candidatesTokenCount")
                 .and_then(Value::as_u64)
-                .unwrap_or(0),
+                .unwrap_or(0)
+                .saturating_add(
+                    val.pointer("/usageMetadata/thoughtsTokenCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                ),
         };
         Ok(LlmResponse {
             text: text_parts.join("\n"),
@@ -1442,7 +1755,7 @@ impl LlmProvider for GeminiProvider {
         let emitted = Arc::new(AtomicBool::new(false));
         let tracked_cb = wrap_delta_tracker(on_delta.as_ref(), &emitted);
 
-        for stream_attempt in 0..=2usize {
+        for stream_attempt in 0..=3usize {
             emitted.store(false, Ordering::Relaxed);
             let resp = send_with_retry(&self.name, || {
                 let mut r = self.client.post(&url).json(&payload);
@@ -1455,28 +1768,69 @@ impl LlmProvider for GeminiProvider {
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                let preview: String = text.chars().take(600).collect();
                 return Err(AgentError::Provider(format!(
-                    "{} returned HTTP {status}: {text}",
+                    "{} returned HTTP {status}: {preview}",
                     self.name
                 )));
             }
             let mut acc = GeminiStreamAccumulator::default();
-            match read_sse_data_stream(resp, |data| {
-                if let Ok(val) = serde_json::from_str::<Value>(data) {
-                    acc.push_chunk(&val, tracked_cb.as_ref());
-                }
+            let stream_outcome = read_sse_data_stream(resp, |data| {
+                let val = serde_json::from_str::<Value>(data).map_err(|e| {
+                    let preview: String = data.chars().take(300).collect();
+                    AgentError::Provider(format!(
+                        "invalid JSON in {} SSE frame ({e}): {preview}",
+                        self.name
+                    ))
+                })?;
+                acc.push_chunk_checked(&self.name, &val, tracked_cb.as_ref())
             })
-            .await
-            {
-                Ok(()) => return Ok(acc.finish()),
-                Err(err) if stream_attempt < 2 && !emitted.load(Ordering::Relaxed) => {
+            .await;
+
+            let final_res = match stream_outcome {
+                Ok(summary) => {
+                    if !summary.saw_data_frame {
+                        let trimmed = summary.non_sse_preview.trim();
+                        if trimmed.starts_with('{')
+                            && let Ok(body) = serde_json::from_str::<Value>(trimmed)
+                            && let Ok(parsed) = Self::parse_response(&body)
+                        {
+                            if let Some(cb) = &tracked_cb
+                                && !parsed.text.is_empty()
+                            {
+                                cb(&parsed.text);
+                            }
+                            return Ok(parsed);
+                        }
+                        let preview: String = trimmed.chars().take(300).collect();
+                        Err(AgentError::Provider(format!(
+                            "{} returned non-SSE HTTP 200 payload: {preview}",
+                            self.name
+                        )))
+                    } else {
+                        acc.finish_checked(&self.name, summary.saw_done_marker)
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
+            match final_res {
+                Ok(done) => return Ok(done),
+                Err(err) if stream_attempt < 3 && !emitted.load(Ordering::Relaxed) => {
+                    let msg = err.to_string();
+                    let delay_secs = if is_retryable_stream_error_message(&msg) {
+                        (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)
+                    } else {
+                        1u64 << stream_attempt
+                    };
                     tracing::warn!(
                         provider = %self.name,
                         attempt = stream_attempt + 1,
+                        delay_secs = delay_secs,
                         error = %err,
-                        "Gemini SSE stream broke before any delta; retrying"
+                        "Gemini SSE stream failed before any delta; retrying"
                     );
-                    tokio::time::sleep(Duration::from_secs(1u64 << stream_attempt)).await;
+                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
                 }
                 Err(err) => return Err(err),
             }

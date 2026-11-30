@@ -18,6 +18,20 @@ use tokio::sync::Mutex;
 
 use crate::{AgentError, Result};
 
+const SAFE_MCP_HOST_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "DISPLAY",
+    "SYSTEMROOT",
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
@@ -28,6 +42,14 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+}
+
+impl McpServerConfig {
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.disabled
+    }
 }
 
 fn default_enabled() -> bool {
@@ -43,7 +65,7 @@ pub struct McpToolInfo {
 }
 
 struct StdioTransport {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
@@ -59,10 +81,19 @@ pub struct McpClient {
 impl McpClient {
     fn spawn_transport(cfg: &McpServerConfig) -> Result<StdioTransport> {
         let mut cmd = Command::new(&cfg.command);
-        cmd.args(&cfg.args)
+        cmd.env_clear()
+            .kill_on_drop(true)
+            .args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        for &key in SAFE_MCP_HOST_ENV_VARS {
+            if let Ok(val) = std::env::var(key)
+                && !val.is_empty()
+            {
+                cmd.env(key, val);
+            }
+        }
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
@@ -81,7 +112,7 @@ impl McpClient {
             .take()
             .ok_or_else(|| AgentError::Mcp("MCP stdout unavailable".into()))?;
         Ok(StdioTransport {
-            _child: child,
+            child,
             stdin,
             stdout: BufReader::new(stdout),
         })
@@ -139,6 +170,7 @@ impl McpClient {
         let new_tr = Self::spawn_transport(&self.cfg)?;
         {
             let mut guard = self.transport.lock().await;
+            let _ = guard.child.start_kill();
             *guard = new_tr;
         }
         let _ = self
@@ -185,10 +217,14 @@ impl McpClient {
             "method": method,
             "params": params,
         }))?;
-        tr.stdin.write_all(line.as_bytes()).await?;
-        tr.stdin.write_all(b"\n").await?;
-        tr.stdin.flush().await?;
-        Ok(())
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tr.stdin.write_all(line.as_bytes()).await?;
+            tr.stdin.write_all(b"\n").await?;
+            tr.stdin.flush().await?;
+            Ok::<(), AgentError>(())
+        })
+        .await
+        .map_err(|_| AgentError::Mcp(format!("MCP '{}' notify '{method}' timed out", self.name)))?
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -216,11 +252,12 @@ impl McpClient {
             "method": method,
             "params": params,
         }))?;
-        tr.stdin.write_all(line.as_bytes()).await?;
-        tr.stdin.write_all(b"\n").await?;
-        tr.stdin.flush().await?;
 
-        let read_fut = async {
+        let io_fut = async {
+            tr.stdin.write_all(line.as_bytes()).await?;
+            tr.stdin.write_all(b"\n").await?;
+            tr.stdin.flush().await?;
+
             let mut raw = String::new();
             loop {
                 raw.clear();
@@ -234,6 +271,21 @@ impl McpClient {
                 let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
                     continue;
                 };
+                // Ignore server-initiated requests/notifications (`method` present); if the server
+                // sent a request with an `id`, reply `-32601 Method not found` so it never hangs (#54.5).
+                if msg.get("method").is_some() {
+                    if let Some(srv_id) = msg.get("id") {
+                        let err_reply = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": srv_id,
+                            "error": { "code": -32601, "message": "Method not supported by client" }
+                        }))?;
+                        let _ = tr.stdin.write_all(err_reply.as_bytes()).await;
+                        let _ = tr.stdin.write_all(b"\n").await;
+                        let _ = tr.stdin.flush().await;
+                    }
+                    continue;
+                }
                 if msg.get("id").and_then(Value::as_u64) == Some(id) {
                     if let Some(err) = msg.get("error") {
                         return Err(AgentError::Mcp(format!("MCP {} error: {err}", self.name)));
@@ -243,7 +295,7 @@ impl McpClient {
             }
         };
 
-        tokio::time::timeout(Duration::from_secs(60), read_fut)
+        tokio::time::timeout(Duration::from_secs(60), io_fut)
             .await
             .map_err(|_| AgentError::Mcp(format!("MCP '{}' RPC '{method}' timed out", self.name)))?
     }
@@ -320,6 +372,7 @@ impl McpRegistry {
             args: vec![rt.server_py.to_string_lossy().into_owned()],
             env,
             enabled: true,
+            disabled: false,
         };
         self.connect_server(&cfg).await?;
         Ok(rt)

@@ -64,6 +64,9 @@ pub struct CaseState {
     /// nodes, so the console reads it through the paged `endpoint_coverage_view`.
     #[serde(default, skip_serializing)]
     pub endpoints: BTreeMap<String, EndpointCoverageNode>,
+    /// Count of endpoint observations dropped after reaching node caps.
+    #[serde(default, skip_serializing)]
+    pub endpoint_nodes_dropped: u64,
 
     // --- Risk Gate #1 ---
     pub approvals: BTreeMap<String, ApprovalRequest>,
@@ -112,6 +115,7 @@ impl Default for CaseState {
             executions: BTreeMap::new(),
             crystallized_tools: BTreeMap::new(),
             endpoints: BTreeMap::new(),
+            endpoint_nodes_dropped: 0,
             approvals: BTreeMap::new(),
             chat_messages: Vec::new(),
             product_models: BTreeMap::new(),
@@ -483,6 +487,11 @@ impl CaseState {
                 )?;
                 if let ApprovalDecision::ApprovedPattern { pattern } = decision {
                     ensure(valid_text(pattern, 256), "approval pattern is invalid")?;
+                    ensure(
+                        self.policy.approved_patterns.contains(pattern)
+                            || self.policy.approved_patterns.len() < 256,
+                        "approved_patterns limit (256) reached; remove stale patterns in Policy first",
+                    )?;
                     self.policy.approved_patterns.insert(pattern.clone());
                 }
                 if let ApprovalDecision::Denied { reason } = decision {
@@ -510,6 +519,12 @@ impl CaseState {
 
             Event::ChatMessageRecorded { message } => {
                 ensure(valid_id(&message.id), "chat message id is invalid")?;
+                if message.role == crate::model::ChatRole::Operator {
+                    ensure(
+                        entry.actor == ActorRole::Operator,
+                        "only Operator may record ChatRole::Operator messages",
+                    )?;
+                }
                 ensure(
                     !message.content.trim().is_empty() && message.content.len() <= 64 * 1024,
                     "chat message content is empty or exceeds 64 KiB",
@@ -683,6 +698,15 @@ impl CaseState {
                         "only Operator may record OperatorHint or calibration confirmation",
                     )?;
                 }
+                if let Some(existing) = self.notes.get(&note.id)
+                    && (existing.kind == NoteKind::OperatorHint
+                        || existing.calibrated_confirmed.is_some())
+                {
+                    ensure(
+                        entry.actor == ActorRole::Operator,
+                        "non-Operator cannot overwrite an existing OperatorHint or calibrated note",
+                    )?;
+                }
                 let mut stored = note.clone();
                 stored.recorded_at_revision = entry.revision;
                 self.notes.insert(stored.id.clone(), stored);
@@ -700,6 +724,9 @@ impl CaseState {
                 intent.validate()?;
                 let mut stored = intent.clone();
                 stored.updated_at_revision = entry.revision;
+                if stored.status != IntentStatus::Parked {
+                    stored.parked_by_guard = false;
+                }
                 if let Some(prev) = self.intents.get(&stored.id) {
                     if stored.outcome_summary.is_none() {
                         stored.outcome_summary = prev.outcome_summary.clone();
@@ -718,26 +745,38 @@ impl CaseState {
                     if stored.evidence_artifact_hashes.is_empty() {
                         stored.evidence_artifact_hashes = prev.evidence_artifact_hashes.clone();
                     }
-                    if stored.attempt_count == 0 {
-                        stored.attempt_count = prev.attempt_count;
-                    }
                     if stored.escalation_tier == 0 {
                         stored.escalation_tier = prev.escalation_tier;
                     }
-                    match stored.status {
-                        IntentStatus::Claimed => {
-                            if stored.claimed_by.is_none() {
-                                stored.claimed_by = prev.claimed_by.clone();
+                    // Protect active Worker leases (`#42.4`): a planner (`Lead` / `Strategist`)
+                    // reprioritizing an in-flight intent with default `status = Open` must NOT
+                    // silently revoke an unexpired lease held by a Worker!
+                    let active_foreign_lease = prev.status == IntentStatus::Claimed
+                        && prev
+                            .lease_expires_at_ms
+                            .is_some_and(|exp| exp > entry.timestamp_ms)
+                        && prev.claimed_by.as_deref() != Some(entry.actor_id.as_str())
+                        && entry.actor != ActorRole::Operator;
+                    if active_foreign_lease && stored.status == IntentStatus::Open {
+                        stored.status = IntentStatus::Claimed;
+                        stored.claimed_by = prev.claimed_by.clone();
+                        stored.lease_expires_at_ms = prev.lease_expires_at_ms;
+                    } else {
+                        match stored.status {
+                            IntentStatus::Claimed => {
+                                if stored.claimed_by.is_none() {
+                                    stored.claimed_by = prev.claimed_by.clone();
+                                }
+                                if stored.lease_expires_at_ms.is_none() {
+                                    stored.lease_expires_at_ms = prev.lease_expires_at_ms;
+                                }
                             }
-                            if stored.lease_expires_at_ms.is_none() {
-                                stored.lease_expires_at_ms = prev.lease_expires_at_ms;
+                            IntentStatus::Open | IntentStatus::Parked | IntentStatus::Exhausted => {
+                                stored.claimed_by = None;
+                                stored.lease_expires_at_ms = None;
                             }
+                            _ => {}
                         }
-                        IntentStatus::Open | IntentStatus::Parked | IntentStatus::Exhausted => {
-                            stored.claimed_by = None;
-                            stored.lease_expires_at_ms = None;
-                        }
-                        _ => {}
                     }
                 }
                 self.intents.insert(stored.id.clone(), stored);
@@ -809,6 +848,7 @@ impl CaseState {
                 intent.status = IntentStatus::Claimed;
                 intent.claimed_by = Some(worker_id.clone());
                 intent.lease_expires_at_ms = Some(*lease_expires_at_ms);
+                intent.parked_by_guard = false;
                 intent.updated_at_revision = entry.revision;
             }
 
@@ -823,6 +863,7 @@ impl CaseState {
                 let prim_id = primitive.id.clone();
                 let prim_kind = primitive.kind.clone();
                 let prim_summary = primitive.summary.clone();
+                let prim_target = primitive.target.clone();
                 let mut stored = primitive.clone();
                 stored.recorded_at_revision = entry.revision;
                 self.primitives.insert(prim_id.clone(), stored);
@@ -833,6 +874,7 @@ impl CaseState {
                 //    so unrelated primitives mentioning "ssoSessionId" or "proxy" in prose never re-trigger bridged gaps!).
                 let allow_summary_match =
                     matches!(prim_kind.as_str(), "custom" | "capability" | "general");
+                let consolidated = self.consolidated_host_set();
                 let mut newly_bridged_gaps: Vec<Gap> = Vec::new();
                 for gap in self.gaps.values_mut() {
                     let matched = capability_matches(&prim_kind, &gap.required_capability)
@@ -854,18 +896,26 @@ impl CaseState {
                 let bridged_ids: BTreeSet<String> =
                     newly_bridged_gaps.iter().map(|g| g.id.clone()).collect();
 
-                // 2. Wake any Parked Intent whose `required_capabilities` or `fills_gap_ids` just unlocked!
+                // 2. Wake any Parked Intent (except StallGuard-parked intents, `#44.3`) whose
+                //    `required_capabilities` or `fills_gap_ids` just unlocked on a compatible target (`#47.2`)!
                 for intent in self.intents.values_mut() {
-                    let cap_match = intent.required_capabilities.iter().any(|rc| {
-                        capability_matches(&prim_kind, rc) || capability_matches(&prim_summary, rc)
+                    let target_ok = intent.target.as_deref().is_none_or(|it| {
+                        prim_target.is_empty()
+                            || prim_target == "*"
+                            || crate::projection::targets_match(&prim_target, it, &consolidated)
                     });
+                    let cap_match = target_ok
+                        && intent.required_capabilities.iter().any(|rc| {
+                            capability_matches(&prim_kind, rc)
+                                || (allow_summary_match && capability_matches(&prim_summary, rc))
+                        });
                     let gap_match = intent
                         .fills_gap_ids
                         .iter()
                         .any(|gid| bridged_ids.contains(gid));
                     if cap_match || gap_match {
                         intent.source_primitive_ids.insert(prim_id.clone());
-                        if intent.status == IntentStatus::Parked {
+                        if intent.status == IntentStatus::Parked && !intent.parked_by_guard {
                             intent.status = IntentStatus::Open;
                             intent.claimed_by = None;
                             intent.lease_expires_at_ms = None;
@@ -1179,19 +1229,25 @@ impl CaseState {
                         "Verifier identity must be distinct from the finding proposer",
                     )?;
                 }
+                let contract_matches = receipt
+                    .verification_hash
+                    .as_deref()
+                    .is_none_or(|vh| vh == finding.verification.canonical_hash());
                 finding.verifications.push(receipt.clone());
-                match receipt.outcome {
-                    VerificationOutcome::Verified => {
-                        if finding.status == FindingStatus::Candidate {
-                            finding.status = FindingStatus::Verified;
+                if contract_matches {
+                    match receipt.outcome {
+                        VerificationOutcome::Verified => {
+                            if finding.status == FindingStatus::Candidate {
+                                finding.status = FindingStatus::Verified;
+                            }
                         }
-                    }
-                    VerificationOutcome::Falsified => {
-                        if finding.status == FindingStatus::Verified {
-                            finding.status = FindingStatus::Candidate;
+                        VerificationOutcome::Falsified => {
+                            if finding.status == FindingStatus::Verified {
+                                finding.status = FindingStatus::Candidate;
+                            }
                         }
+                        VerificationOutcome::Inconclusive => {}
                     }
-                    VerificationOutcome::Inconclusive => {}
                 }
             }
 
@@ -1254,8 +1310,9 @@ impl CaseState {
     }
 
     /// Fold one observation into the endpoint coverage ledger. Same key upserts, so
-    /// replays and duplicates only refresh counts; new keys are dropped once
-    /// `MAX_ENDPOINT_NODES` is reached and static assets never enter at all.
+    /// replays and duplicates only refresh counts; self-reported script receipts have a
+    /// bounded sub-quota (`MAX_SELF_REPORTED_ENDPOINT_NODES`) so directory brute-forcing
+    /// can never starve real on-wire observations (`#55.3`).
     pub(crate) fn fold_endpoint_observation(
         &mut self,
         obs: &EndpointObservation,
@@ -1267,8 +1324,32 @@ impl CaseState {
         }
         let key = format!("{}{}", obs.origin, obs.path_template);
         if !self.endpoints.contains_key(&key) {
+            if !obs.on_wire {
+                let self_reported_count = self
+                    .endpoints
+                    .values()
+                    .filter(|n| n.self_reported_only())
+                    .count();
+                if self_reported_count >= crate::model::MAX_SELF_REPORTED_ENDPOINT_NODES {
+                    self.endpoint_nodes_dropped = self.endpoint_nodes_dropped.saturating_add(1);
+                    return;
+                }
+            }
             if self.endpoints.len() >= MAX_ENDPOINT_NODES {
-                return;
+                // Evict one self-reported-only node if needed to make room for real wire traffic.
+                if obs.on_wire
+                    && let Some(evict_key) = self
+                        .endpoints
+                        .iter()
+                        .find(|(_, n)| n.self_reported_only())
+                        .map(|(k, _)| k.clone())
+                {
+                    self.endpoints.remove(&evict_key);
+                    self.endpoint_nodes_dropped = self.endpoint_nodes_dropped.saturating_add(1);
+                } else {
+                    self.endpoint_nodes_dropped = self.endpoint_nodes_dropped.saturating_add(1);
+                    return;
+                }
             }
             self.endpoints.insert(
                 key.clone(),
@@ -1296,9 +1377,16 @@ impl CaseState {
         {
             node.intent_ids.insert(intent.to_string());
         }
+        if denied {
+            node.denied_attempts = node.denied_attempts.saturating_add(1);
+        }
         let method = node.methods.entry(obs.method.clone()).or_default();
-        method.request_count = method.request_count.saturating_add(1);
-        method.last_status = obs.status;
+        if !denied {
+            method.request_count = method.request_count.saturating_add(1);
+            method.last_status = obs.status;
+        } else if method.request_count == 0 && method.last_status.is_none() {
+            method.last_status = None;
+        }
         if let Some(status) = obs.status
             && !method.statuses.contains(&status)
             && method.statuses.len() < crate::model::MAX_ENDPOINT_STATUSES
@@ -1317,6 +1405,12 @@ impl CaseState {
             return;
         }
         let outcome = vector.roles.entry(obs.role.clone()).or_default();
+        // A later Denied attempt must NEVER clobber a previously recorded real probe outcome (`#55.4`).
+        if denied && outcome.request_count > 0 && outcome.signal != EndpointSignal::Denied {
+            outcome.last_seen_revision = revision;
+            outcome.last_seen_at_ms = obs.observed_at_ms;
+            return;
+        }
         let prev_count = outcome.request_count;
         let same_status_and_size = prev_count > 0
             && outcome.status == obs.status
@@ -1324,7 +1418,9 @@ impl CaseState {
         outcome.request_count = outcome.request_count.saturating_add(1);
         outcome.status = obs.status;
         outcome.signal = obs.signal;
-        outcome.on_wire |= obs.on_wire;
+        if !denied {
+            outcome.on_wire |= obs.on_wire;
+        }
         outcome.artifact_hash = obs.artifact_hash.clone();
         if outcome.first_seen_revision == 0 {
             outcome.first_seen_revision = revision;
@@ -1337,9 +1433,6 @@ impl CaseState {
         } else {
             0
         };
-        if denied {
-            node.denied_attempts = node.denied_attempts.saturating_add(1);
-        }
     }
 
     /// True if any declared `DomainWildcard` target explicitly excludes `host`.
@@ -1464,6 +1557,7 @@ impl CaseState {
     /// below), we allow the chain to advance once those capabilities have genuinely been acquired
     /// rather than deadlocking the entire downstream graph!
     pub fn is_intent_dag_ready(&self, intent: &Intent) -> bool {
+        let consolidated = self.consolidated_host_set();
         for dep_id in &intent.depends_on_intent_ids {
             match self.intents.get(dep_id) {
                 Some(dep)
@@ -1479,7 +1573,15 @@ impl CaseState {
         }
         for req_cap in &intent.required_capabilities {
             let satisfied = self.primitives.values().any(|p| {
-                capability_matches(&p.kind, req_cap) || capability_matches(&p.summary, req_cap)
+                let allow_summary = matches!(p.kind.as_str(), "custom" | "capability" | "general");
+                let target_ok = intent.target.as_deref().is_none_or(|it| {
+                    p.target.is_empty()
+                        || p.target == "*"
+                        || crate::projection::targets_match(&p.target, it, &consolidated)
+                });
+                target_ok
+                    && (capability_matches(&p.kind, req_cap)
+                        || (allow_summary && capability_matches(&p.summary, req_cap)))
             });
             if !satisfied {
                 return false;

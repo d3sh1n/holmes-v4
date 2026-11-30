@@ -72,21 +72,21 @@ Holmes v4 在架构演进中系统吸收了 **ARTEX** 与 **CyberStrikeAI** 的�
 - 不希望主控沦为单线程扫描器 → 在 `definitions_for_swarm_supervisor` 与执行器双层物理剥离 `shell_exec` / `http_request` / `chrome-hook`；
 - 不允许 Worker 裂变失控 → 物理移除 Worker 的 `upsert_intent`；
 - 不允许刷统计普查或负向伪漏洞 → 在 `upsert_intent` 与 `propose_finding` 入口按**词法模式**拒单。这是模式匹配而非语义理解，换个说法就能绕过，所以它是减震器而不是保证；
-- 操作员的禁令必须是硬约束 → 下沉为 `BoundaryPolicy.deny_rules`，在 `RuntimeBroker`（原生 HTTP、批量、浏览器渲染）、`EgressProxy` 与 shell 命令文本处强制执行，约束所有 actor，包括 `Verifier` 重放和操作员自己的重放；
+- 操作员的禁令必须是硬约束 → 下沉为 `BoundaryPolicy.deny_rules`（匹配前统一做百分号解码、点段消解与重复斜杠折叠），在 `RuntimeBroker`（原生 HTTP、批量、浏览器渲染）、`chrome-hook` 导航与 `browser_replay` 预检、`EgressProxy`（明文 HTTP 全路径 + `HTTPS CONNECT` 整站 `/*`）以及 shell 命令文本处强制执行，约束所有 actor，包括 `Verifier` 重放和操作员自己的重放；
 - 验证者不能变成免审批的写通道 → `Verifier` 只对幂等读请求免审批，其余照常走审批；
 - 队列不再产出新信息 → 0-Token `StallGuard` 在意图内熔断、在案例级暂挂队列并提示操作员；
 - 不靠模型回忆“探过什么、上次试过什么” → 端点覆盖账本与谱系胶囊以账本事实进入提示词（见第 7 节）。
-- 不允许写坏凭证文件 → 提供专用 `save_auth_profile` 并在 `fs_write("auth_profiles.json")` 层强制做多形态 Schema 归一化合并。
+- 不允许写坏凭证文件 → 提供专用 `save_auth_profile` 并在 `fs_write("auth_profiles.json")` 与控制台写接口统一做多形态 Schema 原子合并。
 
 ### 公理二：单一不可变事实权威（Single Source of Truth）
 每个 `Case` 目录下的追加写哈希链账本 `events.jsonl` 与内容寻址存储 `artifacts/<blake3_hash>` 是**唯一事实源**：
 - 任何进程重启、服务迁移或重放审计，只需重放 `events.jsonl` 即可完整还原 `CaseState`（目标、攻击图、发现、执行记录，以及 Phase 4 起的端点覆盖账本与意图谱系）；
-- **边界（如实声明）**：不在哈希链内的东西有三类——`workspace/` 下的文件（经 `fs_write` 写入的会留有内容寻址副本，脚本自己写出的不会）、只存在于内存里的 Worker 租约续期（`P4-LEASE-PERSISTENCE`），以及各类进程内缓存。账本每次追加的开销随事件数线性增长（`P4-LEDGER-APPEND-COST`）。
+- **边界（如实声明）**：不在哈希链内的东西有三类——`workspace/` 下的文件（经 `fs_write` 写入的会留有内容寻址副本，脚本自己写出的不会）、旁路持久化于 `leases.json` 的 Worker 租约续期时间戳，以及各类进程内缓存。账本每次追加的开销随事件数线性增长（`P4-LEDGER-APPEND-COST`）。
 - Web 控制台、统计卡片、Markdown/JSON/SARIF 报告全部是 `CaseState` 的纯函数投影，绝不维护易漂移的“第二套数据库权威”。
 
 ### 公理三：双门禁闭环（Risk Gate #1 & Truth Gate #2）
-- **入口管得住（Risk Gate #1）**：原生 `http_request` / `http_batch`、`Verifier` 重放、操作员重放、`browser_render` 的 URL，以及经 `EgressProxy` 的脚本流量，都强制经过 Scope 校验、操作员硬禁令、真实手机号防轰炸护栏与 `ActionClass` 风险分级审批。**不在其内的**：沙箱里不经代理的原始 socket、不遵守代理环境变量的工具，以及内嵌 `chrome-hook` 浏览器的流量（`P4-SHELL-SCOPE-ADVISORY`、`P4-CHROMEHOOK-PARAM-GUARD`）。控制台自身的 Host 头校验属于服务端防线，不在此列。
-- **出口立得住（Truth Gate #2）**：`propose_finding` 必须绑定已注册的 `artifact_hashes` 与可重放的 `VerificationSpec`，只有通过干净上下文 `Verifier` 重放确认（排除 SPA 伪 200、WAF 拦截页、无正文/无对照差分的空洞状态码规约、非 HTML 渲染类型的转义反射伪 XSS、与匿名基线一致的公开资源伪越权、以及自打印式 `command_poc`）才能晋升 `Verified`，只有经过人类研究员审阅签字才能晋升 `Signed` 并沉淀入 `Mind Palace`。**`Verified` 证明的是“规约与已编码类别契约独立重放通过”，仍不替代人类对复杂业务上下文的最终裁定。**
+- **入口管得住（Risk Gate #1）**：原生 `http_request` / `http_batch`、`Verifier` 重放、操作员重放、`browser_render`、`chrome-hook` URL 导航与 `browser_replay` 预检，以及经 `EgressProxy` 的脚本流量，都强制经过 Scope 校验、DNS/私网 IP 防重绑校验、操作员硬禁令、真实手机号防轰炸护栏与 `ActionClass` 风险分级审批。**边界如实声明**：① `EgressProxy` 不做 TLS MITM 解密，因此在 `HTTPS CONNECT` 隧道上只能强制执行主机级 Scope、私网 IP 阻断与整站 `/*` 禁令，加密隧道内的子路径依赖原生 HTTP 工具、命令预检与 `holmes_http.py` 回执过滤；② 沙箱里绕过代理环境变量的原始 TCP socket 以及 Chromium 页面内部由目标前端 JS 自发派生的子资源请求不在 `EgressProxy` 拦截面内。控制台自身的 Host 头校验属于服务端防线，不在此列。
+- **出口立得住（Truth Gate #2）**：`propose_finding` 必须绑定已注册的 `artifact_hashes` 与可重放的 `VerificationSpec`（且证据与复现目标必须属于本案授权 Scope），只有通过干净上下文 `Verifier` 重放确认（排除 SPA 伪 200、WAF 拦截页、无正文/无对照差分的空洞状态码规约、非 HTML 渲染类型的转义反射伪 XSS、与匿名基线一致的公开资源伪越权、以及自打印式 `command_poc`）才能晋升 `Verified`，只有经过人类研究员审阅签字才能晋升 `Signed` 并经主机/凭据自动脱敏后按同 `AssetProgram` 隔离作用域沉淀入 `Mind Palace`。**`Verified` 证明的是“规约与已编码类别契约独立重放通过”，仍不替代人类对复杂业务上下文的最终裁定。**
 
 ### 公理四：前台交互零饥饿（VIP Interactive Responsiveness）
 即便后台 8 个并发 Worker 正满负荷压测速率受限的大模型接口，人类操作员在控制台发起的每一次对话（`Lead`）与每一次一键编审（`Curator`），都通过独立的 `tokio::task_local!` VIP 优先信号量通道 **0ms 插队执行**，同时触发后台 Worker 礼让暂停，确保“指哪打哪、随问随答”。

@@ -42,8 +42,9 @@ def build_opener(proxy_url, origin):
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     handlers = [urllib.request.HTTPSHandler(context=ctx)]
+    env_egress = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
     is_loopback = any(h in origin for h in ("//127.0.0.1", "//localhost", "//[::1]"))
-    eff_proxy = proxy_url or ("" if is_loopback else os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "")
+    eff_proxy = proxy_url or env_egress or ("" if is_loopback else os.environ.get("HOLMES_UPSTREAM_PROXY") or "")
     if eff_proxy:
         handlers.append(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}))
     else:
@@ -73,7 +74,12 @@ def sig_of(status, hdrs, body):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("origin", help="Base origin e.g. https://target.example.com")
-    ap.add_argument("--proxy", default=os.environ.get("HOLMES_UPSTREAM_PROXY", ""))
+    ap.add_argument(
+        "--proxy",
+        default=os.environ.get("HTTPS_PROXY")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("HOLMES_UPSTREAM_PROXY", ""),
+    )
     ap.add_argument("--extra", default="", help="Comma-separated extra paths to sweep")
     ap.add_argument("--paths-file", default="", help="Newline-separated paths file")
     ap.add_argument("--threads", type=int, default=10)
@@ -210,6 +216,129 @@ pub(crate) fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Filesystem-enforced path jail: rejects `..` / absolute paths lexically AND walks every
+/// existing component via `symlink_metadata` to forbid symlink escapes out of `base`
+/// (allowing ONLY the intentional `workspace/workspace -> .` self-alias when
+/// `allow_workspace_self_alias` is true), verifying the deepest existing ancestor
+/// canonicalizes strictly within `canonicalize(base)`.
+pub fn resolve_jailed_path(
+    base: &Path,
+    rel: &str,
+    allow_workspace_self_alias: bool,
+) -> Result<PathBuf> {
+    let _ = safe_join_relative(base, rel)?;
+    let canon_base = fs::canonicalize(base).map_err(|e| {
+        RuntimeError::Denied(format!(
+            "jail root '{}' cannot be canonicalized: {e}",
+            base.display()
+        ))
+    })?;
+    let mut cur = canon_base.clone();
+    let mut normal_idx = 0usize;
+    let mut missing_tail = false;
+
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if missing_tail {
+                    cur.push(part);
+                    normal_idx += 1;
+                    continue;
+                }
+                let next = cur.join(part);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            if allow_workspace_self_alias
+                                && normal_idx == 0
+                                && part == "workspace"
+                                && fs::read_link(&next).ok().as_deref() == Some(Path::new("."))
+                            {
+                                // Stay at `canon_base` without advancing into a symlink.
+                                normal_idx += 1;
+                                continue;
+                            }
+                            return Err(RuntimeError::Denied(format!(
+                                "symlink escape rejected at '{}' inside jailed path '{rel}'",
+                                next.display()
+                            )));
+                        }
+                        cur = next;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing_tail = true;
+                        cur = next;
+                    }
+                    Err(e) => return Err(RuntimeError::Io(e)),
+                }
+                normal_idx += 1;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(RuntimeError::Denied(format!(
+                    "path traversal '{rel}' escapes workspace boundary"
+                )));
+            }
+        }
+    }
+
+    let mut ancestor = cur.as_path();
+    while !ancestor.exists() {
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor = parent;
+    }
+    let canon_anc = fs::canonicalize(ancestor)?;
+    if !canon_anc.starts_with(&canon_base) {
+        return Err(RuntimeError::Denied(format!(
+            "resolved path '{}' escapes jail '{}'",
+            canon_anc.display(),
+            canon_base.display()
+        )));
+    }
+    Ok(cur)
+}
+
+pub(crate) fn open_nofollow_read(path: &Path) -> Result<fs::File> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(RuntimeError::Denied(format!(
+            "refusing to read symlink '{}'",
+            path.display()
+        )));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    Ok(opts.open(path)?)
+}
+
+pub(crate) fn write_nofollow_file(path: &Path, content: &[u8]) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(RuntimeError::Denied(format!(
+            "refusing to overwrite symlink '{}'",
+            path.display()
+        )));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    std::io::Write::write_all(&mut f, content)?;
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalWorkspaceSandbox {
     workspace_dir: PathBuf,
@@ -241,7 +370,10 @@ impl LocalWorkspaceSandbox {
             }
         }
         let builtin_enum = self.workspace_dir.join("tools").join("holmes_auto_enum.py");
-        if !builtin_enum.exists() {
+        let needs_enum_seed = fs::read(&builtin_enum)
+            .map(|existing| existing != BUILTIN_HOLMES_AUTO_ENUM_PY.as_bytes())
+            .unwrap_or(true);
+        if needs_enum_seed {
             let _ = fs::write(&builtin_enum, BUILTIN_HOLMES_AUTO_ENUM_PY.as_bytes());
             #[cfg(unix)]
             {
@@ -284,7 +416,7 @@ impl LocalWorkspaceSandbox {
         self.prepare()?;
         let cwd = match spec.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(rel) => {
-                let resolved = safe_join_relative(&self.workspace_dir, rel)?;
+                let resolved = resolve_jailed_path(&self.workspace_dir, rel, true)?;
                 fs::create_dir_all(&resolved)?;
                 resolved
             }
@@ -310,10 +442,19 @@ impl LocalWorkspaceSandbox {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| {
+                if effective_up.is_none() {
+                    return None;
+                }
                 let ws_ca = self.workspace_dir.join("mitm-ca.pem");
-                ws_ca
-                    .is_file()
-                    .then(|| ws_ca.to_string_lossy().into_owned())
+                if fs::symlink_metadata(&ws_ca)
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 262_144)
+                    && fs::read_to_string(&ws_ca)
+                        .is_ok_and(|pem| pem.contains("-----BEGIN CERTIFICATE-----"))
+                {
+                    Some(ws_ca.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
             });
         let upstream_tls_insecure = std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
             .ok()
@@ -321,13 +462,19 @@ impl LocalWorkspaceSandbox {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             });
 
-        // Prefer explicit MITM CA bundle injection over disabling TLS verification; only write
-        // `.curlrc` `insecure` when `HOLMES_UPSTREAM_TLS_INSECURE=1` is explicitly opted in.
+        // Prefer explicit MITM CA bundle injection over disabling TLS verification; only keep
+        // `.curlrc` `insecure` while `HOLMES_UPSTREAM_TLS_INSECURE=1` is active, cleaning up
+        // our managed `.curlrc` immediately once unset or superseded by a CA bundle.
+        let curlrc = self.workspace_dir.join(".curlrc");
         if effective_up.is_some() && ca_bundle.is_none() && upstream_tls_insecure {
-            let curlrc = self.workspace_dir.join(".curlrc");
             if !curlrc.exists() {
-                let _ = fs::write(&curlrc, b"insecure\n");
+                let _ = fs::write(&curlrc, b"# holmes-managed-insecure\ninsecure\n");
             }
+        } else if let Ok(existing_rc) = fs::read_to_string(&curlrc)
+            && (existing_rc.starts_with("# holmes-managed-insecure")
+                || existing_rc.trim() == "insecure")
+        {
+            let _ = fs::remove_file(&curlrc);
         }
 
         let browser_env = crate::browser_bundle::resolve_sandbox_browser_env(&self.workspace_dir);
@@ -446,12 +593,16 @@ impl LocalWorkspaceSandbox {
         })?;
         let child_pid = child.id();
 
-        if let Some(input) = &spec.stdin
+        let stdin_task = if let Some(input) = spec.stdin.clone()
             && let Some(mut stdin) = child.stdin.take()
         {
-            let _ = stdin.write_all(input).await;
-            let _ = stdin.shutdown().await;
-        }
+            Some(tokio::spawn(async move {
+                let _ = stdin.write_all(&input).await;
+                let _ = stdin.shutdown().await;
+            }))
+        } else {
+            None
+        };
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -503,8 +654,16 @@ impl LocalWorkspaceSandbox {
 
         let timeout = Duration::from_secs(spec.timeout_secs.clamp(1, 600));
         let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(Ok(status)) => (status.code(), false),
+            Ok(Ok(status)) => {
+                if let Some(st) = stdin_task {
+                    st.abort();
+                }
+                (status.code(), false)
+            }
             Ok(Err(err)) => {
+                if let Some(st) = stdin_task {
+                    st.abort();
+                }
                 out_task.abort();
                 err_task.abort();
                 return Err(RuntimeError::Sandbox(format!(
@@ -512,6 +671,9 @@ impl LocalWorkspaceSandbox {
                 )));
             }
             Err(_) => {
+                if let Some(st) = stdin_task {
+                    st.abort();
+                }
                 #[cfg(unix)]
                 if let Some(pid) = child_pid {
                     unsafe {
@@ -581,12 +743,15 @@ impl DockerSandbox {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run(
         &self,
         exec_id: &str,
         spec: &CommandSpec,
         targets: &[TargetSpec],
         proxy_port: Option<u16>,
+        proxy_auth_token: Option<&str>,
+        upstream_proxy: Option<&str>,
     ) -> Result<CommandOutput> {
         LocalWorkspaceSandbox::new(&self.workspace_dir).prepare()?;
         let container_name = format!(
@@ -596,16 +761,17 @@ impl DockerSandbox {
         );
         let workdir = match spec.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(rel) => {
-                let _ = safe_join_relative(&self.workspace_dir, rel)?;
+                let _ = resolve_jailed_path(&self.workspace_dir, rel, true)?;
                 format!("/workspace/{rel}")
             }
             None => "/workspace".to_string(),
         };
 
-        let mut args: Vec<String> = vec![
-            "run".into(),
-            "--rm".into(),
-            "--init".into(),
+        let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "--init".into()];
+        if spec.stdin.is_some() {
+            args.push("-i".into());
+        }
+        args.extend([
             "--name".into(),
             container_name.clone(),
             "--label".into(),
@@ -616,7 +782,7 @@ impl DockerSandbox {
             workdir,
             "-v".into(),
             format!("{}:/workspace", self.workspace_dir.display()),
-        ];
+        ]);
 
         for target in targets {
             match target {
@@ -630,32 +796,126 @@ impl DockerSandbox {
             }
         }
 
-        args.push("-e".into());
-        args.push("PYTHONPATH=/workspace/tools".into());
-        args.push("-e".into());
-        args.push("PYTHONDONTWRITEBYTECODE=1".into());
+        let effective_up = upstream_proxy
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var("HOLMES_UPSTREAM_PROXY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let upstream_tls_insecure = std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+        let host_ca = std::env::var("HOLMES_UPSTREAM_CA_BUNDLE")
+            .ok()
+            .or_else(|| std::env::var("SSL_CERT_FILE").ok())
+            .or_else(|| std::env::var("REQUESTS_CA_BUNDLE").ok())
+            .or_else(|| std::env::var("CURL_CA_BUNDLE").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && Path::new(s).is_file())
+            .or_else(|| {
+                if effective_up.is_none() {
+                    return None;
+                }
+                let ws_ca = self.workspace_dir.join("mitm-ca.pem");
+                if fs::symlink_metadata(&ws_ca)
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 262_144)
+                    && fs::read_to_string(&ws_ca)
+                        .is_ok_and(|pem| pem.contains("-----BEGIN CERTIFICATE-----"))
+                {
+                    Some(ws_ca.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            });
+        let container_ca = if let Some(ref ca_src) = host_ca {
+            let staged = self.workspace_dir.join(".holmes-ca-bundle.pem");
+            if Path::new(ca_src) != staged {
+                let _ = fs::copy(ca_src, &staged);
+            }
+            staged
+                .is_file()
+                .then(|| "/workspace/.holmes-ca-bundle.pem".to_string())
+        } else {
+            None
+        };
+        let curlrc = self.workspace_dir.join(".curlrc");
+        if effective_up.is_some() && container_ca.is_none() && upstream_tls_insecure {
+            if !curlrc.exists() {
+                let _ = fs::write(&curlrc, b"# holmes-managed-insecure\ninsecure\n");
+            }
+        } else if let Ok(existing_rc) = fs::read_to_string(&curlrc)
+            && (existing_rc.starts_with("# holmes-managed-insecure")
+                || existing_rc.trim() == "insecure")
+        {
+            let _ = fs::remove_file(&curlrc);
+        }
+
+        for kv in [
+            "HOME=/workspace",
+            "HOLMES_WORKSPACE=/workspace",
+            "TMPDIR=/workspace/tmp",
+            "LANG=C.UTF-8",
+            "PYTHONPATH=/workspace/tools",
+            "PYTHONDONTWRITEBYTECODE=1",
+        ] {
+            args.push("-e".into());
+            args.push(kv.into());
+        }
 
         if !self.network_enabled {
             args.push("--network=none".into());
         } else if let Some(port) = proxy_port {
             args.push("--add-host=host.docker.internal:host-gateway".into());
-            let proxy = format!("http://host.docker.internal:{port}");
+            let proxy = match proxy_auth_token.filter(|t| !t.is_empty()) {
+                Some(tok) => format!("http://holmes:{tok}@host.docker.internal:{port}"),
+                None => format!("http://host.docker.internal:{port}"),
+            };
+            for kv in [
+                format!("HTTP_PROXY={proxy}"),
+                format!("HTTPS_PROXY={proxy}"),
+                format!("ALL_PROXY={proxy}"),
+                format!("http_proxy={proxy}"),
+                format!("https_proxy={proxy}"),
+                format!("all_proxy={proxy}"),
+                "NODE_USE_ENV_PROXY=1".into(),
+                "NO_PROXY=".into(),
+                "no_proxy=".into(),
+            ] {
+                args.push("-e".into());
+                args.push(kv);
+            }
+        }
+        if let Some(ref up) = effective_up {
             args.push("-e".into());
-            args.push(format!("HTTP_PROXY={proxy}"));
-            args.push("-e".into());
-            args.push(format!("HTTPS_PROXY={proxy}"));
-            args.push("-e".into());
-            args.push(format!("ALL_PROXY={proxy}"));
-            args.push("-e".into());
-            args.push(format!("http_proxy={proxy}"));
-            args.push("-e".into());
-            args.push(format!("https_proxy={proxy}"));
-            args.push("-e".into());
-            args.push(format!("all_proxy={proxy}"));
-            args.push("-e".into());
-            args.push("NO_PROXY=".into());
-            args.push("-e".into());
-            args.push("no_proxy=".into());
+            args.push(format!("HOLMES_UPSTREAM_PROXY={up}"));
+            if container_ca.is_none() && upstream_tls_insecure {
+                for kv in [
+                    "PYTHONHTTPSVERIFY=0",
+                    "NODE_TLS_REJECT_UNAUTHORIZED=0",
+                    "GIT_SSL_NO_VERIFY=true",
+                ] {
+                    args.push("-e".into());
+                    args.push(kv.into());
+                }
+            }
+        }
+        if let Some(ref ca) = container_ca {
+            for k in [
+                "SSL_CERT_FILE",
+                "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE",
+                "NODE_EXTRA_CA_CERTS",
+                "GIT_SSL_CAINFO",
+            ] {
+                args.push("-e".into());
+                args.push(format!("{k}={ca}"));
+            }
         }
 
         for (k, v) in &spec.env {
@@ -688,12 +948,16 @@ impl DockerSandbox {
             RuntimeError::Sandbox(format!("failed to invoke '{}': {e}", self.docker_bin))
         })?;
 
-        if let Some(input) = &spec.stdin
+        let stdin_task = if let Some(input) = spec.stdin.clone()
             && let Some(mut stdin) = child.stdin.take()
         {
-            let _ = stdin.write_all(input).await;
-            let _ = stdin.shutdown().await;
-        }
+            Some(tokio::spawn(async move {
+                let _ = stdin.write_all(&input).await;
+                let _ = stdin.shutdown().await;
+            }))
+        } else {
+            None
+        };
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -742,8 +1006,16 @@ impl DockerSandbox {
 
         let timeout = Duration::from_secs(spec.timeout_secs.clamp(1, 600));
         let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(Ok(status)) => (status.code(), false),
+            Ok(Ok(status)) => {
+                if let Some(st) = stdin_task {
+                    st.abort();
+                }
+                (status.code(), false)
+            }
             Ok(Err(err)) => {
+                if let Some(st) = stdin_task {
+                    st.abort();
+                }
                 out_task.abort();
                 err_task.abort();
                 return Err(RuntimeError::Sandbox(format!(
@@ -751,6 +1023,9 @@ impl DockerSandbox {
                 )));
             }
             Err(_) => {
+                if let Some(st) = stdin_task {
+                    st.abort();
+                }
                 let _ = Command::new(&self.docker_bin)
                     .args(["rm", "-f", &container_name])
                     .stdout(Stdio::null())

@@ -277,6 +277,17 @@ impl CaseStore {
         line.push(b'\n');
 
         let prior_len = file.metadata()?.len();
+        if prior_len > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                let mut prefixed = Vec::with_capacity(line.len() + 1);
+                prefixed.push(b'\n');
+                prefixed.extend_from_slice(&line);
+                line = prefixed;
+            }
+        }
         file.seek(SeekFrom::End(0))?;
         if let Err(err) = file.write_all(&line).and_then(|_| file.sync_data()) {
             let _ = file.set_len(prior_len);
@@ -339,6 +350,17 @@ impl CaseStore {
         let mut line = serde_json::to_vec(&entry)?;
         line.push(b'\n');
         let prior_len = file.metadata()?.len();
+        if prior_len > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                let mut prefixed = Vec::with_capacity(line.len() + 1);
+                prefixed.push(b'\n');
+                prefixed.extend_from_slice(&line);
+                line = prefixed;
+            }
+        }
         file.seek(SeekFrom::End(0))?;
         if let Err(err) = file.write_all(&line).and_then(|_| file.sync_data()) {
             let _ = file.set_len(prior_len);
@@ -371,6 +393,8 @@ impl CaseStore {
         label: impl Into<String>,
         bytes: &[u8],
     ) -> Result<ArtifactMeta> {
+        static ARTIFACT_TMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         ensure(
             bytes.len() <= MAX_ARTIFACT_BYTES,
             format!("artifact exceeds {MAX_ARTIFACT_BYTES} byte limit"),
@@ -384,21 +408,34 @@ impl CaseStore {
         Self::ensure_private_dir(&self.directory)?;
         Self::ensure_private_dir(&dir)?;
         let dest = dir.join(&hash);
-        if !dest.exists() {
-            let tmp = dir.join(format!(".tmp.{}.{hash}", std::process::id()));
+        let already_valid = dest
+            .metadata()
+            .ok()
+            .is_some_and(|m| m.is_file() && m.len() == bytes.len() as u64);
+        if !already_valid {
+            let seq = ARTIFACT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = dir.join(format!(
+                ".tmp.{}.{}.{}.{hash}",
+                std::process::id(),
+                unix_millis(),
+                seq
+            ));
             let mut opts = OpenOptions::new();
-            opts.create(true).truncate(true).write(true);
+            opts.create_new(true).write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let mut f = opts.open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_data()?;
-            // Rename is atomic on POSIX; concurrent identical-hash writers converge cleanly.
-            let _ = fs::rename(&tmp, &dest);
-            let _ = fs::remove_file(&tmp);
+            if let Err(err) = f.write_all(bytes).and_then(|_| f.sync_data()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+            if let Err(err) = fs::rename(&tmp, &dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
         }
 
         let meta = ArtifactMeta {
@@ -519,6 +556,44 @@ impl CaseStore {
             Event::TargetsUpdated {
                 add,
                 remove_keys,
+                reason: reason.into(),
+            },
+        )
+    }
+
+    pub fn update_targets_latest(
+        &self,
+        add: Vec<TargetSpec>,
+        remove_keys: Vec<String>,
+        reason: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        let add: Vec<TargetSpec> = add
+            .into_iter()
+            .map(TargetSpec::normalize_user_input)
+            .collect();
+        self.append_latest(
+            ActorRole::Operator,
+            "operator",
+            Event::TargetsUpdated {
+                add,
+                remove_keys,
+                reason: reason.into(),
+            },
+        )
+    }
+
+    pub fn decide_discovered_asset_latest(
+        &self,
+        asset_id: impl Into<String>,
+        approve: bool,
+        reason: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            ActorRole::Operator,
+            "operator",
+            Event::AssetDecisionRecorded {
+                asset_id: asset_id.into(),
+                approve,
                 reason: reason.into(),
             },
         )
@@ -654,6 +729,26 @@ impl CaseStore {
     ) -> Result<Arc<CaseState>> {
         self.append_event(
             expected_revision,
+            ActorRole::Operator,
+            "operator",
+            Event::ApprovalResolved {
+                request_id: request_id.into(),
+                decision,
+                operator_note,
+            },
+        )
+    }
+
+    /// Resolve a specific `ApprovalRequest` by `request_id` without failing on unrelated
+    /// background Worker ledger appends (`#2`). Still strictly idempotent per `request_id`
+    /// because `CaseState::apply` rejects resolving any non-`Pending` request.
+    pub fn resolve_approval_latest(
+        &self,
+        request_id: impl Into<String>,
+        decision: ApprovalDecision,
+        operator_note: Option<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
             ActorRole::Operator,
             "operator",
             Event::ApprovalResolved {
@@ -942,6 +1037,58 @@ impl CaseStore {
                 reason: reason.into(),
             },
         )
+    }
+
+    pub fn sign_finding_latest(
+        &self,
+        finding_id: impl Into<String>,
+        approved: bool,
+        reason: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            ActorRole::Operator,
+            "operator",
+            Event::FindingSigned {
+                finding_id: finding_id.into(),
+                approved,
+                reason: reason.into(),
+            },
+        )
+    }
+
+    /// Compare-and-set settlement of an intent owned by `worker_id` (`#55.8`), applying
+    /// `mutate` against the live revision so an expired-lease takeover is never overwritten.
+    pub fn settle_claimed_intent_cas<F>(
+        &self,
+        worker_id: &str,
+        intent_id: &str,
+        mut mutate: F,
+    ) -> Result<Option<Arc<CaseState>>>
+    where
+        F: FnMut(&mut crate::cognition::Intent),
+    {
+        for _ in 0..8 {
+            let state = self.read_arc()?;
+            let Some(cur) = state.intents.get(intent_id) else {
+                return Ok(None);
+            };
+            if cur.status != IntentStatus::Claimed || cur.claimed_by.as_deref() != Some(worker_id) {
+                return Ok(None);
+            }
+            let mut next = cur.clone();
+            mutate(&mut next);
+            match self.append_event(
+                state.revision,
+                ActorRole::Worker,
+                worker_id,
+                Event::IntentUpserted { intent: next },
+            ) {
+                Ok(updated) => return Ok(Some(updated)),
+                Err(Error::Conflict { .. }) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
     }
 
     pub fn link_mind_palace(

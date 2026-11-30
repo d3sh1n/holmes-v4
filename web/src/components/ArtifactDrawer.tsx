@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { t, type Lang } from "../i18n";
 
@@ -77,19 +77,25 @@ function formatBodySmart(body: string): string {
   return body;
 }
 
+function shellSingleQuoteEscape(raw: string): string {
+  return String(raw).replace(/'/g, "'\\''");
+}
+
 function buildCurlCommand(cap: HttpCaptureShape): string {
-  const parts = [`curl -i -k -X ${cap.request.method}`];
+  const safeMethod = shellSingleQuoteEscape(cap.request.method || "GET");
+  const parts = [`curl -i -k -X '${safeMethod}'`];
   const headers = cap.request.headers || {};
   for (const [k, v] of Object.entries(headers)) {
-    const escaped = String(v).replace(/'/g, "'\\''");
-    parts.push(`-H '${k}: ${escaped}'`);
+    const escapedKey = shellSingleQuoteEscape(k);
+    const escapedVal = shellSingleQuoteEscape(v);
+    parts.push(`-H '${escapedKey}: ${escapedVal}'`);
   }
   const body = cap.request.body ?? cap.request.body_preview;
   if (body) {
-    const escaped = String(body).replace(/'/g, "'\\''");
+    const escaped = shellSingleQuoteEscape(body);
     parts.push(`--data-raw '${escaped}'`);
   }
-  parts.push(`'${cap.request.url.replace(/'/g, "'\\''")}'`);
+  parts.push(`'${shellSingleQuoteEscape(cap.request.url)}'`);
   return parts.join(" \\\n  ");
 }
 
@@ -129,7 +135,7 @@ export function ArtifactDrawer({
   onCaseMutated,
 }: {
   caseId?: string;
-  artifact: { hash: string; content: string; truncated?: boolean } | null;
+  artifact: { hash: string; byte_len?: number; content: string; truncated?: boolean; envelope?: unknown } | null;
   lang: Lang;
   onClose: () => void;
   onOpenArtifact?: (hash: string) => void;
@@ -155,7 +161,12 @@ export function ArtifactDrawer({
     set_cookies: string[];
   } | null>(null);
 
-  const parsed = useMemo(() => (artifact ? tryParseJson(artifact.content) : null), [artifact]);
+  const backdropMouseDownRef = useRef(false);
+
+  const parsed = useMemo(
+    () => (artifact ? artifact.envelope ?? tryParseJson(artifact.content) : null),
+    [artifact]
+  );
   const httpCap = isHttpCapture(parsed) ? parsed : null;
   const shellCap = !httpCap && isShellCapture(parsed) ? parsed : null;
 
@@ -174,7 +185,10 @@ export function ArtifactDrawer({
   useEffect(() => {
     if (!artifact) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -224,8 +238,24 @@ export function ArtifactDrawer({
       )
   );
 
+  const standardMethods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+  const methodOptions = standardMethods.includes(repMethod.toUpperCase())
+    ? standardMethods
+    : [repMethod, ...standardMethods];
+
   return (
-    <div className="drawer-backdrop" onClick={onClose}>
+    <div
+      className="drawer-backdrop"
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && backdropMouseDownRef.current) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
+    >
       <div
         className={`drawer-panel ${wide ? "drawer-wide" : ""}`}
         onClick={(e) => e.stopPropagation()}
@@ -415,11 +445,11 @@ export function ArtifactDrawer({
                   <div className="target-add-row">
                     <select
                       className="select mono"
-                      style={{ flex: "0 0 105px" }}
+                      style={{ flex: "0 0 115px" }}
                       value={repMethod}
                       onChange={(e) => setRepMethod(e.target.value)}
                     >
-                      {["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map((m) => (
+                      {methodOptions.map((m) => (
                         <option key={m} value={m}>
                           {m}
                         </option>

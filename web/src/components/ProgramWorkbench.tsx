@@ -1,13 +1,69 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { t, type Lang } from "../i18n";
-import { formatTargetLabel, parseTargetSpec } from "../targetUtils";
+import { canonicalTargetKey, formatTargetLabel, parseTargetSpec } from "../targetUtils";
 import type {
   AssetProgramSnapshot,
   AuthProfileEntry,
+  DiscoveredAsset,
   SandboxMode,
   TargetSpec,
 } from "../types";
+
+function parseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item) => item && typeof item === "object")
+        .map((item) => {
+          const obj = item as Record<string, unknown>;
+          const role = String(obj.role || obj.name || obj.id || "").trim();
+          const hdrName = String(
+            obj.header_name || (obj.bearer || obj.token ? "Authorization" : "Cookie")
+          );
+          const hdrVal = String(
+            obj.header_value ||
+              (obj.bearer ? `Bearer ${String(obj.bearer)}` : obj.cookies || obj.token || "")
+          );
+          return {
+            id: String(obj.id || role),
+            role,
+            header_name: hdrName,
+            header_value: hdrVal,
+            notes: typeof obj.notes === "string" ? obj.notes : undefined,
+          };
+        })
+        .filter((e) => Boolean(e.role));
+    }
+    if (parsed && typeof parsed === "object") {
+      return Object.entries(parsed as Record<string, unknown>)
+        .map(([k, v]) => {
+          const obj = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+          const hdrName = obj.bearer ? "Authorization" : "Cookie";
+          const hdrVal =
+            typeof v === "string"
+              ? v
+              : String(
+                  obj.header_value ||
+                    (obj.bearer ? `Bearer ${String(obj.bearer)}` : obj.cookies || "")
+                );
+          return {
+            id: k,
+            role: k,
+            header_name: String(obj.header_name || hdrName),
+            header_value: hdrVal,
+            notes: typeof obj.notes === "string" ? obj.notes : undefined,
+          };
+        })
+        .filter((e) => Boolean(e.role));
+    }
+  } catch {
+    // fall through
+  }
+  return [];
+}
 
 export type ProgramTab = "cases" | "scope" | "cognition" | "vault";
 
@@ -47,11 +103,12 @@ export function ProgramWorkbench({
   const [dockerImg, setDockerImg] = useState("kalilinux/kali-rolling");
   const [newWorkers, setNewWorkers] = useState(2);
   const [goalPreset, setGoalPreset] = useState<"none" | "src" | "web" | "hybrid">("web");
+  const [spawningCase, setSpawningCase] = useState(false);
 
   // Add Scope target state
   const [addKind, setAddKind] = useState<TargetSpec["kind"]>("domain_wildcard");
   const [addVal, setAddVal] = useState("");
-  const [addId, setAddId] = useState("target-extra");
+  const [addId, setAddId] = useState("");
   const [addAliases, setAddAliases] = useState("");
   const [addIcp, setAddIcp] = useState("");
   const [addExcl, setAddExcl] = useState("");
@@ -64,6 +121,11 @@ export function ProgramWorkbench({
   const [newRoleNotes, setNewRoleNotes] = useState("");
   const [reconText, setReconText] = useState("");
   const [reconDirty, setReconDirty] = useState(false);
+  const reconDirtyRef = useRef(false);
+  reconDirtyRef.current = reconDirty;
+  const activeProgRef = useRef(programId);
+  activeProgRef.current = programId;
+  const [includeSecretsExport, setIncludeSecretsExport] = useState(false);
   const [progReport, setProgReport] = useState<{ format: "md" | "json"; text: string } | null>(
     null
   );
@@ -79,31 +141,29 @@ export function ProgramWorkbench({
   };
 
   const refresh = useCallback(async () => {
+    const reqId = programId;
     try {
-      const data = await api.getProgram(programId);
+      const data = await api.getProgram(reqId);
+      if (activeProgRef.current !== reqId) return;
       setSnap(data);
-      if (!reconDirty) {
+      if (!reconDirtyRef.current) {
         setReconText(data.shared_recon || "");
       }
-      if (data.shared_auth_profiles) {
-        try {
-          const parsed = JSON.parse(data.shared_auth_profiles);
-          setAuthProfiles(Array.isArray(parsed) ? (parsed as AuthProfileEntry[]) : []);
-        } catch {
-          setAuthProfiles([]);
-        }
-      } else {
-        setAuthProfiles([]);
-      }
-      setError(null);
+      setAuthProfiles(parseAuthProfilesSafe(data.shared_auth_profiles));
     } catch (e) {
-      setError((e as Error).message);
+      if (activeProgRef.current === reqId) {
+        setError((e as Error).message);
+      }
     }
-  }, [programId, reconDirty]);
+  }, [programId]);
 
   useEffect(() => {
     setSnap(null);
+    setProgReport(null);
+    setError(null);
+    setNotice(null);
     setReconDirty(false);
+    reconDirtyRef.current = false;
     setSelectedFocusKeys([]);
     setNewCaseId("");
     setNewObj("");
@@ -175,15 +235,11 @@ export function ProgramWorkbench({
 
   async function handleSpawnCase(e: React.FormEvent) {
     e.preventDefault();
+    if (spawningCase) return;
     setError(null);
     const extraTargets: TargetSpec[] = [];
     if (extraTargetVal.trim()) {
-      const parsed = parseTargetSpec(
-        extraTargetKind,
-        extraTargetVal,
-        `t-${targetEntries.length + 1}`,
-        {}
-      );
+      const parsed = parseTargetSpec(extraTargetKind, extraTargetVal, "", {});
       if (parsed.error || !parsed.target) {
         setError(parsed.error || "Invalid extra target");
         return;
@@ -192,9 +248,9 @@ export function ProgramWorkbench({
     }
     const focus = [...selectedFocusKeys];
     for (const et of extraTargets) {
-      // Newly added target will also be focused on by backend
-      if (et.kind === "web_origin" && !focus.includes(et.origin)) {
-        focus.push(et.origin);
+      const ck = canonicalTargetKey(et);
+      if (!focus.includes(ck)) {
+        focus.push(ck);
       }
     }
     const defaultObj =
@@ -210,6 +266,7 @@ export function ProgramWorkbench({
       newSandbox === "docker"
         ? { mode: "docker", image: dockerImg, network_enabled: true }
         : { mode: "local_workspace" };
+    setSpawningCase(true);
     try {
       const created = await api.createCase({
         case_id: newCaseId.trim() || undefined,
@@ -225,6 +282,8 @@ export function ProgramWorkbench({
       onOpenCase(created.case_id, "exec");
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setSpawningCase(false);
     }
   }
 
@@ -239,9 +298,20 @@ export function ProgramWorkbench({
       setError(parsed.error || "Invalid target");
       return;
     }
+    const targetToAdd = parsed.target;
+    const candKey = canonicalTargetKey(targetToAdd);
+    if (program.targets[candKey] && !addId.trim()) {
+      setError(
+        lang === "zh"
+          ? `授权 Scope 中已存在相同键 "${candKey}"；请指定不同的目标名称或 ID。`
+          : `Target "${candKey}" already exists in Program Scope.`
+      );
+      return;
+    }
     try {
-      await api.updateProgramTargets(program.id, [parsed.target], []);
+      await api.updateProgramTargets(program.id, [targetToAdd], []);
       setAddVal("");
+      setAddId("");
       setAddAliases("");
       setAddIcp("");
       setAddExcl("");
@@ -280,18 +350,40 @@ export function ProgramWorkbench({
     }
   }
 
-  async function handlePrepareCaseForTarget(targetSpec: TargetSpec) {
-    // Ensure target is promoted in Program Scope first, then jump to Cases tab pre-focused on it!
+  function handlePrepareCaseForScopeTarget(key: string, targetSpec: TargetSpec) {
+    // Target is already in Program Scope — do NOT call updateProgramTargets (which would undo Case-level removals, #23.1)!
+    const label = formatTargetLabel(targetSpec);
+    setSelectedFocusKeys([key]);
+    setNewObj(
+      lang === "zh"
+        ? `全量安全评估 ${label}，全面覆盖敏感配置/信息泄露、前端硬编码密钥、认证会话与枚举缺陷、CORS/重定向、注入/XSS/SSRF、越权及业务逻辑等高/中/低危全等级漏洞`
+        : `Full-spectrum security assessment of ${label} across all vulnerability classes and severities`
+    );
+    selectTab("cases");
+  }
+
+  async function handlePrepareCaseForDiscoveredAsset(asset: DiscoveredAsset) {
+    const label = formatTargetLabel(asset.target);
+    if (asset.status === "rejected") {
+      const ok = window.confirm(
+        lang === "zh"
+          ? `资产 "${label}" 已被标记为拒绝；确定将其重新批准加入授权 Scope 并创建专项 Case 吗？`
+          : `Asset "${label}" was previously rejected. Promote it into authorized Scope and prepare a Case?`
+      );
+      if (!ok) return;
+    }
     try {
-      await api.updateProgramTargets(program.id, [targetSpec], []);
-      await refresh();
-      const label = formatTargetLabel(targetSpec);
-      const key =
-        targetSpec.kind === "web_origin"
-          ? targetSpec.origin.replace(/\/+$/, "")
-          : targetSpec.kind === "domain_wildcard"
-            ? targetSpec.pattern
-            : label;
+      if (asset.status !== "promoted") {
+        await api.decideProgramAsset(
+          program.id,
+          asset.id,
+          true,
+          "Promoted by operator to spawn specialist Case"
+        );
+        await refresh();
+        await onProgramMutated();
+      }
+      const key = canonicalTargetKey(asset.target);
       setSelectedFocusKeys([key]);
       setNewObj(
         lang === "zh"
@@ -304,14 +396,15 @@ export function ProgramWorkbench({
     }
   }
 
-  async function persistSharedAuth(nextList: AuthProfileEntry[]) {
+  async function persistSharedAuth(entriesToWrite: AuthProfileEntry[], replace: boolean) {
     try {
       await api.writeProgramSharedFile(
         program.id,
         "auth_profiles.json",
-        JSON.stringify(nextList, null, 2)
+        JSON.stringify(entriesToWrite, null, 2),
+        replace
       );
-      setAuthProfiles(nextList);
+      await refresh();
       flash(t(lang, "credSaved"));
     } catch (err) {
       setError((err as Error).message);
@@ -361,11 +454,28 @@ export function ProgramWorkbench({
             <span className="badge b-green">
               {overview.findings_verified}/{overview.findings_total} {t(lang, "colFindings")}
             </span>
+            <label
+              className={`toggle-chip ${includeSecretsExport ? "on" : ""}`}
+              title={
+                lang === "zh"
+                  ? "默认已自动脱敏 Cookie / Authorization / Set-Cookie；勾选后导出未脱敏完整会话凭证（请勿直接外发）"
+                  : "Credentials are redacted by default; check to include live cookies/tokens"
+              }
+            >
+              <input
+                type="checkbox"
+                checked={includeSecretsExport}
+                onChange={(e) => setIncludeSecretsExport(e.target.checked)}
+              />
+              {lang === "zh" ? "含未脱敏凭证" : "Include Secrets"}
+            </label>
             <button
               className="btn btn-sm btn-primary"
               onClick={async () => {
                 try {
-                  const txt = await api.exportProgramReport(programId, "md");
+                  const txt = await api.exportProgramReport(programId, "md", {
+                    includeSecrets: includeSecretsExport,
+                  });
                   setProgReport({
                     format: "md",
                     text: typeof txt === "string" ? txt : JSON.stringify(txt, null, 2),
@@ -604,8 +714,8 @@ export function ProgramWorkbench({
                   </div>
                 </div>
 
-                <button className="btn btn-primary" type="submit">
-                  {t(lang, "createAndEnter")}
+                <button className="btn btn-primary" type="submit" disabled={spawningCase}>
+                  {spawningCase ? t(lang, "running") : t(lang, "createAndEnter")}
                 </button>
               </form>
             </div>
@@ -670,8 +780,12 @@ export function ProgramWorkbench({
                                 type="button"
                                 className="btn btn-sm btn-danger"
                                 onClick={async (e) => {
-                                  await onDeleteCase(e, c.case_id);
-                                  await refresh();
+                                  try {
+                                    await onDeleteCase(e, c.case_id);
+                                    await refresh();
+                                  } catch (err) {
+                                    setError((err as Error).message);
+                                  }
                                 }}
                               >
                                 {t(lang, "delete")}
@@ -704,7 +818,7 @@ export function ProgramWorkbench({
                       type="button"
                       className="btn-ghost-xs"
                       title={t(lang, "spawnCaseFromAsset")}
-                      onClick={() => void handlePrepareCaseForTarget(spec)}
+                      onClick={() => handlePrepareCaseForScopeTarget(key, spec)}
                     >
                       ⚡
                     </button>
@@ -827,13 +941,15 @@ export function ProgramWorkbench({
                         </div>
                       </div>
                       <div className="row" style={{ gap: 6, marginLeft: "auto", flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          onClick={() => void handlePrepareCaseForTarget(a.target)}
-                        >
-                          {t(lang, "spawnCaseFromAsset")}
-                        </button>
+                        {a.status !== "rejected" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() => void handlePrepareCaseForDiscoveredAsset(a)}
+                          >
+                            {t(lang, "spawnCaseFromAsset")}
+                          </button>
+                        )}
                         {a.status !== "promoted" && (
                           <button
                             type="button"
@@ -1039,11 +1155,10 @@ export function ProgramWorkbench({
                       header_value: newRoleVal.trim(),
                       notes: newRoleNotes.trim() || undefined,
                     };
-                    const next = [...authProfiles.filter((p) => p.role !== entry.role), entry];
                     setNewRoleName("");
                     setNewRoleVal("");
                     setNewRoleNotes("");
-                    void persistSharedAuth(next);
+                    void persistSharedAuth([entry], false);
                   }}
                 >
                   + {t(lang, "add")}
@@ -1074,7 +1189,10 @@ export function ProgramWorkbench({
                     type="button"
                     className="btn btn-sm btn-danger"
                     onClick={() =>
-                      void persistSharedAuth(authProfiles.filter((_, i) => i !== idx))
+                      void persistSharedAuth(
+                        authProfiles.filter((_, i) => i !== idx),
+                        true
+                      )
                     }
                   >
                     ✕
@@ -1088,10 +1206,13 @@ export function ProgramWorkbench({
                 {t(lang, "reconStateTitle")}
                 <button
                   className="btn btn-primary btn-sm"
+                  disabled={!reconDirty && !reconText.trim()}
                   onClick={async () => {
                     try {
                       await api.writeProgramSharedFile(program.id, "RECON_STATE.md", reconText);
                       setReconDirty(false);
+                      reconDirtyRef.current = false;
+                      await refresh();
                       flash(t(lang, "reconSaved"));
                     } catch (err) {
                       setError((err as Error).message);

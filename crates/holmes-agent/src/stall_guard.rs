@@ -295,12 +295,10 @@ pub struct GuardCache {
 }
 
 /// True for an intent the guard parked and the operator has not released yet.
+/// Uses the structured `Intent::parked_by_guard` ledger flag (#44.2) so free-form Worker
+/// `outcome_summary` text starting with `[STALLGUARD]` can never spoof a case-wide trip.
 pub fn is_guard_parked(intent: &Intent) -> bool {
-    intent.status == IntentStatus::Parked
-        && intent
-            .outcome_summary
-            .as_deref()
-            .is_some_and(|summary| summary.starts_with(PARK_MARKER))
+    intent.status == IntentStatus::Parked && intent.parked_by_guard
 }
 
 struct Attempt {
@@ -332,6 +330,7 @@ fn is_operator_input(ev: &holmes_kernel::EventRecordView) -> bool {
 
 struct Verdict {
     tripped: bool,
+    missing_trip_notice: bool,
     /// Operator evidence recorded after the trip that justifies releasing.
     release: Option<String>,
     should_trip: bool,
@@ -366,6 +365,7 @@ fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
             .rev()
             .find(|m| m.role == ChatRole::System && m.content.starts_with(TRIPPED_MESSAGE))
             .map(|m| m.timestamp_ms);
+        let missing_trip_notice = trip_rev.is_none() && fallback_trip_ts.is_none();
         let release = match (trip_rev, fallback_trip_ts) {
             (Some(rev), _) => views
                 .iter()
@@ -381,6 +381,7 @@ fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
         };
         return Verdict {
             tripped: true,
+            missing_trip_notice,
             release,
             should_trip: false,
             streak: 0,
@@ -494,6 +495,7 @@ fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
     }
     Verdict {
         tripped: false,
+        missing_trip_notice: false,
         release: None,
         should_trip: streak >= TRIP_ATTEMPTS,
         streak,
@@ -570,6 +572,7 @@ fn park_ready_intents(broker: &RuntimeBroker, state: &CaseState, reason: &str) -
                 (current.status == IntentStatus::Open).then(|| {
                     let mut next = current.clone();
                     next.status = IntentStatus::Parked;
+                    next.parked_by_guard = true;
                     next.claimed_by = None;
                     next.lease_expires_at_ms = None;
                     next.outcome_summary = Some(format!("{PARK_MARKER} {reason}"));
@@ -593,7 +596,7 @@ fn release_parked_intents(broker: &RuntimeBroker, state: &CaseState) -> usize {
                 is_guard_parked(current).then(|| {
                     let mut next = current.clone();
                     next.status = IntentStatus::Open;
-                    // Replace the marker: a later, legitimate park must not look like ours.
+                    next.parked_by_guard = false;
                     next.outcome_summary = Some(RESUMED_NOTE.into());
                     next
                 })
@@ -638,10 +641,19 @@ pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> Gua
         }
         Verdict {
             tripped: true,
+            missing_trip_notice,
             release: None,
             ..
         } => {
-            // A newly scheduled intent must not sneak past a tripped guard.
+            if missing_trip_notice {
+                // Self-heal if a prior process crashed between parking intents and writing the notice (#44.2).
+                system_reply(
+                    broker,
+                    format!(
+                        "{TRIPPED_MESSAGE}: recovered guard-parked queue. Send a chat message, update policy or targets, or resume the Case to release them."
+                    ),
+                );
+            }
             park_ready_intents(
                 broker,
                 &state,
@@ -698,6 +710,20 @@ pub fn guard_while_idle(broker: &RuntimeBroker) -> GuardAction {
                 ),
             );
             GuardAction::Released
+        }
+        Verdict {
+            tripped: true,
+            missing_trip_notice: true,
+            release: None,
+            ..
+        } => {
+            system_reply(
+                broker,
+                format!(
+                    "{TRIPPED_MESSAGE}: recovered guard-parked queue. Send a chat message, update policy or targets, or resume the Case to release them."
+                ),
+            );
+            GuardAction::Tripped
         }
         _ => GuardAction::Tripped,
     }

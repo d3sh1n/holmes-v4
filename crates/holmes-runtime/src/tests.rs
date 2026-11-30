@@ -1116,8 +1116,11 @@ async fn operator_bans_bind_every_actor_and_lifting_restores_access() {
                     .is_some_and(|e| e.contains("operator ban"))
         })
         .count();
-    // (`browser_render` refuses before an execution record is created.)
-    assert_eq!(denied, 4, "3 http + 1 shell refusal on the ledger");
+    // Every refusal (including `browser_render`, #52.3) is recorded as a `Denied` execution.
+    assert_eq!(
+        denied, 5,
+        "3 http + 1 shell + 1 browser_render refusal on the ledger"
+    );
 
     // A longer sibling path is NOT collateral damage.
     let ok = broker
@@ -2343,4 +2346,554 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guards() {
+    use holmes_kernel::ApprovalDecision;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // Local mock HTTP target with:
+    // - /admin (secret canary)
+    // - /stream-big (streams 5 MiB chunked body)
+    // - /login-307 (307 -> /sso/sendSms?mobile=%2B8613700000001)
+    // - /sso/sendSms (counts SMS arrivals)
+    // - /xss-escaped (returns HTML with <script src="/app.js"></script> + escaped &lt;img ... xssmark &gt;)
+    // - /home (anonymous homepage setting csrftoken + anon sessionId)
+    // - /cross-redir (307 to second origin)
+    let sms_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sms_hits_srv = std::sync::Arc::clone(&sms_hits);
+    let leaked_hdrs = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let leaked_hdrs_srv = std::sync::Arc::clone(&leaked_hdrs);
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let origin2 = format!("http://{addr2}");
+    let srv2 = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener2.accept().await else {
+                break;
+            };
+            let sink = std::sync::Arc::clone(&leaked_hdrs_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                *sink.lock().unwrap() = req;
+                let body = "SECOND_ORIGIN_OK";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let origin2_for_srv1 = origin2.clone();
+    let srv1 = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let sms_counter = std::sync::Arc::clone(&sms_hits_srv);
+            let o2 = origin2_for_srv1.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("GET /stream-big") {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let chunk_data = vec![b'A'; 65536];
+                    let chunk_frame = format!("{:X}\r\n", chunk_data.len());
+                    // Attempt to stream 5 MiB (80 x 64 KiB); client should close early around 2 MiB!
+                    for _ in 0..80 {
+                        if sock.write_all(chunk_frame.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if sock.write_all(&chunk_data).await.is_err() {
+                            return;
+                        }
+                        if sock.write_all(b"\r\n").await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                    return;
+                }
+                if first.contains("/login-307") {
+                    let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /sso/sendSms?mobile=%2B8613700000001\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if first.contains("/cross-redir") {
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {o2}/land\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if first.contains("sendSms") || first.contains("sendsms") {
+                    sms_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = "{\"sent\":true}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if first.starts_with("GET /xss-escaped") {
+                    let body = "<!doctype html><html><head><script src=\"/app.js\"></script></head><body><p>&lt;img src=x onerror=alert('xssmark')&gt;</p></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if first.starts_with("GET / ") {
+                    let body = "<html><body>Welcome</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: csrftoken=abc12345; Path=/\r\nSet-Cookie: sessionId=anon-prelogin; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let body = "OK_DEFAULT";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut policy = BoundaryPolicy::default();
+    policy
+        .risk_rules
+        .insert(RiskActionClass::NetworkWrite, holmes_kernel::RiskTier::Auto);
+
+    let broker = setup_broker(
+        &temp.path().join("case-w2"),
+        vec![
+            TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            },
+            TargetSpec::WebOrigin {
+                origin: origin2.clone(),
+                notes: None,
+            },
+            TargetSpec::DomainWildcard {
+                pattern: "*.rebind.acme.test".into(),
+                exclude_hosts: Vec::new(),
+                notes: None,
+            },
+        ],
+        policy,
+    )
+    .with_approval_timeout(Duration::from_millis(400));
+
+    // 1. #1: DNS SSRF guard blocks in-scope wildcard domain resolving to loopback, cloud metadata, RFC1918, and IPv4-mapped IPv6!
+    for bad_ip in [
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)),
+        IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+        IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001)),
+    ] {
+        broker.set_dns_override("evil.rebind.acme.test", vec![bad_ip]);
+        let res = broker
+            .http_request(
+                ActorRole::Worker,
+                "worker-1",
+                HttpProbeRequest {
+                    method: "GET".into(),
+                    url: format!("http://evil.rebind.acme.test:{}/admin", addr.port()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "expected DNS SSRF block for {bad_ip}, got {res:?}"
+        );
+    }
+
+    // 2. #7: Bounded streaming caps 5 MiB chunked response at 2 MiB without buffering whole stream!
+    let big = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/stream-big"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(big.status, 200);
+    let big_art = broker.store().read_artifact(&big.artifact_hash).unwrap();
+    assert!(big_art.len() < 2 * 1024 * 1024 + 65536);
+
+    // 3. #8 & #39: SMS flood guard catches `+86` / `%73` / `307` redirect AND persists across broker restart!
+    let sms1 = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "POST".into(),
+                url: format!("{origin}/sso/sendSms"),
+                body: Some("{\"mobile\":\"+8613700000001\"}".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sms1.status, 200);
+    assert_eq!(sms_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Percent-encoded path variant is blocked on same number.
+    assert!(
+        broker
+            .http_request(
+                ActorRole::Verifier,
+                "verifier-1",
+                HttpProbeRequest {
+                    method: "POST".into(),
+                    url: format!("{origin}/%73so/sendSms"),
+                    body: Some("mobile=0086137-0000-0001".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+    // 307 redirect from /login-307 into /sso/sendSms is ALSO blocked before hitting target!
+    assert!(
+        broker
+            .http_request(
+                ActorRole::Worker,
+                "worker-1",
+                HttpProbeRequest {
+                    method: "POST".into(),
+                    url: format!("{origin}/login-307"),
+                    follow_redirects: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(sms_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Cross-origin 307 strips X-Api-Key / X-Auth-Token AND request body (#8 comment).
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("X-Api-Key".into(), "secret-key-999".into());
+    hdrs.insert("X-Auth-Token".into(), "tok-999".into());
+    let cross = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "POST".into(),
+                url: format!("{origin}/cross-redir"),
+                headers: hdrs,
+                body: Some("SENSITIVE_BODY_PAYLOAD".into()),
+                follow_redirects: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross.status, 200);
+    let captured_req2 = leaked_hdrs.lock().unwrap().to_ascii_lowercase();
+    assert!(!captured_req2.contains("secret-key-999"));
+    assert!(!captured_req2.contains("tok-999"));
+    assert!(!captured_req2.contains("sensitive_body_payload"));
+
+    // 4. #2: Stale-revision approval resolution succeeds even after unrelated ledger appends!
+    let mut rx = broker.subscribe();
+    let bg = broker.clone();
+    let del_url = format!("{origin}/item/1");
+    let del_fut = tokio::spawn(async move {
+        bg.http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "DELETE".into(),
+                url: del_url,
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    let appr_req = loop {
+        match rx.recv().await.unwrap() {
+            RuntimeEvent::ApprovalPending { request, .. } => break request,
+            _ => continue,
+        }
+    };
+    let stale_rev = broker.store().read_arc().unwrap().revision;
+    // Advance Case revision with an unrelated GET!
+    let _ = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-2",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(broker.store().read_arc().unwrap().revision > stale_rev);
+    // Resolving with `stale_rev` now succeeds cleanly (#2)!
+    broker
+        .resolve_approval(
+            stale_rev,
+            &appr_req.id,
+            ApprovalDecision::ApprovedPattern {
+                pattern: format!("DELETE {origin}/v1/cache/*"),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(del_fut.await.unwrap().unwrap().status, 200);
+
+    // #35.1: Anonymous `GET /` above set `csrftoken` and `sessionId=anon-prelogin` -> MUST NOT record `auth_session` primitive!
+    assert!(broker.store().read_arc().unwrap().primitives.is_empty());
+
+    // #41.1: `DELETE {origin}/v1/cache/../../admin` normalizes to `/admin` and MUST NOT match `/v1/cache/*`!
+    assert!(
+        broker
+            .http_request(
+                ActorRole::Worker,
+                "worker-1",
+                HttpProbeRequest {
+                    method: "DELETE".into(),
+                    url: format!("{origin}/v1/cache/../../admin"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    // 5. #31: Symlink inside workspace pointing outside workspace is rejected by `fs_read` and `fs_write`!
+    let outside_secret = temp.path().join("host_secret.txt");
+    fs::write(&outside_secret, "HOST_SSH_KEY_MATERIAL").unwrap();
+    #[cfg(unix)]
+    {
+        let link_dir = broker.store().workspace_dir().join("scratch/evil_link");
+        fs::create_dir_all(link_dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(temp.path(), &link_dir).unwrap();
+        assert!(
+            broker
+                .fs_read("scratch/evil_link/host_secret.txt", None, None)
+                .is_err()
+        );
+        assert!(
+            broker
+                .fs_write(
+                    ActorRole::Worker,
+                    "worker-1",
+                    "scratch/evil_link/pwned.txt",
+                    b"bad"
+                )
+                .is_err()
+        );
+    }
+
+    // 6. #40, #37.1, #53.9: Verifier falsifies HTML-escaped XSS needle, gates network `CommandPoC`, and falsifies `# curl` self-echo!
+    let art = broker
+        .store()
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "ev", b"ev")
+        .unwrap();
+    broker
+        .store()
+        .propose_finding(
+            ActorRole::Worker,
+            "w1",
+            Finding {
+                id: "f-escaped-xss".into(),
+                title: "Escaped reflection".into(),
+                class: FindingClass::CrossSiteScripting,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: None,
+                target: origin.clone(),
+                summary: "s".into(),
+                impact: "i".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/xss-escaped"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("xssmark".into()),
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-escaped-xss")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Falsified
+    );
+
+    // CommandPoC with `curl -X DELETE` hits ExploitDelivery (Approve) -> times out -> Inconclusive (#37.1)!
+    broker
+        .store()
+        .propose_finding(
+            ActorRole::Worker,
+            "w1",
+            Finding {
+                id: "f-cmd-delete".into(),
+                title: "Command DELETE bypass attempt".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::High,
+                cwe: None,
+                target: origin.clone(),
+                summary: "s".into(),
+                impact: "i".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: VerificationSpec::CommandPoC {
+                    command: "sh".into(),
+                    args: vec!["-c".into(), format!("curl -s -X DELETE {origin}/item/99")],
+                    cwd: None,
+                    expect_exit_code: Some(0),
+                    expect_stdout_contains: Some("OK".into()),
+                    expect_stderr_contains: None,
+                    script_artifact_hash: None,
+                    timeout_secs: 5,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-cmd-delete")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Inconclusive
+    );
+
+    // CommandPoC with `echo PWNED # curl` is caught as self-echoing (`Falsified`, #53.9)!
+    broker
+        .store()
+        .propose_finding(
+            ActorRole::Worker,
+            "w1",
+            Finding {
+                id: "f-echo-comment-curl".into(),
+                title: "Echo comment curl bypass".into(),
+                class: FindingClass::RemoteCodeExecution,
+                severity_candidate: SeverityCandidate::Critical,
+                cwe: None,
+                target: origin.clone(),
+                summary: "s".into(),
+                impact: "i".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: VerificationSpec::CommandPoC {
+                    command: "sh".into(),
+                    args: vec!["-c".into(), "echo PWNED_MARKER_77 # curl".into()],
+                    cwd: None,
+                    expect_exit_code: Some(0),
+                    expect_stdout_contains: Some("PWNED_MARKER_77".into()),
+                    expect_stderr_contains: None,
+                    script_artifact_hash: None,
+                    timeout_secs: 5,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-echo-comment-curl")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Falsified
+    );
+
+    // 7. #32: Fail-closed when upstream_proxy is unreachable (never falls back to direct!).
+    let mut bad_proxy_pol = BoundaryPolicy::default();
+    bad_proxy_pol.upstream_proxy = Some("socks5://127.0.0.1:1".into());
+    let broker_bad_px = setup_broker(
+        &temp.path().join("case-bad-px"),
+        vec![TargetSpec::DomainWildcard {
+            pattern: "*.public.acme.test".into(),
+            exclude_hosts: Vec::new(),
+            notes: None,
+        }],
+        bad_proxy_pol,
+    );
+    broker_bad_px.set_dns_override(
+        "app.public.acme.test",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    );
+    assert!(
+        broker_bad_px
+            .http_request(
+                ActorRole::Worker,
+                "w1",
+                HttpProbeRequest {
+                    method: "GET".into(),
+                    url: format!("http://app.public.acme.test:{}/", addr.port()),
+                    timeout_secs: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    srv1.abort();
+    srv2.abort();
 }

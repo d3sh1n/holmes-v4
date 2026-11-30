@@ -95,7 +95,10 @@ pub fn seed_workspace_browser_tools(workspace_dir: &Path) {
     ];
     for (rel, body, exec) in files {
         let target = workspace_dir.join(rel);
-        if !target.exists() {
+        let up_to_date = fs::read_to_string(&target)
+            .ok()
+            .is_some_and(|cur| cur == body);
+        if !up_to_date {
             let _ = write_executable_if_needed(&target, body, exec);
         }
     }
@@ -238,6 +241,19 @@ pub fn ensure_bundled_browser_runtime(
     })
 }
 
+fn read_trusted_bundled_marker(browsers_dir: &Path) -> Option<PathBuf> {
+    let marker = browsers_dir.join(".bundled-exe-path");
+    let raw = fs::read_to_string(&marker).ok()?;
+    let p = PathBuf::from(raw.trim());
+    let canon_bin = fs::canonicalize(&p).ok()?;
+    let canon_browsers = fs::canonicalize(browsers_dir).ok()?;
+    if canon_bin.is_file() && canon_bin.starts_with(&canon_browsers) {
+        Some(canon_bin)
+    } else {
+        None
+    }
+}
+
 fn provision_bundled_chromium(
     browsers_dir: &Path,
     python_bin: Option<&Path>,
@@ -253,11 +269,8 @@ fn provision_bundled_chromium(
     }
 
     let marker = browsers_dir.join(".bundled-exe-path");
-    if let Ok(cached) = fs::read_to_string(&marker) {
-        let p = PathBuf::from(cached.trim());
-        if p.is_file() {
-            return (Some(p), "bundled-cache".into());
-        }
+    if let Some(canon_bin) = read_trusted_bundled_marker(browsers_dir) {
+        return (Some(canon_bin), "bundled-cache".into());
     }
 
     // Check any previously downloaded standalone ms-playwright cache inside `<browsers_dir>/ms-playwright`.
@@ -563,16 +576,8 @@ pub fn locate_best_browser_binary(platform_root: Option<&Path>) -> Option<String
     }
     if let Some(root) = platform_root {
         let browsers_dir = root.join("runtime/browsers");
-        let marker = browsers_dir.join(".bundled-exe-path");
-        if let Ok(raw) = fs::read_to_string(&marker) {
-            let p = PathBuf::from(raw.trim());
-            if let (Ok(canon_bin), Ok(canon_browsers)) =
-                (fs::canonicalize(&p), fs::canonicalize(&browsers_dir))
-                && canon_bin.is_file()
-                && canon_bin.starts_with(&canon_browsers)
-            {
-                return Some(canon_bin.to_string_lossy().into_owned());
-            }
+        if let Some(canon_bin) = read_trusted_bundled_marker(&browsers_dir) {
+            return Some(canon_bin.to_string_lossy().into_owned());
         }
     }
     if let Ok(home) = std::env::var("HOME") {

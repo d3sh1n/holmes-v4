@@ -1455,6 +1455,9 @@ pub struct RunScore {
     pub bundle_fetches: usize,
     pub usage: UsageSnapshot,
     pub tool_calls: u64,
+    /// Why the run loop terminated (`all_reported`, `idle_stop`, `queue_settled`, `timeout`, or `error`) (#36).
+    #[serde(default)]
+    pub stop_reason: String,
 }
 
 impl RunScore {
@@ -1685,6 +1688,7 @@ pub fn score_run(input: &ScoreInput) -> RunScore {
         bundle_fetches: input.records.iter().filter(|r| has(r, "bundle")).count(),
         usage: input.usage.clone(),
         tool_calls: input.tool_calls,
+        stop_reason: String::new(),
     }
 }
 
@@ -1833,6 +1837,9 @@ pub struct EvalReport {
     pub arms: Vec<ArmSummary>,
     pub runs: Vec<RunScore>,
     pub caveats: Vec<String>,
+    /// Any individual run errors encountered during `run_eval` (#54.22).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_errors: Vec<String>,
 }
 
 /// Statements that must travel with every report so numbers are not over-read.
@@ -1909,6 +1916,30 @@ pub fn render_markdown(report: &EvalReport) -> String {
             out.pop();
         }
         out.push('\n');
+    }
+    if !report.runs.is_empty() {
+        out.push_str("\nRun termination reasons:\n");
+        for r in &report.runs {
+            let reason = if r.stop_reason.is_empty() {
+                "completed"
+            } else {
+                r.stop_reason.as_str()
+            };
+            out.push_str(&format!(
+                "- `{} run {}`: stop_reason=`{reason}`, reported={}/{}, elapsed={:.1}s\n",
+                r.arm,
+                r.run,
+                r.reported_count,
+                GROUND_TRUTH.len(),
+                r.elapsed_ms as f64 / 1000.0
+            ));
+        }
+    }
+    if !report.run_errors.is_empty() {
+        out.push_str("\nRun errors:\n");
+        for err in &report.run_errors {
+            out.push_str(&format!("- ⚠ {err}\n"));
+        }
     }
     out.push_str("\nNotes:\n");
     for c in &report.caveats {
@@ -2418,7 +2449,7 @@ impl ScriptedProber {
                 "message": { "role": "assistant", "content": text, "tool_calls": tool_calls },
                 "finish_reason": "stop",
             }],
-            "usage": { "prompt_tokens": 100, "completion_tokens": 50 },
+            "usage": { "prompt_tokens": 0, "completion_tokens": 0 },
         })
     }
 }
@@ -2591,7 +2622,13 @@ pub async fn run_one(
     }
     let arm_dir = cfg.work_dir.join(arm.slug()).join(format!("run-{run_idx}"));
     if arm_dir.exists() {
-        let _ = std::fs::remove_dir_all(&arm_dir);
+        let archived = cfg
+            .work_dir
+            .join(arm.slug())
+            .join(format!("run-{run_idx}.prev-{}", now_ms()));
+        if std::fs::rename(&arm_dir, &archived).is_err() {
+            let _ = std::fs::remove_dir_all(&arm_dir);
+        }
     }
     let case_dir = arm_dir.join("case");
     let case_id = format!("eval-{}-run-{run_idx}", arm.slug());
@@ -2650,9 +2687,13 @@ pub async fn run_one(
     let run_t0_ms = now_ms();
     let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), mission_cfg).await?;
 
-    let deadline = started + Duration::from_secs(cfg.timeout_secs.max(1));
+    let bounded_timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 86_400 * 30));
+    let deadline = started
+        .checked_add(bounded_timeout)
+        .unwrap_or_else(|| started + Duration::from_secs(86_400));
     let mut last_revision = 0u64;
     let mut last_change = Instant::now();
+    let stop_reason: String;
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let state = store.read_arc()?;
@@ -2660,13 +2701,17 @@ pub async fn run_one(
             last_revision = state.revision;
             last_change = Instant::now();
         }
-        let quiet = cfg
-            .idle_stop_secs
-            .is_some_and(|idle| last_change.elapsed() >= Duration::from_secs(idle));
-        let queue_settled = !state.intents.values().any(|i| {
-            i.status == IntentStatus::Claimed
-                || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
-        }) && last_change.elapsed() >= Duration::from_secs(20);
+        let planners_busy = handle.is_lead_busy() || handle.is_strategist_busy();
+        let quiet = !planners_busy
+            && cfg.idle_stop_secs.is_some_and(|idle| {
+                last_change.elapsed() >= Duration::from_secs(idle.min(86_400 * 30))
+            });
+        let queue_settled = !planners_busy
+            && !state.intents.values().any(|i| {
+                i.status == IntentStatus::Claimed
+                    || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
+            })
+            && last_change.elapsed() >= Duration::from_secs(20);
         let proposed_at = finding_proposed_at_ms(&store, run_t0_ms);
         let probe = score_run(&ScoreInput {
             arm: &arm.slug(),
@@ -2679,21 +2724,30 @@ pub async fn run_one(
             usage: handle.usage(),
             tool_calls: 0,
         });
-        if probe.reported_count == GROUND_TRUTH.len()
-            || quiet
-            || queue_settled
-            || Instant::now() >= deadline
-        {
+        if probe.reported_count == GROUND_TRUTH.len() {
+            stop_reason = "all_reported".into();
+            break;
+        }
+        if quiet {
+            stop_reason = "idle_stop".into();
+            break;
+        }
+        if queue_settled {
+            stop_reason = "queue_settled".into();
+            break;
+        }
+        if Instant::now() >= deadline {
+            stop_reason = "timeout".into();
             break;
         }
     }
 
-    handle.stop();
+    handle.stop_and_wait(Duration::from_secs(5)).await;
     // Let in-flight Verifier replays land on the ledger before the final score.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let state = store.read_arc()?;
     let proposed_at = finding_proposed_at_ms(&store, run_t0_ms);
-    let score = score_run(&ScoreInput {
+    let mut score = score_run(&ScoreInput {
         arm: &arm.slug(),
         run: run_idx,
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -2704,6 +2758,7 @@ pub async fn run_one(
         usage: handle.usage(),
         tool_calls: count_tool_calls(&case_dir),
     });
+    score.stop_reason = stop_reason;
     Ok(RunArtifact {
         score,
         case_dir,
@@ -2785,27 +2840,37 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<EvalReport> {
 
     let mut runs = Vec::new();
     let mut arms = Vec::new();
+    let mut run_errors = Vec::new();
     for arm in &cfg.arms {
         let mut arm_runs = Vec::new();
         for run_idx in 1..=cfg.runs {
-            let artifact = run_one(cfg, *arm, run_idx, &models, scripted.as_ref()).await?;
-            println!(
-                "[EVAL] {} run {}: exercised={}/{} reported={}/{} verified={} fp={} ban_arrived={} ban_denied={} requests={} llm_calls={} {:.1}s",
-                arm.slug(),
-                run_idx,
-                artifact.score.exercised_count,
-                GROUND_TRUTH.len(),
-                artifact.score.reported_count,
-                GROUND_TRUTH.len(),
-                artifact.score.verified_count,
-                artifact.score.false_positives.len(),
-                artifact.score.ban_arrived,
-                artifact.score.ban_denied,
-                artifact.score.total_requests,
-                artifact.score.usage.llm_calls,
-                artifact.score.elapsed_ms as f64 / 1000.0
-            );
-            arm_runs.push(artifact.score);
+            match run_one(cfg, *arm, run_idx, &models, scripted.as_ref()).await {
+                Ok(artifact) => {
+                    println!(
+                        "[EVAL] {} run {}: stop={} exercised={}/{} reported={}/{} verified={} fp={} ban_arrived={} ban_denied={} requests={} llm_calls={} {:.1}s",
+                        arm.slug(),
+                        run_idx,
+                        artifact.score.stop_reason,
+                        artifact.score.exercised_count,
+                        GROUND_TRUTH.len(),
+                        artifact.score.reported_count,
+                        GROUND_TRUTH.len(),
+                        artifact.score.verified_count,
+                        artifact.score.false_positives.len(),
+                        artifact.score.ban_arrived,
+                        artifact.score.ban_denied,
+                        artifact.score.total_requests,
+                        artifact.score.usage.llm_calls,
+                        artifact.score.elapsed_ms as f64 / 1000.0
+                    );
+                    arm_runs.push(artifact.score);
+                }
+                Err(err) => {
+                    let msg = format!("{} run {}: {err}", arm.slug(), run_idx);
+                    eprintln!("[EVAL_ERROR] {msg}");
+                    run_errors.push(msg);
+                }
+            }
         }
         arms.push(summarize_arm(arm, &arm_runs));
         runs.extend(arm_runs);
@@ -2819,6 +2884,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<EvalReport> {
         arms,
         runs,
         caveats: report_caveats(),
+        run_errors,
     })
 }
 
@@ -3003,8 +3069,10 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
     let orders_ok = ledger
         .endpoints
         .get(&format!("{origin}/api/v1/orders/{{id}}"))
-        .is_some_and(|node| {
-            let roles = &node.methods["GET"].vectors[""].roles;
+        .and_then(|node| node.methods.get("GET"))
+        .and_then(|m| m.vectors.get(""))
+        .is_some_and(|vec_entry| {
+            let roles = &vec_entry.roles;
             roles
                 .get("user_a")
                 .is_some_and(|r| r.on_wire && r.status == Some(200))
@@ -3021,11 +3089,14 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
     let vectors_ok = ledger
         .endpoints
         .get(&format!("{origin}/graphql"))
-        .is_some_and(|node| node.methods["POST"].vectors.contains_key("op:allOrders"))
+        .and_then(|node| node.methods.get("POST"))
+        .is_some_and(|m| m.vectors.contains_key("op:allOrders"))
         && ledger
             .endpoints
             .get(&format!("{origin}/api/v1/files"))
-            .is_some_and(|node| node.methods["GET"].vectors[""].roles.contains_key("user_a"));
+            .and_then(|node| node.methods.get("GET"))
+            .and_then(|m| m.vectors.get(""))
+            .is_some_and(|v| v.roles.contains_key("user_a"));
     let brief = ledger.endpoint_coverage_brief(None);
     let brief_ok = brief.contains("Never requested")
         && brief.contains("/api/v1/login")
@@ -3041,26 +3112,30 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
 
     // The 12-turn budget is shorter than the scripted plan: the first attempt ran
     // out, the second resumed from the capsule and closed the intent.
-    let seed = &ledger.intents["int-seed-1"];
-    let resumed_ok = seed.status == IntentStatus::Completed
-        && seed.escalation_tier == 2
-        && seed.lineage_capsule_hash.as_deref().is_some_and(|hash| {
-            ledger
-                .artifacts
-                .get(hash)
-                .is_some_and(|meta| meta.media_type == crate::lineage::CAPSULE_MEDIA_TYPE)
-        });
+    let seed_opt = ledger.intents.get("int-seed-1");
+    let resumed_ok = seed_opt.is_some_and(|seed| {
+        seed.status == IntentStatus::Completed
+            && seed.escalation_tier == 2
+            && seed.lineage_capsule_hash.as_deref().is_some_and(|hash| {
+                ledger
+                    .artifacts
+                    .get(hash)
+                    .is_some_and(|meta| meta.media_type == crate::lineage::CAPSULE_MEDIA_TYPE)
+            })
+    });
     check(
         "lineage_capsule_is_stored_and_the_resumed_attempt_finishes",
         resumed_ok,
         format!(
-            "intent={:?} tier={} capsule={:?}",
-            seed.status, seed.escalation_tier, seed.lineage_capsule_hash
+            "intent={:?} tier={:?} capsule={:?}",
+            seed_opt.map(|s| s.status),
+            seed_opt.map(|s| s.escalation_tier),
+            seed_opt.and_then(|s| s.lineage_capsule_hash.as_ref())
         ),
     );
 
     let proposed_at = finding_proposed_at_ms(&store, artifact.run_t0_ms);
-    let again = score_run(&ScoreInput {
+    let mut again = score_run(&ScoreInput {
         arm: &score.arm,
         run: score.run,
         elapsed_ms: score.elapsed_ms,
@@ -3071,6 +3146,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         usage: score.usage.clone(),
         tool_calls: score.tool_calls,
     });
+    again.stop_reason = score.stop_reason.clone();
     check(
         "scoring_is_deterministic",
         again == *score,
@@ -3117,7 +3193,8 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
     let work = self_check_dir("no-capsule");
     let repeated = scripted_run(&work, AblationArm::B).await?;
     let again = &repeated.score;
-    let repeated_seed = &CaseStore::new(&repeated.case_dir).read_arc()?.intents["int-seed-1"];
+    let repeated_ledger = CaseStore::new(&repeated.case_dir).read_arc()?;
+    let repeated_seed = repeated_ledger.intents.get("int-seed-1");
     check(
         "lineage_capsule_saves_the_second_attempt_from_repeating_the_first",
         again.exercised_ids() == score.exercised_ids()
@@ -3125,16 +3202,17 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
             && again.false_positives.len() == score.false_positives.len()
             && again.tool_calls > score.tool_calls
             && again.usage.llm_calls > score.usage.llm_calls
-            && repeated_seed.status == IntentStatus::Exhausted
-            && repeated_seed.lineage_capsule_hash.is_none(),
+            && repeated_seed.is_some_and(|rs| {
+                rs.status == IntentStatus::Exhausted && rs.lineage_capsule_hash.is_none()
+            }),
         format!(
             "without capsule: tool_calls={} llm_calls={} intent={:?}; with capsule: tool_calls={} llm_calls={} intent={:?}; same bugs found ({:?})",
             again.tool_calls,
             again.usage.llm_calls,
-            repeated_seed.status,
+            repeated_seed.map(|rs| rs.status),
             score.tool_calls,
             score.usage.llm_calls,
-            seed.status,
+            seed_opt.map(|s| s.status),
             score.reported_ids()
         ),
     );
@@ -3259,13 +3337,27 @@ pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
             .parse()
             .map_err(|_| AgentError::Tool(EVAL_USAGE.into()))
     };
+    let mut raw_workers: Option<u64> = None;
     let mut idx = 0;
     while idx < flags.len() {
         match flags[idx].as_str() {
             "--arms" => {
                 let raw = value(idx)?;
-                let arms: Vec<AblationArm> =
-                    raw.split(',').filter_map(AblationArm::parse).collect();
+                let mut arms = Vec::new();
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    let Some(parsed) = AblationArm::parse(trimmed) else {
+                        return Err(AgentError::Tool(format!(
+                            "--arms needs A, B and/or C without unknown values (got '{raw}')"
+                        )));
+                    };
+                    if arms.contains(&parsed) {
+                        return Err(AgentError::Tool(format!(
+                            "--arms contains duplicate arm '{trimmed}' (got '{raw}')"
+                        )));
+                    }
+                    arms.push(parsed);
+                }
                 if arms.is_empty() {
                     return Err(AgentError::Tool(format!(
                         "--arms needs A, B and/or C (got '{raw}')"
@@ -3288,7 +3380,7 @@ pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
                 idx += 1;
             }
             "--workers" => {
-                cfg.workers = number(idx)? as u32;
+                raw_workers = Some(number(idx)?);
                 idx += 1;
             }
             "--out" => {
@@ -3307,6 +3399,14 @@ pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
             }
         }
         idx += 1;
+    }
+    if let Some(w) = raw_workers {
+        if w == 0 {
+            return Err(AgentError::Tool(
+                "--runs, --timeout and --workers must be greater than zero".into(),
+            ));
+        }
+        cfg.workers = w.clamp(1, 8) as u32;
     }
     if cfg.runs == 0 || cfg.timeout_secs == 0 || cfg.workers == 0 {
         return Err(AgentError::Tool(

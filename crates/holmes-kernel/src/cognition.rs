@@ -407,6 +407,10 @@ pub struct Intent {
     /// Escalation tier (`0` = T1 Fast Breadth, `1` = Fresh-Eyes Retry, `2` = T2 Strong General).
     #[serde(default)]
     pub escalation_tier: u8,
+    /// True when parked specifically by case-level `StallGuard` (released only by Operator input,
+    /// never by incidental `PrimitiveRecorded` events or model-authored summary prefixes).
+    #[serde(default)]
+    pub parked_by_guard: bool,
     pub updated_at_revision: u64,
 }
 
@@ -436,6 +440,7 @@ impl Default for Intent {
             evidence_artifact_hashes: BTreeSet::new(),
             attempt_count: 0,
             escalation_tier: 0,
+            parked_by_guard: false,
             updated_at_revision: 0,
         }
     }
@@ -473,62 +478,108 @@ impl Intent {
 
 /// Canonical capability family matcher connecting `Primitive.kind` to `Gap.required_capability`
 /// and `Intent.required_capabilities` across common security synonym phrasings.
+/// Uses token-boundary matching so prose words like `design` (`sign`) or `resource`/`forced` (`rce`)
+/// never trigger spurious capability wakeups.
 pub fn capability_matches(provided: &str, required: &str) -> bool {
     let p = provided.trim().to_ascii_lowercase();
     let r = required.trim().to_ascii_lowercase();
     if p.is_empty() || r.is_empty() {
         return false;
     }
-    if p == r || p.contains(&r) || r.contains(&p) {
+    if p == r {
         return true;
     }
-    let family = |s: &str| -> Option<&'static str> {
-        if [
+    fn split_tokens(s: &str) -> Vec<&str> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+    let p_tokens = split_tokens(&p);
+    let r_tokens = split_tokens(&r);
+    if !r_tokens.is_empty() && r_tokens.iter().all(|rt| p_tokens.contains(rt)) {
+        return true;
+    }
+    if !p_tokens.is_empty()
+        && p.len() >= 4
+        && !p.contains(char::is_whitespace)
+        && p_tokens.iter().all(|pt| r_tokens.contains(pt))
+    {
+        return true;
+    }
+    let family = |tokens: &[&str]| -> Option<&'static str> {
+        let has = |list: &[&str]| tokens.iter().any(|t| list.contains(t));
+        if has(&[
             "auth",
+            "authenticated",
             "session",
             "cookie",
+            "cookies",
             "jwt",
             "sso",
             "login",
             "bearer",
-            "token_exchange",
-        ]
-        .iter()
-        .any(|k| s.contains(k))
-        {
+            "oauth",
+            "oidc",
+        ]) {
             Some("auth_session")
-        } else if ["admin", "privilege", "superuser", "rbac", "staff"]
-            .iter()
-            .any(|k| s.contains(k))
-        {
+        } else if has(&[
+            "admin",
+            "privilege",
+            "privileged",
+            "superuser",
+            "rbac",
+            "staff",
+            "root",
+        ]) {
             Some("admin_privilege")
-        } else if ["ssrf", "internal_http", "internal_exec", "intranet"]
-            .iter()
-            .any(|k| s.contains(k))
+        } else if has(&["ssrf", "intranet", "metadata"])
+            || (tokens.contains(&"internal")
+                && (tokens.contains(&"http")
+                    || tokens.contains(&"exec")
+                    || tokens.contains(&"url")))
         {
             Some("ssrf_pivot")
-        } else if ["lfi", "file_read", "path_traversal", "arbitrary_read"]
-            .iter()
-            .any(|k| s.contains(k))
+        } else if has(&["lfi", "traversal"])
+            || (tokens.contains(&"file") && tokens.contains(&"read"))
+            || (tokens.contains(&"arbitrary") && tokens.contains(&"read"))
         {
             Some("file_read")
-        } else if ["sign", "hmac", "crypto_key", "checksum"]
-            .iter()
-            .any(|k| s.contains(k))
-        {
+        } else if has(&[
+            "sign",
+            "signer",
+            "signing",
+            "signature",
+            "hmac",
+            "checksum",
+            "cipher",
+            "aes",
+            "rsa",
+            "crypto",
+            "encrypt",
+            "decrypt",
+        ]) {
             Some("request_signer")
-        } else if ["sqli", "sql_inject"].iter().any(|k| s.contains(k)) {
+        } else if has(&["sqli"])
+            || (tokens.contains(&"sql")
+                && tokens
+                    .iter()
+                    .any(|t| matches!(*t, "inject" | "injection" | "boolean" | "blind")))
+        {
             Some("sql_injection")
-        } else if ["rce", "cmd_exec", "command_inject", "deserial"]
-            .iter()
-            .any(|k| s.contains(k))
+        } else if has(&["rce", "deserialization", "deserialize"])
+            || (tokens
+                .iter()
+                .any(|t| matches!(*t, "cmd" | "command" | "code"))
+                && tokens
+                    .iter()
+                    .any(|t| matches!(*t, "exec" | "execution" | "inject" | "injection")))
         {
             Some("code_execution")
         } else {
             None
         }
     };
-    match (family(&p), family(&r)) {
+    match (family(&p_tokens), family(&r_tokens)) {
         (Some(fp), Some(fr)) => fp == fr,
         _ => false,
     }

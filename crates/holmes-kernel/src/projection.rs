@@ -41,6 +41,7 @@ const MAX_BB_STALE: usize = 30;
 
 fn parse_target_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     let s = raw.trim().trim_end_matches('/');
+    let s = s.strip_prefix("origin:").unwrap_or(s).trim();
     if s.is_empty() {
         return None;
     }
@@ -79,6 +80,15 @@ fn parse_target_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     None
 }
 
+fn has_explicit_url_port(raw: &str) -> bool {
+    let s = raw.trim().trim_end_matches('/');
+    let s = s.strip_prefix("origin:").unwrap_or(s).trim();
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return Url::parse(s).ok().and_then(|u| u.port()).is_some();
+    }
+    false
+}
+
 pub(crate) fn targets_match(
     candidate: &str,
     focus: &str,
@@ -100,6 +110,13 @@ pub(crate) fn targets_match(
             return false;
         }
         if p1.is_none() || p2.is_none() || p1 == p2 {
+            return true;
+        }
+        // Match `WebOrigin::matches_network`: a default-port web origin (`https://app.example.com`)
+        // authorizes both 80 and 443 on the same host unless both sides specify explicit distinct ports.
+        if matches!((p1, p2), (Some(80 | 443), Some(80 | 443)))
+            && (!has_explicit_url_port(cand_trim) || !has_explicit_url_port(focus_trim))
+        {
             return true;
         }
         if consolidated_hosts.contains(&h1) {
@@ -1349,6 +1366,12 @@ impl CaseState {
                 "Self-reported only (a script claims these were requested; the runtime never saw them): {self_reported} endpoint(s)"
             ));
         }
+        if self.endpoint_nodes_dropped > 0 {
+            lines.push(format!(
+                "Ledger capacity notice: {} endpoint observation(s) were dropped after hitting node cap.",
+                self.endpoint_nodes_dropped
+            ));
+        }
         lines.join("\n")
     }
 
@@ -1370,6 +1393,7 @@ impl CaseState {
             .filter(|node| !filter.self_reported_only || node.self_reported_only())
             .cloned()
             .collect();
+        let matched_total = nodes.len();
         nodes.sort_by(|a, b| {
             a.path_template
                 .cmp(&b.path_template)
@@ -1385,6 +1409,8 @@ impl CaseState {
             case_id: self.case_id.clone(),
             revision: self.revision,
             total: self.endpoints.len(),
+            matched_total,
+            dropped_nodes: self.endpoint_nodes_dropped,
             unprobed: all.clone().filter(|node| node.unprobed()).count(),
             single_role: all
                 .clone()
@@ -1578,6 +1604,10 @@ pub struct EndpointCoverageView {
     pub case_id: String,
     pub revision: u64,
     pub total: usize,
+    #[serde(default)]
+    pub matched_total: usize,
+    #[serde(default)]
+    pub dropped_nodes: u64,
     pub unprobed: usize,
     pub single_role: usize,
     pub self_reported_only: usize,

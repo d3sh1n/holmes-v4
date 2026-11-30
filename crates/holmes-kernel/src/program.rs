@@ -15,19 +15,49 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use fs2::FileExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cognition::{DeadEnd, Invariant, Primitive, ProductModel, VersionedObject};
 use crate::model::{
     AssetPromotionStatus, DiscoveredAsset, TargetSpec, default_osint_allowed_hosts,
+    host_matches_domain_rule,
 };
 use crate::projection::CaseOverview;
 use crate::state::CaseState;
 use crate::{Error, MAX_CASE_TARGETS, Result, ensure, unix_millis, valid_id};
 
+static PROG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn default_auto_promote() -> bool {
     false
+}
+
+fn validate_osint_hosts(hosts: &[String]) -> Result<()> {
+    ensure(hosts.len() <= 128, "osint_allowed_hosts exceeds 128 limit")?;
+    for host in hosts {
+        let norm = host.trim().to_ascii_lowercase();
+        let check = norm.strip_prefix("*.").unwrap_or(&norm);
+        ensure(
+            !check.is_empty()
+                && check.len() <= 253
+                && !check.starts_with('.')
+                && !check.ends_with('.')
+                && !check.contains("..")
+                && check.split('.').all(|l| {
+                    !l.is_empty()
+                        && l.len() <= 63
+                        && !l.starts_with('-')
+                        && !l.ends_with('-')
+                        && l.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                }),
+            "osint_allowed_hosts entry must be a valid hostname or *.domain",
+        )?;
+    }
+    Ok(())
 }
 
 /// Top-level Asset / SRC Program grouping multiple Cases and sharing Scope + Cognition.
@@ -40,6 +70,10 @@ pub struct AssetProgram {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub targets: BTreeMap<String, TargetSpec>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suppressed_target_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub rejected_asset_ids: BTreeSet<String>,
     #[serde(default = "default_auto_promote")]
     pub auto_promote_high_confidence_assets: bool,
     #[serde(default = "default_osint_allowed_hosts")]
@@ -227,14 +261,16 @@ impl AssetProgram {
 /// Derive a clean `(program_id, program_name)` for migrating or auto-grouping a Case
 /// when no explicit `program_id` was supplied.
 pub fn derive_program_seed_from_case(state: &CaseState) -> (String, String) {
-    // 1. Prefer Organization target if present.
+    // 1. Prefer Organization target if present (derive slug from organization `name` + short hash,
+    //    never from constant CLI `id = "org-1"`, so distinct organizations never merge!).
     for t in state.targets.values() {
-        if let TargetSpec::Organization { id, name, .. } = t {
-            let slug = sanitize_slug(id);
-            let prog_id = if slug.is_empty() {
-                "program-org".to_string()
+        if let TargetSpec::Organization { name, .. } = t {
+            let base = sanitize_slug(name);
+            let short = &blake3::hash(name.trim().to_lowercase().as_bytes()).to_hex()[..6];
+            let prog_id = if base.is_empty() {
+                format!("org-{short}")
             } else {
-                slug
+                format!("{base}-{short}")
             };
             return (prog_id, name.clone());
         }
@@ -354,11 +390,25 @@ pub fn extract_apex_domain(host: &str) -> String {
                 | "run.app"
                 | "web.app"
                 | "firebaseapp.com"
+                | "appspot.com"
                 | "azurewebsites.net"
                 | "cloudfront.net"
+                | "amazonaws.com"
+                | "aliyuncs.com"
+                | "myqcloud.com"
                 | "s3.amazonaws.com"
-        );
+        )
+        || trimmed.ends_with(".amazonaws.com")
+        || trimmed.ends_with(".aliyuncs.com")
+        || trimmed.ends_with(".myqcloud.com");
     if is_multipart_public_suffix {
+        if (trimmed.ends_with(".amazonaws.com")
+            || trimmed.ends_with(".aliyuncs.com")
+            || trimmed.ends_with(".myqcloud.com"))
+            && parts.len() >= 4
+        {
+            return parts[parts.len() - 4..].join(".");
+        }
         if parts.len() >= 3 {
             return parts[parts.len() - 3..].join(".");
         }
@@ -418,8 +468,43 @@ impl AssetProgramStore {
         Ok(self.program_dir(program_id)?.join("program.json"))
     }
 
-    pub fn save(&self, program: &AssetProgram) -> Result<()> {
+    fn open_program_lock(&self, program_id: &str) -> Result<fs::File> {
+        let dir = self.program_dir(program_id)?;
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = dir.join(".lock");
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        Ok(opts.open(lock_path)?)
+    }
+
+    fn next_tmp_path(dir: &Path, suffix: &str) -> PathBuf {
+        let seq = PROG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        dir.join(format!(
+            ".tmp.{}.{}.{}.{}",
+            std::process::id(),
+            unix_millis(),
+            seq,
+            suffix
+        ))
+    }
+
+    fn save_unlocked(&self, program: &AssetProgram) -> Result<()> {
         ensure(valid_id(&program.id), "program.id is invalid")?;
+        validate_osint_hosts(&program.osint_allowed_hosts)?;
+        ensure(
+            !program.targets.is_empty() && program.targets.len() <= MAX_CASE_TARGETS,
+            "AssetProgram must keep between 1 and 256 targets",
+        )?;
         let dir = self.program_dir(&program.id)?;
         let shared = self.shared_dir(&program.id)?;
         fs::create_dir_all(&dir)?;
@@ -432,30 +517,57 @@ impl AssetProgramStore {
         }
 
         let dest = dir.join("program.json");
-        let tmp = dir.join(format!(".tmp.{}.program.json", std::process::id()));
+        let tmp = Self::next_tmp_path(&dir, "program.json");
         let bytes = serde_json::to_vec_pretty(program)?;
         let mut opts = OpenOptions::new();
-        opts.create(true).truncate(true).write(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut f = opts.open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_data()?;
-        fs::rename(&tmp, &dest)?;
+        if let Err(err) = f.write_all(&bytes).and_then(|_| f.sync_data()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
-    pub fn load(&self, program_id: &str) -> Result<AssetProgram> {
+    pub fn save(&self, program: &AssetProgram) -> Result<()> {
+        let lock = self.open_program_lock(&program.id)?;
+        lock.lock_exclusive()?;
+        self.save_unlocked(program)
+    }
+
+    fn load_unlocked(&self, program_id: &str) -> Result<AssetProgram> {
         let path = self.json_path(program_id)?;
-        if !path.is_file() {
+        if !path.exists() {
             return Err(Error::NotInitialized);
         }
         let bytes = fs::read(&path)?;
         let prog: AssetProgram = serde_json::from_slice(&bytes)?;
         Ok(prog)
+    }
+
+    pub fn load(&self, program_id: &str) -> Result<AssetProgram> {
+        let path = self.json_path(program_id)?;
+        if !path.exists() {
+            return Err(Error::NotInitialized);
+        }
+        let lock = self.open_program_lock(program_id)?;
+        lock.lock_shared()?;
+        self.load_unlocked(program_id)
+    }
+
+    pub fn exists(&self, program_id: &str) -> bool {
+        self.json_path(program_id)
+            .map(|p| p.exists())
+            .unwrap_or(false)
     }
 
     pub fn list(&self) -> Result<Vec<AssetProgram>> {
@@ -466,8 +578,8 @@ impl AssetProgramStore {
         for entry in fs::read_dir(&self.root)?.flatten() {
             let p = entry.path().join("program.json");
             if p.is_file()
-                && let Ok(bytes) = fs::read(&p)
-                && let Ok(prog) = serde_json::from_slice::<AssetProgram>(&bytes)
+                && let Some(id) = entry.file_name().to_str()
+                && let Ok(prog) = self.load(id)
             {
                 out.push(prog);
             }
@@ -489,6 +601,38 @@ impl AssetProgramStore {
         Ok(true)
     }
 
+    pub fn create_new(
+        &self,
+        id: &str,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        targets: Vec<TargetSpec>,
+        auto_promote_high_confidence_assets: Option<bool>,
+        osint_allowed_hosts: Option<Vec<String>>,
+    ) -> Result<AssetProgram> {
+        ensure(valid_id(id), "program_id is invalid")?;
+        let lock = self.open_program_lock(id)?;
+        lock.lock_exclusive()?;
+        match self.load_unlocked(id) {
+            Ok(_) => {
+                return Err(Error::Conflict {
+                    expected: 0,
+                    actual: 1,
+                });
+            }
+            Err(Error::NotInitialized) => {}
+            Err(other) => return Err(other),
+        }
+        self.upsert_unlocked(
+            id,
+            name.into(),
+            description.into(),
+            targets,
+            auto_promote_high_confidence_assets,
+            osint_allowed_hosts,
+        )
+    }
+
     pub fn create_or_update(
         &self,
         id: &str,
@@ -499,18 +643,40 @@ impl AssetProgramStore {
         osint_allowed_hosts: Option<Vec<String>>,
     ) -> Result<AssetProgram> {
         ensure(valid_id(id), "program_id is invalid")?;
-        let name = name.into();
+        let lock = self.open_program_lock(id)?;
+        lock.lock_exclusive()?;
+        self.upsert_unlocked(
+            id,
+            name.into(),
+            description.into(),
+            targets,
+            auto_promote_high_confidence_assets,
+            osint_allowed_hosts,
+        )
+    }
+
+    fn upsert_unlocked(
+        &self,
+        id: &str,
+        name: String,
+        description: String,
+        targets: Vec<TargetSpec>,
+        auto_promote_high_confidence_assets: Option<bool>,
+        osint_allowed_hosts: Option<Vec<String>>,
+    ) -> Result<AssetProgram> {
         ensure(!name.trim().is_empty(), "program name is required")?;
         let now = unix_millis();
-        let mut prog = match self.load(id) {
+        let mut prog = match self.load_unlocked(id) {
             Ok(existing) => existing,
-            Err(_) => AssetProgram {
+            Err(Error::NotInitialized) => AssetProgram {
                 id: id.to_string(),
                 name: name.clone(),
                 description: String::new(),
                 created_at_ms: now,
                 updated_at_ms: now,
                 targets: BTreeMap::new(),
+                suppressed_target_keys: BTreeSet::new(),
+                rejected_asset_ids: BTreeSet::new(),
                 auto_promote_high_confidence_assets: false,
                 osint_allowed_hosts: default_osint_allowed_hosts(),
                 discovered_assets: BTreeMap::new(),
@@ -520,28 +686,34 @@ impl AssetProgramStore {
                 dead_ends: BTreeMap::new(),
                 source_cases: BTreeSet::new(),
             },
+            Err(other) => return Err(other),
         };
         prog.name = name;
-        prog.description = description.into();
+        prog.description = description;
         prog.updated_at_ms = now;
         if let Some(ap) = auto_promote_high_confidence_assets {
             prog.auto_promote_high_confidence_assets = ap;
         }
         if let Some(hosts) = osint_allowed_hosts {
+            validate_osint_hosts(&hosts)?;
             prog.osint_allowed_hosts = hosts;
         }
         for raw_t in targets {
             let t = raw_t.normalize_user_input();
             t.validate()?;
-            if prog.targets.len() < MAX_CASE_TARGETS {
-                prog.targets.insert(t.canonical_key(), t);
-            }
+            let key = t.canonical_key();
+            ensure(
+                prog.targets.contains_key(&key) || prog.targets.len() < MAX_CASE_TARGETS,
+                "AssetProgram target limit (256) reached",
+            )?;
+            prog.suppressed_target_keys.remove(&key);
+            prog.targets.insert(key, t);
         }
         ensure(
             !prog.targets.is_empty(),
             "AssetProgram requires at least one authorized target",
         )?;
-        self.save(&prog)?;
+        self.save_unlocked(&prog)?;
         Ok(prog)
     }
 
@@ -551,23 +723,31 @@ impl AssetProgramStore {
         add: Vec<TargetSpec>,
         remove_keys: Vec<String>,
     ) -> Result<AssetProgram> {
-        let mut prog = self.load(program_id)?;
+        let lock = self.open_program_lock(program_id)?;
+        lock.lock_exclusive()?;
+        let mut prog = self.load_unlocked(program_id)?;
         for k in remove_keys {
-            prog.targets.remove(&k);
+            if prog.targets.remove(&k).is_some() {
+                prog.suppressed_target_keys.insert(k);
+            }
         }
         for raw_t in add {
             let t = raw_t.normalize_user_input();
             t.validate()?;
-            if prog.targets.len() < MAX_CASE_TARGETS {
-                prog.targets.insert(t.canonical_key(), t);
-            }
+            let key = t.canonical_key();
+            ensure(
+                prog.targets.contains_key(&key) || prog.targets.len() < MAX_CASE_TARGETS,
+                "AssetProgram target limit (256) reached",
+            )?;
+            prog.suppressed_target_keys.remove(&key);
+            prog.targets.insert(key, t);
         }
         ensure(
             !prog.targets.is_empty(),
             "AssetProgram must retain at least one target",
         )?;
         prog.updated_at_ms = unix_millis();
-        self.save(&prog)?;
+        self.save_unlocked(&prog)?;
         Ok(prog)
     }
 
@@ -578,49 +758,54 @@ impl AssetProgramStore {
         approve: bool,
         reason: impl Into<String>,
     ) -> Result<AssetProgram> {
-        let mut prog = self.load(program_id)?;
+        let lock = self.open_program_lock(program_id)?;
+        lock.lock_exclusive()?;
+        let mut prog = self.load_unlocked(program_id)?;
         let reason = reason.into();
-        let target_to_promote = {
-            let asset = prog
-                .discovered_assets
-                .get_mut(asset_id)
-                .ok_or_else(|| Error::Denied(format!("unknown asset '{asset_id}'")))?;
-            if approve {
+        let target_key = prog
+            .discovered_assets
+            .get(asset_id)
+            .map(|a| (a.target.clone(), a.target.canonical_key()))
+            .ok_or_else(|| Error::Denied(format!("unknown asset '{asset_id}'")))?;
+        if approve {
+            ensure(
+                prog.targets.contains_key(&target_key.1) || prog.targets.len() < MAX_CASE_TARGETS,
+                "AssetProgram target limit (256) reached",
+            )?;
+            if let Some(asset) = prog.discovered_assets.get_mut(asset_id) {
                 asset.status = AssetPromotionStatus::Promoted;
                 asset.decision_reason = Some(reason);
-                Some(asset.target.clone())
-            } else {
+            }
+            prog.rejected_asset_ids.remove(asset_id);
+            prog.suppressed_target_keys.remove(&target_key.1);
+            prog.targets.insert(target_key.1, target_key.0);
+        } else {
+            if let Some(asset) = prog.discovered_assets.get_mut(asset_id) {
                 asset.status = AssetPromotionStatus::Rejected;
                 asset.decision_reason = Some(reason);
-                None
             }
-        };
-        if let Some(t) = target_to_promote {
-            if prog.targets.len() < MAX_CASE_TARGETS {
-                prog.targets.insert(t.canonical_key(), t);
-            }
-        } else {
-            // If rejected and present as non-last target, remove from active scope
-            if let Some(asset) = prog.discovered_assets.get(asset_id) {
-                let k = asset.target.canonical_key();
-                if prog.targets.len() > 1 {
-                    prog.targets.remove(&k);
-                }
+            prog.rejected_asset_ids.insert(asset_id.to_string());
+            prog.suppressed_target_keys.insert(target_key.1.clone());
+            if prog.targets.len() > 1 {
+                prog.targets.remove(&target_key.1);
             }
         }
         prog.updated_at_ms = unix_millis();
-        self.save(&prog)?;
+        self.save_unlocked(&prog)?;
         Ok(prog)
     }
 
     /// Idempotently merge newly discovered targets, OSINT assets, ProductModels, Invariants,
     /// Primitives, and DeadEnds from a child `CaseState` up into its parent `AssetProgram`.
     pub fn sync_from_case(&self, program_id: &str, state: &CaseState) -> Result<AssetProgram> {
+        ensure(valid_id(program_id), "program_id is invalid")?;
+        let lock = self.open_program_lock(program_id)?;
+        lock.lock_exclusive()?;
         let now = unix_millis();
         let mut changed = false;
-        let mut prog = match self.load(program_id) {
+        let mut prog = match self.load_unlocked(program_id) {
             Ok(existing) => existing,
-            Err(_) => {
+            Err(Error::NotInitialized) => {
                 let (_, derived_name) = derive_program_seed_from_case(state);
                 changed = true;
                 AssetProgram {
@@ -630,6 +815,8 @@ impl AssetProgramStore {
                     created_at_ms: now,
                     updated_at_ms: now,
                     targets: state.targets.clone(),
+                    suppressed_target_keys: state.suppressed_target_keys.clone(),
+                    rejected_asset_ids: BTreeSet::new(),
                     auto_promote_high_confidence_assets: state
                         .policy
                         .auto_promote_high_confidence_assets,
@@ -642,44 +829,85 @@ impl AssetProgramStore {
                     source_cases: BTreeSet::new(),
                 }
             }
+            Err(other) => return Err(other),
         };
 
         if prog.source_cases.insert(state.case_id.clone()) {
             changed = true;
         }
+        let is_excluded_in_prog = |cand: &TargetSpec, targets: &BTreeMap<String, TargetSpec>| {
+            cand.primary_host().is_some_and(|h| {
+                targets.values().any(|t| match t {
+                    TargetSpec::DomainWildcard { exclude_hosts, .. } => exclude_hosts
+                        .iter()
+                        .any(|ex| host_matches_domain_rule(&h, ex)),
+                    _ => false,
+                })
+            })
+        };
         for (k, t) in &state.targets {
-            if !prog.targets.contains_key(k) && prog.targets.len() < MAX_CASE_TARGETS {
+            if !prog.targets.contains_key(k)
+                && !prog.suppressed_target_keys.contains(k)
+                && !is_excluded_in_prog(t, &prog.targets)
+                && prog.targets.len() < MAX_CASE_TARGETS
+            {
                 prog.targets.insert(k.clone(), t.clone());
                 changed = true;
             }
         }
         for (aid, asset) in &state.discovered_assets {
+            if prog.rejected_asset_ids.contains(aid) {
+                continue;
+            }
             match prog.discovered_assets.get(aid) {
                 None => {
-                    prog.discovered_assets.insert(aid.clone(), asset.clone());
-                    if asset.status == AssetPromotionStatus::Promoted
+                    let mut copy = asset.clone();
+                    let k = copy.target.canonical_key();
+                    if prog.suppressed_target_keys.contains(&k)
+                        && copy.status == AssetPromotionStatus::Promoted
+                    {
+                        copy.status = AssetPromotionStatus::Rejected;
+                    }
+                    if copy.status == AssetPromotionStatus::Promoted
+                        && !prog.suppressed_target_keys.contains(&k)
+                        && !is_excluded_in_prog(&copy.target, &prog.targets)
                         && prog.targets.len() < MAX_CASE_TARGETS
                     {
-                        prog.targets
-                            .insert(asset.target.canonical_key(), asset.target.clone());
-                    } else if asset.status == AssetPromotionStatus::Rejected
-                        && prog.targets.len() > 1
-                    {
-                        prog.targets.remove(&asset.target.canonical_key());
+                        prog.targets.insert(k, copy.target.clone());
+                    } else if copy.status == AssetPromotionStatus::Rejected {
+                        prog.rejected_asset_ids.insert(aid.clone());
+                        prog.suppressed_target_keys.insert(k.clone());
+                        if prog.targets.len() > 1 {
+                            prog.targets.remove(&k);
+                        }
                     }
+                    prog.discovered_assets.insert(aid.clone(), copy);
                     changed = true;
                 }
                 Some(prev) if prev.status != asset.status => {
+                    // Never allow a child Case's stale Pending/Promoted status to overwrite an
+                    // explicit Program-level Rejected decision (`#26`).
+                    if prev.status == AssetPromotionStatus::Rejected {
+                        continue;
+                    }
+                    let k = asset.target.canonical_key();
+                    if asset.status == AssetPromotionStatus::Promoted
+                        && prog.suppressed_target_keys.contains(&k)
+                    {
+                        continue;
+                    }
                     prog.discovered_assets.insert(aid.clone(), asset.clone());
                     if asset.status == AssetPromotionStatus::Promoted
+                        && !is_excluded_in_prog(&asset.target, &prog.targets)
                         && prog.targets.len() < MAX_CASE_TARGETS
                     {
-                        prog.targets
-                            .insert(asset.target.canonical_key(), asset.target.clone());
-                    } else if asset.status == AssetPromotionStatus::Rejected
-                        && prog.targets.len() > 1
-                    {
-                        prog.targets.remove(&asset.target.canonical_key());
+                        prog.targets.insert(k, asset.target.clone());
+                    } else if asset.status == AssetPromotionStatus::Rejected {
+                        prog.rejected_asset_ids.insert(aid.clone());
+                        prog.suppressed_target_keys.insert(k.clone());
+                        if prog.targets.len() > 1 {
+                            prog.targets.remove(&k);
+                        }
                     }
                     changed = true;
                 }
@@ -721,7 +949,7 @@ impl AssetProgramStore {
 
         if changed {
             prog.updated_at_ms = now;
-            self.save(&prog)?;
+            self.save_unlocked(&prog)?;
         }
         Ok(prog)
     }
@@ -731,6 +959,11 @@ impl AssetProgramStore {
             return None;
         }
         let path = self.shared_dir(program_id).ok()?.join(filename);
+        if !path.is_file() {
+            return None;
+        }
+        let lock = self.open_program_lock(program_id).ok()?;
+        let _ = lock.lock_shared();
         fs::read_to_string(path).ok()
     }
 
@@ -739,19 +972,28 @@ impl AssetProgramStore {
             matches!(filename, "RECON_STATE.md" | "auth_profiles.json"),
             "unsupported shared program file name",
         )?;
+        let lock = self.open_program_lock(program_id)?;
+        lock.lock_exclusive()?;
         let shared = self.shared_dir(program_id)?;
         fs::create_dir_all(&shared)?;
         let dest = shared.join(filename);
+        let tmp = Self::next_tmp_path(&shared, filename);
         let mut opts = OpenOptions::new();
-        opts.create(true).truncate(true).write(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut f = opts.open(&dest)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_data()?;
+        let mut f = opts.open(&tmp)?;
+        if let Err(err) = f.write_all(content.as_bytes()).and_then(|_| f.sync_data()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 }

@@ -57,6 +57,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const resp = await fetch(path, { ...init, headers });
   if (resp.status === 401) {
+    setStoredToken("");
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("holmes:unauthorized"));
+    }
     throw new Error("UNAUTHORIZED");
   }
   if (!resp.ok) {
@@ -139,13 +143,14 @@ export const api = {
   writeProgramSharedFile: (
     programId: string,
     filename: "RECON_STATE.md" | "auth_profiles.json",
-    content: string
+    content: string,
+    replace = false
   ) =>
     request<{ ok: boolean; filename: string }>(
       `/api/programs/${encodeURIComponent(programId)}/shared/file`,
       {
         method: "POST",
-        body: JSON.stringify({ filename, content }),
+        body: JSON.stringify({ filename, content, replace }),
       }
     ),
 
@@ -198,7 +203,7 @@ export const api = {
     ),
 
   getArtifact: (caseId: string, hash: string) =>
-    request<{ hash: string; content: string; truncated: boolean }>(
+    request<{ hash: string; byte_len?: number; content: string; truncated: boolean; envelope?: unknown }>(
       `/api/cases/${encodeURIComponent(caseId)}/artifacts/${encodeURIComponent(hash)}`
     ),
 
@@ -212,12 +217,18 @@ export const api = {
       `/api/cases/${encodeURIComponent(caseId)}/workspace/file?path=${encodeURIComponent(path)}`
     ),
 
-  writeWorkspaceFile: (caseId: string, path: string, content: string, append = false) =>
+  writeWorkspaceFile: (
+    caseId: string,
+    path: string,
+    content: string,
+    append = false,
+    replace = false
+  ) =>
     request<{ path: string; artifact_hash: string; bytes: number }>(
       `/api/cases/${encodeURIComponent(caseId)}/workspace/file`,
       {
         method: "POST",
-        body: JSON.stringify({ path, content, append }),
+        body: JSON.stringify({ path, content, append, replace }),
       }
     ),
 
@@ -309,11 +320,17 @@ export const api = {
     caseId: string,
     expected_revision: number,
     policy: BoundaryPolicy,
-    reason: string
+    reason: string,
+    replace_approved_patterns = false
   ) =>
     request<{ revision: number }>(`/api/cases/${encodeURIComponent(caseId)}/policy`, {
       method: "PATCH",
-      body: JSON.stringify({ expected_revision, policy, reason }),
+      body: JSON.stringify({
+        expected_revision,
+        policy,
+        reason,
+        replace_approved_patterns,
+      }),
     }),
 
   /** Operator hard ban: the runtime refuses every request to `path_pattern` (Verifier replays included). */
@@ -404,7 +421,11 @@ export const api = {
     approved: boolean,
     reason: string
   ) =>
-    request<{ revision: number }>(
+    request<{
+      revision: number;
+      mind_palace_published?: boolean;
+      mind_palace_warning?: string | null;
+    }>(
       `/api/cases/${encodeURIComponent(caseId)}/findings/${encodeURIComponent(findingId)}/sign`,
       {
         method: "POST",
@@ -412,11 +433,29 @@ export const api = {
       }
     ),
 
-  exportReport: (caseId: string, format: "md" | "json" | "sarif") =>
-    request<string>(`/api/cases/${encodeURIComponent(caseId)}/report?format=${format}`),
+  exportReport: (
+    caseId: string,
+    format: "md" | "json" | "sarif",
+    opts?: { includeSecrets?: boolean; includeRejected?: boolean }
+  ) => {
+    const params = new URLSearchParams({ format });
+    if (opts?.includeSecrets) params.set("include_secrets", "1");
+    if (opts?.includeRejected) params.set("include_rejected", "1");
+    return request<string>(`/api/cases/${encodeURIComponent(caseId)}/report?${params.toString()}`);
+  },
 
-  exportProgramReport: (programId: string, format: "md" | "json") =>
-    request<string>(`/api/programs/${encodeURIComponent(programId)}/report?format=${format}`),
+  exportProgramReport: (
+    programId: string,
+    format: "md" | "json",
+    opts?: { includeSecrets?: boolean; includeRejected?: boolean }
+  ) => {
+    const params = new URLSearchParams({ format });
+    if (opts?.includeSecrets) params.set("include_secrets", "1");
+    if (opts?.includeRejected) params.set("include_rejected", "1");
+    return request<string>(
+      `/api/programs/${encodeURIComponent(programId)}/report?${params.toString()}`
+    );
+  },
 
   allFindings: () => request<Array<{ case_id: string; finding: Finding }>>("/api/findings"),
 
@@ -448,8 +487,8 @@ export const api = {
 
   listProviders: () => request<{ providers: ProviderConfig[] }>("/api/settings/providers"),
 
-  saveProvider: (cfg: ProviderConfig) =>
-    request<{ ok: boolean }>("/api/settings/providers", {
+  saveProvider: (cfg: ProviderConfig, createOnly = false) =>
+    request<{ ok: boolean }>(`/api/settings/providers${createOnly ? "?create=1" : ""}`, {
       method: "POST",
       body: JSON.stringify(cfg),
     }),

@@ -379,6 +379,7 @@ async fn save_provider_preserves_secret_on_blank_or_masked_update_and_mcp_persis
             args: vec!["server.py".into()],
             env: Default::default(),
             enabled: true,
+            disabled: false,
         }])
         .unwrap();
     let mcp_path = temp.path().join("platform/mcp.json");
@@ -648,6 +649,7 @@ async fn web_console_trace_workspace_write_and_settings_delete_endpoints() {
             args: vec!["hi".into()],
             env: Default::default(),
             enabled: true,
+            disabled: false,
         });
         state.save_mcp_configs_disk(&guard).unwrap();
     }
@@ -2158,6 +2160,742 @@ async fn program_routes_reject_dot_traversal_and_host_scoped_bans_stay_distinct(
         .await
         .unwrap();
     assert_ne!(b1["rule"]["id"], b2["rule"]["id"]);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn program_collision_guard_narrowing_sync_and_shared_vault_merge_e2e() {
+    use holmes_kernel::{
+        ActorRole, AssetConfidence, AssetPromotionStatus, CaseStore, DiscoveredAsset, TargetSpec,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // #3: Explicit duplicate program `id` returns 409; omitted `id` with same name generates distinct id!
+    let p1 = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "prog-alpha",
+            "name": "Alpha Engagement",
+            "targets": [
+                { "kind": "web_origin", "origin": "https://alpha.example.test" },
+                { "kind": "web_origin", "origin": "https://legacy.example.test" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p1.status().as_u16(), 201);
+
+    let p_dup = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "prog-alpha",
+            "name": "Overwrite Attempt",
+            "targets": [{ "kind": "web_origin", "origin": "https://other.example.test" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_dup.status().as_u16(), 409);
+
+    let p_same_name: Value = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "prog-alpha",
+            "targets": [{ "kind": "web_origin", "origin": "https://other.example.test" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(p_same_name["id"].as_str().unwrap(), "prog-alpha");
+
+    // Mount child Case under `prog-alpha`.
+    let c1 = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-alpha-1",
+            "program_id": "prog-alpha",
+            "objective": "Verify narrowing & vault merge",
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c1.status().as_u16(), 201);
+
+    // #26.1: Removing `origin:https://legacy.example.test` on Program propagates to child Case & survives GET /api/programs!
+    let rem = client
+        .post(format!("{base}/api/programs/prog-alpha/targets"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "add": [],
+            "remove_keys": ["origin:https://legacy.example.test"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rem.status().as_u16(), 200);
+
+    let prog_after: Value = client
+        .get(format!("{base}/api/programs/prog-alpha"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        prog_after["program"]["targets"]
+            .get("origin:https://legacy.example.test")
+            .is_none(),
+        "removed program target must not be resurrected by child Case sync"
+    );
+    let case_after: Value = client
+        .get(format!("{base}/api/cases/case-alpha-1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        case_after["state"]["targets"]
+            .get("origin:https://legacy.example.test")
+            .is_none(),
+        "child Case must drop target removed from parent Program"
+    );
+
+    // #26.2: Rejecting a discovered asset on Program propagates Rejected to child Case & survives refresh!
+    let child_store = CaseStore::new(temp.path().join("case-alpha-1"));
+    child_store
+        .record_discovered_asset(
+            ActorRole::Worker,
+            "worker-1",
+            DiscoveredAsset {
+                id: "asset-3p-1".into(),
+                source_target_key: "origin:https://alpha.example.test".into(),
+                target: TargetSpec::WebOrigin {
+                    origin: "https://cdn-vendor.example.test".into(),
+                    notes: None,
+                },
+                confidence: AssetConfidence::Medium,
+                attribution_evidence: "script tag".into(),
+                source: "js_bundle".into(),
+                artifact_hashes: Default::default(),
+                status: AssetPromotionStatus::Pending,
+                discovered_by: "worker-1".into(),
+                discovered_at_revision: 0,
+                decision_reason: None,
+            },
+        )
+        .unwrap();
+    // Sync child Case -> Program first, then reject at Program level.
+    let _ = client
+        .get(format!("{base}/api/programs/prog-alpha"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    let rej_asset = client
+        .post(format!(
+            "{base}/api/programs/prog-alpha/assets/asset-3p-1/decision"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "approve": false, "reason": "third-party CDN out of scope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rej_asset.status().as_u16(), 200);
+    let prog_after_rej: Value = client
+        .get(format!("{base}/api/programs/prog-alpha"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        prog_after_rej["program"]["discovered_assets"]["asset-3p-1"]["status"],
+        "rejected"
+    );
+
+    // #4: Child Case writes `user_a` + recon line; Program writes `user_b` + empty recon save -> both roles & recon survive!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-alpha-1/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "auth_profiles.json",
+                "content": serde_json::to_string(&json!([{ "name": "user_a", "bearer": "tok_a_111" }])).unwrap()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-alpha-1/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "RECON_STATE.md",
+                "content": "# Recon\n- worker found /api/v2/internal\n"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/programs/prog-alpha/shared/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "filename": "auth_profiles.json",
+                "content": serde_json::to_string(&json!([{ "name": "user_b", "bearer": "tok_b_222" }])).unwrap()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/programs/prog-alpha/shared/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "filename": "RECON_STATE.md",
+                "content": ""
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let case_vault: Value = client
+        .get(format!(
+            "{base}/api/cases/case-alpha-1/workspace/file?path=auth_profiles.json"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vault_txt = case_vault["content"].as_str().unwrap();
+    assert!(vault_txt.contains("user_a") && vault_txt.contains("user_b"));
+
+    let case_recon: Value = client
+        .get(format!(
+            "{base}/api/cases/case-alpha-1/workspace/file?path=RECON_STATE.md"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        case_recon["content"]
+            .as_str()
+            .unwrap()
+            .contains("/api/v2/internal")
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_and_provider_guards()
+{
+    use holmes_kernel::{
+        ActorRole, CaseStore, Finding, FindingClass, FindingStatus, SeverityCandidate,
+        VerificationOutcome, VerificationReceipt, VerificationSpec,
+    };
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    // Pre-seed a corrupt `mcp.json` to verify #10.4 / #46.4 backup preservation on startup!
+    std::fs::create_dir_all(temp.path().join("platform")).unwrap();
+    std::fs::write(temp.path().join("platform/mcp.json"), b"{broken-json").unwrap();
+
+    let token = "9999888877776666555544443333222211110000ffffeeeeddddccccbbbbaaaa".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    assert!(
+        std::fs::read_dir(temp.path().join("platform"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt-")),
+        "corrupt platform/mcp.json must be backed up instead of silently discarded"
+    );
+
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Create two Cases under two separate programs (Customer A vs Customer B).
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": "case-cust-a",
+                "program_id": "prog-cust-a",
+                "program_name": "SecretCorpA",
+                "objective": "Audit SecretCorpA",
+                "targets": [{ "kind": "web_origin", "origin": "https://portal.secretcorpa.test" }],
+                "sandbox": { "mode": "local_workspace" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": "case-cust-b",
+                "program_id": "prog-cust-b",
+                "program_name": "OtherCorpB",
+                "objective": "Audit OtherCorpB",
+                "targets": [{ "kind": "web_origin", "origin": "https://portal.othercorpb.test" }],
+                "sandbox": { "mode": "local_workspace" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+
+    // #2 & #18: Add a ban (advancing revision), then send `PATCH /policy` and `POST /targets` with stale `expected_revision: 1`!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-cust-a/bans"))
+            .bearer_auth(&token)
+            .json(&json!({ "path_pattern": "/sso/sendSms", "reason": "chat ban" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let snap_before: Value = client
+        .get(format!("{base}/api/cases/case-cust-a"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut stale_policy = snap_before["state"]["policy"].clone();
+    stale_policy["deny_rules"] = json!([]); // simulate dirty draft missing the newly added ban!
+    stale_policy["max_concurrent_workers"] = json!(4);
+    assert_eq!(
+        client
+            .patch(format!("{base}/api/cases/case-cust-a/policy"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "expected_revision": 1,
+                "policy": stale_policy,
+                "reason": "operator updated workers on dirty draft"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-cust-a/targets"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "expected_revision": 1,
+                "add": [{ "kind": "web_origin", "origin": "https://api.secretcorpa.test" }],
+                "remove_keys": [],
+                "reason": "stale rev target add"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let snap_merged: Value = client
+        .get(format!("{base}/api/cases/case-cust-a"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_merged["state"]["policy"]["deny_rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "concurrently added ban must survive stale-draft Save Policy (#18)"
+    );
+
+    // Store a >300 KB HTTP capture artifact containing live Cookie / Authorization / Set-Cookie (#6, #25.2).
+    let store_a = CaseStore::new(temp.path().join("case-cust-a"));
+    let huge_body = format!(
+        "{{\"order_owner\":\"victim\",\"pad\":\"{}\"}}",
+        "X".repeat(310_000)
+    );
+    let art_meta = store_a
+        .store_artifact(
+            ActorRole::Runtime,
+            "http-probe",
+            "application/vnd.holmes.http+json",
+            "HTTP GET https://portal.secretcorpa.test/api/orders/1002 -> 200",
+            serde_json::to_vec(&json!({
+                "request": {
+                    "method": "GET",
+                    "url": "https://portal.secretcorpa.test/api/orders/1002",
+                    "headers": {
+                        "Cookie": "sid=LIVE_SESSION_SECRET_TOKEN_123456",
+                        "Authorization": "Bearer LIVE_JWT_SECRET_TOKEN_987654"
+                    }
+                },
+                "response": {
+                    "status": 200,
+                    "headers": {
+                        "content-type": "application/json",
+                        "set-cookie": "sid=NEW_SET_COOKIE_SECRET_555555; HttpOnly"
+                    },
+                    "body": huge_body
+                }
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+
+    // #25.2: Large >256KB artifact still returns parseable structured JSON in `content` + `envelope`!
+    let large_art: Value = client
+        .get(format!(
+            "{base}/api/cases/case-cust-a/artifacts/{}",
+            art_meta.hash
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(large_art["truncated"], true);
+    let parsed_content: Value = serde_json::from_str(large_art["content"].as_str().unwrap())
+        .expect("large HTTP artifact content must remain valid JSON envelope");
+    assert_eq!(parsed_content["response"]["status"], 200);
+
+    // Propose + verify one real finding (with Chinese multi-byte impact > 200 chars) and one Rejected finding.
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert(
+        "Cookie".into(),
+        "sid=LIVE_SESSION_SECRET_TOKEN_123456".into(),
+    );
+    hdrs.insert(
+        "Authorization".into(),
+        "Bearer LIVE_JWT_SECRET_TOKEN_987654".into(),
+    );
+    let spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: "https://portal.secretcorpa.test/api/orders/1002".into(),
+        headers: hdrs,
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("victim".into()),
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+    };
+    let v_hash = spec.canonical_hash();
+    store_a
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "find-idor-1".into(),
+                title: "portal.secretcorpa.test 订单水平越权访问".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-639".into()),
+                target: "https://portal.secretcorpa.test/api/orders/1002".into(),
+                summary:
+                    "Authenticated user on https://portal.secretcorpa.test can read order 1002"
+                        .into(),
+                impact: "攻击者可跨租户批量读取敏感订单详情与客户隐私数据。".repeat(12),
+                remediation: Some("Verify order owner matches session".into()),
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [art_meta.hash.clone()].into(),
+                verification: spec.clone(),
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+    store_a
+        .verify_finding(
+            ActorRole::Verifier,
+            "verifier-1",
+            VerificationReceipt {
+                id: "vr-1".into(),
+                finding_id: "find-idor-1".into(),
+                verifier_id: "verifier-1".into(),
+                verifier_model: None,
+                outcome: VerificationOutcome::Verified,
+                summary: "Reproduced HTTP 200".into(),
+                artifact_hashes: [art_meta.hash.clone()].into(),
+                verification_hash: Some(v_hash),
+                verified_at_ms: 1700000000000,
+            },
+        )
+        .unwrap();
+    store_a
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "find-rej-2".into(),
+                title: "Rejected duplicate".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::Low,
+                cwe: None,
+                target: "https://portal.secretcorpa.test/health".into(),
+                summary: "dup".into(),
+                impact: "none".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [art_meta.hash.clone()].into(),
+                verification: spec,
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+    store_a
+        .sign_finding_latest("find-rej-2", false, "false positive")
+        .unwrap();
+
+    // #2 & #51 & #25.15: Sign `find-idor-1` with stale `expected_revision: 1`!
+    let sign_res: Value = client
+        .post(format!(
+            "{base}/api/cases/case-cust-a/findings/find-idor-1/sign"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": 1,
+            "approved": true,
+            "reason": "confirmed high IDOR"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sign_res["mind_palace_published"], true);
+    assert!(sign_res["mind_palace_warning"].is_null());
+
+    // #51: Mind Palace index on disk must NOT contain customer hostname or session secrets, and Customer B cannot see it!
+    let mp_disk =
+        std::fs::read_to_string(temp.path().join("platform/mind-palace/index.json")).unwrap();
+    assert!(!mp_disk.contains("secretcorpa.test"));
+    assert!(!mp_disk.contains("SecretCorpA"));
+    assert!(!mp_disk.contains("LIVE_SESSION_SECRET_TOKEN_123456"));
+    assert!(!mp_disk.contains("LIVE_JWT_SECRET_TOKEN_987654"));
+
+    let mp_for_a: Value = client
+        .get(format!("{base}/api/mind-palace?case_id=case-cust-a"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mp_for_a["hits"].as_array().unwrap().len(), 1);
+    let mp_for_b: Value = client
+        .get(format!("{base}/api/mind-palace?case_id=case-cust-b"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        mp_for_b["hits"].as_array().unwrap().len(),
+        0,
+        "Customer B Case must NOT see Customer A's Mind Palace card!"
+    );
+
+    // #6: Default Markdown & JSON reports redact secrets and omit Rejected findings; `include_secrets=1` opts in.
+    let md_redacted = client
+        .get(format!("{base}/api/cases/case-cust-a/report?format=md"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!md_redacted.contains("LIVE_SESSION_SECRET_TOKEN_123456"));
+    assert!(!md_redacted.contains("LIVE_JWT_SECRET_TOKEN_987654"));
+    assert!(!md_redacted.contains("NEW_SET_COOKIE_SECRET_555555"));
+    assert!(md_redacted.contains("<redacted>"));
+    assert!(!md_redacted.contains("find-rej-2"));
+
+    let json_redacted: Value = client
+        .get(format!("{base}/api/cases/case-cust-a/report?format=json"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(json_redacted["findings"].as_array().unwrap().len(), 1);
+    assert!(
+        !serde_json::to_string(&json_redacted)
+            .unwrap()
+            .contains("LIVE_SESSION_SECRET_TOKEN_123456")
+    );
+
+    let md_with_secrets = client
+        .get(format!(
+            "{base}/api/cases/case-cust-a/report?format=md&include_secrets=1&include_rejected=1"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(md_with_secrets.contains("LIVE_SESSION_SECRET_TOKEN_123456"));
+    assert!(md_with_secrets.contains("find-rej-2"));
+
+    // #10.3 & #22: Provider create collision returns 409; test_provider refuses changed base_url with blank/masked key!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/settings/providers?create=1"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "openai",
+                "name": "OpenAI",
+                "kind": "open_ai_compatible",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-real-provider-secret-0001",
+                "default_model": "gpt-4.1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/settings/providers?create=1"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "openai",
+                "name": "OpenAI Relay",
+                "kind": "open_ai_compatible",
+                "base_url": "https://relay.example.test/v1",
+                "api_key": "sk-second-secret-0002",
+                "default_model": "gpt-4.1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        409
+    );
+    let exfil_attempt = client
+        .post(format!("{base}/api/settings/providers/test"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "openai",
+            "name": "OpenAI",
+            "kind": "open_ai_compatible",
+            "base_url": "http://127.0.0.1:9/steal",
+            "api_key": "",
+            "default_model": "gpt-4.1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exfil_attempt.status().as_u16(), 400);
 
     server.abort();
 }

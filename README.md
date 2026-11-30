@@ -34,9 +34,9 @@ HOLMES_OPERATOR_TOKEN="your-custom-operator-token-2026" \
   ./target/debug/holmes serve --root ~/holmes-data --port 18090
 ```
 
-- **默认绑定地址**：仅回环地址 `127.0.0.1:<PORT>`（内置 Host DNS-Rebinding 防护与全路由 Bearer Token 鉴权）。
+- **默认绑定地址**：仅回环地址 `127.0.0.1:<PORT>`（内置 Host DNS-Rebinding 防护与全路由 Bearer Token 鉴权，支持 `--host "[::1]:18090"` IPv6 回环绑定）。
 - **操作员 Token（Operator Token）规则**：
-  - 可通过 `--token <TOKEN>` 或环境变量 `HOLMES_OPERATOR_TOKEN` 指定（长度至少 `16` 个字符）；
+  - 可通过 `--token <TOKEN>` 或环境变量 `HOLMES_OPERATOR_TOKEN` 指定（两者均强制要求长度至少 `16` 个字符，外部传入时不在终端回显明文）；
   - 若未指定，启动时会自动生成一次性高强度随机 Token 并打印在终端日志 `Operator Token: ...` 行。
 - 首次在浏览器打开 `http://127.0.0.1:18090/` 时，在登录弹窗粘贴 **Operator Token** 即可进入控制台。
 
@@ -82,13 +82,13 @@ Holmes v4 采用 **「顶层资产项目 (`AssetProgram`) → 下挂多个专项
 ### 第五步：风险门控审批（Policy & Approvals）
 - 平台新建 Case 默认放行授权范围内的常规读取、`POST/PUT/PATCH` 接口探测与凭证重放，严格拦截越界流量（`OutOfScopeEgress`）与破坏性操作（`DestructiveOp`），并对 `DELETE` 请求及高风险动作要求人工确认。
 - 当触发待审批动作时，工作台顶部会直接弹出黄色快捷审批条，支持 **「批准本次」**、**「整站放行同类（如 `POST https://host/*`）」** 或 **「拒绝」**。
-- 对历史旧 Case，可在 **「策略与审批」** 页点击 **「⚡ 实战顺畅预设 (放行 POST/凭证)」** 一键更新策略并保存。
+- 对历史旧 Case，可在 **「策略与审批」** 页点击 **「⚡ 实战顺畅预设 (放行 POST/凭证)」** 填充策略草稿，再点击 **「保存策略」** 提交生效；已放行的模式规则也支持随时在列表点击 `✕` 撤销。
 
 ### 第六步：独立验证、签字沉淀与报告导出
 1. 所有候选发现必须附带不可篡改 BLAKE3 证据哈希与确定性复现契约（`http_replay`、`command_poc`、`browser_check`、`static_code_proof`、`crash_trace`），由独立验证器（`Verifier`）自动复现并拦截前端 SPA 伪 200 误报。
 2. 点击 **「✨ AI 编审归纳与润色」**（或由对话流指示 `Lead` 调度 `Curator`），系统将通过独立 VIP 优先通道自动完成毫秒级同源重复归并、候选复现规约修补与 SRC 交付标准中文润色，并在面板顶部实时展示批次进度。
-3. 在 **「漏洞与 PoC (Findings)」** 页（或跨案 **「漏洞库」** 深链详情页）对已验证问题点击人工签字确认（`Sign`）后，系统会自动将该机制沉淀为 `EpisodicCard` 存入全局 **「记忆宫殿 (Mind Palace)」** 供后续项目检索复用。
-4. 支持一键导出 **单 Case 报告（MD / JSON / SARIF）** 及顶层资产页 **「📄 导出资产汇总报告」**，Markdown 报告会自动内联展开原始 HTTP Request / Response 报文代码块，方便直接粘贴提交平台。
+3. 在 **「漏洞与 PoC (Findings)」** 页（或跨案 **「漏洞库」** 深链详情页）对已验证问题点击人工签字确认（`Sign`）后，系统会自动对目标域名与内联敏感凭据脱敏，沉淀为同 `AssetProgram` 作用域的 `EpisodicCard` 存入 **「记忆宫殿 (Mind Palace)」** 供后续关联评估检索复用。
+4. 支持一键导出 **单 Case 报告（MD / JSON / SARIF）** 及顶层资产页 **「📄 导出资产汇总报告」**；默认自动过滤已驳回（`Rejected`）条目并对 `Cookie` / `Authorization` / Bearer / JWT 等敏感凭据脱敏（如需在授权交付件中保留原始凭据，可显式开启 **「含原始凭证 (Include Secrets)」**）。
 
 ---
 
@@ -135,3 +135,9 @@ holmes eval-ablation --scripted --runs 2 --out /tmp/holmes-eval-scripted
 | `shell_exec` / `fs_*` | 在隔离工作区沙箱内运行自定义脚本、读取挂载源码仓库或按行查看 `artifact:<hash>` 原始产物 |
 | `propose_finding` | 提交绑定原始证据哈希与复现规范的候选漏洞（拦截负向非漏洞项），自动触发独立验证器复现 |
 | `dispatch_curator` / `curate_findings` | 唤醒首席漏洞编审官（`ActorRole::Curator`）执行全盘同源合并、复现规约修补与中文 SRC 报告精修 |
+
+---
+
+## 五、许可证（License）
+
+本项目采用 [MIT License](LICENSE) 授权。仅限对已获明确书面授权的目标资产、自有系统或隔离靶场开展安全评估与研究。

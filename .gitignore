@@ -25,8 +25,10 @@ mcp.json
 mitm-ca.pem
 leases.json
 
-# OS / Editor metadata
+# OS / Editor / Python bytecode metadata
 .DS_Store
 .idea/
 .vscode/
 *.swp
+__pycache__/
+*.py[cod]

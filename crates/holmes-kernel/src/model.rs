@@ -374,13 +374,25 @@ impl TargetSpec {
                 port,
                 protocol,
             } => {
+                let host_clean = host.trim();
+                let valid_host_or_ip = if host_clean.contains(':') {
+                    !host_clean.contains('[')
+                        && !host_clean.contains(']')
+                        && host_clean.parse::<IpAddr>().is_ok()
+                } else {
+                    !host_clean.contains('[')
+                        && !host_clean.contains(']')
+                        && (host_clean.parse::<IpAddr>().is_ok()
+                            || is_valid_domain_label_sequence(&host_clean.to_ascii_lowercase()))
+                };
                 ensure(
-                    !host.is_empty()
-                        && host.len() <= 253
-                        && !host.contains("://")
-                        && !host.contains('/')
-                        && !host.chars().any(char::is_whitespace),
-                    "host_port host must be a bare hostname or IP without scheme, path, or whitespace",
+                    !host_clean.is_empty()
+                        && host_clean.len() <= 253
+                        && !host_clean.contains("://")
+                        && !host_clean.contains('/')
+                        && !host_clean.chars().any(char::is_whitespace)
+                        && valid_host_or_ip,
+                    "host_port host must be a bare hostname or IP without scheme, brackets, port suffix, path, or whitespace",
                 )?;
                 if let Some(p) = port {
                     ensure(*p > 0, "port must be 1..=65535")?;
@@ -527,15 +539,23 @@ impl TargetSpec {
 }
 
 fn is_valid_domain_label_sequence(domain: &str) -> bool {
-    !domain.is_empty()
-        && domain.len() <= 253
-        && !domain.contains("://")
-        && !domain.contains('/')
-        && !domain.contains('*')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !domain.contains("..")
-        && !domain.chars().any(char::is_whitespace)
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
 }
 
 pub(crate) fn host_matches_domain_rule(host_lc: &str, rule: &str) -> bool {
@@ -733,25 +753,127 @@ fn default_deny_rule_active() -> bool {
 }
 
 pub(crate) fn normalize_rule_host(host: &str) -> String {
-    host.trim()
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    let mut s = host.trim();
+    if let Some(after) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    {
+        s = after.split('/').next().unwrap_or(after);
+    }
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((ipv6, _)) = rest.split_once(']')
+    {
+        return ipv6.trim_end_matches('.').to_ascii_lowercase();
+    }
+    if let Some((h, port_s)) = s.rsplit_once(':')
+        && !h.contains(':')
+        && port_s.parse::<u16>().is_ok()
+    {
+        s = h;
+    }
+    let cleaned = s.trim_matches(['[', ']']).trim_end_matches('.');
+    if let Ok(parsed_host) = url::Host::parse(cleaned) {
+        match parsed_host {
+            url::Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+            url::Host::Ipv4(ip) => ip.to_string(),
+            url::Host::Ipv6(ip) => ip.to_string(),
+        }
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
+fn percent_decode_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn canonicalize_single_path(raw: &str, resolve_dots: bool) -> String {
+    let before_qf = raw.split(['?', '#']).next().unwrap_or(raw).trim();
+    let unified = before_qf.replace('\\', "/");
+    let mut stack: Vec<String> = Vec::new();
+    for seg in unified.split('/') {
+        let bare = seg.split(';').next().unwrap_or(seg);
+        if bare.is_empty() {
+            continue;
+        }
+        if resolve_dots {
+            if bare == "." {
+                continue;
+            }
+            if bare == ".." {
+                let _ = stack.pop();
+                continue;
+            }
+        }
+        stack.push(bare.to_ascii_lowercase());
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+/// Produce normalized path forms across iterative percent-decoding layers (`%73`, `%2573`,
+/// `%2f`), collapsed duplicate slashes (`//`), matrix parameters (`;jsessionid=`), and dot
+/// segments (`./`, `../`) so no encoding variant can slip past a `DenyRule`.
+pub fn canonical_path_variants(raw_path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: String| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    let mut cur = raw_path.to_string();
+    for _ in 0..=3 {
+        push_unique(normalize_rule_path(&cur));
+        push_unique(canonicalize_single_path(&cur, false));
+        push_unique(canonicalize_single_path(&cur, true));
+        let next = percent_decode_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    out
 }
 
 /// Lowercase, leading `/`, no trailing `/` (a bare root stays `/`).
 pub(crate) fn normalize_rule_path(path: &str) -> String {
     let trimmed = path.trim();
-    let with_slash = if trimmed.starts_with('/') {
-        trimmed.to_string()
+    let has_glob = trimmed.ends_with('*') && trimmed != "*";
+    let core = if has_glob {
+        trimmed.trim_end_matches('*')
     } else {
-        format!("/{trimmed}")
+        trimmed
     };
-    let stripped = with_slash.trim_end_matches('/');
-    if stripped.is_empty() {
-        "/".to_string()
+    let canon = canonicalize_single_path(core, true);
+    if has_glob {
+        if canon == "/" {
+            "/*".to_string()
+        } else {
+            format!("{canon}*")
+        }
     } else {
-        stripped.to_ascii_lowercase()
+        canon
     }
 }
 
@@ -772,10 +894,11 @@ impl DenyRule {
     /// here as well: policies also arrive through `PATCH /policy` and hand-typed rules must
     /// not silently fail to match because of letter case or a trailing slash.
     pub(crate) fn matches_normalized(&self, host: &str, path: &str) -> bool {
-        if let Some(rule_host) = &self.host
-            && normalize_rule_host(rule_host) != host
-        {
-            return false;
+        if let Some(rule_host) = &self.host {
+            let rh = normalize_rule_host(rule_host);
+            if !host_matches_domain_rule(host, &rh) && rh != host {
+                return false;
+            }
         }
         path_pattern_matches(&normalize_rule_path(&self.path_pattern), path)
     }
@@ -980,9 +1103,25 @@ impl BoundaryPolicy {
                 "deny rule reason is invalid",
             )?;
             if let Some(host) = &rule.host {
+                let h_trim = host.trim();
+                let valid_host =
+                    if let Some(suffix) = h_trim.to_ascii_lowercase().strip_prefix("*.") {
+                        is_valid_domain_label_sequence(suffix) && suffix.contains('.')
+                    } else if h_trim.contains(':') {
+                        !h_trim.contains('[')
+                            && !h_trim.contains(']')
+                            && h_trim.parse::<IpAddr>().is_ok()
+                    } else {
+                        h_trim.parse::<IpAddr>().is_ok()
+                            || is_valid_domain_label_sequence(&h_trim.to_ascii_lowercase())
+                            || url::Host::parse(h_trim).ok().is_some_and(|uh| match uh {
+                                url::Host::Domain(d) => is_valid_domain_label_sequence(&d),
+                                _ => true,
+                            })
+                    };
                 ensure(
-                    valid_text(host, 253) && !host.contains('/'),
-                    "deny rule host is invalid",
+                    valid_text(h_trim, 253) && !h_trim.contains('/') && valid_host,
+                    "deny rule host must be a bare hostname, *.domain, or IP address (without port, scheme, or path)",
                 )?;
             }
             ensure(
@@ -1002,13 +1141,14 @@ impl BoundaryPolicy {
         Ok(())
     }
 
-    /// Active deny rule that blocks `(host, path)`, if any.
+    /// Active deny rule that blocks `(host, path)`, if any (checks raw, slash-collapsed,
+    /// dot-resolved, matrix-stripped, and iteratively percent-decoded path variants).
     pub fn denied_by(&self, host: &str, path: &str) -> Option<&DenyRule> {
         let host = normalize_rule_host(host);
-        let path = normalize_rule_path(path);
+        let variants = canonical_path_variants(path);
         self.deny_rules
             .iter()
-            .find(|rule| rule.active && rule.matches_normalized(&host, &path))
+            .find(|rule| rule.active && variants.iter().any(|v| rule.matches_normalized(&host, v)))
     }
 
     /// Active rule that bans every path of `host` (`/*`), if any. Used where only the
@@ -1018,19 +1158,36 @@ impl BoundaryPolicy {
             .filter(|rule| rule.path_pattern == "/*")
     }
 
-    /// Active host-wide (any-host) rule whose path literally appears in `text`.
-    ///
-    /// Best-effort check for free-form shell commands: it cannot see what a script does
-    /// at runtime (the `EgressProxy` covers proxy-honouring tools), but it stops a
-    /// banned path from being typed straight into a command.
+    /// Active host-wide (any-host) rule whose path appears in `text` (even if percent-encoded
+    /// or written with duplicate slashes).
     pub fn deny_rule_mentioned_in(&self, text: &str) -> Option<&DenyRule> {
-        let text_lc = text.to_ascii_lowercase();
+        let mut variants = vec![text.to_ascii_lowercase()];
+        let mut cur = text.to_string();
+        for _ in 0..2 {
+            let dec = percent_decode_once(&cur);
+            if dec == cur {
+                break;
+            }
+            cur = dec;
+            variants.push(cur.to_ascii_lowercase());
+        }
+        // Also collapse repeated slashes and `/./` inside each candidate string.
+        let normalized_texts: Vec<String> = variants
+            .into_iter()
+            .flat_map(|s| {
+                let mut collapsed = s.replace("\\/", "/").replace("/./", "/");
+                while collapsed.contains("//") {
+                    collapsed = collapsed.replace("//", "/");
+                }
+                [s, collapsed]
+            })
+            .collect();
         self.deny_rules.iter().find(|rule| {
             if !rule.active || rule.host.is_some() {
                 return false;
             }
             let needle = normalize_rule_path(rule.path_pattern.trim_end_matches('*'));
-            needle.len() > 1 && text_lc.contains(&needle)
+            needle.len() > 1 && normalized_texts.iter().any(|hay| hay.contains(&needle))
         })
     }
 
@@ -1417,8 +1574,14 @@ impl EndpointCoverageNode {
                     .collect();
                 let tried = vc
                     .roles
-                    .keys()
-                    .filter(|role| !is_synthetic_role(role))
+                    .iter()
+                    .filter(|(role, outcome)| {
+                        !is_synthetic_role(role)
+                            && !matches!(
+                                outcome.signal,
+                                EndpointSignal::Denied | EndpointSignal::TransportError
+                            )
+                    })
                     .count();
                 if !allowed.is_empty() && tried < 2 {
                     out.push((method.clone(), vector.clone(), allowed.join("+")));
@@ -1439,6 +1602,9 @@ pub fn is_synthetic_role(role: &str) -> bool {
 
 /// Cap on distinct endpoints tracked per Case.
 pub const MAX_ENDPOINT_NODES: usize = 4096;
+/// Cap on self-reported (`on_wire = false`) endpoints so directory brute-force receipts
+/// can never starve on-wire endpoint observations (`#55.3`).
+pub const MAX_SELF_REPORTED_ENDPOINT_NODES: usize = 1024;
 /// Cap on observations carried by one `EndpointsObserved` event.
 pub const MAX_ENDPOINT_OBSERVATIONS_PER_EVENT: usize = 500;
 pub(crate) const MAX_ENDPOINT_VECTORS_PER_METHOD: usize = 32;
@@ -1959,6 +2125,13 @@ impl VerificationSpec {
         }
         Ok(())
     }
+
+    /// Deterministic BLAKE3 digest of this verification specification so `FindingVerified`
+    /// receipts are cryptographically bound to the exact contract that was replayed (`#47.1`).
+    pub fn canonical_hash(&self) -> String {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        blake3::hash(&bytes).to_hex().to_string()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -1977,6 +2150,10 @@ pub struct VerificationReceipt {
     pub verifier_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_model: Option<String>,
+    /// Optional BLAKE3 digest of `VerificationSpec` replayed by `Verifier` (`serde(default)`
+    /// for backward replay of historical ledgers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_hash: Option<String>,
     pub outcome: VerificationOutcome,
     pub summary: String,
     pub artifact_hashes: BTreeSet<String>,

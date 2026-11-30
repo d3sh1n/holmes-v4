@@ -3,7 +3,7 @@ import { api, getStoredToken, setStoredToken } from "./api";
 import { CaseWorkbench, type WorkbenchTab } from "./components/CaseWorkbench";
 import { ProgramWorkbench, type ProgramTab } from "./components/ProgramWorkbench";
 import { getStoredLang, setStoredLang, t, type Lang } from "./i18n";
-import { formatTargetLabel, parseTargetSpec } from "./targetUtils";
+import { formatTargetLabel, parseMcpArgs, parseTargetSpec } from "./targetUtils";
 import type {
   AssetProgramOverview,
   CaseOverview,
@@ -32,6 +32,14 @@ const VALID_WB_TABS: WorkbenchTab[] = [
 
 const VALID_PROG_TABS: ProgramTab[] = ["cases", "scope", "cognition", "vault"];
 
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function parseLocationHash(rawHash: string): {
   page: NavPage;
   programId: string | null;
@@ -53,11 +61,11 @@ function parseLocationHash(rawHash: string): {
   }
   const parts = cleaned.split("/").filter(Boolean);
   if (parts[0] === "case" && parts[1]) {
-    const decodedCase = decodeURIComponent(parts[1]);
+    const decodedCase = safeDecodeUriComponent(parts[1]);
     const maybeTab = parts[2] as WorkbenchTab | undefined;
     const validTab = maybeTab && VALID_WB_TABS.includes(maybeTab) ? maybeTab : "exec";
     const maybeFinding =
-      validTab === "findings" && parts[3] ? decodeURIComponent(parts[3]) : null;
+      validTab === "findings" && parts[3] ? safeDecodeUriComponent(parts[3]) : null;
     return {
       page: "dashboard",
       programId: null,
@@ -68,7 +76,7 @@ function parseLocationHash(rawHash: string): {
     };
   }
   if (parts[0] === "program" && parts[1]) {
-    const decodedProg = decodeURIComponent(parts[1]);
+    const decodedProg = safeDecodeUriComponent(parts[1]);
     const maybePTab = parts[2] as ProgramTab | undefined;
     const validPTab = maybePTab && VALID_PROG_TABS.includes(maybePTab) ? maybePTab : "cases";
     return {
@@ -175,6 +183,7 @@ export function App() {
   const [authed, setAuthed] = useState<boolean>(Boolean(getStoredToken()));
   const [tokenInput, setTokenInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
 
   const initialRoute = useMemo(() => parseLocationHash(window.location.hash), []);
   const [page, setPage] = useState<NavPage>(initialRoute.page);
@@ -245,7 +254,7 @@ export function App() {
     setStoredLang(next);
   }
 
-  async function loadAll() {
+  async function loadAll(fromLogin = false) {
     setOverviewLoading(true);
     try {
       const [ov, provs] = await Promise.all([api.overview(), api.listProviders()]);
@@ -254,14 +263,37 @@ export function App() {
       setAuthed(true);
       setAuthError(null);
     } catch (e) {
-      if ((e as Error).message === "UNAUTHORIZED") {
+      const msg = (e as Error).message || "Failed to connect to Holmes server";
+      if (msg === "UNAUTHORIZED") {
         setAuthed(false);
         setAuthError(t(lang, "loginAuthErr"));
+      } else {
+        const readable =
+          msg === "Failed to fetch"
+            ? lang === "zh"
+              ? "无法连接 Holmes 服务（请确认 `holmes serve` 正在运行且使用 127.0.0.1 / localhost 访问）"
+              : "Cannot reach Holmes server (ensure `holmes serve` is running on loopback)"
+            : msg;
+        if (fromLogin || !authed) {
+          setAuthed(false);
+          setAuthError(readable);
+        } else {
+          setFormMsg(readable);
+        }
       }
     } finally {
       setOverviewLoading(false);
     }
   }
+
+  useEffect(() => {
+    const onUnauth = () => {
+      setAuthed(false);
+      setAuthError(t(lang, "loginAuthErr"));
+    };
+    window.addEventListener("holmes:unauthorized", onUnauth);
+    return () => window.removeEventListener("holmes:unauthorized", onUnauth);
+  }, [lang]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -300,26 +332,38 @@ export function App() {
 
   useEffect(() => {
     if (!authed) return;
+    const onErr = (err: Error) => {
+      if (err.message !== "UNAUTHORIZED") {
+        setFormMsg(err.message);
+      }
+    };
     if (page === "findings") {
-      api.allFindings().then(setAllFindings).catch(() => {});
+      api.allFindings().then(setAllFindings).catch(onErr);
     } else if (page === "mind_palace") {
-      api.listMindPalace(mpSearch || undefined).then((r) => setMpHits(r.hits)).catch(() => {});
+      api.listMindPalace(mpSearch || undefined).then((r) => setMpHits(r.hits)).catch(onErr);
     } else if (page === "settings") {
-      api.listProviders().then((r) => setProviders(r.providers)).catch(() => {});
+      api.listProviders().then((r) => setProviders(r.providers)).catch(onErr);
       api
         .listMcp()
         .then((r) => {
           setMcpServers(r.servers);
           setMcpTools(r.tools);
         })
-        .catch(() => {});
+        .catch(onErr);
     }
   }, [page, authed]);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
-    setStoredToken(tokenInput.trim());
-    await loadAll();
+    if (loginBusy) return;
+    setLoginBusy(true);
+    setAuthError(null);
+    try {
+      setStoredToken(tokenInput.trim());
+      await loadAll(true);
+    } finally {
+      setLoginBusy(false);
+    }
   }
 
   function handleAddStagedTarget() {
@@ -403,6 +447,7 @@ export function App() {
       await loadAll();
     } catch (err) {
       setFormMsg((err as Error).message);
+      throw err;
     }
   }
 
@@ -491,15 +536,26 @@ export function App() {
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "");
       const providerId = editingProvId || (slug || `provider-${Date.now().toString(36)}`);
-      await api.saveProvider({
-        id: providerId,
-        name: provName,
-        kind: provKind,
-        base_url: provUrl,
-        api_key: provKey,
-        default_model: provModel,
-        fast_model: provFast || undefined,
-      });
+      if (!editingProvId && providers.some((p) => p.id === providerId)) {
+        setFormMsg(
+          lang === "zh"
+            ? `Provider ID "${providerId}" 已存在；请修改名称避免覆盖现有配置，或点击该行的「编辑」。`
+            : `Provider ID "${providerId}" already exists; choose a distinct name or click Edit on the existing row.`
+        );
+        return;
+      }
+      await api.saveProvider(
+        {
+          id: providerId,
+          name: provName,
+          kind: provKind,
+          base_url: provUrl,
+          api_key: provKey,
+          default_model: provModel,
+          fast_model: provFast || undefined,
+        },
+        !editingProvId
+      );
       setEditingProvId(null);
       setProvKey("");
       const r = await api.listProviders();
@@ -511,6 +567,11 @@ export function App() {
   }
 
   async function handleDeleteProvider(id: string) {
+    const confirmMsg =
+      lang === "zh"
+        ? `确定删除 LLM Provider "${id}" 吗？（已保存的 API Key 将被永久移除）`
+        : `Delete LLM Provider "${id}"? (Its saved API key will be permanently removed)`;
+    if (!window.confirm(confirmMsg)) return;
     try {
       await api.deleteProvider(id);
       if (editingProvId === id) {
@@ -529,11 +590,16 @@ export function App() {
     e.preventDefault();
     setFormMsg(null);
     if (!mcpName.trim() || !mcpCmd.trim()) return;
+    const parsedArgs = parseMcpArgs(mcpArgs);
+    if (parsedArgs.error) {
+      setFormMsg(parsedArgs.error);
+      return;
+    }
     try {
       await api.addMcp({
         name: mcpName.trim(),
         command: mcpCmd.trim(),
-        args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : [],
+        args: parsedArgs.args,
         enabled: true,
       });
       setMcpName("");
@@ -549,6 +615,11 @@ export function App() {
   }
 
   async function handleDeleteMcp(name: string) {
+    const confirmMsg =
+      lang === "zh"
+        ? `确定移除 MCP 服务 "${name}" 吗？`
+        : `Remove MCP server "${name}"?`;
+    if (!window.confirm(confirmMsg)) return;
     try {
       await api.deleteMcp(name);
       const r = await api.listMcp();
@@ -698,8 +769,13 @@ export function App() {
               autoFocus
             />
           </div>
-          <button className="btn btn-primary" style={{ width: "100%" }} type="submit">
-            {t(lang, "loginConnect")}
+          <button
+            className="btn btn-primary"
+            style={{ width: "100%" }}
+            type="submit"
+            disabled={loginBusy}
+          >
+            {loginBusy ? t(lang, "loadingPlatform") : t(lang, "loginConnect")}
           </button>
         </form>
       </div>
@@ -833,6 +909,15 @@ export function App() {
               style={{ flex: 1 }}
               onClick={() => {
                 setStoredToken("");
+                setTokenInput("");
+                setOverview(null);
+                setProviders([]);
+                setAllFindings([]);
+                setMpHits([]);
+                setActiveCaseId(null);
+                setActiveProgramId(null);
+                setAuthError(null);
+                setFormMsg(null);
                 setAuthed(false);
               }}
             >
@@ -845,6 +930,7 @@ export function App() {
       <main className="main-area">
         {activeCaseId ? (
           <CaseWorkbench
+            key={activeCaseId}
             caseId={activeCaseId}
             providers={providers}
             programs={programs}
@@ -896,6 +982,7 @@ export function App() {
           />
         ) : activeProgramId ? (
           <ProgramWorkbench
+            key={activeProgramId}
             programId={activeProgramId}
             lang={lang}
             initialTab={activeProgramTab}
@@ -980,6 +1067,36 @@ export function App() {
               {/* DASHBOARD: GROUPED BY ASSET PROGRAM -> MOUNTED CASES */}
               {page === "dashboard" && (
                 <>
+                  {cases.some((c) => c.pending_approvals_count > 0) && (
+                    <div className="approval-banner" style={{ marginBottom: 14 }}>
+                      <div>
+                        <strong>
+                          ⚠{" "}
+                          {lang === "zh"
+                            ? `有 ${cases.reduce((s, c) => s + c.pending_approvals_count, 0)} 项高风险操作正在等待人工审批`
+                            : `${cases.reduce((s, c) => s + c.pending_approvals_count, 0)} high-risk action(s) awaiting operator approval`}
+                        </strong>
+                      </div>
+                      <div className="row" style={{ gap: 6 }}>
+                        {cases
+                          .filter((c) => c.pending_approvals_count > 0)
+                          .slice(0, 3)
+                          .map((c) => (
+                            <button
+                              key={c.case_id}
+                              type="button"
+                              className="btn btn-sm btn-amber"
+                              onClick={() => {
+                                setActiveCaseTab("approvals");
+                                setActiveCaseId(c.case_id);
+                              }}
+                            >
+                              {c.case_id} ({c.pending_approvals_count})
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  )}
                   <div className="cards-grid cards-grid-5">
                     <div className="stat-card accent-cyan">
                       <div className="stat-label">{t(lang, "statPrograms")}</div>
@@ -1421,7 +1538,7 @@ export function App() {
                         value={findingQuery}
                         onChange={(e) => setFindingQuery(e.target.value)}
                       />
-                      {["all", "critical", "high", "medium", "low"].map((sev) => (
+                      {["all", "critical", "high", "medium", "low", "info"].map((sev) => (
                         <button
                           key={sev}
                           type="button"
@@ -1506,11 +1623,11 @@ export function App() {
                         value={mpSearch}
                         onChange={(e) => setMpSearch(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                             api
                               .listMindPalace(mpSearch || undefined)
                               .then((r) => setMpHits(r.hits))
-                              .catch(() => {});
+                              .catch((err) => setFormMsg((err as Error).message));
                           }
                         }}
                       />
@@ -1558,17 +1675,21 @@ export function App() {
                             onChange={(e) => setMpClass(e.target.value)}
                           >
                             {[
+                              "web_api",
                               "business_logic_flaw",
                               "broken_access_control",
                               "authentication_bypass",
                               "injection",
+                              "cross_site_scripting",
                               "server_side_request_forgery",
                               "remote_code_execution",
-                              "memory_corruption",
-                              "crypto_protocol",
                               "privilege_escalation",
                               "sensitive_data_exposure",
-                              "web_api",
+                              "crypto_protocol",
+                              "code_supply_chain",
+                              "cloud_infra_misconfig",
+                              "mobile_firmware",
+                              "memory_corruption",
                               "custom",
                             ].map((c) => (
                               <option key={c} value={c}>
@@ -1790,6 +1911,7 @@ export function App() {
                             setProvName(pre.name);
                             setProvKind(pre.kind);
                             setProvUrl(pre.base_url);
+                            setProvKey("");
                             setProvModel(pre.default_model);
                             setProvFast(pre.fast_model);
                           }}

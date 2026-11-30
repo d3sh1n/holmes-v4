@@ -7,18 +7,21 @@ description = "Holmes v4 execution runtime: isolated local workspace & optional 
 
 [dependencies]
 holmes-kernel = { path = "../holmes-kernel" }
+base64 = "0.22"
 blake3 = "1"
 futures-util = "0.3"
 libc = "0.2"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
 tracing = "0.1"
-url = "2"
+url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"
