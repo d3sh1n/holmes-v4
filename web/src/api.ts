@@ -144,13 +144,20 @@ export const api = {
     programId: string,
     filename: "RECON_STATE.md" | "auth_profiles.json",
     content: string,
-    replace = false
+    replace = false,
+    opts?: { baseContent?: string; deleteRole?: string }
   ) =>
     request<{ ok: boolean; filename: string }>(
       `/api/programs/${encodeURIComponent(programId)}/shared/file`,
       {
         method: "POST",
-        body: JSON.stringify({ filename, content, replace }),
+        body: JSON.stringify({
+          filename,
+          content,
+          replace,
+          base_content: opts?.baseContent,
+          delete_role: opts?.deleteRole,
+        }),
       }
     ),
 
@@ -213,7 +220,7 @@ export const api = {
   },
 
   readWorkspaceFile: (caseId: string, path: string) =>
-    request<{ path: string; content: string }>(
+    request<{ path: string; content: string; byte_len?: number; truncated?: boolean; binary?: boolean }>(
       `/api/cases/${encodeURIComponent(caseId)}/workspace/file?path=${encodeURIComponent(path)}`
     ),
 
@@ -222,13 +229,21 @@ export const api = {
     path: string,
     content: string,
     append = false,
-    replace = false
+    replace = false,
+    opts?: { baseContent?: string; deleteRole?: string }
   ) =>
     request<{ path: string; artifact_hash: string; bytes: number }>(
       `/api/cases/${encodeURIComponent(caseId)}/workspace/file`,
       {
         method: "POST",
-        body: JSON.stringify({ path, content, append, replace }),
+        body: JSON.stringify({
+          path,
+          content,
+          append,
+          replace,
+          base_content: opts?.baseContent,
+          delete_role: opts?.deleteRole,
+        }),
       }
     ),
 
@@ -321,7 +336,8 @@ export const api = {
     expected_revision: number,
     policy: BoundaryPolicy,
     reason: string,
-    replace_approved_patterns = false
+    replace_approved_patterns = false,
+    base_policy?: BoundaryPolicy
   ) =>
     request<{ revision: number }>(`/api/cases/${encodeURIComponent(caseId)}/policy`, {
       method: "PATCH",
@@ -330,6 +346,7 @@ export const api = {
         policy,
         reason,
         replace_approved_patterns,
+        base_policy,
       }),
     }),
 

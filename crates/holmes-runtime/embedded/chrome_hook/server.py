@@ -490,6 +490,16 @@ def _proxy_playwright_kw(proxy: str = "") -> dict[str, Any]:
 STEALTH_JS = r"""
 (() => {
   try {
+    if (!window.__holmesOrigSetTimeout && typeof window.setTimeout === 'function') {
+      Object.defineProperty(window, '__holmesOrigSetTimeout', {
+        value: window.setTimeout.bind(window),
+        configurable: false,
+        enumerable: false,
+        writable: false,
+      });
+    }
+  } catch (e) {}
+  try {
     // navigator.webdriver -> undefined (top signal)
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
   } catch (e) {}
@@ -538,6 +548,21 @@ OUT_ROOT.mkdir(parents=True, exist_ok=True)
 PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
 AUTH_ROOT.mkdir(parents=True, exist_ok=True)
 TEXT_CT = ("json", "text", "javascript", "xml", "html", "x-www-form-urlencoded", "graphql")
+
+
+def _check_allowed_workspace(target_path: Path) -> Optional[str]:
+    allowed_ws = (os.environ.get("HOLMES_ALLOWED_WORKSPACE") or "").strip()
+    if not allowed_ws:
+        return None
+    try:
+        resolved = target_path.expanduser().resolve()
+        ws_root = Path(allowed_ws).expanduser().resolve()
+        data_root = _HOLMES_DATA_ROOT.resolve()
+        if resolved.is_relative_to(ws_root) or resolved.is_relative_to(data_root):
+            return None
+        return f"path '{target_path}' escapes HOLMES_ALLOWED_WORKSPACE ('{ws_root}')"
+    except Exception as e:
+        return f"workspace path validation failed: {e}"
 
 # Window offsets so dual browsers don't fully stack
 _SLOT_OFFSETS = {
@@ -990,8 +1015,30 @@ def _read_body_preview(
                 f"skipped_oversized_{declared_len}",
                 None,
             )
+        ct_low = ct.lower()
+        if any(s in ct_low for s in ("text/event-stream", "video/", "audio/", "application/x-mpegurl")):
+            return (
+                f"[streaming response skipped; {ct or 'stream'}]",
+                "skipped_streaming",
+                None,
+            )
+        if declared_len == 0 and not sess.save_bodies and any(
+            s in ct_low for s in ("application/octet-stream", "application/zip", "application/wasm")
+        ):
+            return (
+                f"[chunked binary response skipped; {ct}]",
+                "skipped_chunked_binary",
+                None,
+            )
         raw = resp.body()
         n = len(raw)
+        if n > hard_skip_cap:
+            raw = b""
+            return (
+                f"[oversized chunked response {n} bytes skipped; {ct or 'unknown'}]",
+                f"skipped_oversized_{n}",
+                None,
+            )
         if n > sess.max_body_bytes:
             raw = raw[: sess.max_body_bytes]
             note = f"truncated_to_{sess.max_body_bytes}_of_{n}"
@@ -1385,9 +1432,28 @@ def _make_on_new_page(sess: Session):
 MAX_ARCHIVED_SESSIONS_PER_SLOT = 5
 
 
+def _dir_matches_project_slot(d: Path, project: str, slot: str) -> bool:
+    meta_file = d / "session.json"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            return meta.get("project") == project and meta.get("slot") == slot
+        except Exception:
+            return False
+    prefix = f"{project}_{slot}_"
+    if not d.name.startswith(prefix):
+        return False
+    tail = d.name[len(prefix):]
+    parts = tail.split("_")
+    return len(parts) == 2 and len(parts[0]) == 16 and parts[0].endswith("Z")
+
+
 def _prune_old_session_dirs(project: str, slot: str, keep: int = MAX_ARCHIVED_SESSIONS_PER_SLOT) -> None:
     try:
-        dirs = sorted(OUT_ROOT.glob(f"{project}_{slot}_*"))
+        dirs = sorted(
+            d for d in OUT_ROOT.glob(f"{project}_{slot}_*")
+            if d.is_dir() and _dir_matches_project_slot(d, project, slot)
+        )
         if len(dirs) > keep:
             for old_dir in dirs[: len(dirs) - keep]:
                 shutil.rmtree(old_dir, ignore_errors=True)
@@ -1612,7 +1678,11 @@ def _load_jsonl_events(sess: Session, limit: int = 0) -> list[dict]:
     paths: list[Path] = []
     try:
         glob_pat = f"{sess.project}_{sess.slot}_*"
-        recent_dirs = sorted(OUT_ROOT.glob(glob_pat))[-MAX_ARCHIVED_SESSIONS_PER_SLOT:]
+        matching_dirs = sorted(
+            d for d in OUT_ROOT.glob(glob_pat)
+            if d.is_dir() and _dir_matches_project_slot(d, sess.project, sess.slot)
+        )
+        recent_dirs = matching_dirs[-MAX_ARCHIVED_SESSIONS_PER_SLOT:]
         for d in recent_dirs:
             j = d / "network.jsonl"
             if j.exists() and (not sess.jsonl_path or j.resolve() != Path(sess.jsonl_path).resolve()):
@@ -1630,7 +1700,8 @@ def _load_jsonl_events(sess: Session, limit: int = 0) -> list[dict]:
                 if sz > max_tail_bytes:
                     f.seek(sz - max_tail_bytes)
                     _ = f.readline()  # discard partial first line
-                raw_lines = f.read().decode("utf-8", "replace").splitlines()
+                # Split strictly on '\n' so U+2028 / U+2029 / U+0085 inside JSON strings never split events (#62.5).
+                raw_lines = f.read().decode("utf-8", "replace").split("\n")
             for line in raw_lines:
                 line = line.strip()
                 if not line:
@@ -2515,7 +2586,7 @@ def browser_open_real(
     proxy: str = "",
 ) -> str:
     """Plan A · step 1 — spawn YOUR real browser with remote debugging so you can
-    pass the challenge by hand, then attach with browser_attach(port=...).
+    pass the challenge by hand, then attach with browser_attach(slot=..., cdp_url=...).
 
     This is the only reliable route for high-security bot-protected sites where
     a freshly launched / cold automated browser
@@ -2525,9 +2596,9 @@ def browser_open_real(
 
     Args:
         project: Project id (isolates the dedicated profile dir).
-        slot: Slot name (a/b/…). Each slot gets its own port + profile.
+        slot: Slot name (a/b/…). Each project+slot gets an isolated profile and CDP port.
         url: URL to open (the protected page). Optional.
-        port: Remote debugging port. Default 9222 (slot 'b' -> 9223, etc. if unset).
+        port: Optional remote debugging port override (auto-assigned per project+slot by default).
         user_data_dir: Override profile dir. Default REAL_CHROME_ROOT/<project>/<slot>[-browser].
         fresh: If True, wipe the dedicated profile first (lose warmed cf_clearance).
         browser: 'chrome' (default) or 'brave'. Brave's anti-fingerprinting often
@@ -2554,26 +2625,44 @@ def browser_open_real(
     if not binp:
         return json.dumps({"ok": False, "error": f"{kind} browser binary not found"})
 
-    # Distinct default port derived from stable hash of `project::slot` so `worker-1`,
-    # `worker-2`, and sibling Case slots never collide on port 9224 (#12.2).
+    # Distinct default port derived from stable hash of `project::slot` across a 10,000-port range
+    # plus live-PID ownership verification (#12.2, #62.6).
     session_key = f"{proj}::{name}"
     if port == 9222:
         if proj == "default" and name == "a":
             port = 9222
         else:
             digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()
-            port = 9230 + (int(digest[:8], 16) % 400)
+            port = 19230 + (int(digest[:8], 16) % 10000)
 
     # Per-browser dedicated profile; chrome keeps the original path for back-compat.
     default_prof = REAL_CHROME_ROOT / proj / (name if kind == "chrome" else f"{name}-{kind}")
     prof = (user_data_dir or "").strip() or str(default_prof)
     owner_marker = Path(prof) / ".holmes-cdp-owner.json"
 
+    def _pid_is_alive(pid_val: int) -> bool:
+        if pid_val <= 1:
+            return False
+        try:
+            os.kill(pid_val, 0)
+            return True
+        except PermissionError:
+            return True
+        except Exception:
+            return False
+
     def _port_owned_by_this_slot(check_port: int) -> bool:
         try:
             if not owner_marker.is_file():
                 return False
             meta = json.loads(owner_marker.read_text(encoding="utf-8"))
+            rec_pid = int(meta.get("pid") or 0)
+            if not _pid_is_alive(rec_pid):
+                try:
+                    owner_marker.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return False
             return (
                 meta.get("project") == proj
                 and meta.get("slot") == name
@@ -2582,9 +2671,15 @@ def browser_open_real(
         except Exception:
             return False
 
+    def _tcp_port_busy(check_port: int) -> bool:
+        import socket as _sock
+        with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as s:
+            s.settimeout(0.2)
+            return s.connect_ex(("127.0.0.1", int(check_port))) == 0
+
     # If a live CDP endpoint answers on `port`, only reuse it when the profile marker proves
-    # THIS `project::slot` launched it; otherwise step to the next free port!
-    for _step in range(16):
+    # THIS `project::slot`'s live PID owns it; otherwise step to the next free port!
+    for _step in range(64):
         if _cdp_alive(port):
             if _port_owned_by_this_slot(port):
                 cdp_u = f"http://127.0.0.1:{int(port)}"
@@ -2603,6 +2698,8 @@ def browser_open_real(
                     },
                     ensure_ascii=False,
                 )
+            port += 1
+        elif _tcp_port_busy(port):
             port += 1
         else:
             break
@@ -2862,17 +2959,24 @@ def browser_close(
         close_real: Also terminate any detached browser_open_real process for the slot(s).
     """
     if all_slots:
+        proj = REG.normalize_project(REG.active_project)
+        proj_prefix = f"{proj}::"
         results = []
         for skey in list(REG.sessions.keys()):
+            if not skey.startswith(proj_prefix):
+                continue
             sess_obj = REG.sessions.get(skey)
             if sess_obj is None:
                 continue
-            results.append(_close_one_session(sess_obj, persist=persist, close_real=True))
-        for skey in list(_REAL_BROWSER_PIDS.keys()):
-            killed = _terminate_real_browser(skey)
-            if killed is not None:
-                results.append({"session_key": skey, "terminated_real_pid": killed, "closed": True})
-        return json.dumps({"ok": True, "closed_all": True, "results": results})
+            results.append(_close_one_session(sess_obj, persist=persist, close_real=close_real))
+        if close_real:
+            for skey in list(_REAL_BROWSER_PIDS.keys()):
+                if not skey.startswith(proj_prefix):
+                    continue
+                killed = _terminate_real_browser(skey)
+                if killed is not None:
+                    results.append({"session_key": skey, "terminated_real_pid": killed, "closed": True})
+        return json.dumps({"ok": True, "project": proj, "closed_all": True, "results": results})
 
     raw_slot = (slot or "").strip()
     if "::" in raw_slot:
@@ -3203,6 +3307,9 @@ def browser_screenshot(path: str = "", slot: str = "") -> str:
         base = sess.session_dir or OUT_ROOT
         path = str(base / f"shot_{sess.slot}_{int(time.time())}.png")
     p = Path(path)
+    ws_err = _check_allowed_workspace(p)
+    if ws_err:
+        return json.dumps({"ok": False, **_slot_meta(sess), "error": ws_err})
     p.parent.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(p), full_page=False, timeout=20000)
     return json.dumps(
@@ -3223,10 +3330,15 @@ def browser_eval(
     page = _ensure_page(sess)
     cap_ms = max(500, min(int(timeout_ms), 25000))
     wrapped_js = (
-        f"(() => {{ const __u = () => (0, eval)({json.dumps(js)}); "
+        f"(() => {{ "
+        f"const __tm = (typeof window !== 'undefined' && window.__holmesOrigSetTimeout) || setTimeout; "
+        f"const __run = async () => {{ "
+        f"const __r = (0, eval)({json.dumps(js)}); "
+        f"return typeof __r === 'function' ? await __r() : await __r; "
+        f"}}; "
         f"return Promise.race(["
-        f"Promise.resolve().then(__u), "
-        f"new Promise((_, rej) => setTimeout(() => rej(new Error('browser_eval timed out after {cap_ms}ms')), {cap_ms}))"
+        f"__run(), "
+        f"new Promise((_, rej) => __tm(() => rej(new Error('browser_eval timed out after {cap_ms}ms')), {cap_ms}))"
         f"]); }})()"
     )
     try:
@@ -3297,6 +3409,10 @@ def browser_storage_save(path: str = "", slot: str = "") -> str:
     """
     sess = REG.get(slot if slot else None)
     _ensure_page(sess)
+    if path and path.strip():
+        ws_err = _check_allowed_workspace(Path(path.strip()))
+        if ws_err:
+            return json.dumps({"ok": False, **_slot_meta(sess), "error": ws_err})
     return json.dumps(_persist_session(sess, path=path), ensure_ascii=False)
 
 
@@ -3313,6 +3429,9 @@ def browser_storage_load(path: str, slot: str = "") -> str:
         slot: Target slot.
     """
     sess = REG.get(slot if slot else None)
+    ws_err = _check_allowed_workspace(Path(path))
+    if ws_err:
+        return json.dumps({"ok": False, "error": ws_err, "slot": sess.slot})
     if REG.playwright is None:
         return json.dumps({"ok": False, "error": "launch browser first", "slot": sess.slot})
     if sess.user_data_dir:
@@ -3549,6 +3668,9 @@ def browser_export_har(path: str = "", with_annotations: bool = False, slot: str
             path = str(OUT_ROOT / f"network_{sess.slot}_{int(time.time())}.har")
         else:
             path = str(sess.session_dir / "network.har")
+    ws_err = _check_allowed_workspace(Path(path))
+    if ws_err:
+        return json.dumps({"ok": False, **_slot_meta(sess), "error": ws_err})
     anns = _load_annotations(sess) if with_annotations else []
     p = _write_har(sess, Path(path), annotations=anns)
     side = None
@@ -3718,6 +3840,9 @@ def browser_har_import(path: str, max_entries: int = 5000, slot: str = "") -> st
     """
     sess = REG.get(slot if slot else None)
     p = Path(path).expanduser()
+    ws_err = _check_allowed_workspace(p)
+    if ws_err:
+        return json.dumps({"ok": False, **_slot_meta(sess), "error": ws_err})
     if not p.exists():
         return json.dumps({"ok": False, "error": f"file not found: {p}"})
     try:
@@ -3868,6 +3993,7 @@ def browser_replay(
                 "resolved_only": True,
                 **_slot_meta(sess),
                 "source_event": (ev or {}).get("id"),
+                "resolved_event_id": str((ev or {}).get("id") or ""),
                 "method": r_method,
                 "effective_method": r_method,
                 "url": r_url,
@@ -3884,6 +4010,7 @@ def browser_replay(
             method=r_method,
             headers=r_headers,
             data=None if r_method in ("GET", "HEAD") else r_body,
+            max_redirects=0,
         )
     except Exception as e:
         return json.dumps({"ok": False, "error": f"replay failed: {e}", "url": r_url})
@@ -3937,6 +4064,7 @@ def browser_fuzz(
     delay_ms: int = 200,
     max_runs: int = 50,
     slot: str = "",
+    resolve_only: bool = False,
 ) -> str:
     """Fuzz ONE parameter of a captured request through the slot's cookie jar.
 
@@ -3969,15 +4097,27 @@ def browser_fuzz(
         return json.dumps(
             {"ok": False, "error": f"param '{param}' not found in url query, JSON body, or form body"}
         )
+    if resolve_only:
+        return json.dumps(
+            {
+                "ok": True,
+                "resolved_only": True,
+                **_slot_meta(sess),
+                "source_event": ev.get("id"),
+                "resolved_event_id": str(ev.get("id") or ""),
+                "method": r_method,
+                "effective_method": r_method,
+                "url": r_url,
+                "effective_url": r_url,
+                "param": param,
+            },
+            ensure_ascii=False,
+        )
     if (payloads or "").strip().startswith("@"):
         wl = Path(payloads.strip()[1:]).expanduser()
-        allowed_ws = (os.environ.get("HOLMES_ALLOWED_WORKSPACE") or "").strip()
-        if allowed_ws:
-            try:
-                if not wl.resolve().is_relative_to(Path(allowed_ws).resolve()):
-                    return json.dumps({"ok": False, "error": f"wordlist path '{wl}' escapes allowed workspace"})
-            except Exception as e:
-                return json.dumps({"ok": False, "error": f"wordlist path check failed: {e}"})
+        ws_err = _check_allowed_workspace(wl)
+        if ws_err:
+            return json.dumps({"ok": False, "error": ws_err})
         try:
             plist = [l.strip() for l in wl.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
         except Exception as e:
@@ -4000,6 +4140,7 @@ def browser_fuzz(
             resp = page.request.fetch(
                 u2, method=r_method, headers=headers,
                 data=None if r_method in ("GET", "HEAD") else b2,
+                max_redirects=0,
             )
         except Exception as e:
             return {"label": label, "value": value[:200], "error": str(e)}

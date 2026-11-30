@@ -120,6 +120,9 @@ export function ProgramWorkbench({
   const [newRoleVal, setNewRoleVal] = useState("");
   const [newRoleNotes, setNewRoleNotes] = useState("");
   const [reconText, setReconText] = useState("");
+  const [reconBaseText, setReconBaseText] = useState("");
+  const reconTextRef = useRef("");
+  reconTextRef.current = reconText;
   const [reconDirty, setReconDirty] = useState(false);
   const reconDirtyRef = useRef(false);
   reconDirtyRef.current = reconDirty;
@@ -147,7 +150,9 @@ export function ProgramWorkbench({
       if (activeProgRef.current !== reqId) return;
       setSnap(data);
       if (!reconDirtyRef.current) {
-        setReconText(data.shared_recon || "");
+        const nextRecon = data.shared_recon || "";
+        setReconText(nextRecon);
+        setReconBaseText(nextRecon);
       }
       setAuthProfiles(parseAuthProfilesSafe(data.shared_auth_profiles));
     } catch (e) {
@@ -1164,7 +1169,7 @@ export function ProgramWorkbench({
                   + {t(lang, "add")}
                 </button>
               </div>
-              {authProfiles.map((p, idx) => (
+              {authProfiles.map((p) => (
                 <div key={p.id} className="policy-item" style={{ marginBottom: 6 }}>
                   <div className="row" style={{ gap: 6, flex: 1, minWidth: 0 }}>
                     <span className="badge b-cyan mono">{p.role}</span>
@@ -1188,12 +1193,21 @@ export function ProgramWorkbench({
                   <button
                     type="button"
                     className="btn btn-sm btn-danger"
-                    onClick={() =>
-                      void persistSharedAuth(
-                        authProfiles.filter((_, i) => i !== idx),
-                        true
-                      )
-                    }
+                    onClick={async () => {
+                      try {
+                        await api.writeProgramSharedFile(
+                          program.id,
+                          "auth_profiles.json",
+                          "[]",
+                          false,
+                          { deleteRole: p.role }
+                        );
+                        await refresh();
+                        flash(t(lang, "credSaved"));
+                      } catch (err) {
+                        setError((err as Error).message);
+                      }
+                    }}
                   >
                     ✕
                   </button>
@@ -1208,10 +1222,21 @@ export function ProgramWorkbench({
                   className="btn btn-primary btn-sm"
                   disabled={!reconDirty && !reconText.trim()}
                   onClick={async () => {
+                    const textSent = reconText;
+                    const baseSent = reconBaseText;
                     try {
-                      await api.writeProgramSharedFile(program.id, "RECON_STATE.md", reconText);
-                      setReconDirty(false);
-                      reconDirtyRef.current = false;
+                      await api.writeProgramSharedFile(
+                        program.id,
+                        "RECON_STATE.md",
+                        textSent,
+                        false,
+                        { baseContent: baseSent }
+                      );
+                      setReconBaseText(textSent);
+                      if (reconTextRef.current === textSent) {
+                        setReconDirty(false);
+                        reconDirtyRef.current = false;
+                      }
                       await refresh();
                       flash(t(lang, "reconSaved"));
                     } catch (err) {

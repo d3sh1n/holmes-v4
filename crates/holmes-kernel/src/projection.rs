@@ -19,7 +19,7 @@ use crate::cognition::{
 use crate::events::{Event, LedgerEntry};
 use crate::model::{
     ActorRole, ApprovalStatus, CaseOperationalState, CrystallizedTool, DiscoveredAsset,
-    EndpointCoverageNode, FindingStatus, SandboxMode, TargetSpec,
+    EndpointCoverageNode, FindingStatus, SandboxMode, TargetSpec, host_matches_domain_rule,
 };
 use crate::state::CaseState;
 
@@ -42,6 +42,7 @@ const MAX_BB_STALE: usize = 30;
 fn parse_target_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     let s = raw.trim().trim_end_matches('/');
     let s = s.strip_prefix("origin:").unwrap_or(s).trim();
+    let s = s.strip_prefix("host:").unwrap_or(s).trim();
     if s.is_empty() {
         return None;
     }
@@ -55,10 +56,24 @@ fn parse_target_host_port(raw: &str) -> Option<(String, Option<u16>)> {
         || s.starts_with("lab:")
         || s.starts_with("org:")
         || s.starts_with("*.")
+        || s.starts_with('/')
     {
         return None;
     }
-    if let Some(rest) = s.strip_prefix('[')
+    // Support schemeless `app.acme.test/api/x` or `app.acme.test:8443/api/x` (`#58`),
+    // while excluding CIDR blocks like `10.0.0.0/24`.
+    let authority = if let Some((head, tail)) = s.split_once('/') {
+        if head.parse::<std::net::IpAddr>().is_ok() && tail.parse::<u8>().is_ok() {
+            return None;
+        }
+        head
+    } else {
+        s
+    };
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
         let host = rest[..end].to_ascii_lowercase();
@@ -67,17 +82,76 @@ fn parse_target_host_port(raw: &str) -> Option<(String, Option<u16>)> {
             .and_then(|p| p.parse::<u16>().ok());
         return Some((host, port));
     }
-    if let Some((h, p)) = s.rsplit_once(':')
+    if let Some((h, p)) = authority.rsplit_once(':')
         && !h.contains(':')
-        && !h.contains('/')
         && let Ok(port) = p.parse::<u16>()
     {
         return Some((h.to_ascii_lowercase(), Some(port)));
     }
-    if !s.contains('/') && !s.chars().any(char::is_whitespace) {
-        return Some((s.to_ascii_lowercase(), None));
+    Some((authority.to_ascii_lowercase(), None))
+}
+
+/// Scope-aware compatibility check between a `Primitive.target` and an `Intent.target` (`#58`):
+/// a primitive scoped to `*.acme.test`, `.acme.test`, `org:...`, or a CIDR block satisfies intents
+/// targeting concrete origins (`https://app.acme.test`) within that Scope!
+pub(crate) fn primitive_matches_intent_target(
+    prim_target: &str,
+    intent_target: &str,
+    targets: &BTreeMap<String, TargetSpec>,
+    consolidated_hosts: &BTreeSet<String>,
+) -> bool {
+    let pt = prim_target.trim().trim_end_matches('/');
+    let it = intent_target.trim().trim_end_matches('/');
+    if pt.is_empty() || pt == "*" || it.is_empty() || it == "*" {
+        return true;
     }
-    None
+    if targets_match(pt, it, consolidated_hosts) {
+        return true;
+    }
+    let intent_hp = parse_target_host_port(it).or_else(|| {
+        targets
+            .get(it)
+            .and_then(|spec| spec.primary_host().map(|h| (h, None)))
+    });
+    let pt_no_prefix = pt.strip_prefix("wildcard:").unwrap_or(pt);
+    let pt_no_prefix = pt_no_prefix.strip_prefix("cidr:").unwrap_or(pt_no_prefix);
+    if let Some(spec) = targets.get(pt).or_else(|| targets.get(pt_no_prefix)) {
+        match spec {
+            TargetSpec::Organization { .. } => {
+                // Organization-level shared primitives apply across the Case's network scope.
+                if intent_hp.is_some()
+                    || targets.get(it).is_some_and(|t| {
+                        t.is_network_target() || matches!(t, TargetSpec::Organization { .. })
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {
+                if let Some((ref ih, ip)) = intent_hp
+                    && spec.matches_network(ih, ip)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some((ref ih, _)) = intent_hp {
+        if pt_no_prefix.starts_with("*.") && host_matches_domain_rule(ih, pt_no_prefix) {
+            let excluded = targets.values().any(|spec| spec.excludes_host(ih));
+            if !excluded {
+                return true;
+            }
+        }
+        if let Some(cookie_dom) = pt_no_prefix.strip_prefix('.')
+            && !cookie_dom.is_empty()
+            && (ih == &cookie_dom.to_ascii_lowercase()
+                || host_matches_domain_rule(ih, &format!("*.{}", cookie_dom.to_ascii_lowercase())))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_explicit_url_port(raw: &str) -> bool {

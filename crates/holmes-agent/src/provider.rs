@@ -386,8 +386,20 @@ where
     let mut saw_data_frame = false;
     let mut saw_done_marker = false;
     let mut non_sse_bytes: Vec<u8> = Vec::new();
+    let chunk_idle_timeout = Duration::from_secs(60);
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next_chunk = tokio::time::timeout(chunk_idle_timeout, stream.next())
+            .await
+            .map_err(|_| {
+                AgentError::Provider(format!(
+                    "SSE stream idle timeout after {}s",
+                    chunk_idle_timeout.as_secs()
+                ))
+            })?;
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         let bytes = chunk?;
         if !saw_data_frame && non_sse_bytes.len() < 262_144 {
             let take = bytes.len().min(262_144 - non_sse_bytes.len());
@@ -447,6 +459,31 @@ fn is_retryable_stream_error_message(msg: &str) -> bool {
         || lc.contains("1305")
         || lc.contains("503")
         || lc.contains("502")
+}
+
+/// Deterministic stream failures (non-SSE HTML/error bodies, safety/policy blocks, invalid API keys,
+/// schema validation errors) must fail fast without burning 4 retries (#72).
+fn should_retry_stream_error(msg: &str, stream_attempt: usize) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    if lc.contains("non-sse http 200 payload")
+        || lc.contains("blocked by promptfeedback")
+        || lc.contains("invalid_api_key")
+        || lc.contains("authentication")
+        || lc.contains("unauthorized")
+        || lc.contains("permission_denied")
+        || lc.contains("invalid_request_error")
+        || lc.contains("returned http 400")
+        || lc.contains("returned http 401")
+        || lc.contains("returned http 403")
+        || lc.contains("returned http 404")
+        || lc.contains("returned http 422")
+    {
+        return false;
+    }
+    if lc.contains("idle timeout") || lc.contains("timed out") {
+        return stream_attempt < 1;
+    }
+    stream_attempt < 3
 }
 
 // ---------------------------------------------------------------------------
@@ -901,7 +938,10 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
             match final_res {
                 Ok(done) => return Ok(done),
-                Err(err) if stream_attempt < 3 && !emitted.load(Ordering::Relaxed) => {
+                Err(err)
+                    if !emitted.load(Ordering::Relaxed)
+                        && should_retry_stream_error(&err.to_string(), stream_attempt) =>
+                {
                     let msg = err.to_string();
                     let delay_secs = if is_retryable_stream_error_message(&msg) {
                         (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)
@@ -1359,7 +1399,10 @@ impl LlmProvider for AnthropicProvider {
 
             match final_res {
                 Ok(done) => return Ok(done),
-                Err(err) if stream_attempt < 3 && !emitted.load(Ordering::Relaxed) => {
+                Err(err)
+                    if !emitted.load(Ordering::Relaxed)
+                        && should_retry_stream_error(&err.to_string(), stream_attempt) =>
+                {
                     let msg = err.to_string();
                     let delay_secs = if is_retryable_stream_error_message(&msg) {
                         (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)
@@ -1816,7 +1859,10 @@ impl LlmProvider for GeminiProvider {
 
             match final_res {
                 Ok(done) => return Ok(done),
-                Err(err) if stream_attempt < 3 && !emitted.load(Ordering::Relaxed) => {
+                Err(err)
+                    if !emitted.load(Ordering::Relaxed)
+                        && should_retry_stream_error(&err.to_string(), stream_attempt) =>
+                {
                     let msg = err.to_string();
                     let delay_secs = if is_retryable_stream_error_message(&msg) {
                         (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)

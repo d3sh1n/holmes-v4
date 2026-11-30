@@ -2899,3 +2899,497 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
 
     server.abort();
 }
+
+#[tokio::test]
+async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_guards_and_full_report_redaction()
+ {
+    use holmes_kernel::{
+        ActorRole, CaseStore, Finding, FindingClass, FindingStatus, SeverityCandidate,
+        VerificationOutcome, VerificationReceipt, VerificationSpec,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Create AssetProgram + two sibling Cases (`case-r2-a`, `case-r2-b`).
+    assert_eq!(
+        client
+            .post(format!("{base}/api/programs"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "acme-prog",
+                "name": "Acme Corp",
+                "targets": [
+                    { "kind": "domain_wildcard", "pattern": "*.acme.test", "exclude_hosts": [] },
+                    { "kind": "web_origin", "origin": "https://app.acme.test", "notes": null }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    for cid in ["case-r2-a", "case-r2-b"] {
+        assert_eq!(
+            client
+                .post(format!("{base}/api/cases"))
+                .bearer_auth(&token)
+                .json(&json!({
+                    "case_id": cid,
+                    "program_id": "acme-prog",
+                    "objective": "Wave 4 round-2 verification",
+                    "targets": [
+                        { "kind": "web_origin", "origin": "https://app.acme.test", "notes": null }
+                    ]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            201
+        );
+    }
+
+    // 1. #61 & #67.2 & #72: Mind Palace UTF-8 (`https://目标站/api`, trailing `https://`, wildcard subdomain,
+    //    email, phone) NEVER panics, and `"operator-manual"` cards are searchable by all Cases!
+    for (idx, tricky_text) in [
+        "see https://目标站/api and contact sec@acme.test or +86-13900001234 on billing.internal.acme.test",
+        "Referer: https://",
+        "see https://“目标” and http://[::1]:8080/x",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mp_resp = client
+            .post(format!("{base}/api/mind-palace"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": format!("card-utf8-{idx}"),
+                "title": tricky_text,
+                "class": "broken_access_control",
+                "mechanism": tricky_text,
+                "invariant_pattern": tricky_text,
+                "verification_hint": tricky_text,
+                "tags": ["idor"],
+                "source_case_id": "case-r2-a",
+                "ttl_days": 30
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mp_resp.status().as_u16(), 200, "failed on '{tricky_text}'");
+        let body: Value = mp_resp.json::<Value>().await.ok().unwrap_or(Value::Null);
+        let title_out = body["entry"]["card"]["title"]
+            .as_str()
+            .or_else(|| body["card"]["title"].as_str())
+            .unwrap_or("");
+        if idx == 0 {
+            assert!(!title_out.contains("sec@acme.test"), "{title_out}");
+            assert!(!title_out.contains("13900001234"), "{title_out}");
+            assert!(!title_out.contains("billing.internal.acme.test"), "{title_out}");
+        }
+    }
+
+    let manual_resp = client
+        .post(format!("{base}/api/mind-palace"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "card-operator-manual-1",
+            "title": "Async refund double-spend pattern",
+            "class": "business_logic_flaw",
+            "mechanism": "Concurrent refund requests bypass balance lock",
+            "invariant_pattern": "Idempotency key missing",
+            "verification_hint": "Replay parallel POST",
+            "tags": ["race"],
+            "source_case_id": "operator-manual",
+            "ttl_days": 90
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manual_resp.status().as_u16(), 200);
+    let mp_store = holmes_kernel::MindPalaceStore::new(temp.path().join("platform/mind-palace"));
+    let hits = mp_store
+        .search_for_case(
+            "case-r2-b",
+            &holmes_kernel::MindPalaceSearchQuery {
+                text: Some("refund".into()),
+                tag: None,
+                class: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+    assert!(
+        hits.hits.iter().any(|h| h.id == "card-operator-manual-1"),
+        "operator-manual Mind Palace card must be searchable by Cases (#67.2)"
+    );
+
+    // 2. #65: Workspace file metadata (`truncated`, `binary`), refusing truncated/binary overwrites,
+    //    and protecting Program RECON_STATE.md from wholesale Case overwrite!
+    let ws_a = temp.path().join("case-r2-a/workspace");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::write(ws_a.join("big.log"), vec![b'A'; 600_000]).unwrap();
+    std::fs::write(ws_a.join("firmware.bin"), [0x00u8, 0xFF, 0x89, 0x50, 0x00]).unwrap();
+
+    let big_get: Value = client
+        .get(format!(
+            "{base}/api/cases/case-r2-a/workspace/file?path=big.log"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(big_get["truncated"], true);
+    assert_eq!(big_get["binary"], false);
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-r2-a/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "big.log",
+                "content": big_get["content"],
+                "append": false,
+                "replace": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        400
+    );
+    assert_eq!(
+        std::fs::metadata(ws_a.join("big.log")).unwrap().len(),
+        600_000
+    );
+
+    let bin_get: Value = client
+        .get(format!(
+            "{base}/api/cases/case-r2-a/workspace/file?path=firmware.bin"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bin_get["binary"], true);
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-r2-a/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "firmware.bin",
+                "content": bin_get["content"],
+                "append": false,
+                "replace": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        400
+    );
+
+    // 3. #66: Three-way RECON_STATE.md merge honors operator deletions/rewrites while preserving concurrent appends!
+    let initial_recon = "## /api/orders\n- owner id is unchecked (old wording)\n- second line\n";
+    client
+        .post(format!("{base}/api/cases/case-r2-a/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "RECON_STATE.md",
+            "content": initial_recon,
+            "append": false,
+            "replace": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    // Simulate concurrent worker append AFTER editor loaded `initial_recon`:
+    client
+        .post(format!("{base}/api/cases/case-r2-a/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "RECON_STATE.md",
+            "content": "- worker concurrent finding on /api/v2/refund",
+            "append": true,
+            "replace": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    // Operator rewrites line 1 and deletes `- second line`:
+    let operator_edit = "## /api/orders\n- owner id is unchecked (REWRITTEN by the operator)\n";
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-r2-a/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "RECON_STATE.md",
+                "content": operator_edit,
+                "append": false,
+                "replace": false,
+                "base_content": initial_recon
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let final_recon = std::fs::read_to_string(ws_a.join("RECON_STATE.md")).unwrap();
+    assert!(
+        final_recon.contains("REWRITTEN by the operator"),
+        "{final_recon}"
+    );
+    assert!(
+        !final_recon.contains("(old wording)"),
+        "rewritten line bounced back: {final_recon}"
+    );
+    assert!(
+        !final_recon.contains("second line"),
+        "deleted line bounced back: {final_recon}"
+    );
+    assert!(
+        final_recon.contains("worker concurrent finding on /api/v2/refund"),
+        "concurrent worker append was lost: {final_recon}"
+    );
+
+    // 4. #67.3: `delete_role` removes role across Case, Program, and sibling Case while preserving `headers` maps!
+    let rich_profiles = json!([
+        {
+            "id": "user_a",
+            "role": "user_a",
+            "header_name": "Cookie",
+            "header_value": "sid=aaa",
+            "headers": { "Cookie": "sid=aaa", "X-Tenant-Id": "tenant-42" }
+        },
+        {
+            "id": "user_b",
+            "role": "user_b",
+            "header_name": "Cookie",
+            "header_value": "sid=bbb",
+            "headers": { "Cookie": "sid=bbb" }
+        }
+    ]);
+    for cid in ["case-r2-a", "case-r2-b"] {
+        client
+            .post(format!("{base}/api/cases/{cid}/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "auth_profiles.json",
+                "content": rich_profiles.to_string(),
+                "append": false,
+                "replace": false
+            }))
+            .send()
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-r2-a/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "auth_profiles.json",
+                "content": "[]",
+                "append": false,
+                "replace": false,
+                "delete_role": "user_b"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    // Trigger `/api/overview` upward sync and verify `user_b` does NOT bounce back from `case-r2-b`
+    // and `user_a`'s `X-Tenant-Id` in `headers` map is intact!
+    let _ = client
+        .get(format!("{base}/api/overview"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    let kept_a: Value =
+        serde_json::from_str(&std::fs::read_to_string(ws_a.join("auth_profiles.json")).unwrap())
+            .unwrap();
+    let arr_a = kept_a.as_array().unwrap();
+    assert_eq!(arr_a.len(), 1, "{kept_a}");
+    assert_eq!(arr_a[0]["role"], "user_a");
+    assert_eq!(arr_a[0]["headers"]["X-Tenant-Id"], "tenant-42");
+
+    // 5. #60.3: Adding a disabled MCP server saves without connecting (`connected_tools == 0`).
+    let mcp_disabled: Value = client
+        .post(format!("{base}/api/settings/mcp"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "nonexistent-disabled-mcp",
+            "command": "/nonexistent/binary/that/would/fail",
+            "args": [],
+            "disabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_disabled["connected_tools"], 0);
+
+    // 6. #71: Full report redaction across response body, JSON token fields, query params, X-Goog-Api-Key,
+    //    and free-text summary/impact in Markdown, JSON, and SARIF!
+    let store_a = CaseStore::new(temp.path().join("case-r2-a"));
+    let http_art = store_a
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/vnd.holmes.http+json",
+            "login capture",
+            serde_json::to_vec(&json!({
+                "request": {
+                    "method": "POST",
+                    "url": "https://app.acme.test/api/login?api_key=QUERY_SECRET_KEY_998877",
+                    "headers": {
+                        "X-Goog-Api-Key": "AIzaSySecretGoogKey123456789",
+                        "Ocp-Apim-Subscription-Key": "OcpSubKeySecret987654321"
+                    },
+                    "body": "{\"password\":\"SuperSecretPass!2026\"}"
+                },
+                "response": {
+                    "status": 200,
+                    "headers": { "Content-Type": "application/json" },
+                    "body": "{\"access_token\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.SignSecret12345\",\"refresh_token\":\"rt_live_secret_token_556677\"}"
+                }
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    let v_spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: "https://app.acme.test/api/me?access_token=VERIFY_URL_TOKEN_445566".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("admin".into()),
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+    };
+    let v_hash = v_spec.canonical_hash();
+    store_a
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-secret-leak".into(),
+                title: "Token leak on login".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-200".into()),
+                target: "https://app.acme.test/api/login?token=TARGET_URL_SECRET_112233".into(),
+                summary: "Recovered Bearer LiveSummaryToken_AABBCCDD1122 from endpoint.".into(),
+                impact: "Allows replay with password=ImpactSecretPass9988.".into(),
+                remediation: Some("Rotate api_key=RemediationKey776655.".into()),
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [http_art.hash.clone()].into_iter().collect(),
+                verification: v_spec,
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+    store_a
+        .verify_finding(
+            ActorRole::Verifier,
+            "verifier-1",
+            VerificationReceipt {
+                id: "vr-1".into(),
+                finding_id: "f-secret-leak".into(),
+                verifier_id: "verifier-1".into(),
+                verifier_model: None,
+                outcome: VerificationOutcome::Verified,
+                verification_hash: Some(v_hash),
+                summary: "Verified with session_id=ReceiptSecretSession889900".into(),
+                artifact_hashes: [http_art.hash].into_iter().collect(),
+                verified_at_ms: 1000,
+            },
+        )
+        .unwrap();
+
+    for fmt in ["md", "json", "sarif"] {
+        let redacted_txt = client
+            .get(format!("{base}/api/cases/case-r2-a/report?format={fmt}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for secret in [
+            "QUERY_SECRET_KEY_998877",
+            "AIzaSySecretGoogKey123456789",
+            "OcpSubKeySecret987654321",
+            "SuperSecretPass!2026",
+            "SignSecret12345",
+            "rt_live_secret_token_556677",
+            "TARGET_URL_SECRET_112233",
+            "LiveSummaryToken_AABBCCDD1122",
+            "ImpactSecretPass9988",
+            "RemediationKey776655",
+            "VERIFY_URL_TOKEN_445566",
+            "ReceiptSecretSession889900",
+        ] {
+            assert!(
+                !redacted_txt.contains(secret),
+                "format={fmt} leaked '{secret}' in default redacted report:\n{redacted_txt}"
+            );
+        }
+    }
+    let raw_md = client
+        .get(format!(
+            "{base}/api/cases/case-r2-a/report?format=md&include_secrets=1"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(raw_md.contains("rt_live_secret_token_556677"));
+    assert!(raw_md.contains("AIzaSySecretGoogKey123456789"));
+
+    server.abort();
+}

@@ -7,14 +7,15 @@ use crate::cognition::{
     NoteKind, Primitive, ProductModel, ProductModelEntry, ProductModelEntryKind, RequirementSource,
     VersionedObjectRef,
 };
-use crate::events::Event;
+use crate::events::{Event, LedgerEntry};
 use crate::mind_palace::{EpisodicCard, MindPalaceKind, MindPalaceSearchQuery, MindPalaceStore};
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, BoundaryPolicy,
-    CaseOperationalState, CrystallizedTool, ExecutionRecord, ExecutionStatus, Finding,
+    CaseOperationalState, CrystallizedTool, DenyRule, ExecutionRecord, ExecutionStatus, Finding,
     FindingClass, FindingStatus, RiskActionClass, RiskTier, SandboxMode, SeverityCandidate,
     TargetSpec, VerificationOutcome, VerificationReceipt, VerificationSpec,
 };
+use crate::program::AssetProgramStore;
 use crate::projection::EventQuery;
 use crate::store::CaseStore;
 use crate::{Error, unix_millis};
@@ -3135,5 +3136,357 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
     assert_ne!(
         derive_program_seed_from_case(&c1).0,
         derive_program_seed_from_case(&c2).0
+    );
+}
+
+#[test]
+fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickiness() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. #57: Historical ledger replay compatibility for pre-`f248dfe` (`7230ae3`) entries:
+    //    - Case A: `DenyRule.host = "uat.acme.com:8443"`
+    //    - Case B: `DomainWildcard.exclude_hosts = ["pay.acme.com:8443"]`
+    //    - Case C: `HostPort.host = "[::1]"` + legacy `[STALLGUARD]` Parked intent
+    let write_legacy_ledger = |dir: &std::path::Path, events: Vec<(ActorRole, &str, Event)>| {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut prev_hash = LedgerEntry::GENESIS_PREV_HASH.to_string();
+        let mut lines = String::new();
+        for (idx, (actor, actor_id, event)) in events.into_iter().enumerate() {
+            let rev = (idx + 1) as u64;
+            let ts = 1_700_000_000_000 + rev * 1000;
+            let hash =
+                LedgerEntry::compute_hash(rev, ts, &prev_hash, actor, actor_id, &event).unwrap();
+            let entry = LedgerEntry {
+                revision: rev,
+                timestamp_ms: ts,
+                prev_hash: prev_hash.clone(),
+                hash: hash.clone(),
+                actor,
+                actor_id: actor_id.to_string(),
+                event,
+            };
+            prev_hash = hash;
+            lines.push_str(&serde_json::to_string(&entry).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(dir.join("events.jsonl"), lines).unwrap();
+    };
+
+    let mut legacy_pol = BoundaryPolicy::default();
+    legacy_pol.deny_rules.push(DenyRule {
+        id: "ban-port-host".into(),
+        label: "uat.acme.com:8443/sso/sendSms".into(),
+        host: Some("uat.acme.com:8443".into()),
+        path_pattern: "/sso/sendSms".into(),
+        reason: "legacy ban with port".into(),
+        source: "api".into(),
+        created_at_ms: 1_700_000_000_000,
+        active: true,
+    });
+    write_legacy_ledger(
+        &temp.path().join("case-compat-a"),
+        vec![
+            (
+                ActorRole::Operator,
+                "op",
+                Event::CaseOpened {
+                    case_id: "compat-a".into(),
+                    objective: "legacy host:port ban".into(),
+                    targets: vec![TargetSpec::WebOrigin {
+                        origin: "https://uat.acme.com:8443".into(),
+                        notes: None,
+                    }],
+                    policy: BoundaryPolicy::default(),
+                    program_id: None,
+                    focus_targets: Vec::new(),
+                },
+            ),
+            (
+                ActorRole::Operator,
+                "op",
+                Event::PolicyUpdated {
+                    policy: legacy_pol,
+                    reason: "add legacy ban".into(),
+                },
+            ),
+        ],
+    );
+    write_legacy_ledger(
+        &temp.path().join("case-compat-b"),
+        vec![(
+            ActorRole::Operator,
+            "op",
+            Event::CaseOpened {
+                case_id: "compat-b".into(),
+                objective: "legacy exclude_hosts with port".into(),
+                targets: vec![TargetSpec::DomainWildcard {
+                    pattern: "*.acme.com".into(),
+                    exclude_hosts: vec!["pay.acme.com:8443".into()],
+                    notes: None,
+                }],
+                policy: BoundaryPolicy::default(),
+                program_id: None,
+                focus_targets: Vec::new(),
+            },
+        )],
+    );
+    write_legacy_ledger(
+        &temp.path().join("case-compat-c"),
+        vec![
+            (
+                ActorRole::Operator,
+                "op",
+                Event::CaseOpened {
+                    case_id: "compat-c".into(),
+                    objective: "legacy bracketed IPv6 HostPort".into(),
+                    targets: vec![TargetSpec::HostPort {
+                        host: "[::1]".into(),
+                        port: Some(8080),
+                        protocol: None,
+                    }],
+                    policy: BoundaryPolicy::default(),
+                    program_id: None,
+                    focus_targets: Vec::new(),
+                },
+            ),
+            (
+                ActorRole::Strategist,
+                "strat",
+                Event::IntentUpserted {
+                    intent: Intent {
+                        id: "int-legacy-stall".into(),
+                        title: "legacy stall parked".into(),
+                        description: "legacy stall description".into(),
+                        status: IntentStatus::Parked,
+                        outcome_summary: Some(
+                            "[STALLGUARD] parked after 3 zero-yield attempts".into(),
+                        ),
+                        ..Intent::default()
+                    },
+                },
+            ),
+        ],
+    );
+
+    let store_a = CaseStore::new(temp.path().join("case-compat-a"));
+    let state_a = store_a.read_arc().unwrap();
+    assert!(
+        state_a
+            .policy
+            .denied_by("uat.acme.com", "/sso/sendSms")
+            .is_some(),
+        "normalized legacy host:port ban must actively block uat.acme.com/sso/sendSms"
+    );
+
+    let store_b = CaseStore::new(temp.path().join("case-compat-b"));
+    let state_b = store_b.read_arc().unwrap();
+    assert!(
+        state_b
+            .targets
+            .values()
+            .any(|t: &TargetSpec| t.excludes_host("pay.acme.com")),
+        "normalized legacy exclude_hosts must exclude pay.acme.com"
+    );
+
+    let store_c = CaseStore::new(temp.path().join("case-compat-c"));
+    let state_c = store_c.read_arc().unwrap();
+    assert!(state_c.targets.contains_key("::1:8080"));
+    assert!(
+        state_c.intents["int-legacy-stall"].parked_by_guard,
+        "legacy [STALLGUARD] Parked intent must migrate parked_by_guard=true on replay"
+    );
+
+    // 2. #69.5: `%00` NUL suffix, IIS `%u0073` Unicode escape, and rule-side `%73` encoding!
+    let mut enc_pol = BoundaryPolicy::default();
+    enc_pol.deny_rules.push(DenyRule {
+        id: "ban-enc".into(),
+        label: "/sso/%73endSms".into(),
+        host: None,
+        path_pattern: "/sso/%73endSms".into(),
+        reason: "encoded rule".into(),
+        source: "api".into(),
+        created_at_ms: 1,
+        active: true,
+    });
+    assert!(enc_pol.denied_by("uat.acme.com", "/sso/sendSms").is_some());
+    assert!(
+        enc_pol
+            .denied_by("uat.acme.com", "/sso/sendSms%00")
+            .is_some()
+    );
+    assert!(
+        enc_pol
+            .denied_by("uat.acme.com", "/sso/%u0073endSms")
+            .is_some()
+    );
+
+    // 3. #58: Wildcard + WebOrigin Scope: Primitive with target `*.acme.test` wakes Parked intent on `https://app.acme.test`!
+    let wc_store = CaseStore::new(temp.path().join("case-wc-wake"));
+    wc_store
+        .open_case(
+            "wc-wake",
+            "wildcard auth wakeup",
+            vec![
+                TargetSpec::DomainWildcard {
+                    pattern: "*.acme.test".into(),
+                    exclude_hosts: Vec::new(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://app.acme.test".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let rev = wc_store.read_arc().unwrap().revision;
+    let st = wc_store
+        .append_event(
+            rev,
+            ActorRole::Strategist,
+            "strat-1",
+            Event::IntentUpserted {
+                intent: Intent {
+                    id: "int-auth-orders".into(),
+                    title: "Probe /api/orders IDOR".into(),
+                    description: "Probe authenticated orders endpoint".into(),
+                    target: Some("https://app.acme.test".into()),
+                    status: IntentStatus::Parked,
+                    required_capabilities: ["auth_session".to_string()].into(),
+                    ..Intent::default()
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(st.intents["int-auth-orders"].status, IntentStatus::Parked);
+    let auth_art = wc_store
+        .store_artifact(
+            ActorRole::Operator,
+            "operator",
+            "application/json",
+            "auth-vault",
+            b"[{\"role\":\"user_a\"}]",
+        )
+        .unwrap();
+    let st = wc_store
+        .append_event(
+            wc_store.read_arc().unwrap().revision,
+            ActorRole::Operator,
+            "operator",
+            Event::PrimitiveRecorded {
+                primitive: Primitive {
+                    id: "prim-auth-user-a".into(),
+                    kind: "auth_session".into(),
+                    target: "*.acme.test".into(),
+                    summary: "Saved user_a session".into(),
+                    conditions: Vec::new(),
+                    reusable_tool_id: None,
+                    verified: true,
+                    recorded_at_revision: 0,
+                    artifact_hashes: [auth_art.hash].into(),
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        st.intents["int-auth-orders"].status,
+        IntentStatus::Open,
+        "wildcard primitive must wake concrete web_origin intent"
+    );
+    assert!(st.is_intent_dag_ready(&st.intents["int-auth-orders"]));
+    assert_eq!(
+        st.next_claimable_intents("worker-1", unix_millis(), 5)
+            .len(),
+        1
+    );
+
+    // 4. #41.2: Non-HTTP shell command pattern rejected on live write!
+    let mut bad_pol = BoundaryPolicy::default();
+    bad_pol
+        .approved_patterns
+        .insert("shell_exec: rm -rf *".into());
+    assert!(bad_pol.validate().is_err());
+
+    // 5. #70.4 & #72: Failed create_new leaves no `.lock` dir; AWS regional S3 apex distinct; Mind Palace tombstone preserved!
+    let pstore = AssetProgramStore::new(temp.path().join("programs"));
+    assert!(
+        pstore
+            .create_new("bad-prog", "Bad", "", Vec::new(), None, None)
+            .is_err()
+    );
+    assert!(
+        !temp.path().join("programs").join("bad-prog").exists(),
+        "failed create_new must not leave an empty .lock directory"
+    );
+    assert_ne!(
+        crate::program::extract_apex_domain("bucket-a.s3.us-west-2.amazonaws.com"),
+        crate::program::extract_apex_domain("bucket-b.s3.us-west-2.amazonaws.com")
+    );
+
+    let palace = MindPalaceStore::new(temp.path().join("palace"));
+    palace
+        .publish(
+            MindPalaceKind::EpisodicCard,
+            EpisodicCard {
+                id: "card-revoked-1".into(),
+                title: "Test Card".into(),
+                class: FindingClass::BrokenAccessControl,
+                mechanism: "Tenant header unchecked".into(),
+                invariant_pattern: "Enforce tenant ownership".into(),
+                signals: Vec::new(),
+                verification_hint: "Compare user A vs B".into(),
+                tags: BTreeSet::new(),
+                source_case_id: "manual".into(),
+                published_at_ms: 1,
+            },
+            None,
+            BTreeSet::new(),
+            30,
+        )
+        .unwrap();
+    palace.revoke("card-revoked-1").unwrap();
+    palace
+        .publish(
+            MindPalaceKind::EpisodicCard,
+            EpisodicCard {
+                id: "card-other-2".into(),
+                title: "Second Card".into(),
+                class: FindingClass::Injection,
+                mechanism: "Boolean SQLi".into(),
+                invariant_pattern: "Bind parameters".into(),
+                signals: Vec::new(),
+                verification_hint: "1=1 vs 1=2".into(),
+                tags: BTreeSet::new(),
+                source_case_id: "manual".into(),
+                published_at_ms: 2,
+            },
+            None,
+            BTreeSet::new(),
+            30,
+        )
+        .unwrap();
+    assert!(
+        palace
+            .publish(
+                MindPalaceKind::EpisodicCard,
+                EpisodicCard {
+                    id: "card-revoked-1".into(),
+                    title: "Resurrected".into(),
+                    class: FindingClass::BrokenAccessControl,
+                    mechanism: "Resurrect attempt".into(),
+                    invariant_pattern: "Inv".into(),
+                    signals: Vec::new(),
+                    verification_hint: "Hint".into(),
+                    tags: BTreeSet::new(),
+                    source_case_id: "manual".into(),
+                    published_at_ms: 3,
+                },
+                None,
+                BTreeSet::new(),
+                30,
+            )
+            .is_err(),
+        "revoked tombstone must survive subsequent publishes of other cards"
     );
 }

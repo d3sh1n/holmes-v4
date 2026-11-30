@@ -300,6 +300,172 @@ pub fn resolve_jailed_path(
     Ok(cur)
 }
 
+/// Resolve `rel` relative to `base` while ALSO verifying that `base` itself (and every
+/// intermediate directory between `upper_bound` and `base`) is a real non-symlink directory
+/// strictly inside `canonicalize(upper_bound)` (`#56`).
+pub fn resolve_jailed_path_within(
+    upper_bound: &Path,
+    base: &Path,
+    rel: &str,
+    allow_workspace_self_alias: bool,
+) -> Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(upper_bound)
+        && meta.file_type().is_symlink()
+    {
+        return Err(RuntimeError::Denied(format!(
+            "workspace root '{}' cannot be a symlink",
+            upper_bound.display()
+        )));
+    }
+    let canon_upper = fs::canonicalize(upper_bound).map_err(|e| {
+        RuntimeError::Denied(format!(
+            "workspace upper bound '{}' cannot be canonicalized: {e}",
+            upper_bound.display()
+        ))
+    })?;
+    if let Ok(rel_base) = base.strip_prefix(upper_bound) {
+        let mut walk = canon_upper.clone();
+        for comp in rel_base.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    walk.push(part);
+                    match fs::symlink_metadata(&walk) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(RuntimeError::Denied(format!(
+                                "symlink directory '{}' rejected inside workspace",
+                                walk.display()
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) => return Err(RuntimeError::Io(e)),
+                    }
+                }
+                _ => {
+                    return Err(RuntimeError::Denied(format!(
+                        "invalid sub-root '{}' under workspace",
+                        base.display()
+                    )));
+                }
+            }
+        }
+    }
+    let canon_base = fs::canonicalize(base).map_err(|e| {
+        RuntimeError::Denied(format!(
+            "sub-jail '{}' cannot be canonicalized: {e}",
+            base.display()
+        ))
+    })?;
+    if !canon_base.starts_with(&canon_upper) {
+        return Err(RuntimeError::Denied(format!(
+            "sub-jail '{}' escapes workspace upper bound '{}'",
+            canon_base.display(),
+            canon_upper.display()
+        )));
+    }
+    let resolved = resolve_jailed_path(base, rel, allow_workspace_self_alias)?;
+    let mut anc = resolved.as_path();
+    while !anc.exists() {
+        let Some(p) = anc.parent() else {
+            break;
+        };
+        anc = p;
+    }
+    let canon_anc = fs::canonicalize(anc)?;
+    if !canon_anc.starts_with(&canon_upper) {
+        return Err(RuntimeError::Denied(format!(
+            "resolved path '{}' escapes workspace upper bound '{}'",
+            canon_anc.display(),
+            canon_upper.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+/// Create (if missing) and verify a real non-symlink directory `sub` strictly inside
+/// `workspace_root`, setting mode `0o700` without ever following symlinks (`#56`).
+pub fn ensure_real_dir_within_workspace(workspace_root: &Path, sub: &str) -> Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(workspace_root) {
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeError::Denied(format!(
+                "workspace root '{}' is a symlink",
+                workspace_root.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(RuntimeError::Denied(format!(
+                "workspace root '{}' is not a directory",
+                workspace_root.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(workspace_root)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::symlink_metadata(workspace_root).is_ok_and(|m| !m.file_type().is_symlink()) {
+            let _ = fs::set_permissions(workspace_root, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let canon_ws = fs::canonicalize(workspace_root)?;
+    let mut cur = canon_ws.clone();
+    for comp in Path::new(sub).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(RuntimeError::Denied(format!(
+                                "refusing symlink directory '{}' inside workspace",
+                                cur.display()
+                            )));
+                        }
+                        if !meta.is_dir() {
+                            return Err(RuntimeError::Denied(format!(
+                                "expected directory at '{}' inside workspace",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur)?;
+                    }
+                    Err(e) => return Err(RuntimeError::Io(e)),
+                }
+                let post_meta = fs::symlink_metadata(&cur)?;
+                if post_meta.file_type().is_symlink() || !post_meta.is_dir() {
+                    return Err(RuntimeError::Denied(format!(
+                        "directory verification failed at '{}'",
+                        cur.display()
+                    )));
+                }
+                let canon_cur = fs::canonicalize(&cur)?;
+                if !canon_cur.starts_with(&canon_ws) {
+                    return Err(RuntimeError::Denied(format!(
+                        "directory '{}' escapes workspace '{}'",
+                        canon_cur.display(),
+                        canon_ws.display()
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            _ => {
+                return Err(RuntimeError::Denied(format!(
+                    "invalid workspace subdirectory '{sub}'"
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
 pub(crate) fn open_nofollow_read(path: &Path) -> Result<fs::File> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
@@ -357,43 +523,55 @@ impl LocalWorkspaceSandbox {
 
     pub fn prepare(&self) -> Result<()> {
         for sub in ["", "scratch", "tools", "targets", "tmp", "intents"] {
-            let dir = if sub.is_empty() {
-                self.workspace_dir.clone()
-            } else {
-                self.workspace_dir.join(sub)
-            };
-            fs::create_dir_all(&dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-            }
+            ensure_real_dir_within_workspace(&self.workspace_dir, sub)?;
         }
-        let builtin_enum = self.workspace_dir.join("tools").join("holmes_auto_enum.py");
-        let needs_enum_seed = fs::read(&builtin_enum)
-            .map(|existing| existing != BUILTIN_HOLMES_AUTO_ENUM_PY.as_bytes())
+        let builtin_enum = resolve_jailed_path_within(
+            &self.workspace_dir,
+            &self.workspace_dir,
+            "tools/holmes_auto_enum.py",
+            false,
+        )?;
+        let needs_enum_seed = open_nofollow_read(&builtin_enum)
+            .and_then(|mut f| {
+                let mut existing = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut existing)?;
+                Ok(existing != BUILTIN_HOLMES_AUTO_ENUM_PY.as_bytes())
+            })
             .unwrap_or(true);
         if needs_enum_seed {
-            let _ = fs::write(&builtin_enum, BUILTIN_HOLMES_AUTO_ENUM_PY.as_bytes());
+            write_nofollow_file(&builtin_enum, BUILTIN_HOLMES_AUTO_ENUM_PY.as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&builtin_enum, fs::Permissions::from_mode(0o700));
+                if fs::symlink_metadata(&builtin_enum).is_ok_and(|m| !m.file_type().is_symlink()) {
+                    let _ = fs::set_permissions(&builtin_enum, fs::Permissions::from_mode(0o700));
+                }
             }
         }
-        let builtin_http = self.workspace_dir.join("tools").join("holmes_http.py");
-        let needs_http_seed = fs::read(&builtin_http)
-            .map(|existing| existing != HOLMES_HTTP_PY.as_bytes())
+        let builtin_http = resolve_jailed_path_within(
+            &self.workspace_dir,
+            &self.workspace_dir,
+            "tools/holmes_http.py",
+            false,
+        )?;
+        let needs_http_seed = open_nofollow_read(&builtin_http)
+            .and_then(|mut f| {
+                let mut existing = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut existing)?;
+                Ok(existing != HOLMES_HTTP_PY.as_bytes())
+            })
             .unwrap_or(true);
         if needs_http_seed {
-            let _ = fs::write(&builtin_http, HOLMES_HTTP_PY.as_bytes());
+            write_nofollow_file(&builtin_http, HOLMES_HTTP_PY.as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&builtin_http, fs::Permissions::from_mode(0o700));
+                if fs::symlink_metadata(&builtin_http).is_ok_and(|m| !m.file_type().is_symlink()) {
+                    let _ = fs::set_permissions(&builtin_http, fs::Permissions::from_mode(0o700));
+                }
             }
         }
-        crate::browser_bundle::seed_workspace_browser_tools(&self.workspace_dir);
+        crate::browser_bundle::seed_workspace_browser_tools(&self.workspace_dir)?;
         // Self-linking `workspace/workspace -> .` guard: prevents LLM shell/python scripts that
         // mistakenly run `cd workspace` or write `workspace/foo.html` (when cwd is ALREADY `workspace/`)
         // from creating a split-brain nested `workspace/workspace/` directory!
@@ -536,8 +714,7 @@ impl LocalWorkspaceSandbox {
         if let Some(ref up) = effective_up {
             cmd.env("HOLMES_UPSTREAM_PROXY", up);
             if ca_bundle.is_none() && upstream_tls_insecure {
-                cmd.env("PYTHONHTTPSVERIFY", "0")
-                    .env("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+                cmd.env("NODE_TLS_REJECT_UNAUTHORIZED", "0")
                     .env("GIT_SSL_NO_VERIFY", "true");
             }
         }
@@ -895,11 +1072,7 @@ impl DockerSandbox {
             args.push("-e".into());
             args.push(format!("HOLMES_UPSTREAM_PROXY={up}"));
             if container_ca.is_none() && upstream_tls_insecure {
-                for kv in [
-                    "PYTHONHTTPSVERIFY=0",
-                    "NODE_TLS_REJECT_UNAUTHORIZED=0",
-                    "GIT_SSL_NO_VERIFY=true",
-                ] {
+                for kv in ["NODE_TLS_REJECT_UNAUTHORIZED=0", "GIT_SSL_NO_VERIFY=true"] {
                     args.push("-e".into());
                     args.push(kv.into());
                 }
@@ -1090,6 +1263,46 @@ impl DockerSandbox {
         rm_args.extend(ids.iter().cloned());
         let _ = Command::new(&docker_bin).args(&rm_args).status().await;
         Ok(ids.len())
+    }
+
+    /// Best-effort startup sweep removing any leftover `holmes-sbx-*` containers from an earlier
+    /// forcefully killed server process (`#53.16` / `#70.4`).
+    pub async fn cleanup_all_orphan_containers() -> usize {
+        let docker_bin =
+            std::env::var("HOLMES_DOCKER_BIN").unwrap_or_else(|_| "docker".to_string());
+        let Ok(Ok(list)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            Command::new(&docker_bin)
+                .args(["ps", "-aq", "--filter", "name=holmes-sbx-"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output(),
+        )
+        .await
+        else {
+            return 0;
+        };
+        let ids: Vec<String> = String::from_utf8_lossy(&list.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut rm_args = vec!["rm".to_string(), "-f".to_string()];
+        rm_args.extend(ids.iter().cloned());
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(&docker_bin)
+                .args(&rm_args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await;
+        ids.len()
     }
 }
 

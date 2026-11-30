@@ -616,6 +616,10 @@ struct WriteProgramSharedReq {
     content: String,
     #[serde(default)]
     replace: bool,
+    #[serde(default)]
+    base_content: Option<String>,
+    #[serde(default)]
+    delete_role: Option<String>,
 }
 
 async fn write_program_shared_file(
@@ -628,12 +632,20 @@ async fn write_program_shared_file(
     }
     let pstore = state.program_store();
     let existing_prog = pstore.read_shared_file(&program_id, &req.filename);
+    let delete_role_clean = req
+        .delete_role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     // Non-destructively merge `auth_profiles.json` (by role `name`) and `RECON_STATE.md` across
-    // Program + child Cases unless `replace == true` was explicitly requested (e.g. role delete) (#4).
+    // Program + child Cases unless `replace == true` or `delete_role` was explicitly requested (#4, #66, #67.3).
     let mut final_content = match req.filename.as_str() {
         "auth_profiles.json" => {
-            if req.replace {
+            if let Some(role) = delete_role_clean {
+                crate::remove_auth_profile_by_role(existing_prog.as_deref(), role)
+                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?
+            } else if req.replace {
                 let parsed = crate::parse_auth_profiles_list(&req.content)
                     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
                 serde_json::to_string_pretty(&parsed)
@@ -668,15 +680,25 @@ async fn write_program_shared_file(
             if req.replace {
                 req.content.clone()
             } else {
-                crate::merge_recon_markdown(existing_prog.as_deref(), &req.content)
+                crate::merge_recon_markdown_three_way(
+                    req.base_content.as_deref(),
+                    existing_prog.as_deref(),
+                    &req.content,
+                )
             }
         }
         _ => req.content.clone(),
     };
 
-    // Never clobber child Cases' RECON_STATE.md when an operator clicks Save on a blank Program note (#4).
-    let skip_empty_recon_overwrite =
-        req.filename == "RECON_STATE.md" && !req.replace && final_content.trim().is_empty();
+    // Never clobber child Cases' RECON_STATE.md when an operator clicks Save on a blank Program note (#4),
+    // UNLESS `base_content` was non-empty (meaning the operator intentionally cleared existing notes, #66)!
+    let skip_empty_recon_overwrite = req.filename == "RECON_STATE.md"
+        && !req.replace
+        && req
+            .base_content
+            .as_deref()
+            .is_none_or(|b| b.trim().is_empty())
+        && final_content.trim().is_empty();
 
     pstore
         .write_shared_file(&program_id, &req.filename, &final_content)
@@ -700,11 +722,25 @@ async fn write_program_shared_file(
                 continue;
             }
             if let Some(broker) = state.ensure_live_broker(&cid).await {
-                let to_write = if req.filename == "RECON_STATE.md" && !req.replace {
+                let to_write = if let Some(role) = delete_role_clean
+                    && req.filename == "auth_profiles.json"
+                {
+                    let cur_case_auth = broker.fs_read("auth_profiles.json", None, None).ok();
+                    crate::remove_auth_profile_by_role(cur_case_auth.as_deref(), role)
+                        .unwrap_or_else(|_| final_content.clone())
+                } else if req.filename == "RECON_STATE.md" && !req.replace {
                     let cur_case_recon = broker.fs_read("RECON_STATE.md", None, None).ok();
-                    let merged_case =
-                        crate::merge_recon_markdown(cur_case_recon.as_deref(), &final_content);
-                    final_content = crate::merge_recon_markdown(Some(&final_content), &merged_case);
+                    let child_base = req.base_content.as_deref().or(existing_prog.as_deref());
+                    let merged_case = crate::merge_recon_markdown_three_way(
+                        child_base,
+                        cur_case_recon.as_deref(),
+                        &final_content,
+                    );
+                    final_content = crate::merge_recon_markdown_three_way(
+                        child_base,
+                        Some(&merged_case),
+                        &final_content,
+                    );
                     merged_case
                 } else {
                     final_content.clone()
@@ -715,8 +751,6 @@ async fn write_program_shared_file(
                     &req.filename,
                     to_write.as_bytes(),
                 ) && has_creds
-                    && let Ok(st) = broker.store().read_arc()
-                    && let Some(first_target) = st.targets.keys().next().cloned()
                 {
                     if let Ok(updated) = broker.store().record_primitive(
                         ActorRole::Operator,
@@ -724,7 +758,7 @@ async fn write_program_shared_file(
                         holmes_kernel::Primitive {
                             id: "prim-vault-auth".into(),
                             kind: "auth_session".into(),
-                            target: first_target,
+                            target: "*".into(),
                             summary: format!(
                                 "Operator supplied shared AssetProgram '{program_id}' credentials in auth_profiles.json"
                             ),
@@ -769,7 +803,7 @@ async fn bind_case_program(
     let prog = pstore
         .load(&req.program_id)
         .map_err(|_| api_err(StatusCode::NOT_FOUND, "target AssetProgram not found"))?;
-    let updated = broker
+    let _updated = broker
         .store()
         .link_program(
             ActorRole::Operator,
@@ -778,19 +812,54 @@ async fn bind_case_program(
             req.focus_targets,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let missing: Vec<TargetSpec> = prog
-        .targets
-        .iter()
-        .filter(|(k, _)| !updated.targets.contains_key(*k))
-        .map(|(_, t)| t.clone())
-        .collect();
-    if !missing.is_empty() {
-        let _ = broker.store().update_targets(
-            updated.revision,
-            missing,
-            Vec::new(),
-            format!("Inherited Scope from AssetProgram '{}'", req.program_id),
-        );
+    if !prog.targets.is_empty() {
+        let mut inherited = false;
+        let mut last_err: Option<String> = None;
+        for _ in 0..8 {
+            let cur = broker
+                .store()
+                .read_arc()
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let missing: Vec<TargetSpec> = prog
+                .targets
+                .iter()
+                .filter(|(k, _)| {
+                    !cur.targets.contains_key(*k) && !prog.suppressed_target_keys.contains(*k)
+                })
+                .map(|(_, t)| t.clone())
+                .collect();
+            if missing.is_empty() {
+                inherited = true;
+                break;
+            }
+            match broker.store().update_targets(
+                cur.revision,
+                missing,
+                Vec::new(),
+                format!("Inherited Scope from AssetProgram '{}'", req.program_id),
+            ) {
+                Ok(_) => {
+                    inherited = true;
+                    break;
+                }
+                Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if !inherited {
+            return Err(api_err(
+                StatusCode::CONFLICT,
+                last_err.unwrap_or_else(|| {
+                    format!(
+                        "failed to inherit Scope from AssetProgram '{}' due to concurrent contention",
+                        req.program_id
+                    )
+                }),
+            ));
+        }
     }
     if let Ok(latest) = broker.store().read_arc() {
         let _ = pstore.sync_from_case(&req.program_id, &latest);
@@ -1277,14 +1346,21 @@ async fn get_artifact(
             out
         };
         if let Some(req_obj) = parsed.get_mut("request").and_then(Value::as_object_mut) {
+            let mut req_truncated = false;
             for field in ["body", "body_preview"] {
-                if let Some(s) = req_obj
+                if let Some(orig) = req_obj
                     .get(field)
                     .and_then(Value::as_str)
-                    .map(|x| clip_str(x, 32_768))
+                    .map(ToOwned::to_owned)
                 {
-                    req_obj.insert(field.into(), Value::String(s));
+                    if orig.chars().count() > 32_768 {
+                        req_truncated = true;
+                    }
+                    req_obj.insert(field.into(), Value::String(clip_str(&orig, 32_768)));
                 }
+            }
+            if req_truncated {
+                req_obj.insert("drawer_body_truncated".into(), Value::Bool(true));
             }
         }
         if let Some(resp_obj) = parsed.get_mut("response").and_then(Value::as_object_mut) {
@@ -1362,10 +1438,43 @@ async fn read_workspace_file(
     let path = q
         .path
         .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "missing path query param"))?;
+    let mut byte_len = 0u64;
+    let mut truncated = false;
+    let mut binary = false;
+    if !path.starts_with("artifact:") && !path.starts_with("repo:") && !path.starts_with("binary:")
+    {
+        let ws_dir = broker.store().workspace_dir();
+        let norm_rel = holmes_runtime::normalize_workspace_rel_path(&path);
+        if let Ok(real_p) = holmes_runtime::resolve_jailed_path(&ws_dir, norm_rel, true)
+            && let Ok(meta) = std::fs::metadata(&real_p)
+        {
+            byte_len = meta.len();
+            truncated = byte_len > 512 * 1024;
+            if let Ok(f) = std::fs::File::open(&real_p) {
+                use std::io::Read;
+                let mut sample = Vec::with_capacity(8192);
+                if f.take(65_536).read_to_end(&mut sample).is_ok() {
+                    binary = sample.contains(&0) || std::str::from_utf8(&sample).is_err();
+                }
+            }
+        }
+    }
     let content = broker
         .fs_read(&path, None, None)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(json!({ "path": path, "content": content })))
+    if byte_len == 0 {
+        byte_len = content.len() as u64;
+    }
+    if content.contains("[TRUNCATED: file is ") {
+        truncated = true;
+    }
+    Ok(Json(json!({
+        "path": path,
+        "content": content,
+        "byte_len": byte_len,
+        "truncated": truncated,
+        "binary": binary,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1376,6 +1485,10 @@ struct WriteWorkspaceFileReq {
     append: bool,
     #[serde(default)]
     replace: bool,
+    #[serde(default)]
+    base_content: Option<String>,
+    #[serde(default)]
+    delete_role: Option<String>,
 }
 
 async fn write_workspace_file(
@@ -1386,6 +1499,35 @@ async fn write_workspace_file(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let norm_path = holmes_runtime::normalize_workspace_rel_path(&req.path).to_string();
+    if !req.append && req.content.contains("[TRUNCATED: file is ") {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "refusing to overwrite workspace file with a 512 KB truncated preview (#65)",
+        ));
+    }
+    if !req.append {
+        let ws_dir = broker.store().workspace_dir();
+        if let Ok(existing_p) = holmes_runtime::resolve_jailed_path(&ws_dir, &norm_path, true)
+            && let Ok(f) = std::fs::File::open(&existing_p)
+        {
+            use std::io::Read;
+            let mut sample = Vec::with_capacity(4096);
+            if f.take(16_384).read_to_end(&mut sample).is_ok()
+                && (sample.contains(&0) || std::str::from_utf8(&sample).is_err())
+            {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    "refusing text editor overwrite on binary workspace file (#65)",
+                ));
+            }
+        }
+    }
+    let delete_role_clean = req
+        .delete_role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let prog_id_opt = broker
         .store()
         .read_arc()
@@ -1396,10 +1538,22 @@ async fn write_workspace_file(
         broker.fs_append(
             ActorRole::Operator,
             "operator",
-            &req.path,
+            &norm_path,
             req.content.as_bytes(),
         )
-    } else if req.path == "auth_profiles.json" && !req.replace {
+    } else if norm_path.eq_ignore_ascii_case("auth_profiles.json")
+        && let Some(role) = delete_role_clean
+    {
+        let existing_case = broker.fs_read("auth_profiles.json", None, None).ok();
+        let next_json = crate::remove_auth_profile_by_role(existing_case.as_deref(), role)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        broker.fs_write(
+            ActorRole::Operator,
+            "operator",
+            "auth_profiles.json",
+            next_json.as_bytes(),
+        )
+    } else if norm_path.eq_ignore_ascii_case("auth_profiles.json") && !req.replace {
         // Non-destructively merge incoming profiles onto BOTH local Case vault and Program vault (#4).
         let existing_case = broker.fs_read("auth_profiles.json", None, None).ok();
         let existing_prog = prog_id_opt.as_deref().and_then(|pid| {
@@ -1418,10 +1572,10 @@ async fn write_workspace_file(
         broker.fs_write(
             ActorRole::Operator,
             "operator",
-            &req.path,
+            "auth_profiles.json",
             merged.as_bytes(),
         )
-    } else if req.path == "auth_profiles.json" && req.replace {
+    } else if norm_path.eq_ignore_ascii_case("auth_profiles.json") && req.replace {
         let parsed = crate::parse_auth_profiles_list(&req.content)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         let normalized = serde_json::to_string_pretty(&parsed)
@@ -1429,54 +1583,109 @@ async fn write_workspace_file(
         broker.fs_write(
             ActorRole::Operator,
             "operator",
-            &req.path,
+            "auth_profiles.json",
             normalized.as_bytes(),
         )
-    } else if req.path == "RECON_STATE.md" && !req.replace {
+    } else if norm_path.eq_ignore_ascii_case("RECON_STATE.md") && !req.replace {
         let existing_case = broker.fs_read("RECON_STATE.md", None, None).ok();
-        let merged = crate::merge_recon_markdown(existing_case.as_deref(), &req.content);
+        let merged = crate::merge_recon_markdown_three_way(
+            req.base_content.as_deref(),
+            existing_case.as_deref(),
+            &req.content,
+        );
         broker.fs_write(
             ActorRole::Operator,
             "operator",
-            &req.path,
+            "RECON_STATE.md",
             merged.as_bytes(),
         )
     } else {
         broker.fs_write(
             ActorRole::Operator,
             "operator",
-            &req.path,
+            &norm_path,
             req.content.as_bytes(),
         )
     }
     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     // Sync shared AssetProgram files non-destructively whenever `auth_profiles.json` or `RECON_STATE.md` is updated!
-    if matches!(req.path.as_str(), "auth_profiles.json" | "RECON_STATE.md")
+    if (norm_path.eq_ignore_ascii_case("auth_profiles.json")
+        || norm_path.eq_ignore_ascii_case("RECON_STATE.md"))
         && let Ok(st) = broker.store().read_arc()
     {
+        let canonical_shared = if norm_path.eq_ignore_ascii_case("auth_profiles.json") {
+            "auth_profiles.json"
+        } else {
+            "RECON_STATE.md"
+        };
         if let Some(pid) = st.program_id.as_deref()
-            && let Ok(latest_txt) = broker.fs_read(&req.path, None, None)
+            && let Ok(latest_txt) = broker.fs_read(canonical_shared, None, None)
         {
             let pstore = state.program_store();
-            let to_sync = if req.replace {
-                latest_txt
-            } else if req.path == "auth_profiles.json" {
+            if canonical_shared == "auth_profiles.json"
+                && let Some(role) = delete_role_clean
+            {
                 let prev = pstore.read_shared_file(pid, "auth_profiles.json");
-                crate::merge_auth_profiles_json(prev.as_deref(), &latest_txt).unwrap_or(latest_txt)
+                if let Ok(cleaned_prog) = crate::remove_auth_profile_by_role(prev.as_deref(), role)
+                {
+                    let _ = pstore.write_shared_file(pid, "auth_profiles.json", &cleaned_prog);
+                }
+                // Also remove the deleted role from sibling Cases in the same Program so `/api/overview`
+                // upward merge never resurrects it (#67.3)!
+                for (sib_id, sib_dir) in state.list_case_dirs() {
+                    if sib_id == id {
+                        continue;
+                    }
+                    let is_sib = CaseStore::new(&sib_dir)
+                        .read_arc()
+                        .ok()
+                        .is_some_and(|s| s.program_id.as_deref() == Some(pid));
+                    if !is_sib {
+                        continue;
+                    }
+                    if let Some(sib_broker) = state.ensure_live_broker(&sib_id).await {
+                        let cur_sib = sib_broker.fs_read("auth_profiles.json", None, None).ok();
+                        if let Ok(cleaned_sib) =
+                            crate::remove_auth_profile_by_role(cur_sib.as_deref(), role)
+                        {
+                            let _ = sib_broker.fs_write(
+                                ActorRole::Operator,
+                                "operator",
+                                "auth_profiles.json",
+                                cleaned_sib.as_bytes(),
+                            );
+                        }
+                    }
+                }
             } else {
-                let prev = pstore.read_shared_file(pid, "RECON_STATE.md");
-                crate::merge_recon_markdown(prev.as_deref(), &latest_txt)
-            };
-            let _ = pstore.write_shared_file(pid, &req.path, &to_sync);
+                let to_sync = if canonical_shared == "auth_profiles.json" {
+                    if req.replace {
+                        latest_txt
+                    } else {
+                        let prev = pstore.read_shared_file(pid, "auth_profiles.json");
+                        crate::merge_auth_profiles_json(prev.as_deref(), &latest_txt)
+                            .unwrap_or(latest_txt)
+                    }
+                } else {
+                    // Case-level RECON_STATE.md edits NEVER clobber sibling Cases' notes in Program-level
+                    // RECON_STATE.md even if `replace == true` (#65, #66)!
+                    let prev = pstore.read_shared_file(pid, "RECON_STATE.md");
+                    crate::merge_recon_markdown_three_way(
+                        req.base_content.as_deref(),
+                        prev.as_deref(),
+                        &latest_txt,
+                    )
+                };
+                let _ = pstore.write_shared_file(pid, canonical_shared, &to_sync);
+            }
         }
-        if req.path == "auth_profiles.json"
+        if canonical_shared == "auth_profiles.json"
             && broker
                 .fs_read("auth_profiles.json", None, None)
                 .ok()
                 .and_then(|s| crate::parse_auth_profiles_list(&s).ok())
                 .is_some_and(|v| !v.is_empty())
-            && let Some(first_target) = st.targets.keys().next().cloned()
         {
             let _ = broker.store().record_primitive(
                 ActorRole::Operator,
@@ -1484,7 +1693,7 @@ async fn write_workspace_file(
                 holmes_kernel::Primitive {
                     id: "prim-vault-auth".into(),
                     kind: "auth_session".into(),
-                    target: first_target,
+                    target: "*".into(),
                     summary:
                         "Operator supplied multi-role session credentials in auth_profiles.json"
                             .into(),
@@ -2253,7 +2462,8 @@ async fn add_case_ban(
     })
     .await
     .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
-    // Take effect immediately for queued work instead of waiting for the next Lead turn.
+    // Take effect immediately for queued work AND already-open EgressProxy CONNECT tunnels (#70.1)!
+    broker.abort_proxy_for_ban(&rule).await;
     holmes_agent::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
     let _ = broker.events().send(RuntimeEvent::CaseUpdated {
         case_id: updated.case_id.clone(),
@@ -2281,6 +2491,16 @@ async fn lift_case_ban(
     Ok(Json(json!({ "revision": updated.revision })))
 }
 
+fn core_policy_fields_match(a: &BoundaryPolicy, b: &BoundaryPolicy) -> bool {
+    let mut ca = a.clone();
+    let mut cb = b.clone();
+    ca.deny_rules.clear();
+    cb.deny_rules.clear();
+    ca.approved_patterns.clear();
+    cb.approved_patterns.clear();
+    serde_json::to_value(&ca).ok() == serde_json::to_value(&cb).ok()
+}
+
 #[derive(Deserialize)]
 struct PatchPolicyReq {
     expected_revision: u64,
@@ -2288,6 +2508,8 @@ struct PatchPolicyReq {
     reason: String,
     #[serde(default)]
     replace_approved_patterns: bool,
+    #[serde(default)]
+    base_policy: Option<BoundaryPolicy>,
 }
 
 async fn patch_policy(
@@ -2305,10 +2527,23 @@ async fn patch_policy(
         .and_then(|s| s.policy.normalized_upstream_proxy())
         .is_some();
 
-    // Retry on concurrent revision conflicts while preserving concurrently added bans / approved patterns (#2, #18).
+    // Retry on concurrent revision conflicts ONLY when concurrent events touched non-core fields
+    // (e.g. chat/API bans or interactive approvals); if another operator modified core policy
+    // settings (rate limit, sandbox, upstream proxy) relative to `base_policy`, return 409 (#72)!
     let base_policy = req.policy;
+    let baseline = req.base_policy;
     let reason = req.reason;
     let replace_patterns = req.replace_approved_patterns;
+    if let Some(ref orig) = baseline
+        && let Ok(latest) = broker.store().read_arc()
+        && !core_policy_fields_match(&latest.policy, orig)
+        && !core_policy_fields_match(&latest.policy, &base_policy)
+    {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "Policy settings were modified concurrently by another operator; refresh before saving.",
+        ));
+    }
     let updated = match broker.store().update_policy(
         req.expected_revision,
         base_policy.clone(),
@@ -2316,6 +2551,16 @@ async fn patch_policy(
     ) {
         Ok(st) => st,
         Err(holmes_kernel::Error::Conflict { .. }) => {
+            if let Some(ref orig) = baseline
+                && let Ok(latest) = broker.store().read_arc()
+                && !core_policy_fields_match(&latest.policy, orig)
+                && !core_policy_fields_match(&latest.policy, &base_policy)
+            {
+                return Err(api_err(
+                    StatusCode::CONFLICT,
+                    "Policy settings were modified concurrently by another operator; refresh before saving.",
+                ));
+            }
             edit_policy_with_retry(&broker, |rev| {
                 let latest = broker.store().read_arc()?;
                 let mut merged = base_policy.clone();
@@ -2775,13 +3020,35 @@ fn anonymize_url_path_template(raw_url_or_target: &str) -> String {
     }
 }
 
+fn mp_email_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b")
+            .expect("valid mp_email_regex")
+    })
+}
+
+fn mp_phone_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?:\+?86[-\s]?)?1[3-9]\d{9}\b").expect("valid mp_phone_regex")
+    })
+}
+
 fn scrub_mind_palace_text(
     case_state: &holmes_kernel::CaseState,
     finding_target: &str,
     raw: &str,
 ) -> String {
     let mut out = report::redact_inline_credentials_in_text(raw);
+    out = mp_email_regex()
+        .replace_all(&out, "<redacted-email>")
+        .into_owned();
+    out = mp_phone_regex()
+        .replace_all(&out, "<redacted-phone>")
+        .into_owned();
     let mut sensitive_terms: Vec<(String, &'static str)> = Vec::new();
+    let mut wildcard_roots: Vec<String> = Vec::new();
     let collect_url_terms = |u_str: &str, terms: &mut Vec<(String, &'static str)>| {
         let clean = u_str.trim().strip_prefix("origin:").unwrap_or(u_str.trim());
         if let Ok(u) = url::Url::parse(clean) {
@@ -2803,6 +3070,7 @@ fn scrub_mind_palace_text(
             TargetSpec::DomainWildcard { pattern, .. } => {
                 let dom = pattern.trim().trim_start_matches("*.");
                 if dom.len() >= 3 {
+                    wildcard_roots.push(dom.to_ascii_lowercase());
                     sensitive_terms.push((pattern.trim().to_string(), "<target-wildcard>"));
                     sensitive_terms.push((dom.to_string(), "<target-domain>"));
                 }
@@ -2825,11 +3093,26 @@ fn scrub_mind_palace_text(
             _ => {}
         }
     }
-    // Also scrub any generic `http(s)://<host>[:port]` hostnames appearing inline in summary/impact!
+    // Scrub full subdomains matching `*.root` (`sub1.sub2.root` -> `<target-domain>`) so subdomain labels
+    // never leak into Mind Palace (#72)!
+    for root in &wildcard_roots {
+        let pat = format!(r"(?i)\b(?:[a-z0-9-]+\.)+{}\b", regex::escape(root));
+        if let Ok(re) = regex::Regex::new(&pat) {
+            out = re.replace_all(&out, "<target-domain>").into_owned();
+        }
+    }
+    // Also scrub any generic `http(s)://<host>[:port]` hostnames appearing inline in summary/impact,
+    // advancing strictly along UTF-8 char boundaries so `https://目标站` or trailing `https://` NEVER panics (#61)!
     for scheme in ["https://", "http://"] {
         let mut idx = 0usize;
-        while let Some(rel) = out[idx..].find(scheme) {
+        while idx < out.len() {
+            let Some(rel) = out[idx..].find(scheme) else {
+                break;
+            };
             let h_start = idx + rel + scheme.len();
+            if h_start >= out.len() {
+                break;
+            }
             let rest = &out[h_start..];
             let h_len = rest
                 .bytes()
@@ -2840,8 +3123,11 @@ fn scrub_mind_palace_text(
             if h_len > 0 && &rest[..h_len] != "<target-host>" {
                 out.replace_range(h_start..h_start + h_len, "<target-host>");
                 idx = h_start + "<target-host>".len();
+            } else if h_len > 0 {
+                idx = h_start + h_len;
             } else {
-                idx = h_start + h_len.max(1);
+                let next_char_len = rest.chars().next().map(char::len_utf8).unwrap_or(1);
+                idx = h_start + next_char_len;
             }
         }
     }
@@ -2942,17 +3228,12 @@ async fn sign_finding(
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
     let _ = req.expected_revision;
-    let updated = broker
-        .store()
-        .sign_finding_latest(&fid, req.approved, req.reason)
-        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
 
-    // Auto-distill operator-approved findings into the platform Mind Palace with strict
-    // host/credential desensitization and AssetProgram-scoped `allowed_case_ids` (#51, #6, #25.15)!
-    let mut mp_published = false;
-    let mut mp_warning: Option<String> = None;
-    if req.approved
-        && let Some(finding) = updated.findings.get(&fid)
+    // Pre-build desensitized Mind Palace card BEFORE appending `FindingSigned` so any unexpected
+    // error happens prior to ledger commit instead of stranding a Signed finding (#61)!
+    let pre_card_and_acl: Option<(EpisodicCard, BTreeSet<String>)> = if req.approved
+        && let Ok(pre_state) = broker.store().read_arc()
+        && let Some(finding) = pre_state.findings.get(&fid)
     {
         let slug = |s: &str| -> String {
             s.chars()
@@ -2966,39 +3247,37 @@ async fn sign_finding(
                 .take(24)
                 .collect()
         };
-        let card_id = format!("card-{}-{}", slug(&updated.case_id), slug(&finding.id));
+        let card_id = format!("card-{}-{}", slug(&pre_state.case_id), slug(&finding.id));
         let mut tags = BTreeSet::new();
         tags.insert(format!("{:?}", finding.class).to_ascii_lowercase());
         if let Some(ref cwe) = finding.cwe {
             tags.insert(cwe.to_ascii_lowercase());
         }
-
         let safe_title = truncate_utf8_bytes(
-            &scrub_mind_palace_text(&updated, &finding.target, &finding.title),
+            &scrub_mind_palace_text(&pre_state, &finding.target, &finding.title),
             240,
         );
         let safe_mech = truncate_utf8_bytes(
-            &scrub_mind_palace_text(&updated, &finding.target, &finding.summary),
+            &scrub_mind_palace_text(&pre_state, &finding.target, &finding.summary),
             3800,
         );
         let safe_inv = truncate_utf8_bytes(
-            &scrub_mind_palace_text(&updated, &finding.target, &finding.impact),
+            &scrub_mind_palace_text(&pre_state, &finding.target, &finding.impact),
             480,
         );
         let safe_ver_hint = truncate_utf8_bytes(
             &distill_desensitized_verification_hint(
                 &finding.verification,
-                &updated,
+                &pre_state,
                 &finding.target,
             ),
             3800,
         );
         let safe_signal = anonymize_url_path_template(&finding.target);
 
-        // Restrict visibility to sibling Cases within the same AssetProgram (never empty global wildcard!).
         let mut allowed_cases = BTreeSet::new();
-        allowed_cases.insert(updated.case_id.clone());
-        if let Some(ref pid) = updated.program_id {
+        allowed_cases.insert(pre_state.case_id.clone());
+        if let Some(ref pid) = pre_state.program_id {
             if let Ok(prog) = state.program_store().load(pid) {
                 for sc in prog.source_cases {
                     allowed_cases.insert(sc);
@@ -3014,19 +3293,33 @@ async fn sign_finding(
                 }
             }
         }
+        Some((
+            EpisodicCard {
+                id: card_id,
+                title: safe_title,
+                class: finding.class,
+                mechanism: safe_mech,
+                invariant_pattern: safe_inv,
+                signals: vec![safe_signal],
+                verification_hint: safe_ver_hint,
+                tags,
+                source_case_id: pre_state.case_id.clone(),
+                published_at_ms: now_ms(),
+            },
+            allowed_cases,
+        ))
+    } else {
+        None
+    };
 
-        let card = EpisodicCard {
-            id: card_id,
-            title: safe_title,
-            class: finding.class,
-            mechanism: safe_mech,
-            invariant_pattern: safe_inv,
-            signals: vec![safe_signal],
-            verification_hint: safe_ver_hint,
-            tags,
-            source_case_id: updated.case_id.clone(),
-            published_at_ms: now_ms(),
-        };
+    let updated = broker
+        .store()
+        .sign_finding_latest(&fid, req.approved, req.reason)
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+
+    let mut mp_published = false;
+    let mut mp_warning: Option<String> = None;
+    if let Some((card, allowed_cases)) = pre_card_and_acl {
         let mp = MindPalaceStore::new(state.mind_palace_dir());
         match mp.publish(MindPalaceKind::EpisodicCard, card, None, allowed_cases, 365) {
             Ok(_) => mp_published = true,
@@ -3239,6 +3532,8 @@ struct PublishMpReq {
     #[serde(default)]
     allowed_case_ids: BTreeSet<String>,
     source_case_id: String,
+    #[serde(default)]
+    program_id: Option<String>,
     #[serde(default = "default_ttl")]
     ttl_days: u64,
 }
@@ -3252,28 +3547,64 @@ async fn publish_mind_palace(
     Json(req): Json<PublishMpReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mp = MindPalaceStore::new(state.mind_palace_dir());
-    // Scrub inline credentials and enforce UTF-8 byte bounds so long Chinese findings never 400 (#25.15, #51).
-    let card_state = state
-        .case_dir(&req.source_case_id)
-        .and_then(|d| CaseStore::new(d).read_arc().ok());
+    let src_trimmed = req.source_case_id.trim();
+    let is_manual_card =
+        src_trimmed.is_empty() || matches!(src_trimmed, "manual" | "operator-manual");
+    // Scrub inline credentials and enforce UTF-8 byte bounds so long Chinese findings never 400 (#25.15, #51, #61).
+    let card_state = (!is_manual_card)
+        .then(|| {
+            state
+                .case_dir(src_trimmed)
+                .and_then(|d| CaseStore::new(d).read_arc().ok())
+        })
+        .flatten();
     let scrub = |txt: &str| -> String {
         match &card_state {
             Some(st) => scrub_mind_palace_text(st, "", txt),
-            None => report::redact_inline_credentials_in_text(txt),
+            None => {
+                let r = report::redact_inline_credentials_in_text(txt);
+                let r = mp_email_regex().replace_all(&r, "<redacted-email>");
+                mp_phone_regex()
+                    .replace_all(&r, "<redacted-phone>")
+                    .into_owned()
+            }
         }
     };
     let mut allowed = req.allowed_case_ids;
-    if allowed.is_empty() && !req.source_case_id.trim().is_empty() && req.source_case_id != "manual"
-    {
-        allowed.insert(req.source_case_id.clone());
-        if let Some(ref st) = card_state
-            && let Some(ref pid) = st.program_id
-            && let Ok(prog) = state.program_store().load(pid)
+    if allowed.is_empty() {
+        if let Some(ref explicit_pid) = req
+            .program_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            for sc in prog.source_cases {
-                allowed.insert(sc);
+            if let Ok(prog) = state.program_store().load(explicit_pid) {
+                for sc in prog.source_cases {
+                    allowed.insert(sc);
+                }
+            }
+            for (cid, dir) in state.list_case_dirs() {
+                if CaseStore::new(dir)
+                    .read_arc()
+                    .ok()
+                    .is_some_and(|s| s.program_id.as_deref() == Some(*explicit_pid))
+                {
+                    allowed.insert(cid);
+                }
+            }
+        } else if !is_manual_card {
+            allowed.insert(src_trimmed.to_string());
+            if let Some(ref st) = card_state
+                && let Some(ref pid) = st.program_id
+                && let Ok(prog) = state.program_store().load(pid)
+            {
+                for sc in prog.source_cases {
+                    allowed.insert(sc);
+                }
             }
         }
+        // Manual cards published from the global Mind Palace console (`"manual"` / `"operator-manual"`)
+        // without a `program_id` keep `allowed` empty so all Cases can search them (#67.2)!
     }
     let card = EpisodicCard {
         id: req.id,
@@ -3476,11 +3807,17 @@ async fn add_mcp(
     State(state): State<AppState>,
     Json(cfg): Json<McpServerConfig>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let tools = state
-        .mcp_registry
-        .connect_server(&cfg)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let connected_tools = if cfg.is_active() {
+        let tools = state
+            .mcp_registry
+            .connect_server(&cfg)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        tools.len()
+    } else {
+        let _ = state.mcp_registry.remove_server(&cfg.name).await;
+        0
+    };
     let mut list = state.mcp_configs.lock().await;
     if let Some(existing) = list.iter_mut().find(|c| c.name == cfg.name) {
         *existing = cfg;
@@ -3490,7 +3827,7 @@ async fn add_mcp(
     state
         .save_mcp_configs_disk(&list)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "connected_tools": tools.len() })))
+    Ok(Json(json!({ "connected_tools": connected_tools })))
 }
 
 async fn delete_mcp(

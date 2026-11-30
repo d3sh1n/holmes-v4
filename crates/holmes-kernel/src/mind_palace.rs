@@ -305,12 +305,29 @@ impl MindPalaceStore {
                 card.id
             )));
         }
-        // Reclaim expired and revoked slots (excluding the incoming id already checked above)
-        // so long-running deployments do not hit the 1024-entry ceiling on dead entries.
-        doc.entries
-            .retain(|_, e| !e.revoked && e.expires_at_ms > now);
+        // Reclaim expired entries while preserving unexpired `revoked = true` tombstones (`#72`)
+        // so revoking an entry ID and publishing another card never allows that revoked ID to
+        // be silently resurrected before its TTL expires.
+        doc.entries.retain(|_, e| e.expires_at_ms > now);
+        let revoked_count = doc.entries.values().filter(|e| e.revoked).count();
+        if revoked_count > MAX_ENTRIES {
+            let mut revoked_ids: Vec<(u64, String)> = doc
+                .entries
+                .values()
+                .filter(|e| e.revoked)
+                .map(|e| (e.published_at_ms, e.id.clone()))
+                .collect();
+            revoked_ids.sort();
+            for (_, rid) in revoked_ids.into_iter().take(revoked_count - MAX_ENTRIES) {
+                doc.entries.remove(&rid);
+            }
+        }
+        let active_count = doc.entries.values().filter(|e| !e.revoked).count();
         ensure(
-            doc.entries.contains_key(&card.id) || doc.entries.len() < MAX_ENTRIES,
+            doc.entries
+                .get(&card.id)
+                .is_some_and(|existing| !existing.revoked)
+                || active_count < MAX_ENTRIES,
             "Mind Palace entry limit reached",
         )?;
         let expires_at_ms = now.saturating_add(ttl_days.saturating_mul(DAY_MS));

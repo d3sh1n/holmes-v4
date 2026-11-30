@@ -74,6 +74,8 @@ pub struct AssetProgram {
     pub suppressed_target_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub rejected_asset_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub promoted_asset_ids: BTreeSet<String>,
     #[serde(default = "default_auto_promote")]
     pub auto_promote_high_confidence_assets: bool,
     #[serde(default = "default_osint_allowed_hosts")]
@@ -407,6 +409,17 @@ pub fn extract_apex_domain(host: &str) -> String {
             || trimmed.ends_with(".myqcloud.com"))
             && parts.len() >= 4
         {
+            let svc = parts[parts.len() - 4];
+            let reg = parts[parts.len() - 3];
+            if parts.len() >= 5
+                && (reg.contains('-')
+                    || matches!(
+                        svc,
+                        "s3" | "execute-api" | "elb" | "rds" | "oss" | "cos" | "lambda-url"
+                    ))
+            {
+                return parts[parts.len() - 5..].join(".");
+            }
             return parts[parts.len() - 4..].join(".");
         }
         if parts.len() >= 3 {
@@ -550,7 +563,12 @@ impl AssetProgramStore {
             return Err(Error::NotInitialized);
         }
         let bytes = fs::read(&path)?;
-        let prog: AssetProgram = serde_json::from_slice(&bytes)?;
+        let mut prog: AssetProgram = serde_json::from_slice(&bytes)?;
+        // Sanitize legacy invalid `osint_allowed_hosts` entries on load so `sync_from_case`
+        // never fails validation on pre-upgrade `program.json` files (`#72`).
+        prog.osint_allowed_hosts
+            .retain(|h| validate_osint_hosts(std::slice::from_ref(h)).is_ok());
+        prog.osint_allowed_hosts.truncate(128);
         Ok(prog)
     }
 
@@ -579,9 +597,17 @@ impl AssetProgramStore {
             let p = entry.path().join("program.json");
             if p.is_file()
                 && let Some(id) = entry.file_name().to_str()
-                && let Ok(prog) = self.load(id)
             {
-                out.push(prog);
+                match self.load(id) {
+                    Ok(prog) => out.push(prog),
+                    Err(Error::Json(_)) => {
+                        let bak = entry
+                            .path()
+                            .join(format!("program.json.corrupt-{}.bak", unix_millis()));
+                        let _ = fs::copy(&p, &bak);
+                    }
+                    Err(_) => {}
+                }
             }
         }
         out.sort_by(|a, b| {
@@ -610,7 +636,28 @@ impl AssetProgramStore {
         auto_promote_high_confidence_assets: Option<bool>,
         osint_allowed_hosts: Option<Vec<String>>,
     ) -> Result<AssetProgram> {
-        ensure(valid_id(id), "program_id is invalid")?;
+        ensure(
+            valid_id(id) && !id.starts_with('.'),
+            "program_id is invalid",
+        )?;
+        let name_str = name.into();
+        ensure(!name_str.trim().is_empty(), "program name is required")?;
+        ensure(
+            !targets.is_empty() && targets.len() <= MAX_CASE_TARGETS,
+            "AssetProgram requires between 1 and 256 targets",
+        )?;
+        if let Some(ref hosts) = osint_allowed_hosts {
+            validate_osint_hosts(hosts)?;
+        }
+        for raw_t in &targets {
+            raw_t.clone().normalize_user_input().validate()?;
+        }
+        if self.exists(id) {
+            return Err(Error::Conflict {
+                expected: 0,
+                actual: 1,
+            });
+        }
         let lock = self.open_program_lock(id)?;
         lock.lock_exclusive()?;
         match self.load_unlocked(id) {
@@ -625,7 +672,7 @@ impl AssetProgramStore {
         }
         self.upsert_unlocked(
             id,
-            name.into(),
+            name_str,
             description.into(),
             targets,
             auto_promote_high_confidence_assets,
@@ -642,12 +689,29 @@ impl AssetProgramStore {
         auto_promote_high_confidence_assets: Option<bool>,
         osint_allowed_hosts: Option<Vec<String>>,
     ) -> Result<AssetProgram> {
-        ensure(valid_id(id), "program_id is invalid")?;
+        ensure(
+            valid_id(id) && !id.starts_with('.'),
+            "program_id is invalid",
+        )?;
+        let name_str = name.into();
+        ensure(!name_str.trim().is_empty(), "program name is required")?;
+        if let Some(ref hosts) = osint_allowed_hosts {
+            validate_osint_hosts(hosts)?;
+        }
+        for raw_t in &targets {
+            raw_t.clone().normalize_user_input().validate()?;
+        }
+        if !self.exists(id) {
+            ensure(
+                !targets.is_empty(),
+                "AssetProgram requires at least one authorized target",
+            )?;
+        }
         let lock = self.open_program_lock(id)?;
         lock.lock_exclusive()?;
         self.upsert_unlocked(
             id,
-            name.into(),
+            name_str,
             description.into(),
             targets,
             auto_promote_high_confidence_assets,
@@ -677,6 +741,7 @@ impl AssetProgramStore {
                 targets: BTreeMap::new(),
                 suppressed_target_keys: BTreeSet::new(),
                 rejected_asset_ids: BTreeSet::new(),
+                promoted_asset_ids: BTreeSet::new(),
                 auto_promote_high_confidence_assets: false,
                 osint_allowed_hosts: default_osint_allowed_hosts(),
                 discovered_assets: BTreeMap::new(),
@@ -777,6 +842,7 @@ impl AssetProgramStore {
                 asset.decision_reason = Some(reason);
             }
             prog.rejected_asset_ids.remove(asset_id);
+            prog.promoted_asset_ids.insert(asset_id.to_string());
             prog.suppressed_target_keys.remove(&target_key.1);
             prog.targets.insert(target_key.1, target_key.0);
         } else {
@@ -784,6 +850,7 @@ impl AssetProgramStore {
                 asset.status = AssetPromotionStatus::Rejected;
                 asset.decision_reason = Some(reason);
             }
+            prog.promoted_asset_ids.remove(asset_id);
             prog.rejected_asset_ids.insert(asset_id.to_string());
             prog.suppressed_target_keys.insert(target_key.1.clone());
             if prog.targets.len() > 1 {
@@ -817,6 +884,7 @@ impl AssetProgramStore {
                     targets: state.targets.clone(),
                     suppressed_target_keys: state.suppressed_target_keys.clone(),
                     rejected_asset_ids: BTreeSet::new(),
+                    promoted_asset_ids: BTreeSet::new(),
                     auto_promote_high_confidence_assets: state
                         .policy
                         .auto_promote_high_confidence_assets,
@@ -885,9 +953,12 @@ impl AssetProgramStore {
                     changed = true;
                 }
                 Some(prev) if prev.status != asset.status => {
-                    // Never allow a child Case's stale Pending/Promoted status to overwrite an
-                    // explicit Program-level Rejected decision (`#26`).
-                    if prev.status == AssetPromotionStatus::Rejected {
+                    // Never allow a child Case's stale status to overwrite an explicit Program-level
+                    // Rejected (`#26`) OR sticky Promoted (`#72`) decision!
+                    if prev.status == AssetPromotionStatus::Rejected
+                        || (prev.status == AssetPromotionStatus::Promoted
+                            && prog.promoted_asset_ids.contains(aid))
+                    {
                         continue;
                     }
                     let k = asset.target.canonical_key();

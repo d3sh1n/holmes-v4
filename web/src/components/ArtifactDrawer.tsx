@@ -9,6 +9,7 @@ interface HttpCaptureShape {
     headers?: Record<string, string>;
     body?: string | null;
     body_preview?: string | null;
+    drawer_body_truncated?: boolean;
   };
   response: {
     status: number;
@@ -493,7 +494,12 @@ export function ArtifactDrawer({
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={repBusy}
+                      disabled={repBusy || Boolean(httpCap?.request?.drawer_body_truncated)}
+                      title={
+                        httpCap?.request?.drawer_body_truncated
+                          ? "Request body exceeded preview cap and was truncated; edit or send via CLI/Python instead."
+                          : undefined
+                      }
                       onClick={() => void handleSendReplay()}
                     >
                       {repBusy ? t(lang, "replaying") : t(lang, "sendReplay")}

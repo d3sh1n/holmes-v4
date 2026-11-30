@@ -293,6 +293,84 @@ impl TargetSpec {
         }
     }
 
+    /// Normalize legacy target fields recorded by older binaries (`7230ae3` and earlier) during
+    /// ledger replay so historical `events.jsonl` entries never fail `Corrupt` after validation
+    /// tightening (`#57`).
+    pub fn normalize_for_replay(&self) -> Self {
+        match self {
+            Self::DomainWildcard {
+                pattern,
+                exclude_hosts,
+                notes,
+            } => {
+                let norm_excl = exclude_hosts
+                    .iter()
+                    .map(|ex| {
+                        let s = ex.trim().to_ascii_lowercase();
+                        if let Some(rest) = s.strip_prefix("*.") {
+                            let h = normalize_rule_host(rest);
+                            if h.is_empty() {
+                                String::new()
+                            } else {
+                                format!("*.{h}")
+                            }
+                        } else {
+                            normalize_rule_host(&s)
+                        }
+                    })
+                    .filter(|ex| {
+                        let check = ex.strip_prefix("*.").unwrap_or(ex.as_str());
+                        is_valid_domain_label_sequence(check)
+                    })
+                    .take(128)
+                    .collect();
+                Self::DomainWildcard {
+                    pattern: pattern.trim().to_ascii_lowercase(),
+                    exclude_hosts: norm_excl,
+                    notes: notes.clone(),
+                }
+            }
+            Self::HostPort {
+                host,
+                port,
+                protocol,
+            } => {
+                let trimmed = host.trim();
+                if let Some(rest) = trimmed.strip_prefix('[')
+                    && let Some((ipv6_part, after)) = rest.split_once(']')
+                {
+                    let parsed_port = after
+                        .strip_prefix(':')
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .filter(|p| *p > 0)
+                        .or(*port);
+                    return Self::HostPort {
+                        host: ipv6_part.to_string(),
+                        port: parsed_port,
+                        protocol: protocol.clone(),
+                    };
+                }
+                if let Some((h, port_s)) = trimmed.rsplit_once(':')
+                    && !h.contains(':')
+                    && let Ok(p) = port_s.parse::<u16>()
+                    && p > 0
+                {
+                    return Self::HostPort {
+                        host: h.to_string(),
+                        port: port.or(Some(p)),
+                        protocol: protocol.clone(),
+                    };
+                }
+                Self::HostPort {
+                    host: trimmed.trim_matches(['[', ']']).to_string(),
+                    port: *port,
+                    protocol: protocol.clone(),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Organization {
@@ -558,7 +636,7 @@ fn is_valid_domain_label_sequence(domain: &str) -> bool {
     })
 }
 
-pub(crate) fn host_matches_domain_rule(host_lc: &str, rule: &str) -> bool {
+pub fn host_matches_domain_rule(host_lc: &str, rule: &str) -> bool {
     let norm = rule.trim().trim_end_matches('.').to_ascii_lowercase();
     if norm.is_empty() {
         return false;
@@ -788,6 +866,31 @@ fn percent_decode_once(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == 0 {
+            i += 1;
+            continue;
+        }
+        // IIS-style `%uXXXX` / `%UXXXX` Unicode escapes (`#69.5`).
+        if bytes[i] == b'%'
+            && i + 5 < bytes.len()
+            && matches!(bytes[i + 1], b'u' | b'U')
+            && let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+                (bytes[i + 2] as char).to_digit(16),
+                (bytes[i + 3] as char).to_digit(16),
+                (bytes[i + 4] as char).to_digit(16),
+                (bytes[i + 5] as char).to_digit(16),
+            )
+        {
+            let code = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+            if code != 0
+                && let Some(ch) = char::from_u32(code)
+            {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            i += 6;
+            continue;
+        }
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (
@@ -795,7 +898,11 @@ fn percent_decode_once(input: &str) -> String {
                 (bytes[i + 2] as char).to_digit(16),
             )
         {
-            out.push(((hi << 4) | lo) as u8);
+            let decoded = ((hi << 4) | lo) as u8;
+            // Strip decoded NUL (`%00`) so `/sso/sendSms%00` cannot evade an exact `/sso/sendSms` ban (`#69.5`).
+            if decoded != 0 {
+                out.push(decoded);
+            }
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -856,16 +963,24 @@ pub fn canonical_path_variants(raw_path: &str) -> Vec<String> {
     out
 }
 
-/// Lowercase, leading `/`, no trailing `/` (a bare root stays `/`).
-pub(crate) fn normalize_rule_path(path: &str) -> String {
+/// Lowercase, percent-decoded, leading `/`, no trailing `/` (a bare root stays `/`).
+pub fn normalize_rule_path(path: &str) -> String {
     let trimmed = path.trim();
     let has_glob = trimmed.ends_with('*') && trimmed != "*";
-    let core = if has_glob {
+    let raw_core = if has_glob {
         trimmed.trim_end_matches('*')
     } else {
         trimmed
     };
-    let canon = canonicalize_single_path(core, true);
+    let mut decoded_core = raw_core.replace('\0', "");
+    for _ in 0..3 {
+        let next = percent_decode_once(&decoded_core);
+        if next == decoded_core {
+            break;
+        }
+        decoded_core = next;
+    }
+    let canon = canonicalize_single_path(&decoded_core, true);
     if has_glob {
         if canon == "/" {
             "/*".to_string()
@@ -875,6 +990,35 @@ pub(crate) fn normalize_rule_path(path: &str) -> String {
     } else {
         canon
     }
+}
+
+/// True iff `pat` is a well-formed HTTP pattern grant (`<METHOD> http(s)://host[:port]/...`),
+/// preventing arbitrary shell commands or freeform text from entering `approved_patterns` (`#41.2`).
+pub fn is_valid_http_approval_pattern(pat: &str) -> bool {
+    let s = pat.trim();
+    if s.is_empty() || s.len() > 256 || s != pat {
+        return false;
+    }
+    let Some((method, url_part)) = s.split_once(' ') else {
+        return false;
+    };
+    if method.is_empty()
+        || method.len() > 16
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let bare = url_part.trim_end_matches('*');
+    if bare.chars().any(char::is_whitespace)
+        || !(bare.starts_with("http://") || bare.starts_with("https://"))
+    {
+        return false;
+    }
+    Url::parse(bare)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
 }
 
 /// Segment-aware matching: an exact rule never bleeds into a longer sibling
@@ -1053,7 +1197,10 @@ impl BoundaryPolicy {
             "approved_patterns exceeds 256 limit",
         )?;
         for pat in &self.approved_patterns {
-            ensure(valid_text(pat, 256), "approved pattern is invalid")?;
+            ensure(
+                valid_text(pat, 256) && is_valid_http_approval_pattern(pat),
+                "approved pattern must be '<METHOD> http(s)://host[:port]/path[*]' (<= 256 bytes)",
+            )?;
         }
         ensure(
             self.osint_allowed_hosts.len() <= 128,
@@ -1149,6 +1296,57 @@ impl BoundaryPolicy {
         self.deny_rules
             .iter()
             .find(|rule| rule.active && variants.iter().any(|v| rule.matches_normalized(&host, v)))
+    }
+
+    /// Normalize legacy policy fields during historical ledger replay (`#57`).
+    pub fn normalize_for_replay(&self) -> Self {
+        let mut pol = self.clone();
+        pol.max_concurrent_workers = pol.max_concurrent_workers.clamp(1, 32);
+        if let Some(rate) = pol.rate_limit_ms {
+            pol.rate_limit_ms = Some(rate.min(60_000));
+        }
+        if pol.approved_patterns.len() > 256 {
+            pol.approved_patterns = pol.approved_patterns.iter().take(256).cloned().collect();
+        }
+        pol.osint_allowed_hosts = pol
+            .osint_allowed_hosts
+            .iter()
+            .map(|h| {
+                let s = h.trim().to_ascii_lowercase();
+                if let Some(rest) = s.strip_prefix("*.") {
+                    let clean = normalize_rule_host(rest);
+                    if clean.is_empty() {
+                        String::new()
+                    } else {
+                        format!("*.{clean}")
+                    }
+                } else {
+                    normalize_rule_host(&s)
+                }
+            })
+            .filter(|h| {
+                let check = h.strip_prefix("*.").unwrap_or(h.as_str());
+                is_valid_domain_label_sequence(check)
+            })
+            .take(128)
+            .collect();
+        let mut seen_ids = BTreeSet::new();
+        let mut norm_rules = Vec::with_capacity(pol.deny_rules.len().min(128));
+        for raw_rule in &pol.deny_rules {
+            if norm_rules.len() >= 128 {
+                break;
+            }
+            let mut r = normalize_deny_rule(raw_rule.clone());
+            if !valid_id(&r.id) || !seen_ids.insert(r.id.clone()) {
+                continue;
+            }
+            if !r.path_pattern.starts_with('/') {
+                r.path_pattern = format!("/{}", r.path_pattern);
+            }
+            norm_rules.push(r);
+        }
+        pol.deny_rules = norm_rules;
+        pol
     }
 
     /// Active rule that bans every path of `host` (`/*`), if any. Used where only the

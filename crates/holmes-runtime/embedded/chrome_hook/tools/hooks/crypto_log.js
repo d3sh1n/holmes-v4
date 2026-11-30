@@ -3,8 +3,11 @@
 // 只记录，不修改加解密行为。支持在 add_init_script 预载阶段惰性捕获后续加载的库。
 (() => {
   window.__hookLog = window.__hookLog || [];
+  window.__stringifyLog = window.__stringifyLog || [];
   const MAX_EVENTS = 2000;
+  const MAX_STRINGIFY_EVENTS = 80;
   const INPUT_PREVIEW = 512;
+  const SENSITIVE_KEY_RE = /(?:pass|pwd|token|secret|auth|jwt|cookie|card|sign|cipher|encrypt|decrypt|nonce|apikey|api_key|api-key|session|credential)/i;
   let inHook = false;
   const origStringify = JSON.stringify.bind(JSON);
 
@@ -12,6 +15,12 @@
     try {
       if (window.__hookLog.length >= MAX_EVENTS) window.__hookLog.shift();
       window.__hookLog.push(e);
+    } catch (_) {}
+  };
+  const pushStringify = (e) => {
+    try {
+      if (window.__stringifyLog.length >= MAX_STRINGIFY_EVENTS) window.__stringifyLog.shift();
+      window.__stringifyLog.push(e);
     } catch (_) {}
   };
   const stackTop = () => {
@@ -167,17 +176,37 @@
     }
   };
 
-  // --- 4. JSON.stringify (bounded pre-encryption payload capture) ---
+  // --- 4. JSON.stringify (filtered pre-encryption payload capture in isolated buffer) ---
+  const hasSensitiveKey = (obj, serialized) => {
+    try {
+      if (Array.isArray(obj)) return SENSITIVE_KEY_RE.test(serialized.slice(0, 1024));
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length && i < 64; i += 1) {
+        if (SENSITIVE_KEY_RE.test(keys[i])) return true;
+      }
+      return SENSITIVE_KEY_RE.test(serialized.slice(0, 512));
+    } catch (_) {
+      return false;
+    }
+  };
   const installJsonHook = () => {
     try {
       if (JSON.stringify && !JSON.stringify.__holmesWrapped) {
         const rawStringify = JSON.stringify.bind(JSON);
-        const wrapped = function (value, ...rest) {
+        const wrapped = function stringify(value, ...rest) {
           const out = rawStringify(value, ...rest);
-          if (!inHook && typeof out === "string" && out.length >= 8 && out.length <= 16384 && value && typeof value === "object") {
+          if (
+            !inHook &&
+            typeof out === "string" &&
+            out.length >= 8 &&
+            out.length <= 16384 &&
+            value &&
+            typeof value === "object" &&
+            hasSensitiveKey(value, out)
+          ) {
             inHook = true;
             try {
-              push({
+              pushStringify({
                 type: "JSON.stringify",
                 ts: new Date().toISOString(),
                 input: out.slice(0, INPUT_PREVIEW),
@@ -190,7 +219,16 @@
           }
           return out;
         };
-        wrapped.__holmesWrapped = true;
+        try {
+          Object.defineProperty(wrapped, "__holmesWrapped", { value: true, enumerable: false });
+          Object.defineProperty(wrapped, "toString", {
+            value: () => "function stringify() { [native code] }",
+            configurable: true,
+            enumerable: false,
+          });
+        } catch (_) {
+          wrapped.__holmesWrapped = true;
+        }
         JSON.stringify = wrapped;
       }
     } catch (_) {}
@@ -238,8 +276,9 @@
       const prev = inHook;
       inHook = true;
       try {
-        const out = window.__hookLog.splice(0, window.__hookLog.length);
-        return origStringify(out);
+        const mainEvents = window.__hookLog.splice(0, window.__hookLog.length);
+        const strEvents = (window.__stringifyLog || []).splice(0, (window.__stringifyLog || []).length);
+        return origStringify(mainEvents.concat(strEvents));
       } finally {
         inHook = prev;
       }

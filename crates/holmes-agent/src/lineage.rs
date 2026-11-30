@@ -429,8 +429,12 @@ fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str, max_bytes: usi
     if let Some(calls) = value.get("tool_calls").and_then(Value::as_array) {
         calls_total = calls.len();
         let sub_header = format!("Already tried ({calls_total} call(s)):");
-        if body_budget > sub_header.len() + 64 {
-            body_budget = body_budget.saturating_sub(sub_header.len() + 64);
+        let omitted_worst_case = format!(
+            " … ({calls_total} earlier call(s) omitted for prompt budget; read full capsule artifact)"
+        );
+        let overhead = sub_header.len() + 1 + omitted_worst_case.len() + 1;
+        if body_budget > overhead {
+            body_budget = body_budget.saturating_sub(overhead);
             for call in calls.iter().rev().take(MAX_PROMPT_CALLS) {
                 let args = call.get("args").and_then(Value::as_str).unwrap_or("");
                 let artifact = call
@@ -457,22 +461,37 @@ fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str, max_bytes: usi
     }
     call_lines_rev.reverse();
 
-    let mut lines = vec![header];
-    if calls_total > 0 {
-        lines.push(format!("Already tried ({calls_total} call(s)):"));
-        if calls_total > call_lines_rev.len() {
-            lines.push(format!(
-                " … ({} earlier call(s) omitted for prompt budget; read full capsule artifact)",
-                calls_total - call_lines_rev.len()
-            ));
+    loop {
+        let mut lines = vec![header.clone()];
+        if calls_total > 0 {
+            lines.push(format!("Already tried ({calls_total} call(s)):"));
+            if calls_total > call_lines_rev.len() {
+                lines.push(format!(
+                    " … ({} earlier call(s) omitted for prompt budget; read full capsule artifact)",
+                    calls_total - call_lines_rev.len()
+                ));
+            }
+            lines.extend(call_lines_rev.iter().cloned());
         }
-        lines.extend(call_lines_rev);
+        if let Some(ref fl) = findings_line {
+            lines.push(fl.clone());
+        }
+        lines.push(footer.clone());
+        let rendered = lines.join("\n") + "\n";
+        if rendered.len() <= max_bytes {
+            return rendered;
+        }
+        if !call_lines_rev.is_empty() {
+            call_lines_rev.remove(0);
+            continue;
+        }
+        let minimal = format!("{header}\n{footer}\n");
+        return if minimal.len() <= max_bytes {
+            minimal
+        } else {
+            String::new()
+        };
     }
-    if let Some(fl) = findings_line {
-        lines.push(fl);
-    }
-    lines.push(footer);
-    lines.join("\n") + "\n"
 }
 
 /// Capsules available for an intent, newest first, for the console.

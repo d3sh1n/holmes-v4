@@ -217,10 +217,17 @@ export function CaseWorkbench({
   const [wsScope, setWsScope] = useState<string>("");
   const [wsFiles, setWsFiles] = useState<string[]>([]);
   const [wsFileQuery, setWsFileQuery] = useState<string>("");
-  const [wsPreview, setWsPreview] = useState<{ path: string; content: string } | null>(null);
+  const [wsPreview, setWsPreview] = useState<{
+    path: string;
+    content: string;
+    byte_len?: number;
+    truncated?: boolean;
+    binary?: boolean;
+  } | null>(null);
   const [wsEditText, setWsEditText] = useState<string>("");
   const [wsEditing, setWsEditing] = useState<boolean>(false);
   const [wsSaving, setWsSaving] = useState<boolean>(false);
+  const [approvingIds, setApprovingIds] = useState<Record<string, boolean>>({});
 
   // Trace, Credential Vault & RECON_STATE.md panel state
   const [traceData, setTraceData] = useState<CaseTraceReport | null>(null);
@@ -228,6 +235,9 @@ export function CaseWorkbench({
   const [traceKindFilter, setTraceKindFilter] = useState<"all" | "llm" | "tool" | "err">("all");
   const [traceQuery, setTraceQuery] = useState("");
   const [reconText, setReconText] = useState<string>("");
+  const [reconBaseText, setReconBaseText] = useState<string>("");
+  const reconTextRef = useRef<string>("");
+  reconTextRef.current = reconText;
   const [reconDirty, setReconDirty] = useState(false);
   const reconDirtyRef = useRef(false);
   reconDirtyRef.current = reconDirty;
@@ -348,7 +358,9 @@ export function CaseWorkbench({
       setTraceData(tr);
       setTraceLoaded(true);
       if (!reconDirtyRef.current) {
-        setReconText(tr.recon_state ?? "");
+        const nextRecon = tr.recon_state ?? "";
+        setReconText(nextRecon);
+        setReconBaseText(nextRecon);
       }
       if (!authDirtyRef.current) {
         setAuthProfiles(parseCaseAuthProfilesSafe(tr.auth_profiles));
@@ -408,8 +420,10 @@ export function CaseWorkbench({
     setTraceData(null);
     setTraceLoaded(false);
     setReconText("");
+    setReconBaseText("");
     setReconDirty(false);
     reconDirtyRef.current = false;
+    setApprovingIds({});
     setAuthProfiles([]);
     setAuthDirty(false);
     authDirtyRef.current = false;
@@ -795,7 +809,8 @@ export function CaseWorkbench({
   }
 
   async function handleApprove(reqId: string, mode: "once" | "pattern" | "deny", summary: string) {
-    if (!snap) return;
+    if (!snap || approvingIds[reqId]) return;
+    setApprovingIds((prev) => ({ ...prev, [reqId]: true }));
     setError(null);
     try {
       const safePat = deriveSafeApprovalPattern(summary);
@@ -818,19 +833,32 @@ export function CaseWorkbench({
     } catch (e) {
       setError((e as Error).message);
       await refresh();
+    } finally {
+      setApprovingIds((prev) => {
+        const next = { ...prev };
+        delete next[reqId];
+        return next;
+      });
     }
   }
 
   async function handleSaveRecon() {
-    if (!reconDirty) return;
+    if (!reconDirty || reconSaving) return;
+    const textSent = reconText;
+    const baseSent = reconBaseText;
     setReconSaving(true);
     setError(null);
     try {
-      await api.writeWorkspaceFile(caseId, "RECON_STATE.md", reconText, false, false);
-      setReconDirty(false);
-      reconDirtyRef.current = false;
+      await api.writeWorkspaceFile(caseId, "RECON_STATE.md", textSent, false, false, {
+        baseContent: baseSent,
+      });
+      setReconBaseText(textSent);
+      if (reconTextRef.current === textSent) {
+        setReconDirty(false);
+        reconDirtyRef.current = false;
+        await loadTraceAndRecon();
+      }
       flashNotice(t(lang, "reconSaved"));
-      await loadTraceAndRecon();
       await refresh();
     } catch (e) {
       setError((e as Error).message);
@@ -878,9 +906,25 @@ export function CaseWorkbench({
   }
 
   async function handleRemoveAuthProfile(idx: number) {
-    if (!traceLoaded) return;
-    const next = authProfiles.filter((_, i) => i !== idx);
-    await persistAuthProfiles(next, true);
+    if (!traceLoaded || authSaving) return;
+    const target = authProfiles[idx];
+    if (!target?.role) return;
+    setAuthSaving(true);
+    setError(null);
+    try {
+      await api.writeWorkspaceFile(caseId, "auth_profiles.json", "[]", false, false, {
+        deleteRole: target.role,
+      });
+      setAuthDirty(false);
+      authDirtyRef.current = false;
+      flashNotice(t(lang, "credSaved"));
+      await loadTraceAndRecon();
+      await refresh();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setAuthSaving(false);
+    }
   }
 
   async function handlePublishFindingToPalace(f: Finding) {
@@ -1104,7 +1148,8 @@ export function CaseWorkbench({
         latestSnap.overview.revision,
         nextPolicy,
         "Operator updated BoundaryPolicy from Web Console",
-        replacePatterns
+        replacePatterns,
+        snap.state.policy
       );
       setPolicyDraft(nextPolicy);
       setPolicyDirty(false);
@@ -1416,6 +1461,7 @@ export function CaseWorkbench({
             <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
               <button
                 className="btn btn-sm btn-ok"
+                disabled={Boolean(approvingIds[topApproval.id])}
                 onClick={() =>
                   void handleApprove(topApproval.id, "once", topApproval.summary)
                 }
@@ -1425,6 +1471,7 @@ export function CaseWorkbench({
               {topPattern && (
                 <button
                   className="btn btn-sm btn-primary"
+                  disabled={Boolean(approvingIds[topApproval.id])}
                   title={topPattern}
                   onClick={() =>
                     void handleApprove(topApproval.id, "pattern", topApproval.summary)
@@ -1437,6 +1484,7 @@ export function CaseWorkbench({
               )}
               <button
                 className="btn btn-sm btn-danger"
+                disabled={Boolean(approvingIds[topApproval.id])}
                 onClick={() =>
                   void handleApprove(topApproval.id, "deny", topApproval.summary)
                 }
@@ -1632,7 +1680,11 @@ export function CaseWorkbench({
                       disabled={shellBusy}
                       onChange={(e) => setShellCmd(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        if (
+                          e.key === "Enter" &&
+                          !e.nativeEvent.isComposing &&
+                          e.keyCode !== 229
+                        ) {
                           void handleShellRun();
                         }
                       }}
@@ -2300,6 +2352,18 @@ export function CaseWorkbench({
                             {!wsScope && !wsEditing && (
                               <button
                                 className="btn btn-sm"
+                                disabled={Boolean(wsPreview.truncated || wsPreview.binary)}
+                                title={
+                                  wsPreview.binary
+                                    ? lang === "zh"
+                                      ? "二进制文件不支持在线文本编辑"
+                                      : "Binary files cannot be edited as text"
+                                    : wsPreview.truncated
+                                      ? lang === "zh"
+                                        ? "超过 512 KB 的大文件预览已截断，禁止在线保存以防截断原始文件"
+                                        : "Files over 512 KB are truncated in preview and read-only here"
+                                      : undefined
+                                }
                                 onClick={() => {
                                   setWsEditText(wsPreview.content);
                                   setWsEditing(true);
@@ -2314,7 +2378,15 @@ export function CaseWorkbench({
                                   className="btn btn-sm btn-primary"
                                   disabled={wsSaving}
                                   onClick={async () => {
+                                    if (wsEditText === wsPreview.content) {
+                                      setWsEditing(false);
+                                      return;
+                                    }
                                     const reqCaseId = caseId;
+                                    const normName = wsPreview.path.trim().toLowerCase();
+                                    const isSharedVaultOrRecon =
+                                      normName === "recon_state.md" ||
+                                      normName === "auth_profiles.json";
                                     setWsSaving(true);
                                     try {
                                       await api.writeWorkspaceFile(
@@ -2322,7 +2394,8 @@ export function CaseWorkbench({
                                         wsPreview.path,
                                         wsEditText,
                                         false,
-                                        true
+                                        !isSharedVaultOrRecon,
+                                        { baseContent: wsPreview.content }
                                       );
                                       if (activeCaseRef.current !== reqCaseId) return;
                                       setWsPreview({ ...wsPreview, content: wsEditText });
@@ -2458,7 +2531,11 @@ export function CaseWorkbench({
                       value={goalTitle}
                       onChange={(e) => setGoalTitle(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        if (
+                          e.key === "Enter" &&
+                          !e.nativeEvent.isComposing &&
+                          e.keyCode !== 229
+                        ) {
                           e.preventDefault();
                           void handleAddGoal();
                         }
@@ -2724,7 +2801,7 @@ export function CaseWorkbench({
                                   )}
                                   {(i.parent_intent_id ||
                                     i.lineage_capsule_hash ||
-                                    i.stall_guard_parked ||
+                                    i.parked_by_guard ||
                                     i.outcome_summary?.startsWith("[STALLGUARD]")) && (
                                     <div
                                       style={{
@@ -2754,7 +2831,7 @@ export function CaseWorkbench({
                                           {t(lang, "lineageCapsule")}
                                         </button>
                                       )}
-                                      {(i.stall_guard_parked ||
+                                      {(i.parked_by_guard ||
                                         i.outcome_summary?.startsWith("[STALLGUARD]")) && (
                                         <span
                                           className="badge b-amber mono"
@@ -3692,6 +3769,7 @@ export function CaseWorkbench({
                           <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
                             <button
                               className="btn btn-sm btn-ok"
+                              disabled={Boolean(approvingIds[req.id])}
                               onClick={() => void handleApprove(req.id, "once", req.summary)}
                             >
                               {t(lang, "approveOnce")}
@@ -3699,6 +3777,7 @@ export function CaseWorkbench({
                             {pat && (
                               <button
                                 className="btn btn-sm btn-primary"
+                                disabled={Boolean(approvingIds[req.id])}
                                 title={pat}
                                 onClick={() => void handleApprove(req.id, "pattern", req.summary)}
                               >
@@ -3707,6 +3786,7 @@ export function CaseWorkbench({
                             )}
                             <button
                               className="btn btn-sm btn-danger"
+                              disabled={Boolean(approvingIds[req.id])}
                               onClick={() => void handleApprove(req.id, "deny", req.summary)}
                             >
                               {t(lang, "denyAction")}

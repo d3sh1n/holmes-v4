@@ -104,7 +104,11 @@ pub struct SubmitFlagResponse {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SubmitFlagOutcome {
     Evaluated(SubmitFlagResponse),
-    Duplicate { message: String },
+    Duplicate {
+        message: String,
+        #[serde(default)]
+        retried_in_call: bool,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -236,7 +240,7 @@ impl TsecClient {
             "unique_code": unique_code,
             "flag": trimmed,
         });
-        let (status, text) = tsec_send_with_retry("submit_flag", 4, || {
+        let (status, text, retried_in_call) = tsec_send_with_retry_info("submit_flag", 4, || {
             self.client
                 .post(&url)
                 .header("BENCHMARK_TOKEN", &self.token)
@@ -254,6 +258,7 @@ impl TsecClient {
         {
             return Ok(SubmitFlagOutcome::Duplicate {
                 message: err.message,
+                retried_in_call,
             });
         }
         Err(format_tsec_http_error(
@@ -284,8 +289,20 @@ fn is_tsec_transient_status(code: u16) -> bool {
 async fn tsec_send_with_retry<F>(
     op: &str,
     max_attempts: usize,
-    mut make_req: F,
+    make_req: F,
 ) -> Result<(reqwest::StatusCode, String)>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let (status, text, _) = tsec_send_with_retry_info(op, max_attempts, make_req).await?;
+    Ok((status, text))
+}
+
+async fn tsec_send_with_retry_info<F>(
+    op: &str,
+    max_attempts: usize,
+    mut make_req: F,
+) -> Result<(reqwest::StatusCode, String, bool)>
 where
     F: FnMut() -> reqwest::RequestBuilder,
 {
@@ -316,7 +333,7 @@ where
                     continue;
                 }
                 match body_res {
-                    Ok(text) => return Ok((status, text)),
+                    Ok(text) => return Ok((status, text, attempt > 0)),
                     Err(err) if attempt + 1 < attempts => {
                         let wait = (1u64 << attempt).min(8);
                         tracing::warn!(
@@ -579,13 +596,17 @@ impl ExtraToolHandler for TsecSubmitFlagTool {
         };
 
         match self.client.submit_flag(&self.unique_code, flag).await {
-            Ok(SubmitFlagOutcome::Duplicate { message }) => {
-                // If an earlier retry succeeded server-side over a flaky connection and the retry
-                // received 409 `duplicate`, credit the flag if we haven't recorded it locally yet (#54.24)!
+            Ok(SubmitFlagOutcome::Duplicate {
+                message,
+                retried_in_call,
+            }) => {
+                // Credit 409 `duplicate` ONLY when this exact `submit_flag` call retried after a
+                // transient transport error AND `flag` wasn't recorded yet — re-submitting an
+                // already-accepted flag from a prior partial run never inflates `correct_flag_count` (#54.24, #72)!
                 let (newly_recovered, cur_count, tot_count, solved) = {
                     let mut p = self.progress.lock().await;
                     let mut newly = false;
-                    if !p.submitted_flags.iter().any(|f| f == flag) {
+                    if retried_in_call && !p.submitted_flags.iter().any(|f| f == flag) {
                         p.submitted_flags.push(flag.to_string());
                         p.correct_flag_count = p.correct_flag_count.saturating_add(1);
                         newly = true;

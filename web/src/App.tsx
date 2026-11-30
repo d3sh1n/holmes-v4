@@ -289,6 +289,13 @@ export function App() {
   useEffect(() => {
     const onUnauth = () => {
       setAuthed(false);
+      setTokenInput("");
+      setOverview(null);
+      setProviders([]);
+      setAllFindings([]);
+      setMpHits([]);
+      setMcpServers([]);
+      setMcpTools([]);
       setAuthError(t(lang, "loginAuthErr"));
     };
     window.addEventListener("holmes:unauthorized", onUnauth);
@@ -356,11 +363,22 @@ export function App() {
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     if (loginBusy) return;
+    const candidate = tokenInput.trim();
+    if (!candidate) return;
     setLoginBusy(true);
     setAuthError(null);
+    const prevToken = getStoredToken();
     try {
-      setStoredToken(tokenInput.trim());
-      await loadAll(true);
+      setStoredToken(candidate);
+      const [ov, provs] = await Promise.all([api.overview(), api.listProviders()]);
+      setOverview(ov);
+      setProviders(provs.providers);
+      setAuthed(true);
+    } catch (err) {
+      setStoredToken(prevToken && prevToken !== candidate ? prevToken : "");
+      setAuthed(false);
+      const msg = (err as Error).message || "Failed to connect to Holmes server";
+      setAuthError(msg === "UNAUTHORIZED" ? t(lang, "loginAuthErr") : msg);
     } finally {
       setLoginBusy(false);
     }
@@ -1623,7 +1641,11 @@ export function App() {
                         value={mpSearch}
                         onChange={(e) => setMpSearch(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          if (
+                            e.key === "Enter" &&
+                            !e.nativeEvent.isComposing &&
+                            e.keyCode !== 229
+                          ) {
                             api
                               .listMindPalace(mpSearch || undefined)
                               .then((r) => setMpHits(r.hits))
@@ -1637,7 +1659,7 @@ export function App() {
                           api
                             .listMindPalace(mpSearch || undefined)
                             .then((r) => setMpHits(r.hits))
-                            .catch(() => {})
+                            .catch((err) => setFormMsg((err as Error).message))
                         }
                       >
                         {t(lang, "search")}

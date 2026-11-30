@@ -22,15 +22,41 @@ const SAFE_MCP_HOST_ENV_VARS: &[&str] = &[
     "PATH",
     "HOME",
     "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "XDG_CACHE_HOME",
     "LANG",
     "LC_ALL",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "CHROME_HOOK_PROXY",
+    "CHROME_HOOK_PROJECT",
+    "HOLMES_ALLOWED_WORKSPACE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "npm_config_registry",
+    "NPM_CONFIG_REGISTRY",
+    "UV_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
     "DISPLAY",
     "SYSTEMROOT",
 ];
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpServerConfig {
@@ -70,6 +96,22 @@ struct StdioTransport {
     stdout: BufReader<ChildStdout>,
 }
 
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id()
+            && pid > 1
+        {
+            // Spawned with `process_group(0)` so `-(pid as i32)` terminates `npx` / `uvx`
+            // grandchild MCP servers alongside the direct wrapper (#60.3).
+            unsafe {
+                let _ = kill(-(pid as i32), 15);
+            }
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
 pub struct McpClient {
     name: String,
     cfg: McpServerConfig,
@@ -87,6 +129,8 @@ impl McpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
         for &key in SAFE_MCP_HOST_ENV_VARS {
             if let Ok(val) = std::env::var(key)
                 && !val.is_empty()
@@ -508,7 +552,7 @@ impl McpRegistry {
             let _ = client
                 .call_tool(
                     "browser_close",
-                    json!({ "all_slots": true, "persist": true }),
+                    json!({ "all_slots": true, "persist": true, "close_real": true }),
                 )
                 .await;
             return;
@@ -531,6 +575,7 @@ impl McpRegistry {
             .collect();
         let prefix_lc = actor_prefix.to_ascii_lowercase();
         let sub_prefix = format!("{prefix_lc}-");
+        let mut closed_primary = false;
         if let Some(items) = parsed.get("sessions").and_then(Value::as_array) {
             for item in items {
                 let launched = item
@@ -539,15 +584,31 @@ impl McpRegistry {
                     .unwrap_or(false);
                 let proj = item.get("project").and_then(Value::as_str).unwrap_or("");
                 let slot = item.get("slot").and_then(Value::as_str).unwrap_or("");
-                if launched
-                    && proj == norm_case
+                if proj == norm_case
                     && (slot == prefix_lc || slot.starts_with(&sub_prefix))
+                    && launched
                 {
+                    if slot == prefix_lc {
+                        closed_primary = true;
+                    }
                     let _ = client
-                        .call_tool("browser_close", json!({ "slot": slot, "persist": true }))
+                        .call_tool(
+                            "browser_close",
+                            json!({ "slot": slot, "persist": true, "close_real": true }),
+                        )
                         .await;
                 }
             }
+        }
+        if !closed_primary {
+            // Also reap any detached `browser_open_real` process opened for this worker's primary slot
+            // even if `browser_attach` was never completed (#62.6).
+            let _ = client
+                .call_tool(
+                    "browser_close",
+                    json!({ "slot": prefix_lc, "persist": true, "close_real": true }),
+                )
+                .await;
         }
     }
 }

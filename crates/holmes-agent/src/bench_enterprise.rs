@@ -2701,12 +2701,14 @@ pub async fn run_one(
             last_revision = state.revision;
             last_change = Instant::now();
         }
+        let any_actor_busy = handle.is_any_actor_busy();
         let planners_busy = handle.is_lead_busy() || handle.is_strategist_busy();
-        let quiet = !planners_busy
+        let quiet = !any_actor_busy
             && cfg.idle_stop_secs.is_some_and(|idle| {
                 last_change.elapsed() >= Duration::from_secs(idle.min(86_400 * 30))
             });
-        let queue_settled = !planners_busy
+        let queue_settled = !any_actor_busy
+            && !planners_busy
             && !state.intents.values().any(|i| {
                 i.status == IntentStatus::Claimed
                     || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))

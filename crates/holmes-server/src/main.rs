@@ -129,6 +129,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bound = listener.local_addr()?;
 
             let state = AppState::new(&root, token.clone())?.with_bound_port(bound.port());
+            tokio::spawn(async {
+                holmes_runtime::DockerSandbox::cleanup_all_orphan_containers().await;
+            });
             state.reconnect_saved_mcp_servers().await;
             let app = build_router(state);
 

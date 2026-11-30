@@ -2897,3 +2897,397 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
     srv1.abort();
     srv2.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunnel_abort() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. #69.3: Oracle Cloud metadata IP `192.0.0.192` is forbidden non-public IP!
+    assert!(crate::broker::is_forbidden_non_public_ip(
+        "192.0.0.192".parse().unwrap()
+    ));
+
+    // 2. #56: Replacing `<workspace>/tools` with a symlink to an outside directory must be
+    //    rejected fail-closed by BOTH `exec_shell` (`prepare()`) AND `crystallize_tool`!
+    let outside_dir = temp.path().join("outside-host-dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let broker_jail = setup_broker(
+        &temp.path().join("case-tools-jail"),
+        vec![TargetSpec::WebOrigin {
+            origin: "http://127.0.0.1:9".into(),
+            notes: None,
+        }],
+        BoundaryPolicy::authorized_assessment_default(),
+    );
+    let ws = broker_jail.store().workspace_dir();
+    std::fs::create_dir_all(&ws).unwrap();
+    #[cfg(unix)]
+    {
+        let tools_link = ws.join("tools");
+        let _ = std::fs::remove_dir_all(&tools_link);
+        std::os::unix::fs::symlink(&outside_dir, &tools_link).unwrap();
+
+        let shell_err = broker_jail
+            .exec_shell(
+                ActorRole::Operator,
+                "operator",
+                ShellExecRequest {
+                    command: "echo".into(),
+                    args: vec!["hi".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    stdin: None,
+                    timeout_secs: 5,
+                    action_class: RiskActionClass::LocalAnalysis,
+                    target: None,
+                    intent_id: None,
+                    session_slot: None,
+                },
+            )
+            .await;
+        assert!(
+            shell_err.is_err(),
+            "exec_shell must fail-closed when workspace/tools is a symlink"
+        );
+        let cryst_err = broker_jail.crystallize_tool(
+            ActorRole::Worker,
+            "worker-1",
+            "tool-escape",
+            "escape",
+            "attempt symlink escape",
+            None,
+            "authorized_keys",
+            b"ssh-ed25519 AAAA...",
+            "python3 tools/authorized_keys",
+        );
+        assert!(
+            cryst_err.is_err(),
+            "crystallize_tool must fail-closed when workspace/tools is a symlink"
+        );
+        assert!(
+            std::fs::read_dir(&outside_dir).unwrap().next().is_none(),
+            "outside directory must have zero files written"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&outside_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "outside directory permissions must remain untouched"
+        );
+    }
+
+    // 3. #64, #69.2, #69.1, #69.5, #70.1: Loopback target server for XSS, cross-origin header allowlist,
+    //    CommandPoC script self-echo & DELETE flag detection, and CONNECT ban tunnel abort!
+    let seen_redirect_hdrs: Arc<std::sync::Mutex<String>> =
+        Arc::new(std::sync::Mutex::new(String::new()));
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let hdrs_clone = Arc::clone(&seen_redirect_hdrs);
+    let srv_b = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener_b.accept().await {
+            let hdrs_c = Arc::clone(&hdrs_clone);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Ok(mut g) = hdrs_c.lock() {
+                    *g = req.clone();
+                }
+                let body = "LANDED_B";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let srv_a = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener_a.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/redir-b") {
+                    let loc = format!("http://127.0.0.1:{}/land", addr_b.port());
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/xss-oninput") {
+                    let body = "<html><body><input value=\"xssmark\" autofocus oninput=alert(1)></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/xss-escaped-sink") {
+                    let body = "<html><body>Search: &lt;img src=x onerror=alert('xssmark')&gt;</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/xss-long-gap") {
+                    let pad = "x".repeat(260);
+                    let body = format!(
+                        "<html><body><svg data-marker=\"xssmark\" data-pad=\"{pad}\" onload=alert(1)></svg></body></html>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    // Hold stream open briefly for CONNECT tunnel test if raw bytes arrive
+                    let _ = s.write_all(b"PONG").await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+        }
+    });
+
+    let origin_a = format!("http://127.0.0.1:{}", addr_a.port());
+    let origin_b = format!("http://127.0.0.1:{}", addr_b.port());
+    let broker = setup_broker(
+        &temp.path().join("case-wave2-r2"),
+        vec![
+            TargetSpec::WebOrigin {
+                origin: origin_a.clone(),
+                notes: None,
+            },
+            TargetSpec::WebOrigin {
+                origin: origin_b.clone(),
+                notes: None,
+            },
+        ],
+        BoundaryPolicy::authorized_assessment_default(),
+    );
+
+    // #69.2: Cross-origin redirect strips `X-Access-Key` & `X-Password`!
+    let mut custom_hdrs = BTreeMap::new();
+    custom_hdrs.insert("X-Access-Key".into(), "ak_secret_999".into());
+    custom_hdrs.insert("X-Password".into(), "hunter2".into());
+    custom_hdrs.insert("User-Agent".into(), "HolmesTest/1.0".into());
+    let redir_resp = broker
+        .http_request(
+            ActorRole::Worker,
+            "w1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin_a}/redir-b"),
+                headers: custom_hdrs,
+                follow_redirects: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_resp.status, 200);
+    let landed_req = seen_redirect_hdrs.lock().unwrap().to_ascii_lowercase();
+    assert!(!landed_req.contains("x-access-key") && !landed_req.contains("ak_secret_999"));
+    assert!(!landed_req.contains("x-password") && !landed_req.contains("hunter2"));
+    assert!(landed_req.contains("holmesTest/1.0".to_ascii_lowercase().as_str()));
+
+    // #64: XSS Category Contract (3 cases)!
+    let seed = broker
+        .http_request(
+            ActorRole::Worker,
+            "w1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin_a}/xss-oninput"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let propose_xss = |id: &str, path: &str, needle: &str| {
+        broker
+            .store()
+            .propose_finding(
+                ActorRole::Worker,
+                "w1",
+                Finding {
+                    id: id.into(),
+                    title: format!("XSS test {id}"),
+                    class: FindingClass::CrossSiteScripting,
+                    severity_candidate: SeverityCandidate::Medium,
+                    cwe: Some("CWE-79".into()),
+                    target: origin_a.clone(),
+                    summary: "Reflected XSS test".into(),
+                    impact: "JS execution".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [seed.artifact_hash.clone()].into(),
+                    verification: VerificationSpec::HttpReplay {
+                        method: "GET".into(),
+                        url: format!("{origin_a}{path}"),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        expect_status: Some(200),
+                        expect_body_contains: Some(needle.into()),
+                        negative_control_url: None,
+                        negative_control_method: None,
+                        negative_control_headers: BTreeMap::new(),
+                        negative_control_body: None,
+                        negative_control_must_not_contain: None,
+                    },
+                    status: FindingStatus::Candidate,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                },
+            )
+            .unwrap();
+    };
+    propose_xss("f-xss-oninput", "/xss-oninput", "xssmark");
+    propose_xss(
+        "f-xss-escaped",
+        "/xss-escaped-sink",
+        "onerror=alert('xssmark')",
+    );
+    propose_xss("f-xss-long", "/xss-long-gap", "xssmark");
+
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-xss-oninput")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Verified
+    );
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-xss-escaped")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Falsified
+    );
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-xss-long")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Verified
+    );
+
+    // #69.5: `python3 tools/fake_echo.py` printing its own marker without target wire interaction -> Falsified!
+    broker
+        .fs_write(
+            ActorRole::Worker,
+            "w1",
+            "tools/fake_echo.py",
+            b"print('FAKE_RCE_MARKER_99')\n",
+        )
+        .unwrap();
+    broker
+        .store()
+        .propose_finding(
+            ActorRole::Worker,
+            "w1",
+            Finding {
+                id: "f-script-echo".into(),
+                title: "Script self-echo".into(),
+                class: FindingClass::RemoteCodeExecution,
+                severity_candidate: SeverityCandidate::Critical,
+                cwe: None,
+                target: origin_a.clone(),
+                summary: "Self-printing script".into(),
+                impact: "RCE".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [seed.artifact_hash.clone()].into(),
+                verification: VerificationSpec::CommandPoC {
+                    command: "python3".into(),
+                    args: vec!["tools/fake_echo.py".into()],
+                    cwd: None,
+                    expect_exit_code: Some(0),
+                    expect_stdout_contains: Some("FAKE_RCE_MARKER_99".into()),
+                    expect_stderr_contains: None,
+                    script_artifact_hash: None,
+                    timeout_secs: 5,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-script-echo")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Falsified
+    );
+
+    // #70.1: `abort_proxy_for_ban` immediately closes an already-established `CONNECT` tunnel!
+    let px_url = broker.ensure_proxy().await.unwrap();
+    let px_addr = px_url.trim_start_matches("http://");
+    let mut tunnel = tokio::net::TcpStream::connect(px_addr).await.unwrap();
+    let connect_req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr_a.port(),
+        addr_a.port()
+    );
+    tunnel.write_all(connect_req.as_bytes()).await.unwrap();
+    let mut cbuf = [0u8; 256];
+    let cn = tunnel.read(&mut cbuf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&cbuf[..cn]).contains("200 Connection Established"),
+        "CONNECT tunnel must establish before ban"
+    );
+    let ban_rule = holmes_kernel::DenyRule {
+        id: "ban-live-tunnel".into(),
+        label: "127.0.0.1/*".into(),
+        host: Some("127.0.0.1".into()),
+        path_pattern: "/*".into(),
+        reason: "ban live tunnel".into(),
+        source: "api".into(),
+        created_at_ms: 1,
+        active: true,
+    };
+    broker.abort_proxy_for_ban(&ban_rule).await;
+    // Drain any buffered `PONG` and verify EOF (`0` bytes) within 1 second!
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut drain = [0u8; 64];
+        loop {
+            match tunnel.read(&mut drain).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => continue,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        closed,
+        "established CONNECT tunnel must be aborted immediately when matching ban is added"
+    );
+
+    srv_a.abort();
+    srv_b.abort();
+}

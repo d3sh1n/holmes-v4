@@ -682,7 +682,6 @@ impl ToolExecutor {
                             "status": { "type": "string", "enum": ["open", "claimed", "parked", "exhausted", "completed", "pruned", "merged"] },
                             "depends_on_intent_ids": { "type": "array", "items": { "type": "string" } },
                             "required_capabilities": { "type": "array", "items": { "type": "string" } },
-                            "sticky_worker_id": { "type": "string" },
                             "source_primitive_ids": { "type": "array", "items": { "type": "string" } },
                             "fills_gap_ids": { "type": "array", "items": { "type": "string" } },
                             "escalation_tier": { "type": "integer", "minimum": 0, "maximum": 2 },
@@ -859,7 +858,7 @@ impl ToolExecutor {
                         "artifact_hashes": { "type": "array", "items": { "type": "string" } },
                         "verification": {
                             "type": "object",
-                            "description": "Optional on HTTP targets (auto-synthesizes `http_replay` from referenced HTTP artifact if omitted). Tagged verification contract (`kind`: 'http_replay', 'command_poc', 'static_code_proof', 'crash_trace', or 'browser_check').",
+                            "description": "Required deterministic verification contract (`kind`: 'http_replay', 'command_poc', 'static_code_proof', 'crash_trace', or 'browser_check'). `http_replay` must target the same host/origin as `target` and include a non-empty `expect_body_contains` indicator.",
                             "properties": {
                                 "kind": { "type": "string", "enum": ["http_replay", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
                                 "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (e.g. 'browser_a')" },
@@ -1180,10 +1179,21 @@ impl ToolExecutor {
                     "host",
                     "port",
                     "resolve_only",
+                    "close_real",
                 ] {
                     obj.remove(forbidden_key);
                 }
+                if ctx.actor == ActorRole::Worker {
+                    obj.remove("all_slots");
+                }
                 let ws_dir = self.broker.store().workspace_dir();
+                let is_write_path_tool = matches!(
+                    remote_tool,
+                    "browser_storage_save"
+                        | "browser_persist"
+                        | "browser_export_har"
+                        | "browser_screenshot"
+                );
                 for path_key in [
                     "path",
                     "output_path",
@@ -1194,7 +1204,8 @@ impl ToolExecutor {
                     if let Some(raw_p) = obj.get(path_key).and_then(Value::as_str) {
                         let trimmed = raw_p.trim();
                         if !trimmed.is_empty() {
-                            let norm_rel = holmes_runtime::normalize_workspace_rel_path(trimmed);
+                            let mut norm_rel =
+                                holmes_runtime::normalize_workspace_rel_path(trimmed).to_string();
                             if norm_rel.is_empty()
                                 || norm_rel.starts_with('/')
                                 || norm_rel.contains("..")
@@ -1209,15 +1220,43 @@ impl ToolExecutor {
                                     proposed_finding_id: None,
                                 };
                             }
-                            if norm_rel.eq_ignore_ascii_case("auth_profiles.json") {
+                            if norm_rel.eq_ignore_ascii_case("auth_profiles.json")
+                                || (is_write_path_tool
+                                    && norm_rel.eq_ignore_ascii_case("RECON_STATE.md"))
+                            {
                                 return ToolExecutionOutput {
                                     content: json!({
-                                        "error": format!("chrome-hook `{remote_tool}` `{path_key}` cannot target protected `auth_profiles.json`; use `save_auth_profile` or choose another workspace filename.")
+                                        "error": format!("chrome-hook `{remote_tool}` `{path_key}` cannot overwrite protected shared file `{norm_rel}`.")
                                     })
                                     .to_string(),
                                     is_error: true,
                                     proposed_finding_id: None,
                                 };
+                            }
+                            if ctx.actor == ActorRole::Worker && is_write_path_tool {
+                                let owner_key = ctx
+                                    .active_intent_id
+                                    .as_deref()
+                                    .unwrap_or(ctx.actor_id.as_str());
+                                let intent_dir = self.broker.ensure_intent_workspace(owner_key);
+                                let intent_prefix = format!("{intent_dir}/");
+                                if norm_rel == intent_dir || norm_rel.starts_with(&intent_prefix) {
+                                    // Already inside worker's intent scratch dir.
+                                } else if norm_rel.starts_with("intents/")
+                                    || norm_rel.starts_with("tools/")
+                                    || norm_rel == "tools"
+                                {
+                                    return ToolExecutionOutput {
+                                        content: json!({
+                                            "error": format!("Worker chrome-hook `{remote_tool}` `{path_key}` is isolated to `{intent_dir}/`; denied '{raw_p}'.")
+                                        })
+                                        .to_string(),
+                                        is_error: true,
+                                        proposed_finding_id: None,
+                                    };
+                                } else {
+                                    norm_rel = format!("{intent_dir}/{norm_rel}");
+                                }
                             }
                             let confined = match holmes_runtime::resolve_jailed_path(
                                 &ws_dir, &norm_rel, false,
@@ -1301,28 +1340,89 @@ impl ToolExecutor {
                 }
             }
 
-            // Two-stage preflight on `browser_replay`: resolve effective `(method, url)` after event lookup +
-            // `find`/`replace_with` mutation, then enforce Case Scope, Operator bans, DNS SSRF, and Risk Gate #1!
-            if remote_tool == "browser_replay" {
+            // Enforce Risk Gate #1 method classification on `browser_request` and `browser_request_dual` (#72).
+            if matches!(remote_tool, "browser_request" | "browser_request_dual")
+                && let Some(raw_url) = args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let req_method = args
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                let parsed_req = match self
+                    .broker
+                    .validate_effective_url_target(&state, raw_url)
+                    .await
+                {
+                    Ok(u) => u,
+                    Err(err) => {
+                        return ToolExecutionOutput {
+                            content: json!({
+                                "error": format!("chrome-hook `{remote_tool}` URL '{raw_url}' denied: {err}")
+                            })
+                            .to_string(),
+                            is_error: true,
+                            proposed_finding_id: None,
+                        };
+                    }
+                };
+                let req_host = parsed_req.host_str().unwrap_or("");
+                let (_, _, _, action_class) = holmes_runtime::classify_http_action(
+                    &state,
+                    req_host,
+                    parsed_req.port_or_known_default(),
+                    parsed_req.path(),
+                    parsed_req.query().unwrap_or(""),
+                    &req_method,
+                );
+                let pattern_key = format!("{req_method} {}", parsed_req.as_str());
+                if let Err(err) = self
+                    .broker
+                    .enforce_external_risk_gate(
+                        &state,
+                        &exec_id,
+                        ctx.actor,
+                        &ctx.actor_id,
+                        action_class,
+                        Some(req_host.to_string()),
+                        &pattern_key,
+                        &pattern_key,
+                    )
+                    .await
+                {
+                    return ToolExecutionOutput {
+                        content: json!({
+                            "error": format!("chrome-hook `{remote_tool}` blocked by Risk Gate #1: {err}")
+                        })
+                        .to_string(),
+                        is_error: true,
+                        proposed_finding_id: None,
+                    };
+                }
+            }
+
+            // Two-stage preflight on `browser_replay` and `browser_fuzz`: resolve effective `(method, url, resolved_event_id)`,
+            // pin `event_id` so short prefixes never drift, and enforce Case Scope, Operator bans, DNS SSRF, and Risk Gate #1!
+            if matches!(remote_tool, "browser_replay" | "browser_fuzz") {
                 let mut preflight_args = args.clone();
                 if let Some(pobj) = preflight_args.as_object_mut() {
                     pobj.insert("resolve_only".into(), json!(true));
                 }
                 let (pre_res, _) = match self
                     .mcp
-                    .call_chrome_hook_for_case(
-                        &state.case_id,
-                        "browser_replay",
-                        preflight_args,
-                        None,
-                    )
+                    .call_chrome_hook_for_case(&state.case_id, remote_tool, preflight_args, None)
                     .await
                 {
                     Ok(v) => v,
                     Err(err) => {
                         return ToolExecutionOutput {
                             content: json!({
-                                "error": format!("chrome-hook `browser_replay` preflight failed: {err}")
+                                "error": format!("chrome-hook `{remote_tool}` preflight failed: {err}")
                             })
                             .to_string(),
                             is_error: true,
@@ -1335,12 +1435,21 @@ impl ToolExecutor {
                     let err_msg = pre_payload
                         .get("error")
                         .and_then(Value::as_str)
-                        .unwrap_or("replay event resolution failed");
+                        .unwrap_or("event resolution failed");
                     return ToolExecutionOutput {
                         content: json!({ "ok": false, "error": err_msg }).to_string(),
                         is_error: true,
                         proposed_finding_id: None,
                     };
+                }
+                if let Some(full_eid) = pre_payload
+                    .get("resolved_event_id")
+                    .or_else(|| pre_payload.get("source_event"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    && let Some(aobj) = args.as_object_mut()
+                {
+                    aobj.insert("event_id".into(), json!(full_eid));
                 }
                 let eff_url = pre_payload
                     .get("effective_url")
@@ -1366,7 +1475,7 @@ impl ToolExecutor {
                         return ToolExecutionOutput {
                             content: json!({
                                 "error": format!(
-                                    "chrome-hook `browser_replay` effective URL '{eff_url}' denied: {err}"
+                                    "chrome-hook `{remote_tool}` effective URL '{eff_url}' denied: {err}"
                                 )
                             })
                             .to_string(),
@@ -1376,7 +1485,7 @@ impl ToolExecutor {
                     }
                 };
                 let eff_host = parsed_eff.host_str().unwrap_or("");
-                let (_, _, _, action_class) = holmes_runtime::classify_http_action(
+                let (_, _, _, mut action_class) = holmes_runtime::classify_http_action(
                     &state,
                     eff_host,
                     parsed_eff.port_or_known_default(),
@@ -1384,6 +1493,11 @@ impl ToolExecutor {
                     parsed_eff.query().unwrap_or(""),
                     &eff_method,
                 );
+                if remote_tool == "browser_fuzz"
+                    && matches!(action_class, holmes_kernel::RiskActionClass::NetworkRead)
+                {
+                    action_class = holmes_kernel::RiskActionClass::NetworkWrite;
+                }
                 let pattern_key = format!("{eff_method} {}", parsed_eff.as_str());
                 if let Err(err) = self
                     .broker
@@ -1401,7 +1515,7 @@ impl ToolExecutor {
                 {
                     return ToolExecutionOutput {
                         content: json!({
-                            "error": format!("chrome-hook `browser_replay` blocked by Risk Gate #1: {err}")
+                            "error": format!("chrome-hook `{remote_tool}` blocked by Risk Gate #1: {err}")
                         })
                         .to_string(),
                         is_error: true,
@@ -2294,17 +2408,11 @@ impl ToolExecutor {
                         pretty.as_bytes(),
                     )
                     .map_err(|e| e.to_string())?;
-                if let Ok(cur_state) = store.read_arc() {
-                    let target_label = cur_state
-                        .targets
-                        .keys()
-                        .next()
-                        .cloned()
-                        .unwrap_or_else(|| cur_state.case_id.clone());
+                if let Ok(_cur_state) = store.read_arc() {
                     let prim = Primitive {
                         id: format!("prim-auth-{role}"),
                         kind: "auth_session".into(),
-                        target: target_label,
+                        target: "*".into(),
                         summary: format!(
                             "Authenticated credential profile `{role}` ({header_name}) stored in `workspace/auth_profiles.json`"
                         ),
@@ -2899,13 +3007,10 @@ impl ToolExecutor {
                     .clone()
                     .or_else(|| existing.as_ref().map(|e| e.status.clone()))
                     .unwrap_or(IntentStatus::Open);
-                let affinity = match opt_str(&args, "sticky_worker_id") {
-                    Some(w) => IntentAffinity::Sticky { worker_id: w },
-                    None => existing
-                        .as_ref()
-                        .map(|e| e.affinity.clone())
-                        .unwrap_or(IntentAffinity::Stateless),
-                };
+                let affinity = existing
+                    .as_ref()
+                    .map(|e| e.affinity.clone())
+                    .unwrap_or(IntentAffinity::Stateless);
 
                 if status == IntentStatus::Open {
                     if ctx.actor == ActorRole::Strategist
@@ -3409,21 +3514,18 @@ impl ToolExecutor {
                 let cur_state = store.read_arc().map_err(|e| e.to_string())?;
                 let raw_hashes = opt_str_set(&args, "artifact_hashes");
                 let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
-                // A spec is mandatory for anything that becomes a NEW finding. It is derived
-                // here but only enforced after the negative-result and duplicate gates below
-                // had their say, so those keep returning their own (more useful) reasons.
+                // Explicit `verification` spec is mandatory (never synthesize generic HTML/JSON
+                // lines from arbitrary HTTP captures, #59), enforced after the negative-result
+                // and duplicate gates below.
                 let derived_verification: Option<VerificationSpec> =
                     match args.get("verification").cloned() {
-                        Some(v) if !v.is_null() => Some(normalize_verification_spec_json(
-                            &self.broker,
-                            v,
-                            &target_raw,
-                        )?),
-                        _ => synthesize_verification_from_artifacts(
-                            &self.broker,
-                            &cur_state,
-                            &resolved_hashes,
-                        ),
+                        Some(v) if !v.is_null() => {
+                            let spec =
+                                normalize_verification_spec_json(&self.broker, v, &target_raw)?;
+                            validate_verification_target_binding(&cur_state, &target_raw, &spec)?;
+                            Some(spec)
+                        }
+                        _ => None,
                     };
                 let has_replayable_spec = derived_verification.is_some();
                 let finding_id = sanitize_slug_id(&req_str(&args, "id")?, "finding");
@@ -3477,7 +3579,7 @@ impl ToolExecutor {
                 // unverifiable claim.
                 if !has_replayable_spec {
                     return Err(
-                        "verification is required: no `verification` spec was supplied and none can be derived from the cited artifacts (only a captured HTTP exchange or shell run can be replayed). An artifact you wrote yourself is not proof. Supply a spec asserting something a NON-vulnerable target would not return — e.g. `http_replay` with `expect_status`/`expect_body_contains` (ideally plus a `negative_control_url`), or `command_poc` with `expect_stdout_contains`."
+                        "verification is required: pass an explicit `verification` spec (`http_replay` with a vulnerability-specific `expect_body_contains` on the same origin/target, `command_poc` with `expect_stdout_contains`, `static_code_proof`, `crash_trace`, or `browser_check`). Generic auto-synthesis from captured artifacts is disabled so unverified captures cannot self-promote."
                             .to_string(),
                     );
                 }
@@ -3968,145 +4070,90 @@ fn normalize_verification_spec_json(
     serde_json::from_value(v).map_err(|e| format!("invalid verification spec: {e}"))
 }
 
-fn extract_distinctive_text_needle(raw: &str) -> Option<String> {
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lc = trimmed.to_ascii_lowercase();
-        if matches!(
-            lc.as_str(),
-            "{" | "}"
-                | "["
-                | "]"
-                | "<!doctype html>"
-                | "<html>"
-                | "</html>"
-                | "<head>"
-                | "</head>"
-                | "<body>"
-                | "</body>"
-        ) || lc.starts_with("<!doctype")
-        {
-            continue;
-        }
-        let needle: String = trimmed.chars().take(120).collect();
-        if !needle.trim().is_empty() {
-            return Some(needle);
-        }
-    }
-    let compact = raw.trim();
-    if !compact.is_empty() {
-        Some(compact.chars().take(120).collect())
-    } else {
-        None
-    }
-}
-
-/// Derive a non-vacuous replayable spec from the cited evidence; `None` when nothing
-/// replayable (with a concrete positive body/stdout needle) was cited (#34).
-fn synthesize_verification_from_artifacts(
-    broker: &RuntimeBroker,
+/// Verify that `HttpReplay` / `BrowserCheck` URLs belong to Case Scope and match the host/origin
+/// claimed in `finding.target` so unrelated page captures cannot verify another target (#59).
+fn validate_verification_target_binding(
     state: &holmes_kernel::CaseState,
-    artifact_hashes: &BTreeSet<String>,
-) -> Option<VerificationSpec> {
-    for h in artifact_hashes {
-        let Some(meta) = state.artifacts.get(h) else {
-            continue;
-        };
-        let Ok(bytes) = broker.store().read_artifact(h) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
-        if meta.media_type == "application/vnd.holmes.http+json"
-            && let Some(url) = val.pointer("/request/url").and_then(Value::as_str)
-        {
-            let resp_body = val
-                .pointer("/response/body")
-                .or_else(|| val.pointer("/response/body_preview"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let Some(body_needle) = extract_distinctive_text_needle(resp_body) else {
-                // Status-only HTTP specs are vacuous and rejected by Truth Gate #2;
-                // return None so propose_finding asks the caller for an explicit spec!
-                continue;
-            };
-            let method = val
-                .pointer("/request/method")
-                .and_then(Value::as_str)
-                .unwrap_or("GET")
-                .to_string();
-            let headers: BTreeMap<String, String> = val
-                .pointer("/request/headers")
-                .cloned()
-                .and_then(|x| serde_json::from_value(x).ok())
-                .unwrap_or_default();
-            let body = val
-                .pointer("/request/body")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let expect_status = val
-                .pointer("/response/status")
-                .and_then(Value::as_u64)
-                .map(|s| s as u16);
-            return Some(VerificationSpec::HttpReplay {
-                method,
-                url: url.to_string(),
-                headers,
-                body,
-                expect_status,
-                expect_body_contains: Some(body_needle),
-                negative_control_url: None,
-                negative_control_method: None,
-                negative_control_headers: BTreeMap::new(),
-                negative_control_body: None,
-                negative_control_must_not_contain: None,
-            });
+    target_raw: &str,
+    spec: &VerificationSpec,
+) -> std::result::Result<(), String> {
+    let spec_url = match spec {
+        VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
+        VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
+        _ => None,
+    };
+    let Some(raw_u) = spec_url else {
+        return Ok(());
+    };
+    let parsed_spec = url::Url::parse(raw_u.trim())
+        .map_err(|e| format!("verification URL '{raw_u}' is invalid: {e}"))?;
+    let spec_host = parsed_spec
+        .host_str()
+        .ok_or_else(|| format!("verification URL '{raw_u}' has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let spec_port = parsed_spec.port_or_known_default();
+    if !state.targets.is_empty() && !state.is_network_in_scope(&spec_host, spec_port) {
+        return Err(format!(
+            "verification URL '{raw_u}' is outside authorized Case Scope"
+        ));
+    }
+    let ft = target_raw.trim();
+    if ft.is_empty()
+        || ft == "*"
+        || ft.starts_with("org:")
+        || ft.starts_with("cidr:")
+        || ft.starts_with("lab:")
+    {
+        return Ok(());
+    }
+    if ft.starts_with("*.") {
+        if !holmes_kernel::model::host_matches_domain_rule(&spec_host, ft) {
+            return Err(format!(
+                "verification URL host '{spec_host}' does not match finding target '{ft}'"
+            ));
         }
-        if meta.media_type == "application/vnd.holmes.shell+json"
-            && let Some(cmd) = val.get("command").and_then(Value::as_str)
+        return Ok(());
+    }
+    if ft.starts_with("http://") || ft.starts_with("https://") {
+        if let Ok(parsed_ft) = url::Url::parse(ft)
+            && let Some(fh) = parsed_ft.host_str()
         {
-            let stdout_raw = val.get("stdout").and_then(Value::as_str).unwrap_or("");
-            let stderr_raw = val.get("stderr").and_then(Value::as_str).unwrap_or("");
-            let stdout_needle = extract_distinctive_text_needle(stdout_raw);
-            let stderr_needle = if stdout_needle.is_none() {
-                extract_distinctive_text_needle(stderr_raw)
-            } else {
-                None
-            };
-            if stdout_needle.is_none() && stderr_needle.is_none() {
-                continue;
+            let fh_clean = fh
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase();
+            let fp = parsed_ft.port_or_known_default();
+            if fh_clean != spec_host || fp != spec_port {
+                return Err(format!(
+                    "verification URL '{raw_u}' origin ({spec_host}:{spec_port:?}) does not match finding target '{ft}' ({fh_clean}:{fp:?})"
+                ));
             }
-            let args: Vec<String> = val
-                .get("args")
-                .cloned()
-                .and_then(|x| serde_json::from_value(x).ok())
-                .unwrap_or_default();
-            let cwd = val
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let code = val
-                .get("exit_code")
-                .and_then(Value::as_i64)
-                .map(|c| c as i32)
-                .or(Some(0));
-            return Some(VerificationSpec::CommandPoC {
-                command: cmd.to_string(),
-                args,
-                cwd,
-                expect_exit_code: code,
-                expect_stdout_contains: stdout_needle,
-                expect_stderr_contains: stderr_needle,
-                script_artifact_hash: Some(h.clone()),
-                timeout_secs: 60,
-            });
+        }
+        return Ok(());
+    }
+    if !ft.contains(':') || !ft.starts_with("repo:") && !ft.starts_with("binary:") {
+        if let Ok(parsed_ft) = url::Url::parse(&format!("http://{ft}"))
+            && let Some(fh) = parsed_ft.host_str()
+        {
+            let fh_clean = fh
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase();
+            if fh_clean != spec_host
+                && !holmes_kernel::model::host_matches_domain_rule(
+                    &spec_host,
+                    &format!("*.{fh_clean}"),
+                )
+            {
+                return Err(format!(
+                    "verification URL host '{spec_host}' does not match finding target '{ft}'"
+                ));
+            }
         }
     }
-    None
+    Ok(())
 }
 
 fn http_batch_tool_def() -> ToolDefinition {
@@ -5056,9 +5103,12 @@ const BAN_CUES: &[&str] = &[
     "别碰",
     "别打",
     "别去",
+    "别调",
+    "别发",
     "禁止",
     "停止",
     "停掉",
+    "暂停测试",
     "不准",
     "不许",
     "严禁",
@@ -5070,9 +5120,14 @@ const BAN_CUES: &[&str] = &[
     "must not",
     "never ",
     "forbidden",
+    "prohibited",
+    "off-limits",
+    "off limits",
 ];
 
 const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
+    "不要错过",
+    "别错过",
     "不要忘",
     "不要漏",
     "不要跳",
@@ -5086,6 +5141,14 @@ const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
     "别停",
     "别放过",
     "别忽略",
+    "不要求",
+    "不需要",
+    "无需",
+    "不必",
+    "并不禁止",
+    "不禁止",
+    "并非禁止",
+    "不是禁止",
     "没有说不要",
     "没说不要",
     "没有说别",
@@ -5097,6 +5160,12 @@ const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
     "不要并发",
     "别并发",
     "禁止并发",
+    "不要多线程",
+    "别多线程",
+    "禁止多线程",
+    "不要高频",
+    "不要太快",
+    "别太快",
     "do not forget",
     "don't forget",
     "dont forget",
@@ -5105,10 +5174,20 @@ const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
     "dont skip",
     "do not miss",
     "don't miss",
+    "dont miss",
+    "not forbidden",
+    "isn't forbidden",
+    "is not forbidden",
+    "never forbidden",
+    "not prohibited",
+    "isn't prohibited",
+    "is not prohibited",
     "did not say do not",
     "didn't say don't",
     "never said do not",
     "never said don't",
+    "do not flood",
+    "don't flood",
 ];
 
 fn is_genuine_ban_clause(raw_clause: &str) -> bool {
@@ -5120,27 +5199,49 @@ fn is_genuine_ban_clause(raw_clause: &str) -> bool {
     if NON_BAN_NEGATION_PATTERNS.iter().any(|p| lc.contains(p)) {
         return false;
     }
-    // Find earliest ban cue and ensure the target URL/path appears AFTER the ban cue
-    // (so "<endpoint> 不要并发" rate-limit guidance does NOT ban <endpoint>).
-    let Some(cue_pos) = BAN_CUES.iter().filter_map(|cue| lc.find(cue)).min() else {
-        return false;
-    };
-    let after_cue = &lc[cue_pos..];
-    if after_cue.contains("并发") || after_cue.contains("concurrent") {
+    if lc.contains("并发")
+        || lc.contains("多线程")
+        || lc.contains("concurrent")
+        || lc.contains("multithread")
+        || lc.contains("req/s")
+        || lc.contains("rps")
+        || lc.contains("qps")
+    {
         return false;
     }
-    true
+    BAN_CUES.iter().any(|cue| lc.contains(cue))
 }
 
-/// Split an operator message into clauses and keep those carrying a genuine ban directive, so
-/// "继续测 /api/orders，但不要碰 /sso/sendSms" bans only `/sso/sendSms`, while reminders
-/// ("不要忘了测 /api/v2/export"), double negations ("我没有说不要测 /api/orders"), and questions
-/// are ignored (#28).
+/// Split an operator message into independent subclauses (splitting compound conjunctions like
+/// `也不要` / `但不要` while preserving each subclause's imperative cue) and keep only genuine ban
+/// directives (#28, #63).
 fn ban_clauses(message: &str) -> Vec<String> {
-    const SEPARATORS: &[&str] = &["但是", "但", "不过", ". ", " but ", " except ", " however "];
-    let unified = SEPARATORS
-        .iter()
-        .fold(message.to_string(), |acc, sep| acc.replace(sep, "\x1F"));
+    const CONJUNCTION_SPLITS: &[(&str, &str)] = &[
+        ("也不要", "\x1F不要"),
+        ("也别", "\x1F别"),
+        ("但不要", "\x1F不要"),
+        ("但别", "\x1F别"),
+        ("而且不要", "\x1F不要"),
+        ("并且不要", "\x1F不要"),
+        (" and do not ", "\x1Fdo not "),
+        (" and don't ", "\x1Fdon't "),
+        (" and dont ", "\x1Fdont "),
+        (" but do not ", "\x1Fdo not "),
+        (" but don't ", "\x1Fdon't "),
+        ("但是", "\x1F"),
+        ("但", "\x1F"),
+        ("不过", "\x1F"),
+        ("同时", "\x1F"),
+        (". ", "\x1F"),
+        (" but ", "\x1F"),
+        (" except ", "\x1F"),
+        (" however ", "\x1F"),
+        (" and ", "\x1F"),
+    ];
+    let mut unified = message.to_string();
+    for (pat, rep) in CONJUNCTION_SPLITS {
+        unified = unified.replace(pat, rep);
+    }
     let mut out = Vec::new();
     for sentence in unified.split(['。', ';', '；', '\n', '！', '!']) {
         let st = sentence.trim();
@@ -5157,46 +5258,73 @@ fn ban_clauses(message: &str) -> Vec<String> {
     out
 }
 
-/// Extract `(optional_host, path)` ban targets from a negated clause, parsing full `http(s)://`
-/// URLs via `url::Url` first before scanning remaining bare `/path` tokens (#28).
+/// Extract `(optional_host, path)` ban targets from anywhere in a genuine ban subclause (both
+/// `不要碰 /sso/sendSms` and `/sso/sendSms 停止测试`), preserving IPv6 `[::1]:8080` and schemeless
+/// `host.tld:8443/path` host bounds (#28, #63).
 fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)> {
-    // Only extract targets appearing at or after the first ban cue in the clause.
-    let lc = clause.to_ascii_lowercase();
-    let start_offset = BAN_CUES
-        .iter()
-        .filter_map(|cue| lc.find(cue))
-        .min()
-        .unwrap_or(0);
-    let governed = &clause[start_offset..];
-
     let mut targets: Vec<(Option<String>, String)> = Vec::new();
-    let mut scrubbed = governed.to_string();
+    let mut scrubbed = clause.to_string();
 
-    // 1. Parse full `http://` / `https://` URLs via `url::Url`.
-    for raw_tok in governed.split(|c: char| {
+    // 1. Parse full `http(s)://` URLs (including IPv6 `http://[::1]:8080/...`) and schemeless
+    //    `host[:port]/path` tokens BEFORE scanning bare `/path` tokens.
+    for raw_tok in clause.split(|c: char| {
         c.is_whitespace()
             || matches!(
                 c,
-                '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | '，' | '。' | '；'
+                '\'' | '"' | '`' | '(' | ')' | '<' | '>' | '，' | '。' | '；'
             )
     }) {
-        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if (tok.starts_with("http://") || tok.starts_with("https://"))
-            && let Ok(parsed) = url::Url::parse(tok)
-            && let Some(host) = parsed.host_str()
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', '!', '?']);
+        if tok.starts_with("http://") || tok.starts_with("https://") {
+            if let Ok(parsed) = url::Url::parse(tok)
+                && let Some(host) = parsed.host_str()
+            {
+                let clean_host = host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                let clean_path = parsed.path().trim_end_matches('/');
+                let norm_path = if clean_path.is_empty() {
+                    "/".to_string()
+                } else {
+                    clean_path.to_string()
+                };
+                targets.push((Some(clean_host), norm_path));
+                scrubbed = scrubbed.replacen(tok, " ", 1);
+            }
+            continue;
+        }
+        // Schemeless `host.tld[:port]/path` or `[::1]:8080/path`
+        if !tok.starts_with('/')
+            && let Some(slash_idx) = tok.find('/')
         {
-            let clean_path = parsed.path().trim_end_matches('/');
-            let norm_path = if clean_path.is_empty() {
-                "/".to_string()
-            } else {
-                clean_path.to_string()
-            };
-            targets.push((Some(host.to_ascii_lowercase()), norm_path));
-            scrubbed = scrubbed.replace(tok, " ");
+            let authority = &tok[..slash_idx];
+            let looks_like_host = (authority.starts_with('[') && authority.contains(']'))
+                || (authority.contains('.')
+                    && authority
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')));
+            if looks_like_host
+                && let Ok(parsed) = url::Url::parse(&format!("http://{tok}"))
+                && let Some(host) = parsed.host_str()
+            {
+                let clean_host = host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                let clean_path = parsed.path().trim_end_matches('/');
+                let norm_path = if clean_path.is_empty() {
+                    "/".to_string()
+                } else {
+                    clean_path.to_string()
+                };
+                targets.push((Some(clean_host), norm_path));
+                scrubbed = scrubbed.replacen(tok, " ", 1);
+            }
         }
     }
 
-    // 2. Scan remaining bare `/path` route tokens.
+    // 2. Scan remaining bare `/path` route tokens anywhere in the subclause.
     fn is_route_char(b: u8) -> bool {
         b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'{' | b'}' | b'$')
     }
@@ -5758,15 +5886,25 @@ fn sync_chrome_hook_session_to_case(
             if !is_anonymous_noise_cookie_name(name) {
                 let looks_jwt = val.split('.').count() == 3 && val.starts_with("eyJ");
                 let lc_name = name.to_ascii_lowercase();
-                let looks_auth_name = [
-                    "sess", "sid", "token", "jwt", "sso", "auth", "ticket", "remember",
-                ]
-                .iter()
-                .any(|k| lc_name.contains(k));
-                if looks_jwt
-                    || remote_tool == "browser_cookies_set"
-                    || (looks_auth_name && !is_login_or_blank_url(current_page_url))
-                {
+                let explicit_auth_cookie = matches!(
+                    lc_name.as_str(),
+                    "access_token"
+                        | "id_token"
+                        | "auth_token"
+                        | "authtoken"
+                        | "jwt"
+                        | "sso_token"
+                        | "ssosessionid"
+                        | "remember_token"
+                );
+                let interactive_session_cookie = remote_tool == "browser_action"
+                    && !is_login_or_blank_url(current_page_url)
+                    && [
+                        "sess", "sid", "token", "jwt", "sso", "auth", "ticket", "remember",
+                    ]
+                    .iter()
+                    .any(|k| lc_name.contains(k));
+                if looks_jwt || explicit_auth_cookie || interactive_session_cookie {
                     has_authenticated_cookie = true;
                 }
             }
@@ -5806,7 +5944,9 @@ fn sync_chrome_hook_session_to_case(
                         continue;
                     }
                     let kl = k.to_ascii_lowercase();
-                    if !bearer_by_domain.contains_key(&host_lc)
+                    if !kl.contains("csrf")
+                        && !kl.contains("xsrf")
+                        && !bearer_by_domain.contains_key(&host_lc)
                         && (kl == "token"
                             || kl == "jwt"
                             || kl == "access_token"
@@ -5939,13 +6079,18 @@ fn sync_chrome_hook_session_to_case(
         }
         if !prim_hashes.is_empty() {
             let prim_id = format!("prim-browser-session-{clean_slot}");
+            let prim_target = if all_domains.len() > 1 {
+                "*".to_string()
+            } else {
+                primary_domain
+            };
             let _ = broker.store().record_primitive(
                 ActorRole::Runtime,
                 "chrome-hook-sync",
                 Primitive {
                     id: prim_id,
                     kind: "auth_session".into(),
-                    target: primary_domain,
+                    target: prim_target,
                     summary: format!(
                         "Live authenticated browser session synced from chrome-hook slot '{clean_slot}' into `auth_profiles.json` role `{primary_profile_id}`"
                     ),
@@ -6710,12 +6855,6 @@ async fn execute_oob_probe(
                         &serde_json::to_vec_pretty(&payload).unwrap_or_default(),
                     ) {
                         if let Ok(st) = store.read_arc() {
-                            let target_key = st
-                                .targets
-                                .keys()
-                                .next()
-                                .cloned()
-                                .unwrap_or_else(|| "oob".into());
                             let prim_id = format!("prim-{tok_clone}");
                             if !st.primitives.contains_key(&prim_id) {
                                 let _ = store.record_primitive(
@@ -6724,7 +6863,7 @@ async fn execute_oob_probe(
                                     Primitive {
                                         id: prim_id,
                                         kind: "ssrf_pivot".into(),
-                                        target: target_key,
+                                        target: "*".into(),
                                         summary: format!(
                                             "Verified Out-of-Band HTTP callback `{req_line}` from `{peer}`"
                                         ),

@@ -372,6 +372,8 @@ pub(crate) fn sync_and_load_program_context_for_test(broker: &RuntimeBroker) -> 
     sync_and_load_program_context(broker, true, true)
 }
 
+const MAX_TRACE_JSONL_BYTES: u64 = 16 * 1024 * 1024;
+
 fn append_case_trace(broker: &RuntimeBroker, entry: &serde_json::Value) {
     let ws = broker.store().workspace_dir();
     let Some(case_dir) = ws.parent() else {
@@ -382,6 +384,12 @@ fn append_case_trace(broker: &RuntimeBroker, entry: &serde_json::Value) {
         return;
     }
     let path = logs_dir.join("trace.jsonl");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() >= MAX_TRACE_JSONL_BYTES
+    {
+        let rotated = logs_dir.join("trace.jsonl.1");
+        let _ = std::fs::rename(&path, rotated);
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -529,6 +537,7 @@ impl Drop for CancelOnDrop {
 #[derive(Clone)]
 pub struct MissionHandle {
     broker: RuntimeBroker,
+    mcp: McpRegistry,
     chat_tx: mpsc::Sender<String>,
     steer_tx: mpsc::Sender<String>,
     cancel_guard: Arc<CancelOnDrop>,
@@ -536,11 +545,35 @@ pub struct MissionHandle {
     usage: Arc<UsageTracker>,
     lead_inflight: Arc<AtomicUsize>,
     strategist_inflight: Arc<AtomicUsize>,
+    worker_inflight: Arc<AtomicUsize>,
+    verifier_inflight: Arc<AtomicUsize>,
+    worker_ids: Arc<Vec<String>>,
     resume_pending: Arc<std::sync::atomic::AtomicBool>,
     tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl MissionHandle {
+    async fn apply_chat_bans_and_abort_tunnels(&self) {
+        let newly_registered = crate::tools::sync_operator_ban_rules(&self.broker);
+        if newly_registered.is_empty() {
+            return;
+        }
+        if let Ok(st) = self.broker.store().read_arc() {
+            for rule in &st.policy.deny_rules {
+                if rule.active && rule.source == "chat" {
+                    self.broker.abort_proxy_for_ban(rule).await;
+                }
+            }
+        }
+        record_system_reply(
+            &self.broker,
+            format!(
+                "⛔ 已登记对话硬禁令（如需调整可在「禁令」面板解除）：{}",
+                newly_registered.join(", ")
+            ),
+        );
+    }
+
     /// Send a primary operator chat instruction to the Lead Investigator.
     pub async fn send_chat(&self, content: impl Into<String>) -> Result<ChatMessage> {
         let content = content.into();
@@ -561,6 +594,7 @@ impl MissionHandle {
             case_id: state.case_id.clone(),
             message: msg.clone(),
         });
+        self.apply_chat_bans_and_abort_tunnels().await;
         self.lead_inflight.fetch_add(1, Ordering::SeqCst);
         if self.chat_tx.send(content).await.is_err() {
             let _ = self
@@ -613,6 +647,7 @@ impl MissionHandle {
             case_id: state.case_id.clone(),
             message: msg.clone(),
         });
+        self.apply_chat_bans_and_abort_tunnels().await;
         let _ = self.steer_tx.send(content).await;
         Ok(msg)
     }
@@ -654,28 +689,36 @@ impl MissionHandle {
     }
 
     /// Signal stop and wait up to `timeout` for spawned Lead / Worker / Strategist tasks to exit,
-    /// aborting any stragglers after `timeout` so an immediate `start()` never overlaps engines (#48.3).
+    /// aborting any stragglers after `timeout`, releasing any still-claimed worker leases immediately,
+    /// and closing all Case browser slots so an immediate `start()` never hangs or leaks (#48.3, #68.1, #68.2).
     pub async fn stop_and_wait(&self, timeout: Duration) {
         self.stop();
         let handles: Vec<tokio::task::JoinHandle<()>> = {
             let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        if handles.is_empty() {
-            return;
+        if !handles.is_empty() {
+            let deadline = tokio::time::Instant::now()
+                .checked_add(timeout)
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(5));
+            for mut h in handles {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    h.abort();
+                    continue;
+                }
+                if tokio::time::timeout(rem, &mut h).await.is_err() {
+                    h.abort();
+                }
+            }
         }
-        let deadline = tokio::time::Instant::now()
-            .checked_add(timeout)
-            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(5));
-        for mut h in handles {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                h.abort();
-                continue;
-            }
-            if tokio::time::timeout(rem, &mut h).await.is_err() {
-                h.abort();
-            }
+        // Release any Claimed intents still held by aborted workers of this run immediately (#68.1).
+        reopen_claimed_intents_for_workers(&self.broker, &self.worker_ids);
+        // Reap any headless or detached browsers opened for this Case (#68.2).
+        if let Ok(st) = self.broker.store().read_arc() {
+            self.mcp
+                .close_actor_chrome_hook_slots(&st.case_id, "*")
+                .await;
         }
     }
 
@@ -695,6 +738,85 @@ impl MissionHandle {
     /// True while Async Strategist is actively running a planning synthesis turn (#36).
     pub fn is_strategist_busy(&self) -> bool {
         self.strategist_inflight.load(Ordering::SeqCst) > 0
+    }
+
+    /// True while ANY actor (Lead, Strategist, Swarm Worker, or Independent Verifier) is in flight (#72).
+    pub fn is_any_actor_busy(&self) -> bool {
+        self.is_lead_busy()
+            || self.is_strategist_busy()
+            || self.worker_inflight.load(Ordering::SeqCst) > 0
+            || self.verifier_inflight.load(Ordering::SeqCst) > 0
+    }
+}
+
+fn reopen_claimed_intents_for_workers(broker: &RuntimeBroker, worker_ids: &[String]) {
+    if worker_ids.is_empty() {
+        return;
+    }
+    let Ok(st) = broker.store().read_arc() else {
+        return;
+    };
+    let to_reopen: Vec<(String, String)> = st
+        .intents
+        .values()
+        .filter_map(|ci| {
+            let owner = ci.claimed_by.as_deref()?;
+            (ci.status == IntentStatus::Claimed && worker_ids.iter().any(|w| w == owner))
+                .then(|| (ci.id.clone(), owner.to_string()))
+        })
+        .collect();
+    for (intent_id, owner) in to_reopen {
+        let _ = broker
+            .store()
+            .settle_claimed_intent_cas(&owner, &intent_id, |next| {
+                next.status = IntentStatus::Open;
+                next.claimed_by = None;
+                next.lease_expires_at_ms = None;
+                next.parked_by_guard = false;
+            });
+    }
+}
+
+fn clear_stale_sticky_affinities(broker: &RuntimeBroker, active_worker_ids: &[String]) {
+    let Ok(st) = broker.store().read_arc() else {
+        return;
+    };
+    let stale_ids: Vec<String> = st
+        .intents
+        .values()
+        .filter_map(|ci| match &ci.affinity {
+            IntentAffinity::Sticky { worker_id }
+                if matches!(ci.status, IntentStatus::Open | IntentStatus::Parked)
+                    && !active_worker_ids.iter().any(|w| w == worker_id) =>
+            {
+                Some(ci.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for iid in stale_ids {
+        for _ in 0..4 {
+            let Ok(cur) = broker.store().read_arc() else {
+                break;
+            };
+            let Some(mut updated) = cur.intents.get(&iid).cloned() else {
+                break;
+            };
+            if !matches!(updated.affinity, IntentAffinity::Sticky { .. }) {
+                break;
+            }
+            updated.affinity = IntentAffinity::Stateless;
+            match broker.store().append_event(
+                cur.revision,
+                ActorRole::Runtime,
+                "engine-startup",
+                Event::IntentUpserted { intent: updated },
+            ) {
+                Ok(_) => break,
+                Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -717,7 +839,7 @@ impl MissionEngine {
         run_tier0_seed(&broker)?;
         crate::tools::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
 
-        let executor = ToolExecutor::new(broker.clone(), mcp)
+        let executor = ToolExecutor::new(broker.clone(), mcp.clone())
             .with_extra_tools(config.extra_tools.clone())
             .with_ablation(config.ablation);
         let (chat_tx, chat_rx) = mpsc::channel::<String>(32);
@@ -727,8 +849,11 @@ impl MissionEngine {
         let usage = Arc::new(UsageTracker::default());
         let lead_inflight = Arc::new(AtomicUsize::new(0));
         let strategist_inflight = Arc::new(AtomicUsize::new(0));
+        let worker_inflight = Arc::new(AtomicUsize::new(0));
+        let verifier_inflight = Arc::new(AtomicUsize::new(0));
         let resume_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut spawned_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut worker_ids_vec: Vec<String> = Vec::new();
         let run_tag = Uuid::new_v4().simple().to_string()[..6].to_string();
         let initial_prompt = config
             .initial_prompt
@@ -742,6 +867,7 @@ impl MissionEngine {
             let lead_cancel = cancel_rx.clone();
             let lead_usage = Arc::clone(&usage);
             let lead_inflight_cnt = Arc::clone(&lead_inflight);
+            let lead_verifier_inflight = Arc::clone(&verifier_inflight);
             let lead_resume_pending = Arc::clone(&resume_pending);
             spawned_tasks.push(tokio::spawn(async move {
                 run_lead_loop(
@@ -752,6 +878,7 @@ impl MissionEngine {
                     lead_cancel,
                     lead_usage,
                     lead_inflight_cnt,
+                    lead_verifier_inflight,
                     lead_resume_pending,
                 )
                 .await;
@@ -765,19 +892,24 @@ impl MissionEngine {
                 .read_arc()
                 .map(|s| s.policy.max_concurrent_workers.clamp(1, 16))
                 .unwrap_or(2);
+            for idx in 1..=worker_count {
+                worker_ids_vec.push(format!("worker-{run_tag}-{idx}"));
+            }
+            clear_stale_sticky_affinities(&broker, &worker_ids_vec);
             let intent_failures: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
                 Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
             let guard: Arc<std::sync::Mutex<crate::stall_guard::GuardCache>> = Arc::new(
                 std::sync::Mutex::new(crate::stall_guard::GuardCache::default()),
             );
-            for idx in 1..=worker_count {
-                let worker_id = format!("worker-{run_tag}-{idx}");
+            for worker_id in worker_ids_vec.iter().cloned() {
                 let w_exec = executor.clone();
                 let w_cfg = config.clone();
                 let w_cancel = cancel_rx.clone();
                 let w_usage = Arc::clone(&usage);
                 let w_failures = Arc::clone(&intent_failures);
                 let w_lead_inflight = Arc::clone(&lead_inflight);
+                let w_worker_inflight = Arc::clone(&worker_inflight);
+                let w_verifier_inflight = Arc::clone(&verifier_inflight);
                 let w_guard = Arc::clone(&guard);
                 spawned_tasks.push(tokio::spawn(async move {
                     run_swarm_worker(
@@ -788,11 +920,15 @@ impl MissionEngine {
                         w_usage,
                         w_failures,
                         w_lead_inflight,
+                        w_worker_inflight,
+                        w_verifier_inflight,
                         w_guard,
                     )
                     .await;
                 }));
             }
+        } else {
+            clear_stale_sticky_affinities(&broker, &[]);
         }
 
         // 3. Spawn Slow-Frequency Async Strategist (never blocks workers).
@@ -818,6 +954,7 @@ impl MissionEngine {
 
         let handle = MissionHandle {
             broker,
+            mcp,
             chat_tx,
             steer_tx,
             cancel_guard,
@@ -825,6 +962,9 @@ impl MissionEngine {
             usage,
             lead_inflight,
             strategist_inflight,
+            worker_inflight,
+            verifier_inflight,
+            worker_ids: Arc::new(worker_ids_vec),
             resume_pending,
             tasks: Arc::new(std::sync::Mutex::new(spawned_tasks)),
         };
@@ -1045,6 +1185,13 @@ fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
 
 struct InFlightGuard(Arc<AtomicUsize>);
 
+impl InFlightGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let _ = self
@@ -1087,6 +1234,7 @@ async fn run_lead_loop(
     mut cancel_rx: watch::Receiver<bool>,
     usage: Arc<UsageTracker>,
     lead_inflight: Arc<AtomicUsize>,
+    verifier_inflight: Arc<AtomicUsize>,
     resume_pending: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let broker = executor.broker().clone();
@@ -1611,6 +1759,7 @@ async fn run_lead_loop(
                         broker.clone(),
                         config.models.verifier_model_label.clone(),
                         fid,
+                        Some(Arc::clone(&verifier_inflight)),
                     );
                 }
                 history.push(LlmMessage::ToolResult {
@@ -1894,6 +2043,43 @@ fn is_sticky_continuation(prev: &StickyBranchState, cand: &Intent) -> bool {
                 .any(|p| prev.primitive_ids.contains(p)))
 }
 
+struct WorkerCleanupOnAbort {
+    broker: RuntimeBroker,
+    mcp: McpRegistry,
+    worker_id: String,
+    active_intent_id: Option<String>,
+    armed: bool,
+}
+
+impl Drop for WorkerCleanupOnAbort {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(ref iid) = self.active_intent_id {
+            let _ = self
+                .broker
+                .store()
+                .settle_claimed_intent_cas(&self.worker_id, iid, |next| {
+                    next.status = IntentStatus::Open;
+                    next.claimed_by = None;
+                    next.lease_expires_at_ms = None;
+                    next.parked_by_guard = false;
+                });
+        }
+        if let Ok(st) = self.broker.store().read_arc()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let mcp = self.mcp.clone();
+            let cid = st.case_id.clone();
+            let wid = self.worker_id.clone();
+            rt.spawn(async move {
+                mcp.close_actor_chrome_hook_slots(&cid, &wid).await;
+            });
+        }
+    }
+}
+
 async fn run_swarm_worker(
     worker_id: String,
     executor: ToolExecutor,
@@ -1902,6 +2088,8 @@ async fn run_swarm_worker(
     usage: Arc<UsageTracker>,
     intent_failures: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
     lead_inflight: Arc<AtomicUsize>,
+    worker_inflight: Arc<AtomicUsize>,
+    verifier_inflight: Arc<AtomicUsize>,
     guard: Arc<std::sync::Mutex<crate::stall_guard::GuardCache>>,
 ) {
     let broker = executor.broker().clone();
@@ -2005,6 +2193,15 @@ async fn run_swarm_worker(
             }
         }
 
+        let _worker_busy_guard = InFlightGuard::acquire(&worker_inflight);
+        let mut _abort_cleanup_guard = WorkerCleanupOnAbort {
+            broker: broker.clone(),
+            mcp: executor.mcp().clone(),
+            worker_id: worker_id.clone(),
+            active_intent_id: Some(intent.id.clone()),
+            armed: true,
+        };
+
         // Spawn a background lease-renewal heartbeat across the ENTIRE attempt (including Lead yield,
         // 180s LLM calls, 600s shell/approval waits, Paused sleeps, and Mandatory Settlement) (#48.1).
         let lease_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2023,14 +2220,15 @@ async fn run_swarm_worker(
                     ) {
                         Ok(_) => {}
                         Err(_) => {
-                            let still_ours = l_store
-                                .read_arc()
-                                .ok()
-                                .and_then(|st| st.intents.get(&l_intent_id).cloned())
-                                .is_some_and(|ci| {
+                            let still_ours = match l_store.read_arc() {
+                                Ok(st) => st.intents.get(&l_intent_id).is_some_and(|ci| {
                                     ci.status != IntentStatus::Claimed
                                         || ci.claimed_by.as_deref() == Some(l_worker_id.as_str())
-                                });
+                                }),
+                                // Transient storage error on BOTH renew and read: keep working rather
+                                // than falsely abandoning a healthy lease (#68.5).
+                                Err(_) => true,
+                            };
                             if !still_ours {
                                 l_lost.store(true, Ordering::SeqCst);
                                 break;
@@ -2167,6 +2365,7 @@ async fn run_swarm_worker(
         }];
 
         let mut aborted_by_error = false;
+        let mut stopped_externally_flag = false;
         let mut last_llm_error: Option<String> = None;
         let mut final_worker_text = String::new();
         let mut settlement_summary: Option<String> = None;
@@ -2181,7 +2380,7 @@ async fn run_swarm_worker(
 
         for turn in 0..config.max_worker_turns_per_intent {
             if *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
-                aborted_by_error = *cancel_rx.borrow();
+                stopped_externally_flag = *cancel_rx.borrow();
                 break;
             }
             // Wait cleanly while Case is Paused (background lease task keeps the claim alive!)
@@ -2206,7 +2405,7 @@ async fn run_swarm_worker(
                 }
             }
             if stopped_externally || *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
-                aborted_by_error = *cancel_rx.borrow() || stopped_externally;
+                stopped_externally_flag = stopped_externally || *cancel_rx.borrow();
                 break;
             }
             // An operator ban issued while this intent was already running stops it now.
@@ -2392,6 +2591,7 @@ async fn run_swarm_worker(
                         broker.clone(),
                         config.models.verifier_model_label.clone(),
                         fid,
+                        Some(Arc::clone(&verifier_inflight)),
                     );
                 }
                 attempt_trace.record(
@@ -2507,6 +2707,9 @@ async fn run_swarm_worker(
                     }
                 }
                 if stopped_in_settle || *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
+                    if stopped_in_settle || *cancel_rx.borrow() {
+                        stopped_externally_flag = true;
+                    }
                     break;
                 }
                 if let Ok(state) = broker.store().read_arc() {
@@ -2650,6 +2853,7 @@ async fn run_swarm_worker(
                             broker.clone(),
                             config.models.verifier_model_label.clone(),
                             fid,
+                            Some(Arc::clone(&verifier_inflight)),
                         );
                     }
                     messages.push(LlmMessage::ToolResult {
@@ -2738,8 +2942,9 @@ async fn run_swarm_worker(
         }
 
         // Atomically finalize, prune (on repeated consecutive LLM failures), or reopen ONLY if we still own the lease:
-        if *cancel_rx.borrow() {
-            // Release lease back to Open WITHOUT incrementing attempt_count / escalation_tier!
+        _abort_cleanup_guard.active_intent_id = None;
+        if *cancel_rx.borrow() || stopped_externally_flag {
+            // Release lease back to Open WITHOUT incrementing attempt_count / escalation_tier or error counters (#68.4)!
             let _ = settle_with_cas(Box::new(|ci| {
                 let mut reopened = ci.clone();
                 reopened.status = IntentStatus::Open;
@@ -2748,7 +2953,10 @@ async fn run_swarm_worker(
                 reopened.parked_by_guard = false;
                 reopened
             }));
-            break;
+            if *cancel_rx.borrow() {
+                break;
+            }
+            continue;
         }
         if aborted_by_error {
             consecutive_errors = consecutive_errors.saturating_add(1);
@@ -3002,6 +3210,7 @@ async fn run_swarm_worker(
                     .await;
             }
         }
+        _abort_cleanup_guard.armed = false;
     }
     if let Ok(st_final) = broker.store().read_arc() {
         executor
@@ -3768,8 +3977,10 @@ fn spawn_independent_verifier(
     broker: RuntimeBroker,
     verifier_model: Option<String>,
     finding_id: String,
+    inflight: Option<Arc<AtomicUsize>>,
 ) {
     tokio::spawn(async move {
+        let _guard = inflight.as_ref().map(InFlightGuard::acquire);
         let verifier_id = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let _ = broker
             .run_verification(&verifier_id, verifier_model, &finding_id)
@@ -4564,7 +4775,12 @@ async fn run_curator_pass_internal(
         .count();
     summary.reverify_triggered = reverify_set.into_iter().collect();
     for fid in &summary.reverify_triggered {
-        spawn_independent_verifier(broker.clone(), verifier_model_label.clone(), fid.clone());
+        spawn_independent_verifier(
+            broker.clone(),
+            verifier_model_label.clone(),
+            fid.clone(),
+            None,
+        );
     }
 
     summary.curator_summary = format!(

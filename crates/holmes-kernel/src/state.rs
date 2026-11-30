@@ -27,6 +27,7 @@ use crate::model::{
     DiscoveredAsset, EndpointCoverageNode, EndpointObservation, EndpointSignal, ExecutionRecord,
     Finding, FindingSignoff, FindingStatus, MAX_ENDPOINT_NODES,
     MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, TargetSpec, VerificationOutcome, is_static_asset_path,
+    is_valid_http_approval_pattern,
 };
 use crate::{
     Error, MAX_CASE_FINDINGS, MAX_CASE_TARGETS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure,
@@ -139,6 +140,17 @@ impl CaseState {
     /// Apply one verified `LedgerEntry` deterministically, validating security
     /// and integrity invariants before mutating state.
     pub fn apply(&mut self, entry: &LedgerEntry) -> Result<()> {
+        self.apply_inner(entry, false)
+    }
+
+    /// Replay a hash-verified historical `LedgerEntry` already committed on disk (`#57`):
+    /// normalizes legacy host/port/bracket syntax and relaxes newly introduced stricter
+    /// write-time guards so existing Cases never break across upgrades.
+    pub fn apply_replay(&mut self, entry: &LedgerEntry) -> Result<()> {
+        self.apply_inner(entry, true)
+    }
+
+    fn apply_inner(&mut self, entry: &LedgerEntry, is_replay: bool) -> Result<()> {
         ensure(
             entry.revision == self.revision + 1,
             format!(
@@ -161,8 +173,18 @@ impl CaseState {
             if matches!(entry.event, Event::CaseOpened { .. }) {
                 return Err(Error::Denied("Case has already been opened".into()));
             }
+            let operator_admin_on_stopped = entry.actor == ActorRole::Operator
+                && matches!(
+                    entry.event,
+                    Event::CaseReopened { .. }
+                        | Event::TargetsUpdated { .. }
+                        | Event::AssetDecisionRecorded { .. }
+                        | Event::PolicyUpdated { .. }
+                        | Event::FindingSigned { .. }
+                );
             if self.operational_state == CaseOperationalState::Stopped
-                && !matches!(entry.event, Event::CaseReopened { .. })
+                && !operator_admin_on_stopped
+                && !is_replay
             {
                 return Err(Error::Denied(
                     "Case is stopped; reopen before recording new events".into(),
@@ -191,11 +213,21 @@ impl CaseState {
                     !targets.is_empty() && targets.len() <= MAX_CASE_TARGETS,
                     "Case requires between 1 and 256 targets",
                 )?;
-                policy.validate()?;
+                let effective_policy = if is_replay {
+                    policy.normalize_for_replay()
+                } else {
+                    policy.validate()?;
+                    policy.clone()
+                };
                 let mut map = BTreeMap::new();
-                for target in targets {
-                    target.validate()?;
-                    map.insert(target.canonical_key(), target.clone());
+                for raw_target in targets {
+                    let target = if is_replay {
+                        raw_target.normalize_for_replay()
+                    } else {
+                        raw_target.validate()?;
+                        raw_target.clone()
+                    };
+                    map.insert(target.canonical_key(), target);
                 }
                 self.initialized = true;
                 self.case_id = case_id.clone();
@@ -203,7 +235,7 @@ impl CaseState {
                 self.focus_targets = focus_targets.clone();
                 self.objective = objective.clone();
                 self.targets = map;
-                self.policy = policy.clone();
+                self.policy = effective_policy;
                 self.operational_state = CaseOperationalState::Active;
             }
 
@@ -242,24 +274,33 @@ impl CaseState {
                     next.remove(key);
                     self.suppressed_target_keys.insert(key.clone());
                 }
-                for target in add {
-                    target.validate()?;
+                for raw_target in add {
+                    let target = if is_replay {
+                        raw_target.normalize_for_replay()
+                    } else {
+                        raw_target.validate()?;
+                        raw_target.clone()
+                    };
                     let key = target.canonical_key();
                     if !is_program_sync {
                         self.suppressed_target_keys.remove(&key);
                     }
-                    next.insert(key, target.clone());
+                    next.insert(key, target);
                 }
                 ensure(
-                    !next.is_empty() && next.len() <= MAX_CASE_TARGETS,
+                    (is_replay || !next.is_empty()) && next.len() <= MAX_CASE_TARGETS,
                     "Case must keep between 1 and 256 targets",
                 )?;
                 self.targets = next;
             }
 
             Event::AssetDiscovered { asset } => {
-                asset.validate()?;
                 let mut stored = asset.clone();
+                if is_replay {
+                    stored.target = stored.target.normalize_for_replay();
+                } else {
+                    asset.validate()?;
+                }
                 stored.discovered_by = entry.actor_id.clone();
                 stored.discovered_at_revision = entry.revision;
                 let key = stored.target.canonical_key();
@@ -312,9 +353,14 @@ impl CaseState {
                 let existing = self.discovered_assets.get_mut(asset_id).ok_or_else(|| {
                     Error::Denied(format!("unknown discovered asset '{asset_id}'"))
                 })?;
+                if is_replay {
+                    existing.target = existing.target.normalize_for_replay();
+                }
                 let key = existing.target.canonical_key();
                 if *approve {
-                    existing.target.validate()?;
+                    if !is_replay {
+                        existing.target.validate()?;
+                    }
                     ensure(
                         self.targets.contains_key(&key) || self.targets.len() < MAX_CASE_TARGETS,
                         "Case target limit (256) reached",
@@ -339,8 +385,12 @@ impl CaseState {
                     "only Operator may update BoundaryPolicy",
                 )?;
                 ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
-                policy.validate()?;
-                self.policy = policy.clone();
+                if is_replay {
+                    self.policy = policy.normalize_for_replay();
+                } else {
+                    policy.validate()?;
+                    self.policy = policy.clone();
+                }
             }
 
             Event::CasePaused { reason } => {
@@ -487,11 +537,18 @@ impl CaseState {
                 )?;
                 if let ApprovalDecision::ApprovedPattern { pattern } = decision {
                     ensure(valid_text(pattern, 256), "approval pattern is invalid")?;
-                    ensure(
-                        self.policy.approved_patterns.contains(pattern)
-                            || self.policy.approved_patterns.len() < 256,
-                        "approved_patterns limit (256) reached; remove stale patterns in Policy first",
-                    )?;
+                    if !is_replay {
+                        ensure(
+                            is_valid_http_approval_pattern(pattern),
+                            "approved pattern must be '<METHOD> http(s)://host[:port]/path[*]'",
+                        )?;
+                    }
+                    if !self.policy.approved_patterns.contains(pattern)
+                        && self.policy.approved_patterns.len() >= 256
+                        && let Some(evict) = self.policy.approved_patterns.iter().next().cloned()
+                    {
+                        self.policy.approved_patterns.remove(&evict);
+                    }
                     self.policy.approved_patterns.insert(pattern.clone());
                 }
                 if let ApprovalDecision::Denied { reason } = decision {
@@ -698,7 +755,8 @@ impl CaseState {
                         "only Operator may record OperatorHint or calibration confirmation",
                     )?;
                 }
-                if let Some(existing) = self.notes.get(&note.id)
+                if !is_replay
+                    && let Some(existing) = self.notes.get(&note.id)
                     && (existing.kind == NoteKind::OperatorHint
                         || existing.calibrated_confirmed.is_some())
                 {
@@ -726,6 +784,14 @@ impl CaseState {
                 stored.updated_at_revision = entry.revision;
                 if stored.status != IntentStatus::Parked {
                     stored.parked_by_guard = false;
+                } else if is_replay
+                    && !stored.parked_by_guard
+                    && stored
+                        .outcome_summary
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("[STALLGUARD]"))
+                {
+                    stored.parked_by_guard = true;
                 }
                 if let Some(prev) = self.intents.get(&stored.id) {
                     if stored.outcome_summary.is_none() {
@@ -751,7 +817,8 @@ impl CaseState {
                     // Protect active Worker leases (`#42.4`): a planner (`Lead` / `Strategist`)
                     // reprioritizing an in-flight intent with default `status = Open` must NOT
                     // silently revoke an unexpired lease held by a Worker!
-                    let active_foreign_lease = prev.status == IntentStatus::Claimed
+                    let active_foreign_lease = !is_replay
+                        && prev.status == IntentStatus::Claimed
                         && prev
                             .lease_expires_at_ms
                             .is_some_and(|exp| exp > entry.timestamp_ms)
@@ -812,30 +879,33 @@ impl CaseState {
                     .intents
                     .get(intent_id)
                     .ok_or_else(|| Error::Denied(format!("unknown intent '{intent_id}'")))?;
-                ensure(
-                    matches!(
-                        target_intent.status,
-                        IntentStatus::Open | IntentStatus::Claimed
-                    ),
-                    "cannot claim a Parked, Completed, Pruned, or Merged intent",
-                )?;
-                ensure(
-                    self.is_intent_dag_ready(target_intent),
-                    format!(
-                        "intent '{intent_id}' has unmet DAG dependencies or required capabilities"
-                    ),
-                )?;
+                if !is_replay {
+                    ensure(
+                        matches!(
+                            target_intent.status,
+                            IntentStatus::Open | IntentStatus::Claimed
+                        ),
+                        "cannot claim a Parked, Completed, Pruned, or Merged intent",
+                    )?;
+                    ensure(
+                        self.is_intent_dag_ready(target_intent),
+                        format!(
+                            "intent '{intent_id}' has unmet DAG dependencies or required capabilities"
+                        ),
+                    )?;
+                }
                 let intent = self.intents.get_mut(intent_id).unwrap();
-                if let IntentAffinity::Sticky {
-                    worker_id: sticky_owner,
-                } = &intent.affinity
+                if !is_replay
+                    && let IntentAffinity::Sticky {
+                        worker_id: sticky_owner,
+                    } = &intent.affinity
                 {
                     ensure(
                         sticky_owner == worker_id,
                         format!("intent '{intent_id}' is sticky-bound to worker '{sticky_owner}'"),
                     )?;
                 }
-                if intent.status == IntentStatus::Claimed {
+                if !is_replay && intent.status == IntentStatus::Claimed {
                     let same_worker = intent.claimed_by.as_deref() == Some(worker_id.as_str());
                     let lease_expired = intent
                         .lease_expires_at_ms
@@ -900,9 +970,12 @@ impl CaseState {
                 //    `required_capabilities` or `fills_gap_ids` just unlocked on a compatible target (`#47.2`)!
                 for intent in self.intents.values_mut() {
                     let target_ok = intent.target.as_deref().is_none_or(|it| {
-                        prim_target.is_empty()
-                            || prim_target == "*"
-                            || crate::projection::targets_match(&prim_target, it, &consolidated)
+                        crate::projection::primitive_matches_intent_target(
+                            &prim_target,
+                            it,
+                            &self.targets,
+                            &consolidated,
+                        )
                     });
                     let cap_match = target_ok
                         && intent.required_capabilities.iter().any(|rc| {
@@ -1575,9 +1648,12 @@ impl CaseState {
             let satisfied = self.primitives.values().any(|p| {
                 let allow_summary = matches!(p.kind.as_str(), "custom" | "capability" | "general");
                 let target_ok = intent.target.as_deref().is_none_or(|it| {
-                    p.target.is_empty()
-                        || p.target == "*"
-                        || crate::projection::targets_match(&p.target, it, &consolidated)
+                    crate::projection::primitive_matches_intent_target(
+                        &p.target,
+                        it,
+                        &self.targets,
+                        &consolidated,
+                    )
                 });
                 target_ok
                     && (capability_matches(&p.kind, req_cap)

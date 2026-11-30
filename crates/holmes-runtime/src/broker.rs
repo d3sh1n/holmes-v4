@@ -430,6 +430,14 @@ impl RuntimeBroker {
         }
     }
 
+    /// Abort active EgressProxy tunnels affected by a newly added `DenyRule` (`#70.1`).
+    pub async fn abort_proxy_for_ban(&self, rule: &holmes_kernel::DenyRule) {
+        let guard = self.proxy.lock().await;
+        if let Some(p) = guard.as_ref() {
+            p.abort_connections_matching_ban(rule);
+        }
+    }
+
     /// Shut down the Case `EgressProxy` listener and abort all active client/tunnel tasks
     /// (invoked on mission Stop and Case deletion so background tasks never recreate deleted ledgers).
     pub async fn shutdown_proxy(&self) {
@@ -1206,7 +1214,29 @@ impl RuntimeBroker {
                 "127.0.0.1" | "localhost" | "::1" | "[::1]"
             );
             let hop_client = if !cur_is_loopback && let Some(ref pc) = proxied_client_opt {
-                pc.clone()
+                if !cur_host_str
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok()
+                    && !current_pinned_addrs.is_empty()
+                    && let Some(ref up_str) = up_proxy_opt
+                    && let Ok(px) = reqwest::Proxy::all(up_str)
+                {
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .danger_accept_invalid_certs(true)
+                        .proxy(px)
+                        .resolve_to_addrs(
+                            cur_host_str.trim_matches(['[', ']']),
+                            &current_pinned_addrs,
+                        )
+                        .connect_timeout(Duration::from_secs(15))
+                        .timeout(Duration::from_secs(30))
+                        .build()
+                        .map_err(RuntimeError::Http)?
+                } else {
+                    pc.clone()
+                }
             } else if cur_host_str
                 .trim_matches(['[', ']'])
                 .parse::<IpAddr>()
@@ -1223,7 +1253,7 @@ impl RuntimeBroker {
                     .connect_timeout(Duration::from_secs(15))
                     .timeout(Duration::from_secs(30))
                     .build()
-                    .unwrap_or_else(|_| self.http_client.clone())
+                    .map_err(RuntimeError::Http)?
             };
 
             let mut builder = hop_client.request(current_method.clone(), current_url.as_str());
@@ -1399,32 +1429,73 @@ impl RuntimeBroker {
                     // Drop redirect response stream immediately without buffering unbounded body (#7).
                     drop(resp);
 
-                    let hop_sms_key = check_sms_flood_guard(
+                    let record_hop_denied = |err_msg: String| {
+                        let hop_denied_id =
+                            format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                        let endpoint = denied_observation(
+                            &hop_denied_id,
+                            &next_method_upper,
+                            &next_url,
+                            req.auth_role.as_deref(),
+                            next_body.as_deref(),
+                            req.intent_id.clone(),
+                            actor,
+                        );
+                        let _ = self.store.record_execution(ExecutionRecord {
+                            id: hop_denied_id,
+                            actor,
+                            actor_id: actor_id.to_string(),
+                            tool: "http_request".into(),
+                            target: Some(next_host.clone()),
+                            args_preview: format!("{next_method_upper} {}", next_url.as_str()),
+                            status: ExecutionStatus::Denied,
+                            exit_code: None,
+                            artifact_hashes: BTreeSet::new(),
+                            started_at_ms: now_ms(),
+                            finished_at_ms: Some(now_ms()),
+                            intent_id: req.intent_id.clone(),
+                            error: Some(err_msg),
+                            endpoint,
+                        });
+                    };
+
+                    let hop_sms_key = match check_sms_flood_guard(
                         self.store.directory(),
                         &self.sms_real_phone_dispatches,
                         next_in_scope,
                         next_is_sms,
                         &next_url,
                         next_body.as_deref(),
-                    )?;
+                    ) {
+                        Ok(k) => k,
+                        Err(err) => {
+                            record_hop_denied(err.to_string());
+                            return Err(err);
+                        }
+                    };
 
                     let hop_pattern_key = format!("{next_method_upper} {}", next_url.as_str());
                     let hop_verifier_bypass =
                         matches!(next_method_upper.as_str(), "GET" | "HEAD" | "OPTIONS")
                             && !next_is_sms;
                     let hop_summary = format!("redirect hop {hop_pattern_key}");
-                    self.enforce_risk_gate(
-                        &fresh_state,
-                        &exec_id,
-                        actor,
-                        actor_id,
-                        next_action_class,
-                        Some(next_host.clone()),
-                        &hop_pattern_key,
-                        &hop_summary,
-                        hop_verifier_bypass,
-                    )
-                    .await?;
+                    if let Err(err) = self
+                        .enforce_risk_gate(
+                            &fresh_state,
+                            &exec_id,
+                            actor,
+                            actor_id,
+                            next_action_class,
+                            Some(next_host.clone()),
+                            &hop_pattern_key,
+                            &hop_summary,
+                            hop_verifier_bypass,
+                        )
+                        .await
+                    {
+                        record_hop_denied(err.to_string());
+                        return Err(err);
+                    }
 
                     let hop_target_port = next_port.unwrap_or(if next_url.scheme() == "https" {
                         443
@@ -1435,26 +1506,39 @@ impl RuntimeBroker {
                         next_host.as_str(),
                         "127.0.0.1" | "localhost" | "::1" | "[::1]"
                     );
-                    current_pinned_addrs = resolve_and_validate_target_addrs(
+                    current_pinned_addrs = match resolve_and_validate_target_addrs(
                         &fresh_state,
                         &next_host,
                         hop_target_port,
                         &self.dns_overrides,
                         !hop_is_loopback && proxied_client_opt.is_some(),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(addrs) => addrs,
+                        Err(err) => {
+                            record_hop_denied(err.to_string());
+                            return Err(err);
+                        }
+                    };
 
-                    if let Some(ref sk) = hop_sms_key {
-                        commit_sms_dispatch(
+                    if let Some(ref sk) = hop_sms_key
+                        && let Err(err) = commit_sms_dispatch(
                             self.store.directory(),
                             &self.sms_real_phone_dispatches,
                             sk,
                             next_url.path(),
-                        )?;
+                        )
+                    {
+                        record_hop_denied(err.to_string());
+                        return Err(err);
                     }
 
                     if !same_origin {
-                        current_headers.retain(|k, _| !is_credential_header_name(k));
+                        // Use a strict safe-header allowlist on cross-origin redirects so custom
+                        // credentials (`X-Access-Key`, `X-App-Key`, `X-Password`, `Host`, etc.)
+                        // are never leaked across origins (`#69.2`).
+                        current_headers.retain(|k, _| is_safe_cross_origin_redirect_header(k));
                     }
                     if next_body.is_none() {
                         current_headers.retain(|k, _| {
@@ -2413,17 +2497,29 @@ impl RuntimeBroker {
     ) -> Result<CrystallizedTool> {
         let sandbox = LocalWorkspaceSandbox::new(self.store.workspace_dir());
         sandbox.prepare()?;
-        let tools_dir = sandbox.workspace_dir().join("tools");
-        let dest = resolve_jailed_path(&tools_dir, rel_entrypoint, false)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        let ws_root = sandbox.workspace_dir();
+        let tools_dir = crate::sandbox::ensure_real_dir_within_workspace(ws_root, "tools")?;
+        let _ =
+            crate::sandbox::resolve_jailed_path_within(ws_root, &tools_dir, rel_entrypoint, false)?;
+        if let Some(parent_rel) = Path::new(rel_entrypoint)
+            .parent()
+            .and_then(Path::to_str)
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            crate::sandbox::ensure_real_dir_within_workspace(
+                ws_root,
+                &format!("tools/{}", parent_rel.trim_start_matches('/')),
+            )?;
         }
-        let dest = resolve_jailed_path(&tools_dir, rel_entrypoint, false)?;
+        let dest =
+            crate::sandbox::resolve_jailed_path_within(ws_root, &tools_dir, rel_entrypoint, false)?;
         write_nofollow_file(&dest, script_bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
+            if fs::symlink_metadata(&dest).is_ok_and(|m| !m.file_type().is_symlink()) {
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
+            }
         }
         let meta = self.store.store_artifact(
             actor,
@@ -2770,26 +2866,7 @@ impl RuntimeBroker {
                         || resp_ct.contains("text/plain")
                         || resp_ct.contains("text/csv")
                         || resp_ct.contains("application/octet-stream");
-                    let body_lc = pos_full_body.to_ascii_lowercase();
-                    let xss_sinks = [
-                        "<script",
-                        "<svg",
-                        "<img",
-                        "<iframe",
-                        "<body",
-                        "<details",
-                        "<object",
-                        "<embed",
-                        "onerror=",
-                        "onload=",
-                        "onfocus=",
-                        "onclick=",
-                        "ontoggle=",
-                        "onmouseover=",
-                        "javascript:",
-                    ];
-                    let has_unescaped_xss_sink =
-                        xss_sinks.iter().any(|sink| body_lc.contains(sink));
+                    let has_unescaped_xss_sink = html_has_unescaped_executable_sink(&pos_full_body);
                     let needle_only_escaped = expect_body_contains.as_deref().is_some_and(|n| {
                         let n_lc = n.to_ascii_lowercase();
                         (n_lc.contains("\\u003c") || n_lc.contains("&lt;") || n_lc.contains("%3c"))
@@ -2801,7 +2878,6 @@ impl RuntimeBroker {
                                 && !xss_needle_has_unescaped_reflection_context(
                                     &pos_full_body,
                                     needle,
-                                    &xss_sinks,
                                 )
                         });
                     if non_renderable_ct
@@ -2982,6 +3058,12 @@ impl RuntimeBroker {
                     command,
                     args,
                 );
+                let is_local_only_target = finding.target.starts_with("repo:")
+                    || finding.target.starts_with("binary:")
+                    || finding.target.starts_with("lab:");
+                if !is_local_only_target {
+                    let _ = self.ensure_proxy().await;
+                }
                 let poc_started_ms = now_ms();
                 let res = match self
                     .exec_shell(
@@ -3061,7 +3143,11 @@ impl RuntimeBroker {
                     );
                 }
                 let cmd_lc = command.trim().to_ascii_lowercase();
-                let full_inline = format!("{} {}", command, args.join(" "));
+                let full_inline = collect_command_and_referenced_scripts(
+                    self.store.workspace_dir().as_path(),
+                    command,
+                    args,
+                );
                 let observed_proxy_wire = self.store.read_arc().ok().is_some_and(|after| {
                     after.executions.values().any(|ex| {
                         ex.started_at_ms >= poc_started_ms
@@ -3085,14 +3171,16 @@ impl RuntimeBroker {
                         || uncommented.contains("sys.stdout.write")
                         || uncommented.contains("console.log(")
                 };
-                let touches_local_target = ["/targets/", "repo:", "binary:"]
-                    .iter()
-                    .any(|kw| full_inline.contains(kw));
+                let touches_local_target = is_local_only_target
+                    || ["/targets/", "repo:", "binary:"]
+                        .iter()
+                        .any(|kw| full_inline.contains(kw));
                 let self_echoing = matches!(cmd_lc.as_str(), "echo" | "printf" | "true")
                     || (inline_contains_needle
                         && !observed_proxy_wire
                         && res.receipts_harvested == 0
-                        && (!touches_local_target || inline_prints_literal));
+                        && (!touches_local_target
+                            || (!is_local_only_target && inline_prints_literal)));
                 if ok && self_echoing {
                     ok = false;
                     notes.push(
@@ -4211,6 +4299,7 @@ pub(crate) fn is_sms_dispatch_path(path: &str, query: &str) -> bool {
         "loginsendcheckcode",
         "sendsms",
         "sendotp",
+        "sendcode",
         "sendverifycode",
         "getverifycode",
         "sendverificationcode",
@@ -4224,17 +4313,20 @@ pub(crate) fn is_sms_dispatch_path(path: &str, query: &str) -> bool {
         "mobilecode",
         "phonecode",
         "/sms/send",
+        "/sms/push",
         "/otp/send",
+        "/captcha/send",
+        "/verify/send",
     ]
     .iter()
     .any(|kw| decoded_path.contains(kw) || decoded_query.contains(kw));
     if direct {
         return true;
     }
-    let has_channel = ["sms", "otp", "vcode", "checkcode"]
+    let has_channel = ["sms", "otp", "vcode", "checkcode", "captcha", "verify"]
         .iter()
         .any(|k| decoded_path.contains(k));
-    let has_verb = ["send", "dispatch", "request", "trigger"]
+    let has_verb = ["send", "dispatch", "request", "trigger", "push"]
         .iter()
         .any(|k| decoded_path.contains(k));
     has_channel && has_verb
@@ -4321,11 +4413,15 @@ fn load_persisted_sms_dispatches(case_dir: &Path) -> HashSet<String> {
 }
 
 fn canonical_sms_path_key(raw_path: &str) -> String {
-    let variants = holmes_kernel::model::canonical_path_variants(raw_path);
-    let canon = variants
-        .last()
-        .cloned()
-        .unwrap_or_else(|| raw_path.to_ascii_lowercase());
+    let mut canon = holmes_kernel::model::normalize_rule_path(raw_path);
+    for ext in [".json", ".do", ".action", ".php", ".jsp", ".aspx"] {
+        if let Some(stripped) = canon.strip_suffix(ext)
+            && !stripped.is_empty()
+        {
+            canon = stripped.to_string();
+            break;
+        }
+    }
     endpoint_path_template(&canon).to_ascii_lowercase()
 }
 
@@ -4447,6 +4543,7 @@ fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || oct[0] == 0
         || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT / Aliyun metadata
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // 192.0.0.0/24 IETF protocol assignments & Oracle 192.0.0.192 metadata
         || (oct[0] == 198 && matches!(oct[1], 18 | 19)) // 198.18.0.0/15 benchmarking
         || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
         || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
@@ -4582,8 +4679,25 @@ pub(crate) async fn resolve_and_validate_target_addrs(
         return Ok(vec![SocketAddr::new(lo, port)]);
     }
 
+    let host_lc = clean_host.to_ascii_lowercase();
+    let allow_proxy_only_dns = has_upstream_proxy
+        && (std::env::var("HOLMES_TRUST_UPSTREAM_PROXY_DNS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            || [
+                ".test",
+                ".corp",
+                ".internal",
+                ".local",
+                ".lan",
+                ".intranet",
+                ".svc",
+                ".cluster.local",
+            ]
+            .iter()
+            .any(|sfx| host_lc.ends_with(sfx)));
     let lookup_timeout = if has_upstream_proxy {
-        Duration::from_secs(2)
+        Duration::from_secs(3)
     } else {
         Duration::from_secs(8)
     };
@@ -4591,7 +4705,7 @@ pub(crate) async fn resolve_and_validate_target_addrs(
         Ok(Ok(iter)) => {
             let addrs: Vec<SocketAddr> = iter.collect();
             if addrs.is_empty() {
-                if has_upstream_proxy {
+                if allow_proxy_only_dns {
                     return Ok(Vec::new());
                 }
                 return Err(RuntimeError::Io(std::io::Error::new(
@@ -4612,14 +4726,14 @@ pub(crate) async fn resolve_and_validate_target_addrs(
             Ok(addrs)
         }
         Ok(Err(e)) => {
-            if has_upstream_proxy {
+            if allow_proxy_only_dns {
                 Ok(Vec::new())
             } else {
                 Err(RuntimeError::Io(e))
             }
         }
         Err(_) => {
-            if has_upstream_proxy {
+            if allow_proxy_only_dns {
                 Ok(Vec::new())
             } else {
                 Err(RuntimeError::Io(std::io::Error::new(
@@ -4675,46 +4789,204 @@ fn is_credential_header_name(name: &str) -> bool {
         || lc.contains("jwt")
 }
 
-fn xss_needle_has_unescaped_reflection_context(
-    body: &str,
-    needle: &str,
-    xss_sinks: &[&str],
-) -> bool {
-    let needle_lc = needle.to_ascii_lowercase();
-    if xss_sinks.iter().any(|s| needle_lc.contains(s)) {
+fn is_safe_cross_origin_redirect_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "cache-control"
+            | "pragma"
+            | "sec-fetch-dest"
+            | "sec-fetch-mode"
+            | "sec-fetch-site"
+            | "sec-fetch-user"
+            | "upgrade-insecure-requests"
+            | "user-agent"
+    )
+}
+
+fn tag_slice_has_executable_sink(raw_tag_lc: &str) -> bool {
+    if raw_tag_lc.starts_with("<script")
+        || raw_tag_lc.starts_with("<iframe")
+        || raw_tag_lc.starts_with("<object")
+        || raw_tag_lc.starts_with("<embed")
+        || raw_tag_lc.starts_with("<applet")
+        || raw_tag_lc.starts_with("<base")
+        || raw_tag_lc.contains("javascript:")
+        || raw_tag_lc.contains("vbscript:")
+        || raw_tag_lc.contains("srcdoc=")
+        || (raw_tag_lc.starts_with("<meta")
+            && raw_tag_lc.contains("http-equiv")
+            && raw_tag_lc.contains("refresh"))
+    {
         return true;
     }
+    // Match ANY inline DOM event handler `[\s/"']on[a-z]{2,32}\s*=` inside a real raw `<...>` tag (`#64`).
+    let bytes = raw_tag_lc.as_bytes();
+    let mut i = 1usize;
+    while i + 4 < bytes.len() {
+        let prev = bytes[i - 1];
+        if matches!(prev, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'"' | b'\'')
+            && bytes[i] == b'o'
+            && bytes[i + 1] == b'n'
+        {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_lowercase() && (j - (i + 2)) <= 32 {
+                j += 1;
+            }
+            if j >= i + 4 {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn html_has_unescaped_executable_sink(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
+        let lt = i + rel;
+        if lt + 1 >= bytes.len() {
+            break;
+        }
+        let next = bytes[lt + 1];
+        if next.is_ascii_alphabetic() {
+            let end_bound = (lt + 8192).min(bytes.len());
+            let mut end = bytes[lt..end_bound]
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|p| lt + p + 1)
+                .unwrap_or(end_bound);
+            while end < bytes.len() && !body.is_char_boundary(end) {
+                end += 1;
+            }
+            let tag_lc = body[lt..end].to_ascii_lowercase();
+            if tag_slice_has_executable_sink(&tag_lc) {
+                return true;
+            }
+        }
+        i = lt + 1;
+    }
+    false
+}
+
+fn xss_needle_has_unescaped_reflection_context(body: &str, needle: &str) -> bool {
     for (idx, _) in body.match_indices(needle) {
-        let mut left = idx.saturating_sub(180);
+        let mut left = idx.saturating_sub(8192);
         while left > 0 && !body.is_char_boundary(left) {
             left -= 1;
         }
-        let mut right = (idx + needle.len() + 180).min(body.len());
+        let mut right = (idx + needle.len() + 8192).min(body.len());
         while right < body.len() && !body.is_char_boundary(right) {
             right += 1;
         }
-        let before_lc = body[left..idx].to_ascii_lowercase();
-        let window_lc = body[left..right].to_ascii_lowercase();
-        if !xss_sinks.iter().any(|s| window_lc.contains(s)) {
-            continue;
-        }
+        let before = &body[left..idx];
+        let before_lc = before.to_ascii_lowercase();
         let last_raw_lt = before_lc.rfind('<');
+        let last_raw_gt = before_lc.rfind('>');
         let last_esc_lt = ["&lt;", "\\u003c", "%3c"]
             .iter()
             .filter_map(|esc| before_lc.rfind(esc))
             .max();
-        let enclosed_in_escaped_tag = match (last_raw_lt, last_esc_lt) {
-            (_, None) => false,
-            (None, Some(esc_pos)) => !before_lc[esc_pos..].contains("&gt;"),
-            (Some(raw_pos), Some(esc_pos)) => {
-                esc_pos > raw_pos && !before_lc[esc_pos..].contains("&gt;")
+        let last_esc_gt = ["&gt;", "\\u003e", "%3e"]
+            .iter()
+            .filter_map(|esc| before_lc.rfind(esc))
+            .max();
+
+        // Reject any occurrence sitting inside an HTML-escaped pseudo-tag (`&lt;img src=x onerror=...&gt;`),
+        // even when `needle` itself contains `onerror=` without `<` (`#64A`)!
+        if let Some(esc_lt) = last_esc_lt {
+            let closed_escaped = last_esc_gt.is_some_and(|eg| eg > esc_lt);
+            let reopened_raw = last_raw_lt.is_some_and(|rl| rl > esc_lt);
+            if !closed_escaped && !reopened_raw {
+                continue;
             }
-        };
-        if !enclosed_in_escaped_tag {
-            return true;
+        }
+
+        // Case 1: `needle` contains a raw `<` tag opening directly in `body`.
+        if let Some(rel_lt) = needle.find('<') {
+            let abs_lt = idx + rel_lt;
+            let tag_end_rel = body[abs_lt..right]
+                .find('>')
+                .map(|p| abs_lt + p + 1)
+                .unwrap_or(right);
+            let tag_lc = body[abs_lt..tag_end_rel].to_ascii_lowercase();
+            if tag_slice_has_executable_sink(&tag_lc) {
+                return true;
+            }
+        }
+
+        // Case 2: `idx` sits inside an open raw `<script...>` block before `</script>`.
+        if let Some(sc_pos) = before_lc.rfind("<script") {
+            let closed_before = before_lc[sc_pos..].contains("</script");
+            if !closed_before {
+                return true;
+            }
+        }
+
+        // Case 3: `idx` sits inside an unclosed raw `<tag ...>` whose full tag carries an executable sink
+        // (supports `oninput=`, `<form action=javascript:...>`, and >180-char attribute distances, `#64B`).
+        if let Some(raw_lt_rel) = last_raw_lt
+            && last_raw_gt.is_none_or(|gt| raw_lt_rel > gt)
+        {
+            let abs_tag_start = left + raw_lt_rel;
+            let after_idx = idx + needle.len();
+            let abs_tag_end = body[after_idx..right]
+                .find('>')
+                .map(|p| after_idx + p + 1)
+                .unwrap_or(right);
+            let enclosing_tag_lc = body[abs_tag_start..abs_tag_end].to_ascii_lowercase();
+            if tag_slice_has_executable_sink(&enclosing_tag_lc) {
+                return true;
+            }
         }
     }
     false
+}
+
+fn collect_command_and_referenced_scripts(
+    workspace_dir: &Path,
+    command: &str,
+    args: &[String],
+) -> String {
+    let mut inspect = format!("{command} {}", args.join(" "));
+    for tok in std::iter::once(command).chain(args.iter().map(String::as_str)) {
+        for cand in tok.split_whitespace() {
+            let trimmed = cand.trim_matches(['\'', '"', ';', ')', '(', ',']);
+            let norm_rel = normalize_workspace_rel_path(trimmed);
+            if !norm_rel.is_empty()
+                && (norm_rel.ends_with(".py")
+                    || norm_rel.ends_with(".sh")
+                    || norm_rel.ends_with(".js")
+                    || norm_rel.ends_with(".mjs")
+                    || norm_rel.starts_with("tools/")
+                    || norm_rel.starts_with("intents/")
+                    || norm_rel.starts_with("scratch/"))
+                && let Ok(p) = crate::sandbox::resolve_jailed_path_within(
+                    workspace_dir,
+                    workspace_dir,
+                    norm_rel,
+                    true,
+                )
+                && let Ok(f) = open_nofollow_read(&p)
+            {
+                let mut buf = Vec::with_capacity(4096);
+                if f.take(32_768).read_to_end(&mut buf).is_ok() {
+                    inspect.push('\n');
+                    inspect.push_str(&String::from_utf8_lossy(&buf));
+                }
+            }
+        }
+    }
+    inspect
 }
 
 fn verifier_command_action_class(
@@ -4722,52 +4994,40 @@ fn verifier_command_action_class(
     command: &str,
     args: &[String],
 ) -> RiskActionClass {
-    let mut inspect = format!("{command} {}", args.join(" "));
-    for tok in std::iter::once(command).chain(args.iter().map(String::as_str)) {
-        for cand in tok.split_whitespace() {
-            let trimmed = cand.trim_matches(['\'', '"', ';', ')', '(']);
-            if (trimmed.ends_with(".py") || trimmed.ends_with(".sh") || trimmed.ends_with(".js"))
-                && let Ok(p) =
-                    resolve_jailed_path(workspace_dir, normalize_workspace_rel_path(trimmed), true)
-                && let Ok(f) = open_nofollow_read(&p)
-            {
-                let mut buf = Vec::with_capacity(4096);
-                if f.take(16_384).read_to_end(&mut buf).is_ok() {
-                    inspect.push('\n');
-                    inspect.push_str(&String::from_utf8_lossy(&buf));
-                }
-            }
-        }
-    }
+    let inspect = collect_command_and_referenced_scripts(workspace_dir, command, args);
     let lc = inspect.to_ascii_lowercase();
-    if lc.contains("-x delete")
-        || lc.contains("-xdelete")
-        || lc.contains("--request delete")
-        || lc.contains(".delete(")
-        || lc.contains("method=\"delete\"")
-        || lc.contains("method='delete'")
-    {
+    let delete_or_opaque = lc.contains(".delete(")
+        || lc.contains("getattr(")
+        || lc.contains("base64 -d")
+        || lc.contains("base64 --decode")
+        || lc.contains("| sh")
+        || lc.contains("| bash")
+        || lc.contains("| zsh")
+        || lc.contains("| python")
+        || regex::Regex::new(
+            r#"(?i)(?:-[a-z0-9]*x\s*(?:['"]?delete\b|\$)|--request(?:\s+|=)(?:['"]?delete\b|\$)|\.request\s*\(\s*['"]delete\b|\bmethod\s*=\s*['"]delete\b)"#,
+        )
+        .ok()
+        .is_some_and(|re| re.is_match(&inspect));
+    if delete_or_opaque {
         return RiskActionClass::ExploitDelivery;
     }
-    let has_mutating_http = lc.contains("-x post")
-        || lc.contains("-x put")
-        || lc.contains("-x patch")
-        || lc.contains("--request post")
-        || lc.contains("--request put")
-        || lc.contains("--request patch")
-        || lc.contains(" --data")
+    let has_mutating_http = lc.contains(" --data")
         || lc.contains(" -d ")
         || lc.contains(" -f ")
         || lc.contains(".post(")
         || lc.contains(".put(")
         || lc.contains(".patch(")
         || lc.contains("holmes_post")
-        || lc.contains("method=\"post\"")
-        || lc.contains("method='post'")
         || lc.contains("nc ")
         || lc.contains("ncat ")
         || lc.contains("socat ")
-        || lc.contains("socket.");
+        || lc.contains("socket.")
+        || regex::Regex::new(
+            r#"(?i)(?:-[a-z0-9]*x\s*['"]?(?:post|put|patch)\b|--request(?:\s+|=)['"]?(?:post|put|patch)\b|\.request\s*\(\s*['"](?:post|put|patch)\b|\bmethod\s*=\s*['"](?:post|put|patch)\b)"#,
+        )
+        .ok()
+        .is_some_and(|re| re.is_match(&inspect));
     if has_mutating_http {
         return RiskActionClass::NetworkWrite;
     }
@@ -4826,9 +5086,8 @@ fn is_expired_auth_wall_response(
         || lc.contains("please sign in")
         || lc.contains("please log in")
         || (lc.contains("<form") && (lc.contains("password") || lc.contains("login")));
-    if status == 403
-        && (had_credential_headers || body.trim().is_empty() || has_login_or_expiry_marker)
-    {
+    let _ = had_credential_headers;
+    if status == 403 && has_login_or_expiry_marker {
         return true;
     }
     if body.len() <= 512 && has_login_or_expiry_marker {
@@ -4881,7 +5140,16 @@ pub fn normalize_workspace_rel_path(spec: &str) -> &str {
             s = rest.trim_start_matches('/');
             continue;
         }
-        if s == "." || s == "workspace" || s == "workspace/" {
+        if let Some(rest) = s.strip_prefix("/workspace/") {
+            s = rest.trim_start_matches('/');
+            continue;
+        }
+        if s == "."
+            || s == "workspace"
+            || s == "workspace/"
+            || s == "/workspace"
+            || s == "/workspace/"
+        {
             return "";
         }
         if let Some(rest) = s.strip_prefix("workspace/") {
@@ -4890,5 +5158,5 @@ pub fn normalize_workspace_rel_path(spec: &str) -> &str {
         }
         break;
     }
-    s
+    s.trim_end_matches('/')
 }

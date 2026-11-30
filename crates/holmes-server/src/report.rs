@@ -31,17 +31,17 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
             | "x-access-token"
             | "x-csrf-token"
             | "x-xsrf-token"
-    ) || lc.contains("token")
+    ) || lc.contains("key")
+        || lc.contains("token")
         || lc.contains("secret")
         || lc.contains("session")
         || lc.contains("cookie")
         || lc.contains("auth")
-        || lc.contains("apikey")
-        || lc.contains("api_key")
         || lc.contains("jwt")
         || lc.contains("credential")
         || lc.contains("password")
         || lc.contains("passwd")
+        || lc.contains("sig")
 }
 
 pub fn mask_header_value(header_name: &str, raw: &str) -> String {
@@ -104,8 +104,36 @@ fn mask_token_atom(secret: &str) -> String {
     }
 }
 
+fn json_secret_kv_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)("([a-z0-9_-]*(?:token|secret|password|passwd|session|cookie|auth|credential|api[_-]?key|private[_-]?key|access[_-]?key|app[_-]?key|subscription[_-]?key)[a-z0-9_-]*)"\s*:\s*")([^"\r\n]{1,4096})(")"#,
+        )
+        .expect("valid json_secret_kv_regex")
+    })
+}
+
+fn query_or_form_secret_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)([?&;\s]|^)((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|sso[_-]?token|ssosessionid|token|secret|password|passwd|session[_-]?id|session|sid|cookie|api[_-]?key|apikey|app[_-]?key|access[_-]?key|key|sig|signature))=([^&\s"'#<>]{2,1024})"#,
+        )
+        .expect("valid query_or_form_secret_regex")
+    })
+}
+
+fn jwt_token_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{5,}")
+            .expect("valid jwt_token_regex")
+    })
+}
+
 pub fn redact_inline_credentials_in_text(raw: &str) -> String {
-    // Redact `Bearer <tok>` and inline curl `-H 'Cookie: ...'` / `Authorization: ...` patterns.
+    // 1. Redact `Bearer <tok>` / `Basic <tok>` and inline header lines.
     let mut out = raw.to_string();
     for scheme in ["Bearer ", "bearer ", "Basic ", "basic "] {
         let mut cursor = 0usize;
@@ -119,7 +147,7 @@ pub fn redact_inline_credentials_in_text(raw: &str) -> String {
                         || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
                 })
                 .count();
-            if tok_len >= 6 {
+            if tok_len >= 4 {
                 let masked = mask_token_atom(&out[start..start + tok_len]);
                 out.replace_range(start..start + tok_len, &masked);
                 cursor = start + masked.len();
@@ -138,6 +166,10 @@ pub fn redact_inline_credentials_in_text(raw: &str) -> String {
         "Proxy-Authorization:",
         "X-Api-Key:",
         "x-api-key:",
+        "X-Goog-Api-Key:",
+        "x-goog-api-key:",
+        "Ocp-Apim-Subscription-Key:",
+        "ocp-apim-subscription-key:",
     ] {
         let mut cursor = 0usize;
         while let Some(rel) = out[cursor..].find(hdr) {
@@ -152,6 +184,37 @@ pub fn redact_inline_credentials_in_text(raw: &str) -> String {
             cursor = val_start + replaced.len();
         }
     }
+    // 2. Redact JSON object fields carrying credentials/tokens/passwords/cookies (#71).
+    out = json_secret_kv_regex()
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let key_name = &caps[2];
+            let val = &caps[3];
+            let suffix = &caps[4];
+            if val.contains("<redacted>") {
+                format!("{prefix}{val}{suffix}")
+            } else {
+                format!("{prefix}{}{suffix}", mask_header_value(key_name, val))
+            }
+        })
+        .into_owned();
+    // 3. Redact URL query-string / form-encoded credential parameters (#71).
+    out = query_or_form_secret_regex()
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let sep = &caps[1];
+            let k = &caps[2];
+            let v = &caps[3];
+            if v.contains("<redacted>") {
+                format!("{sep}{k}={v}")
+            } else {
+                format!("{sep}{k}={}", mask_token_atom(v))
+            }
+        })
+        .into_owned();
+    // 4. Redact raw JWT tokens anywhere in text/JSON/summaries (#71).
+    out = jwt_token_regex()
+        .replace_all(&out, |caps: &regex::Captures<'_>| mask_token_atom(&caps[0]))
+        .into_owned();
     out
 }
 
@@ -165,20 +228,32 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
             if let Some(hmap) = obj.get_mut(hdr_field).and_then(Value::as_object_mut) {
                 let keys: Vec<String> = hmap.keys().cloned().collect();
                 for k in keys {
-                    if is_sensitive_header_name(&k)
-                        && let Some(raw_v) =
-                            hmap.get(&k).and_then(Value::as_str).map(ToOwned::to_owned)
+                    if let Some(raw_v) = hmap.get(&k).and_then(Value::as_str).map(ToOwned::to_owned)
                     {
-                        hmap.insert(k.clone(), Value::String(mask_header_value(&k, &raw_v)));
+                        let next_v = if is_sensitive_header_name(&k) {
+                            mask_header_value(&k, &raw_v)
+                        } else {
+                            redact_inline_credentials_in_text(&raw_v)
+                        };
+                        hmap.insert(k.clone(), Value::String(next_v));
                     }
                 }
             }
         }
         for txt_field in [
+            "url",
+            "start_url",
+            "negative_control_url",
             "body",
             "negative_control_body",
+            "expect_body_contains",
+            "negative_control_must_not_contain",
+            "expect_dom_or_cookie",
+            "expect_stdout_contains",
+            "expect_stderr_contains",
             "command",
             "harness_command",
+            "runner_command",
         ] {
             if let Some(raw_s) = obj
                 .get(txt_field)
@@ -207,6 +282,44 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
 pub fn finding_for_json_export(f: &Finding, include_secrets: bool) -> Value {
     let mut val = serde_json::to_value(f).unwrap_or(Value::Null);
     if !include_secrets && let Some(obj) = val.as_object_mut() {
+        for str_field in ["title", "target", "summary", "impact", "remediation"] {
+            if let Some(raw_s) = obj
+                .get(str_field)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            {
+                obj.insert(
+                    str_field.into(),
+                    Value::String(redact_inline_credentials_in_text(&raw_s)),
+                );
+            }
+        }
+        if let Some(verifs) = obj.get_mut("verifications").and_then(Value::as_array_mut) {
+            for v in verifs.iter_mut() {
+                if let Some(vobj) = v.as_object_mut()
+                    && let Some(sum) = vobj
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                {
+                    vobj.insert(
+                        "summary".into(),
+                        Value::String(redact_inline_credentials_in_text(&sum)),
+                    );
+                }
+            }
+        }
+        if let Some(sobj) = obj.get_mut("signoff").and_then(Value::as_object_mut)
+            && let Some(r) = sobj
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        {
+            sobj.insert(
+                "reason".into(),
+                Value::String(redact_inline_credentials_in_text(&r)),
+            );
+        }
         obj.insert(
             "verification".into(),
             serialize_verification_for_export(&f.verification, false),
@@ -379,15 +492,22 @@ fn render_finding_markdown(
         f.severity_candidate,
         f.class
     ));
+    let maybe_redact = |s: &str| -> String {
+        if opts.include_secrets {
+            s.to_string()
+        } else {
+            redact_inline_credentials_in_text(s)
+        }
+    };
     out.push_str(&format!("- **ID**: `{}`\n", f.id));
-    out.push_str(&format!("- **Target**: `{}`\n", f.target));
+    out.push_str(&format!("- **Target**: `{}`\n", maybe_redact(&f.target)));
     if let Some(cwe) = &f.cwe {
         out.push_str(&format!("- **CWE**: `{cwe}`\n"));
     }
-    out.push_str(&format!("- **Summary**: {}\n", f.summary));
-    out.push_str(&format!("- **Impact**: {}\n", f.impact));
+    out.push_str(&format!("- **Summary**: {}\n", maybe_redact(&f.summary)));
+    out.push_str(&format!("- **Impact**: {}\n", maybe_redact(&f.impact)));
     if let Some(rem) = &f.remediation {
-        out.push_str(&format!("- **Remediation**: {rem}\n"));
+        out.push_str(&format!("- **Remediation**: {}\n", maybe_redact(rem)));
     }
     out.push_str(&format!(
         "- **Evidence Artifacts**: {}\n",
@@ -415,7 +535,7 @@ fn render_finding_markdown(
                 expanded += 1;
                 let method = req["method"].as_str().unwrap_or("GET");
                 let url_str = req["url"].as_str().unwrap_or("/");
-                let (path_q, host_hdr) = if let Ok(u) = url::Url::parse(url_str) {
+                let (raw_path_q, host_hdr) = if let Ok(u) = url::Url::parse(url_str) {
                     let pq = match u.query() {
                         Some(q) => format!("{}?{q}", u.path()),
                         None => u.path().to_string(),
@@ -428,6 +548,7 @@ fn render_finding_markdown(
                 } else {
                     (url_str.to_string(), String::new())
                 };
+                let path_q = maybe_redact(&raw_path_q);
                 out.push_str(&format!(
                     "\n#### Raw HTTP Evidence (`{}`)\n\n**Request:**\n```http\n{method} {path_q} HTTP/1.1\n",
                     &hash[..12.min(hash.len())]
@@ -506,9 +627,10 @@ fn render_finding_markdown(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    let resp_body_txt = maybe_redact(b);
                     out.push('\n');
-                    out.push_str(&b.chars().take(2400).collect::<String>());
-                    if !b.ends_with('\n') {
+                    out.push_str(&resp_body_txt.chars().take(2400).collect::<String>());
+                    if !resp_body_txt.ends_with('\n') {
                         out.push('\n');
                     }
                 }
@@ -544,7 +666,9 @@ fn render_finding_markdown(
         for v in &f.verifications {
             out.push_str(&format!(
                 "- `{:?}` by `{}` — {}\n",
-                v.outcome, v.verifier_id, v.summary
+                v.outcome,
+                v.verifier_id,
+                maybe_redact(&v.summary)
             ));
         }
         out.push('\n');
@@ -554,7 +678,7 @@ fn render_finding_markdown(
             "**Operator Sign-Off** (r{}): {} — {}\n\n",
             s.signed_at_revision,
             if s.approved { "APPROVED" } else { "REJECTED" },
-            s.reason
+            maybe_redact(&s.reason)
         ));
     }
 }
@@ -570,6 +694,26 @@ pub fn json_report_with_options(state: &CaseState, opts: ReportExportOptions) ->
         .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
         .map(|f| finding_for_json_export(f, opts.include_secrets))
         .collect();
+    let primitives: Vec<Value> = state
+        .primitives
+        .values()
+        .map(|p| {
+            let mut pv = serde_json::to_value(p).unwrap_or(Value::Null);
+            if !opts.include_secrets
+                && let Some(pobj) = pv.as_object_mut()
+                && let Some(sum) = pobj
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            {
+                pobj.insert(
+                    "summary".into(),
+                    Value::String(redact_inline_credentials_in_text(&sum)),
+                );
+            }
+            pv
+        })
+        .collect();
     serde_json::to_string_pretty(&json!({
         "schema": "holmes-v4-report",
         "case_id": state.case_id,
@@ -581,7 +725,7 @@ pub fn json_report_with_options(state: &CaseState, opts: ReportExportOptions) ->
         "rejected_included": opts.include_rejected,
         "targets": state.targets,
         "findings": findings,
-        "primitives": state.primitives.values().collect::<Vec<_>>(),
+        "primitives": primitives,
         "gaps": state.gaps.values().collect::<Vec<_>>(),
     }))
     .unwrap_or_else(|_| "{}".into())
@@ -593,6 +737,13 @@ pub fn sarif_report(state: &CaseState) -> String {
 }
 
 pub fn sarif_report_with_options(state: &CaseState, opts: ReportExportOptions) -> String {
+    let redact_if_needed = |s: &str| -> String {
+        if opts.include_secrets {
+            s.to_string()
+        } else {
+            redact_inline_credentials_in_text(s)
+        }
+    };
     let results: Vec<_> = state
         .findings
         .values()
@@ -607,11 +758,16 @@ pub fn sarif_report_with_options(state: &CaseState, opts: ReportExportOptions) -
                 "ruleId": format!("holmes/{:?}", f.class).to_ascii_lowercase(),
                 "level": level,
                 "message": {
-                    "text": format!("[{}] {} — {}", status_label(f.status), f.title, f.summary)
+                    "text": format!(
+                        "[{}] {} — {}",
+                        status_label(f.status),
+                        redact_if_needed(&f.title),
+                        redact_if_needed(&f.summary)
+                    )
                 },
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": { "uri": f.target }
+                        "artifactLocation": { "uri": redact_if_needed(&f.target) }
                     }
                 }],
                 "properties": {
@@ -619,7 +775,7 @@ pub fn sarif_report_with_options(state: &CaseState, opts: ReportExportOptions) -
                     "status": f.status,
                     "severity_candidate": f.severity_candidate,
                     "cwe": f.cwe,
-                    "impact": f.impact,
+                    "impact": redact_if_needed(&f.impact),
                     "artifact_hashes": f.artifact_hashes,
                     "verification_receipts": f.verifications.len(),
                 }

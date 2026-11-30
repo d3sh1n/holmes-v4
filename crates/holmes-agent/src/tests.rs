@@ -3524,7 +3524,14 @@ async fn worker_crystallize_and_run_automated_enum_tool_plus_zero_ceremony_findi
                 "target": format!("{origin}/k/mobile3/free"),
                 "summary": "Exposed internal security configuration without authentication.",
                 "impact": "Discloses IP whitelist disabled state and CORS allowlist.",
-                "artifact_hashes": [art_hash]
+                "artifact_hashes": [art_hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/k/mobile3/free"),
+                    "expect_status": 200,
+                    "expect_body_contains": "enableIpWhiteList"
+                }
             }),
         )
         .await;
@@ -3783,7 +3790,14 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
                                 "target": "http://uat-internal.corp.test/api/v1/debug",
                                 "summary": "Debug endpoint exposed debug_mode=true and jwt_alg=none_allowed.",
                                 "impact": "Allows forging unsigned JWT tokens in UAT.",
-                                "artifact_hashes": [captured_hash]
+                                "artifact_hashes": [captured_hash],
+                                "verification": {
+                                    "kind": "http_replay",
+                                    "method": "GET",
+                                    "url": "http://uat-internal.corp.test/api/v1/debug",
+                                    "expect_status": 200,
+                                    "expect_body_contains": "none_allowed"
+                                }
                             }),
                         },
                         ToolCall {
@@ -4159,10 +4173,17 @@ async fn exhausted_dag_capability_unlock_shell_pipeline_autowrap_and_cwd_workspa
         .open_case(
             "case-dag-shell-poc",
             "Verify Exhausted DAG unlock by capability, shell_exec pipeline auto-wrap, and CommandPoC cwd=workspace normalization",
-            vec![TargetSpec::WebOrigin {
-                origin: "https://pos-uat.corp.test".into(),
-                notes: None,
-            }],
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://pos-uat.corp.test".into(),
+                    notes: None,
+                },
+                TargetSpec::RepoPath {
+                    id: "local-poc".into(),
+                    path: dir.path().to_string_lossy().into_owned(),
+                    commit: None,
+                },
+            ],
             BoundaryPolicy::authorized_assessment_default(),
         )
         .unwrap();
@@ -4226,7 +4247,7 @@ async fn exhausted_dag_capability_unlock_shell_pipeline_autowrap_and_cwd_workspa
                 "title": "Session token accepted in URL query string",
                 "class": "sensitive_data_exposure",
                 "severity_candidate": "medium",
-                "target": "https://pos-uat.corp.test/k/pb3/getListMenu",
+                "target": "repo:local-poc",
                 "summary": "Verified cookie-less URL session token auth.",
                 "impact": "Token leak via Referer/logs.",
                 "artifact_hashes": [art.hash],
@@ -6917,7 +6938,8 @@ async fn propose_finding_needs_replayable_evidence_or_an_explicit_spec() {
         out.content
     );
 
-    // 3. A captured HTTP exchange IS replayable evidence.
+    // 3. Citing a captured HTTP exchange WITHOUT an explicit `verification` spec is ALSO refused (#59),
+    //    so generic HTML/JSON lines (`<html lang="en">`) can never self-promote into `Verified`.
     let captured = broker
         .http_request(
             ActorRole::Worker,
@@ -6934,28 +6956,52 @@ async fn propose_finding_needs_replayable_evidence_or_an_explicit_spec() {
         .execute(
             &ctx,
             "propose_finding",
-            proposal("f-captured", captured.artifact_hash, None),
+            proposal("f-captured", captured.artifact_hash.clone(), None),
         )
         .await;
-    assert!(!out.is_error, "{}", out.content);
-    assert!(matches!(
-        store.read_arc().unwrap().findings["f-captured"].verification,
-        holmes_kernel::VerificationSpec::HttpReplay { ref method, .. } if method == "GET"
-    ));
+    assert!(
+        out.is_error && out.content.contains("verification is required"),
+        "omitted verification on HTTP capture must be refused (#59): {}",
+        out.content
+    );
 
-    // 4. An explicit spec is always fine.
+    // 4. An explicit spec with matching origin is accepted; cross-origin replay URL is refused (#59).
+    let out_mismatch = exec
+        .execute(
+            &ctx,
+            "propose_finding",
+            proposal(
+                "f-mismatch",
+                captured.artifact_hash.clone(),
+                Some(json!({
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://unrelated.example.com/k/mobile3/free",
+                    "expect_status": 200,
+                    "expect_body_contains": "ok"
+                })),
+            ),
+        )
+        .await;
+    assert!(
+        out_mismatch.is_error,
+        "cross-origin verification URL must be rejected: {}",
+        out_mismatch.content
+    );
+
     let out = exec
         .execute(
             &ctx,
             "propose_finding",
             proposal(
                 "f-explicit",
-                note.hash,
+                captured.artifact_hash,
                 Some(json!({
-                    "kind": "command_poc",
-                    "command": "echo",
-                    "args": ["pwned"],
-                    "expect_stdout_contains": "pwned"
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{base}/k/mobile3/free"),
+                    "expect_status": 200,
+                    "expect_body_contains": "ok"
                 })),
             ),
         )
@@ -9258,8 +9304,8 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
             .is_some()
     );
 
-    // 5. Omitted `verification` synthesizes a non-vacuous spec that passes Truth Gate #2 (`Verified`),
-    //    and rejects empty-body HTTP responses (#34).
+    // 5. Omitted `verification` is ALWAYS rejected upfront even on non-empty HTTP captures (#59),
+    //    while an explicit same-origin `verification` spec passes Truth Gate #2 (`Verified`).
     let probe_ok = exec
         .execute(
             &worker_ctx,
@@ -9269,6 +9315,28 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
         .await;
     let probe_val: Value = serde_json::from_str(&probe_ok.content).unwrap();
     let leak_hash = probe_val["artifact_hash"].as_str().unwrap().to_string();
+    let prop_no_spec = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-no-spec-leak",
+                "title": "Homepage/API capture without verification",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "high",
+                "target": format!("{origin}/api/leak"),
+                "summary": "Omitted verification must not auto-synthesize",
+                "impact": "Auth bypass",
+                "artifact_hashes": [leak_hash]
+            }),
+        )
+        .await;
+    assert!(
+        prop_no_spec.is_error && prop_no_spec.content.contains("verification is required"),
+        "omitted verification must be rejected (#59): {}",
+        prop_no_spec.content
+    );
+
     let prop = exec
         .execute(
             &worker_ctx,
@@ -9281,7 +9349,14 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
                 "target": format!("{origin}/api/leak"),
                 "summary": "Leaks internal token",
                 "impact": "Auth bypass",
-                "artifact_hashes": [leak_hash]
+                "artifact_hashes": [leak_hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/api/leak"),
+                    "expect_status": 200,
+                    "expect_body_contains": "LEAKED_INTERNAL_TOKEN_777"
+                }
             }),
         )
         .await;
@@ -9293,7 +9368,7 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
     assert_eq!(
         receipt.outcome,
         holmes_kernel::VerificationOutcome::Verified,
-        "synthesized spec must verify cleanly: {}",
+        "explicit same-origin spec must verify cleanly: {}",
         receipt.summary
     );
 
@@ -9329,4 +9404,282 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_abort_reopen() {
+    // 1. #58: Wildcard + concrete WebOrigin Scope (`{*.acme.test, https://app.acme.test}`) wakes
+    //    `Parked` post-auth intents when `save_auth_profile` records `prim-auth-user_a`!
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-wave3-r2"));
+    store
+        .open_case(
+            "case-wave3-r2",
+            "Wave 3 round-2 regression suite",
+            vec![
+                TargetSpec::DomainWildcard {
+                    pattern: "*.acme.test".into(),
+                    exclude_hosts: Vec::new(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://app.acme.test".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead",
+            Intent {
+                id: "int-post-auth".into(),
+                title: "Audit authenticated orders on app.acme.test".into(),
+                description: "Probe /api/orders with user_a session".into(),
+                kind: IntentKind::DeepDive,
+                target: Some("https://app.acme.test".into()),
+                priority: 100,
+                status: IntentStatus::Parked,
+                required_capabilities: ["auth_session".to_string()].into_iter().collect(),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let lead_ctx = ToolContext {
+        actor: ActorRole::Lead,
+        actor_id: "lead".into(),
+        active_intent_id: None,
+    };
+    let save_out = exec
+        .execute(
+            &lead_ctx,
+            "save_auth_profile",
+            json!({
+                "role": "user_a",
+                "header_name": "Cookie",
+                "header_value": "sid=valid-session-token"
+            }),
+        )
+        .await;
+    assert!(!save_out.is_error, "{}", save_out.content);
+    let st_after_auth = store.read_arc().unwrap();
+    assert_eq!(
+        st_after_auth.intents["int-post-auth"].status,
+        IntentStatus::Open,
+        "Parked intent on concrete WebOrigin must wake when wildcard Scope Case saves auth profile (#58)"
+    );
+    assert!(
+        st_after_auth
+            .next_claimable_intents("worker-1", 1_000_000, 8)
+            .iter()
+            .any(|i| i.id == "int-post-auth"),
+        "Woken intent must also pass is_intent_dag_ready and be claimable (#58)"
+    );
+
+    // 2. #63: Exact 9-sentence false-positive / false-negative matrix + IPv6 & schemeless host:port!
+    let false_positives = [
+        "这次不要错过 /api/v2/export",
+        "我们并不禁止测试 /api/v2/orders",
+        "这个接口不要求登录 /api/v3/profile",
+        "It's not forbidden to test /api/v4/report",
+        "验证码接口不要多线程，控制在 1 req/s",
+    ];
+    for (idx, sentence) in false_positives.iter().enumerate() {
+        store
+            .record_chat(
+                ActorRole::Operator,
+                "operator",
+                holmes_kernel::ChatMessage {
+                    id: format!("fp-{idx}"),
+                    role: holmes_kernel::ChatRole::Operator,
+                    content: (*sentence).into(),
+                    steering: false,
+                    timestamp_ms: 1000 + idx as u64,
+                    artifact_hashes: std::collections::BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let reg = crate::tools::sync_operator_ban_rules(&broker);
+        assert!(
+            reg.is_empty(),
+            "false positive ban triggered for '{sentence}': {reg:?}"
+        );
+    }
+
+    let true_positives: &[(&str, Option<&str>, &str)] = &[
+        ("/sso/sendSms 停止测试", None, "/sso/sendsms"),
+        ("/api/admin/users 禁止测试", None, "/api/admin/users"),
+        ("/api/sms/send is forbidden", None, "/api/sms/send"),
+        (
+            "不要碰 /api/pay/refund 也不要忘了 /api/pay/query",
+            None,
+            "/api/pay/refund",
+        ),
+        (
+            "禁止请求 http://[::1]:8080/api/v1/sendSms",
+            Some("::1"),
+            "/api/v1/sendsms",
+        ),
+        (
+            "禁止测试 uat.acme.test:8443/sso/otpSend",
+            Some("uat.acme.test"),
+            "/sso/otpsend",
+        ),
+    ];
+    for (idx, (sentence, exp_host, exp_path)) in true_positives.iter().enumerate() {
+        store
+            .record_chat(
+                ActorRole::Operator,
+                "operator",
+                holmes_kernel::ChatMessage {
+                    id: format!("tp-{idx}"),
+                    role: holmes_kernel::ChatRole::Operator,
+                    content: (*sentence).into(),
+                    steering: false,
+                    timestamp_ms: 2000 + idx as u64,
+                    artifact_hashes: std::collections::BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let _ = crate::tools::sync_operator_ban_rules(&broker);
+        let st_chk = store.read_arc().unwrap();
+        let probe_host = exp_host.unwrap_or("app.acme.test");
+        assert!(
+            st_chk.policy.denied_by(probe_host, exp_path).is_some(),
+            "expected '{sentence}' to ban ({exp_host:?}, {exp_path}); rules={:?}",
+            st_chk.policy.deny_rules
+        );
+        if let Some(specific_h) = exp_host {
+            assert!(
+                st_chk
+                    .policy
+                    .denied_by("unrelated.acme.test", exp_path)
+                    .is_none(),
+                "host-scoped ban '{sentence}' on {specific_h} must NOT widen to all hosts!"
+            );
+        }
+    }
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .policy
+            .denied_by("app.acme.test", "/api/pay/query")
+            .is_none(),
+        "'也不要忘了 /api/pay/query' half of compound sentence must NOT be banned!"
+    );
+
+    // 3. #68.3: Lineage capsule budget boundary (`20 calls * ~150 bytes`) never overflows `MAX_PROMPT_CHARS`!
+    let mut trace = crate::lineage::AttemptTrace::start(1_000);
+    for seq in 1..=25 {
+        let padding = "x".repeat(75 + (seq % 19));
+        trace.record(
+            "http_request",
+            &json!({ "method": "GET", "url": format!("https://app.acme.test/api/v1/item/{seq}?pad={padding}") }),
+            &json!({ "status": 200, "artifact_hash": format!("{seq:064x}") }).to_string(),
+            false,
+            10,
+        );
+    }
+    let mut probe_intent = st_after_auth.intents["int-post-auth"].clone();
+    probe_intent.outcome_summary =
+        Some("Tried 25 padded calls hitting exact prompt budget boundary.".into());
+    let cap_hash = crate::lineage::persist_capsule(
+        &broker,
+        "worker-test",
+        &probe_intent,
+        &trace,
+        IntentStatus::Exhausted,
+        "Budget boundary test",
+        Some("Budget boundary test"),
+        2_000,
+    )
+    .unwrap();
+    probe_intent.lineage_capsule_hash = Some(cap_hash);
+    store
+        .upsert_intent(ActorRole::Runtime, "test", probe_intent.clone())
+        .unwrap();
+    let rendered = crate::lineage::lineage_prompt(&broker, &probe_intent)
+        .expect("capsule hitting exact budget boundary must NOT be dropped (#68.3)");
+    assert!(
+        rendered.len() <= 3_600 && rendered.contains("Already tried (25 call(s)):"),
+        "rendered len={} content={rendered}",
+        rendered.len()
+    );
+
+    // 4. #68.1: `stop_and_wait` timeout aborting a slow Worker immediately reopens its `Claimed` intent!
+    struct SlowHangingProvider;
+    #[async_trait::async_trait]
+    impl crate::provider::LlmProvider for SlowHangingProvider {
+        fn provider_name(&self) -> &str {
+            "slow-hanging"
+        }
+        async fn complete(
+            &self,
+            _request: crate::provider::ChatRequest,
+        ) -> crate::Result<crate::provider::LlmResponse> {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(crate::provider::LlmResponse {
+                text: "done".into(),
+                tool_calls: Vec::new(),
+                usage: crate::provider::TokenUsage::default(),
+            })
+        }
+    }
+    let slow_prov: std::sync::Arc<dyn crate::provider::LlmProvider> =
+        std::sync::Arc::new(SlowHangingProvider);
+    let models = crate::engine::TieredModels {
+        fast_provider: std::sync::Arc::clone(&slow_prov),
+        fast_model: "slow".into(),
+        strong_provider: slow_prov,
+        strong_model: "slow".into(),
+        verifier_model_label: None,
+    };
+    let handle = crate::engine::MissionEngine::start(
+        broker.clone(),
+        McpRegistry::new(),
+        crate::engine::MissionConfig {
+            models,
+            max_lead_turns_per_message: 2,
+            max_worker_turns_per_intent: 2,
+            strategist_cadence_revisions: 10,
+            enable_swarm: true,
+            enable_strategist: false,
+            enable_proxy: false,
+            auto_verify_findings: false,
+            initial_prompt: None,
+            system_prompt_appendix: None,
+            extra_tools: Vec::new(),
+            ablation: crate::AblationSwitches::default(),
+        },
+    )
+    .await
+    .unwrap();
+    // Wait until a worker claims `int-post-auth` and enters the hanging LLM call.
+    for _ in 0..40 {
+        if store.read_arc().unwrap().intents["int-post-auth"].status == IntentStatus::Claimed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        handle.is_any_actor_busy(),
+        "is_any_actor_busy() must reflect active Swarm worker (#72)"
+    );
+    handle
+        .stop_and_wait(std::time::Duration::from_millis(120))
+        .await;
+    let st_reopened = store.read_arc().unwrap();
+    assert_eq!(
+        st_reopened.intents["int-post-auth"].status,
+        IntentStatus::Open,
+        "aborted worker intent must be immediately reopened to Open (#68.1)"
+    );
+    assert!(st_reopened.intents["int-post-auth"].claimed_by.is_none());
 }

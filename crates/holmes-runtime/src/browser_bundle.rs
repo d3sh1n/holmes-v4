@@ -85,8 +85,11 @@ fn write_executable_if_needed(path: &Path, content: &str, executable: bool) -> R
 }
 
 /// Seed non-intrusive JS runtime hooks (`fetch_log.js`, `xhr_log.js`, `crypto_log.js`)
-/// and static bundle analyzer (`js_search.py`) into every Case `workspace/tools/` directory.
-pub fn seed_workspace_browser_tools(workspace_dir: &Path) {
+/// and static bundle analyzer (`js_search.py`) into every Case `workspace/tools/` directory,
+/// refusing to follow symlinks anywhere along `workspace/tools[/hooks]` (`#56`).
+pub fn seed_workspace_browser_tools(workspace_dir: &Path) -> Result<()> {
+    let _ = crate::sandbox::ensure_real_dir_within_workspace(workspace_dir, "tools")?;
+    let _ = crate::sandbox::ensure_real_dir_within_workspace(workspace_dir, "tools/hooks")?;
     let files = [
         ("tools/hooks/fetch_log.js", HOOK_FETCH_LOG_JS, false),
         ("tools/hooks/xhr_log.js", HOOK_XHR_LOG_JS, false),
@@ -94,14 +97,27 @@ pub fn seed_workspace_browser_tools(workspace_dir: &Path) {
         ("tools/js_search.py", TOOL_JS_SEARCH_PY, true),
     ];
     for (rel, body, exec) in files {
-        let target = workspace_dir.join(rel);
-        let up_to_date = fs::read_to_string(&target)
-            .ok()
-            .is_some_and(|cur| cur == body);
+        let target =
+            crate::sandbox::resolve_jailed_path_within(workspace_dir, workspace_dir, rel, false)?;
+        let up_to_date = crate::sandbox::open_nofollow_read(&target)
+            .and_then(|mut f| {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut f, &mut s)?;
+                Ok(s == body)
+            })
+            .unwrap_or(false);
         if !up_to_date {
-            let _ = write_executable_if_needed(&target, body, exec);
+            crate::sandbox::write_nofollow_file(&target, body.as_bytes())?;
+            #[cfg(unix)]
+            if exec {
+                use std::os::unix::fs::PermissionsExt;
+                if fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_symlink()) {
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+                }
+            }
         }
     }
+    Ok(())
 }
 
 /// Discover a Python 3 interpreter that has `mcp` AND (`patchright` or `playwright`) installed.

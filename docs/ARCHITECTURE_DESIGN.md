@@ -180,8 +180,8 @@ flowchart LR
     Sign --> Palace["晋升 Signed + 自动蒸馏入 Mind Palace"]
 ```
 
-- **宽容输入归一化 + 严格事实核验**：工具层 `normalize_verification_spec_json` 会自动补全模型常漏写的协议字段，或从**已捕获的** HTTP / Shell 证据产物推导复现规约；但 `Verifier` 重放时完全独立发起请求（最高支持 `2MB` 大报文匹配），不采信 Worker 的任何主观文字描述。
-- **没有兜底规约**（2026-11-27 起）：早先的“`GET <target>` + 200”兜底已移除。`propose_finding` 必须携带规约，或能从已捕获的证据推导出规约，否则拒单——agent 自己写的文件不算证据。
+- **宽容输入归一化 + 严格事实核验**：工具层 `normalize_verification_spec_json` 会自动补全模型常漏写的协议字段并校验重放 URL 与漏洞 `target` 同源且位于授权 Scope 内；`Verifier` 重放时完全独立发起请求（最高支持 `2MB` 大报文匹配），不采信 Worker 的任何主观文字描述。
+- **没有兜底规约与通用首行推导**：早先的“`GET <target>` + 200”兜底与从抓包响应首行自动提取文本断言的路径均已移除。`propose_finding` 必须显式携带带具体漏洞断言的 `VerificationSpec`（例如非空的 `expect_body_contains` 或 `expect_stdout_contains`），否则直接拒单。
 - **验证者只对幂等读免审批**：`Verifier` 对 `GET` / `HEAD` / `OPTIONS` 免审批；会改变状态的重放（`POST` / `DELETE` 等）照常走审批，没人批准就记 `Inconclusive`，既不 `Verified` 也不 `Falsified`。
 - **类别语义与对照组契约**：无正文断言且无负面对照差分的纯状态码 `HttpReplay`、非 HTML 渲染类型或仅匹配转义字符的 `CrossSiteScripting` 重放、与匿名基线返回完全一致的公开资源 `BrokenAccessControl` 重放、以及自打印期待字符串的 `CommandPoC` 均直接判 `Falsified`（复杂业务逻辑语义仍需人类最终签字）。
 - **鉴权过期智能容错**：当目标会话中途失效导致重放撞上 `401/403` 登录墙时，`Verifier` 会自动遍历 `workspace/auth_profiles.json` 中最新同步的会话头重放；若全部会话均已过期，判定为 `Inconclusive` 并提醒刷新凭证，避免把真实高危越权误杀为 `Falsified`。

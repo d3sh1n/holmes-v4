@@ -363,6 +363,75 @@ pub fn merge_auth_profiles_json(existing: Option<&str>, incoming: &str) -> Resul
     serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())
 }
 
+/// Remove a single credential profile by `role`/`name`/`id` while preserving all fields
+/// (`headers` maps, `cookies`, `domain`, etc.) on every remaining entry (#67.3).
+pub fn remove_auth_profile_by_role(
+    existing: Option<&str>,
+    role_to_delete: &str,
+) -> Result<String, String> {
+    let target = role_to_delete.trim();
+    if target.is_empty() {
+        return Err("role_to_delete cannot be empty".into());
+    }
+    let mut entries = existing
+        .map(parse_auth_profiles_list)
+        .transpose()?
+        .unwrap_or_default();
+    entries.retain(|e| {
+        e.as_object()
+            .and_then(profile_entry_key)
+            .is_none_or(|k| !k.eq_ignore_ascii_case(target))
+    });
+    serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
+}
+
+/// Three-way merge for `RECON_STATE.md` (#66):
+/// - When `base` (the content loaded into the operator's editor) is supplied, any line present in
+///   `base` that the operator deleted or rewrote in `edited` stays deleted, while ONLY lines newly
+///   appended to `current_disk` AFTER `base` (`!in base && !in edited`) are preserved!
+/// - When `base` is `None`, falls back to `merge_recon_markdown(current_disk, edited)`.
+pub fn merge_recon_markdown_three_way(
+    base: Option<&str>,
+    current_disk: Option<&str>,
+    edited: &str,
+) -> String {
+    let Some(base_raw) = base else {
+        return merge_recon_markdown(current_disk, edited);
+    };
+    let disk_txt = current_disk.unwrap_or("").trim();
+    let new_txt = edited.trim();
+    let base_lines: std::collections::HashSet<&str> = base_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let new_lines: std::collections::HashSet<&str> = new_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut concurrent_appends = Vec::new();
+    for line in disk_txt.lines() {
+        let t = line.trim();
+        if !t.is_empty() && !t.starts_with('#') && !base_lines.contains(t) && !new_lines.contains(t)
+        {
+            concurrent_appends.push(line);
+        }
+    }
+    if new_txt.is_empty() {
+        return if concurrent_appends.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", concurrent_appends.join("\n"))
+        };
+    }
+    if concurrent_appends.is_empty() {
+        format!("{new_txt}\n")
+    } else {
+        format!("{new_txt}\n\n{}\n", concurrent_appends.join("\n"))
+    }
+}
+
 /// Non-destructively merge `RECON_STATE.md` edits so saving in Program view or Case view
 /// never wipes lines concurrently appended by Swarm Workers or sibling Cases (`#4`).
 pub fn merge_recon_markdown(existing: Option<&str>, incoming: &str) -> String {

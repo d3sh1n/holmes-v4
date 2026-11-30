@@ -46,15 +46,15 @@ export function canonicalTargetKey(spec: TargetSpec): string {
     case "organization":
       return `org:${spec.id}`;
     case "domain_wildcard":
-      return `wildcard:${spec.pattern.trim().toLowerCase()}`;
+      return spec.pattern.trim().toLowerCase();
     case "web_origin":
-      return `origin:${spec.origin.trim().replace(/\/+$/, "").toLowerCase()}`;
+      return spec.origin.trim().replace(/\/+$/, "").toLowerCase();
     case "host_port": {
       const h = spec.host.trim().replace(/^\[|\]$/g, "").toLowerCase();
-      return spec.port ? `host:${h}:${spec.port}` : `host:${h}`;
+      return spec.port ? `${h}:${spec.port}` : h;
     }
     case "cidr":
-      return `cidr:${spec.cidr.trim()}`;
+      return spec.cidr.trim();
     case "repo_path":
       return `repo:${spec.id}`;
     case "binary_file":

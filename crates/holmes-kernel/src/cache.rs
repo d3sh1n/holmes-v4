@@ -221,7 +221,7 @@ pub(crate) fn load_or_replay(
                 reason: "entry hash verification failed".into(),
             });
         }
-        state.apply(&entry).map_err(|e| Error::Corrupt {
+        state.apply_replay(&entry).map_err(|e| Error::Corrupt {
             line: line_count,
             reason: e.to_string(),
         })?;
@@ -278,7 +278,7 @@ fn try_tail_replay(
                 reason: "entry hash verification failed in tail".into(),
             });
         }
-        state.apply(&entry).map_err(|e| Error::Corrupt {
+        state.apply_replay(&entry).map_err(|e| Error::Corrupt {
             line: line_no,
             reason: e.to_string(),
         })?;

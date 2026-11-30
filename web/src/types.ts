@@ -448,8 +448,8 @@ export interface CaseSnapshot {
         parent_intent_id?: string | null;
         /** Capsule (content-addressed artifact) left by the last finished attempt. */
         lineage_capsule_hash?: string | null;
-        /** Authoritative kernel flag set when StallGuard parked this intent (#44.2). */
-        stall_guard_parked?: boolean;
+        /** Authoritative kernel flag set when StallGuard parked this intent (#44.2, #72). */
+        parked_by_guard?: boolean;
       }
     >;
     primitives: Record<
