@@ -1,0 +1,680 @@
+//! Lightweight Holmes v4 business-logic cognition + Gen-4 bidirectional
+//! `Primitive ⇄ Gap` blackboard search primitives.
+//!
+//! Unlike v3, none of these objects gate exploration tool calls. Agents write
+//! them whenever structured reasoning helps deepen understanding, prevent
+//! loops, bridge multi-step exploit chains, or resume cleanly across context
+//! compaction. When a `ProductModel` or `Invariant` is revised to a newer
+//! version, `StaleReference` detection automatically highlights every
+//! downstream assumption or hypothesis anchored to an older version.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    MAX_ARTIFACT_REFS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure, valid_hash, valid_id,
+    valid_text,
+};
+
+/// Epistemic source label keeping observed facts distinct from model guesses.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CognitiveBasis {
+    Observed,
+    Inferred,
+    Unknown,
+}
+
+/// Exact versioned pointer to a `ProductModel`, `Invariant`, or `ImplementationAssumption`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct VersionedObjectRef {
+    pub object_id: String,
+    pub version: u64,
+}
+
+/// Append-only version chain preserving historical understanding alongside the current head.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionedObject<T> {
+    pub id: String,
+    pub target: String,
+    pub current_version: u64,
+    pub versions: BTreeMap<u64, T>,
+}
+
+impl<T> VersionedObject<T> {
+    pub fn current(&self) -> Option<&T> {
+        self.versions.get(&self.current_version)
+    }
+}
+
+/// Primitives for modeling a target system's business logic, architecture, or protocol.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductModelEntryKind {
+    /// Protected data, actors, tenants, balances, credentials, memory regions, or services.
+    Entity,
+    /// User operations, API/RPC handlers, CLI/syscall entries, async jobs/consumers.
+    Operation,
+    /// Lifecycle / state-machine transitions.
+    StateTransition,
+    /// Component that authoritatively decides identity, ownership, price, or permission.
+    AuthoritySource,
+    /// Boundary where inputs/tokens/state cross layers and get re-parsed or re-checked.
+    TrustBoundary,
+    /// Explicit modeling blind spot to clarify later.
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ProductModelEntry {
+    pub id: String,
+    pub kind: ProductModelEntryKind,
+    pub statement: String,
+    pub basis: CognitiveBasis,
+    #[serde(default)]
+    pub artifact_hashes: BTreeSet<String>,
+}
+
+/// Versioned localized model of a target system's structure & trust boundaries.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ProductModel {
+    pub id: String,
+    pub target: String,
+    pub version: u64,
+    pub entries: Vec<ProductModelEntry>,
+    pub updated_at_revision: u64,
+}
+
+impl ProductModel {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "product model id is invalid")?;
+        ensure(
+            valid_text(&self.target, 256),
+            "product model target is invalid",
+        )?;
+        ensure(self.version >= 1, "product model version must be >= 1")?;
+        ensure(
+            !self.entries.is_empty() && self.entries.len() <= 128,
+            "product model needs 1..=128 entries",
+        )?;
+        let mut ids = BTreeSet::new();
+        for entry in &self.entries {
+            ensure(valid_id(&entry.id), "product model entry id is invalid")?;
+            ensure(
+                ids.insert(entry.id.as_str()),
+                "product model entry ids must be unique within a version",
+            )?;
+            ensure(
+                valid_text(&entry.statement, MAX_TEXT_BYTES),
+                "product model entry statement is invalid",
+            )?;
+            ensure(
+                entry.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
+                "product model entry artifact refs exceed limit",
+            )?;
+            for h in &entry.artifact_hashes {
+                ensure(
+                    valid_hash(h),
+                    "product model entry artifact hash is malformed",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn entity_ids(&self) -> BTreeSet<&str> {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == ProductModelEntryKind::Entity)
+            .map(|e| e.id.as_str())
+            .collect()
+    }
+}
+
+/// Provenance of a security/business-logic invariant.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RequirementSource {
+    OperatorDeclared,
+    ObservableContract,
+    InferredExpectation,
+    CalibratedExpectation { note_id: String },
+}
+
+/// Security or business-logic invariant derived from a specific `ProductModel` version.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Invariant {
+    pub id: String,
+    pub target: String,
+    pub version: u64,
+    pub product_model_ref: VersionedObjectRef,
+    #[serde(default)]
+    pub subjects: Vec<String>,
+    pub statement: String,
+    #[serde(default)]
+    pub conditions: Vec<String>,
+    pub requirement_source: RequirementSource,
+    #[serde(default)]
+    pub artifact_hashes: BTreeSet<String>,
+    pub updated_at_revision: u64,
+}
+
+impl Invariant {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "invariant id is invalid")?;
+        ensure(valid_text(&self.target, 256), "invariant target is invalid")?;
+        ensure(self.version >= 1, "invariant version must be >= 1")?;
+        ensure(
+            valid_id(&self.product_model_ref.object_id) && self.product_model_ref.version >= 1,
+            "invariant product_model_ref is invalid",
+        )?;
+        ensure(
+            valid_text(&self.statement, MAX_TEXT_BYTES),
+            "invariant statement is invalid",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "invariant artifact hash is malformed")?;
+        }
+        Ok(())
+    }
+}
+
+/// Implicit developer assumption protecting an `Invariant` — primary leverage
+/// point for uncovering deep business-logic, state-machine, and parser bugs.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ImplementationAssumption {
+    pub id: String,
+    pub target: String,
+    pub version: u64,
+    pub invariant_ref: VersionedObjectRef,
+    pub statement: String,
+    pub basis: CognitiveBasis,
+    #[serde(default)]
+    pub artifact_hashes: BTreeSet<String>,
+    pub updated_at_revision: u64,
+}
+
+impl ImplementationAssumption {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "assumption id is invalid")?;
+        ensure(
+            valid_text(&self.target, 256),
+            "assumption target is invalid",
+        )?;
+        ensure(self.version >= 1, "assumption version must be >= 1")?;
+        ensure(
+            valid_id(&self.invariant_ref.object_id) && self.invariant_ref.version >= 1,
+            "assumption invariant_ref is invalid",
+        )?;
+        ensure(
+            valid_text(&self.statement, MAX_TEXT_BYTES),
+            "assumption statement is invalid",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "assumption artifact hash is malformed")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HypothesisStatus {
+    Open,
+    Active,
+    Supported,
+    Refuted,
+    Parked,
+    DeadEnd,
+}
+
+/// Structured vulnerability or mechanism hypothesis with competing explanations
+/// and explicit falsification criteria.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Hypothesis {
+    pub id: String,
+    pub target: String,
+    pub title: String,
+    pub mechanism: String,
+    #[serde(default)]
+    pub conditions: Vec<String>,
+    pub status: HypothesisStatus,
+    #[serde(default)]
+    pub competing_hypothesis_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub expected_observations: Vec<String>,
+    #[serde(default)]
+    pub falsification_conditions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_model_ref: Option<VersionedObjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant_ref: Option<VersionedObjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_ref: Option<VersionedObjectRef>,
+    #[serde(default)]
+    pub supporting_artifacts: BTreeSet<String>,
+    #[serde(default)]
+    pub contrary_artifacts: BTreeSet<String>,
+    pub updated_at_revision: u64,
+}
+
+impl Hypothesis {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "hypothesis id is invalid")?;
+        ensure(
+            valid_text(&self.target, 256),
+            "hypothesis target is invalid",
+        )?;
+        ensure(valid_text(&self.title, 256), "hypothesis title is invalid")?;
+        ensure(
+            valid_text(&self.mechanism, MAX_TEXT_BYTES),
+            "hypothesis mechanism is invalid",
+        )?;
+        for h in self
+            .supporting_artifacts
+            .iter()
+            .chain(self.contrary_artifacts.iter())
+        {
+            ensure(valid_hash(h), "hypothesis artifact hash is malformed")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    Open,
+    InProgress,
+    Completed,
+    Abandoned,
+}
+
+/// High-level mission sub-goal decomposed by Lead or Strategist.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Goal {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub status: GoalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_to: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    pub updated_at_revision: u64,
+}
+
+/// Nature of an exploration / synthesis / verification unit on the shared blackboard.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentKind {
+    /// Breadth discovery or enumeration.
+    Explore,
+    /// Continuous stateful deep-dive (reverse engineering, multi-step state machine, exploit dev).
+    DeepDive,
+    /// Cross-branch chaining combining discovered `Primitive`s to bridge a `Gap`.
+    Chain,
+    /// Gen-4 neuro-symbolic probe/differential/fuzz script synthesis + batch run.
+    ProbeSynthesis,
+    /// Independent verification of a candidate finding or primitive.
+    Verify,
+}
+
+/// Worker affinity: stateless pool vs. sticky specialist keeping hot context.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum IntentAffinity {
+    Stateless,
+    Sticky { worker_id: String },
+}
+
+impl Default for IntentAffinity {
+    fn default() -> Self {
+        Self::Stateless
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentStatus {
+    Open,
+    Claimed,
+    Parked,
+    Exhausted,
+    Completed,
+    Pruned,
+    Merged,
+}
+
+/// Shared blackboard frontier unit for Dual-Frequency Swarm + Strategist + Reactive Graph Search.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Intent {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub kind: IntentKind,
+    #[serde(default)]
+    pub affinity: IntentAffinity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Base priority (combined with live graph message-passing signals by `CaseState::intent_search_score`).
+    #[serde(default)]
+    pub priority: i32,
+    pub status: IntentStatus,
+    /// Hard DAG topological prerequisite intents (all must be `Completed` before this intent unlocks).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub depends_on_intent_ids: BTreeSet<String>,
+    /// Required capability tags (e.g. `auth_session`, `ssrf`, `signer`) that gate execution until a matching `Primitive` exists.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_capabilities: BTreeSet<String>,
+    #[serde(default)]
+    pub source_primitive_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub fills_gap_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_reason: Option<String>,
+    /// Layer-2 progressive-disclosure 1-sentence outcome / blocker takeaway (keeps prompt lean while full raw output lives in `evidence_artifact_hashes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_summary: Option<String>,
+    /// Layer-3 raw artifact hashes on disk for on-demand `fs_read("artifact:<hash>")` drill-down.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub evidence_artifact_hashes: BTreeSet<String>,
+    /// The intent this one explicitly continues. Unlike `depends_on_intent_ids` (a hard
+    /// DAG gate) this is lineage only: the next worker is handed the parent's
+    /// `lineage_capsule` so it starts from what was already tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_intent_id: Option<String>,
+    /// BLAKE3 hash of the capsule left by the last finished attempt of THIS intent
+    /// (a tier-1 worker that ran out of turns, for example). Written by the engine only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_capsule_hash: Option<String>,
+    /// Number of execution / retry attempts (drives exploration decay & escalation ladder).
+    #[serde(default)]
+    pub attempt_count: u32,
+    /// Escalation tier (`0` = T1 Fast Breadth, `1` = Fresh-Eyes Retry, `2` = T2 Strong General).
+    #[serde(default)]
+    pub escalation_tier: u8,
+    pub updated_at_revision: u64,
+}
+
+impl Default for Intent {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            description: String::new(),
+            kind: IntentKind::Explore,
+            affinity: IntentAffinity::Stateless,
+            target: None,
+            priority: 50,
+            status: IntentStatus::Open,
+            depends_on_intent_ids: BTreeSet::new(),
+            required_capabilities: BTreeSet::new(),
+            source_primitive_ids: BTreeSet::new(),
+            fills_gap_ids: BTreeSet::new(),
+            hypothesis_id: None,
+            claimed_by: None,
+            lease_expires_at_ms: None,
+            merged_into: None,
+            prune_reason: None,
+            outcome_summary: None,
+            parent_intent_id: None,
+            lineage_capsule_hash: None,
+            evidence_artifact_hashes: BTreeSet::new(),
+            attempt_count: 0,
+            escalation_tier: 0,
+            updated_at_revision: 0,
+        }
+    }
+}
+
+impl Intent {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "intent id is invalid")?;
+        ensure(valid_text(&self.title, 256), "intent title is invalid")?;
+        ensure(
+            valid_text(&self.description, MAX_TEXT_BYTES),
+            "intent description is invalid",
+        )?;
+        for dep in &self.depends_on_intent_ids {
+            ensure(
+                valid_id(dep) && dep != &self.id,
+                "intent depends_on_intent_ids contains invalid or self-referential id",
+            )?;
+        }
+        for h in &self.evidence_artifact_hashes {
+            ensure(valid_hash(h), "intent evidence_artifact_hash is malformed")?;
+        }
+        if let Some(parent) = &self.parent_intent_id {
+            ensure(
+                valid_id(parent) && parent != &self.id,
+                "intent parent_intent_id is invalid or self-referential",
+            )?;
+        }
+        if let Some(hash) = &self.lineage_capsule_hash {
+            ensure(valid_hash(hash), "intent lineage_capsule_hash is malformed")?;
+        }
+        Ok(())
+    }
+}
+
+/// Canonical capability family matcher connecting `Primitive.kind` to `Gap.required_capability`
+/// and `Intent.required_capabilities` across common security synonym phrasings.
+pub fn capability_matches(provided: &str, required: &str) -> bool {
+    let p = provided.trim().to_ascii_lowercase();
+    let r = required.trim().to_ascii_lowercase();
+    if p.is_empty() || r.is_empty() {
+        return false;
+    }
+    if p == r || p.contains(&r) || r.contains(&p) {
+        return true;
+    }
+    let family = |s: &str| -> Option<&'static str> {
+        if [
+            "auth",
+            "session",
+            "cookie",
+            "jwt",
+            "sso",
+            "login",
+            "bearer",
+            "token_exchange",
+        ]
+        .iter()
+        .any(|k| s.contains(k))
+        {
+            Some("auth_session")
+        } else if ["admin", "privilege", "superuser", "rbac", "staff"]
+            .iter()
+            .any(|k| s.contains(k))
+        {
+            Some("admin_privilege")
+        } else if ["ssrf", "internal_http", "internal_exec", "intranet"]
+            .iter()
+            .any(|k| s.contains(k))
+        {
+            Some("ssrf_pivot")
+        } else if ["lfi", "file_read", "path_traversal", "arbitrary_read"]
+            .iter()
+            .any(|k| s.contains(k))
+        {
+            Some("file_read")
+        } else if ["sign", "hmac", "crypto_key", "checksum"]
+            .iter()
+            .any(|k| s.contains(k))
+        {
+            Some("request_signer")
+        } else if ["sqli", "sql_inject"].iter().any(|k| s.contains(k)) {
+            Some("sql_injection")
+        } else if ["rce", "cmd_exec", "command_inject", "deserial"]
+            .iter()
+            .any(|k| s.contains(k))
+        {
+            Some("code_execution")
+        } else {
+            None
+        }
+    };
+    match (family(&p), family(&r)) {
+        (Some(fp), Some(fr)) => fp == fr,
+        _ => false,
+    }
+}
+
+/// Gen-4 Forward capability primitive discovered during exploration (e.g.
+/// arbitrary file read, internal SSRF, heap leak, signed token forgery).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Primitive {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub summary: String,
+    #[serde(default)]
+    pub conditions: Vec<String>,
+    pub artifact_hashes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reusable_tool_id: Option<String>,
+    #[serde(default)]
+    pub verified: bool,
+    pub recorded_at_revision: u64,
+}
+
+impl Primitive {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "primitive id is invalid")?;
+        ensure(valid_text(&self.kind, 128), "primitive kind is invalid")?;
+        ensure(valid_text(&self.target, 256), "primitive target is invalid")?;
+        ensure(
+            valid_text(&self.summary, MAX_SUMMARY_BYTES),
+            "primitive summary is invalid",
+        )?;
+        ensure(
+            !self.artifact_hashes.is_empty() && self.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
+            "primitive must cite between 1 and 64 artifact hashes",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "primitive artifact hash is malformed")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GapStatus {
+    Open,
+    Bridged,
+    Closed,
+}
+
+/// Gen-4 Backward goal/invariant gap: the exact missing capability needed to
+/// violate a target `Invariant` or satisfy the Case `Objective`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Gap {
+    pub id: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_invariant_id: Option<String>,
+    pub description: String,
+    pub required_capability: String,
+    pub status: GapStatus,
+    #[serde(default)]
+    pub bridged_by_primitive_ids: BTreeSet<String>,
+    pub updated_at_revision: u64,
+}
+
+impl Gap {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "gap id is invalid")?;
+        ensure(valid_text(&self.target, 256), "gap target is invalid")?;
+        ensure(
+            valid_text(&self.description, MAX_TEXT_BYTES),
+            "gap description is invalid",
+        )?;
+        ensure(
+            valid_text(&self.required_capability, MAX_SUMMARY_BYTES),
+            "gap required_capability is invalid",
+        )?;
+        Ok(())
+    }
+}
+
+/// Broadcast negative-feedback fingerprint preventing swarm workers from
+/// repeating already-falsified paths, WAF walls, or benign library functions.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeadEnd {
+    pub fingerprint: String,
+    pub target: String,
+    pub reason: String,
+    #[serde(default)]
+    pub artifact_hashes: BTreeSet<String>,
+    pub recorded_at_revision: u64,
+}
+
+impl DeadEnd {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            valid_text(&self.fingerprint, 256),
+            "dead_end fingerprint is invalid",
+        )?;
+        ensure(valid_text(&self.target, 256), "dead_end target is invalid")?;
+        ensure(
+            valid_text(&self.reason, MAX_SUMMARY_BYTES),
+            "dead_end reason is invalid",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "dead_end artifact hash is malformed")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    Strategy,
+    Modeling,
+    OperatorHint,
+    IntentCalibration,
+    Learning,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CognitionNote {
+    pub id: String,
+    pub kind: NoteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub artifact_hashes: BTreeSet<String>,
+    /// Set only by Operator calibration on an `IntentCalibration` note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_confirmed: Option<bool>,
+    pub recorded_at_revision: u64,
+}
+
+/// Automatically detected stale dependency when an upstream `ProductModel` or
+/// `Invariant` advances to a newer version.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct StaleReference {
+    pub owner_kind: String,
+    pub owner_id: String,
+    pub referenced_kind: String,
+    pub referenced_id: String,
+    pub referenced_version: u64,
+    pub current_version: u64,
+}

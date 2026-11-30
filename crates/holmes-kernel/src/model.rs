@@ -1,0 +1,2126 @@
+//! Core domain models for Holmes v4: multi-domain targets, boundary policies,
+//! automatic runtime execution receipts, risk approvals, crystallized tools,
+//! and multi-domain verifiable security findings.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::{
+    MAX_ARTIFACT_REFS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure, valid_hash, valid_id,
+    valid_text,
+};
+
+/// Actor identity class stamped on every ledger entry.
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorRole {
+    /// Human operator via Web console or CLI.
+    Operator,
+    /// Native sandbox / proxy / broker runtime.
+    Runtime,
+    /// Primary interactive coordinating investigator.
+    Lead,
+    /// Parallel exploration or deep-dive specialist worker.
+    Worker,
+    /// Asynchronous slow-frequency deduplication / chaining / pruning brain.
+    Strategist,
+    /// On-demand finding triage, deduplication, and SRC report quality editor.
+    Curator,
+    /// Independent unbiased finding verifier.
+    Verifier,
+}
+
+/// High-level lifecycle state of a Case.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseOperationalState {
+    Active,
+    Paused,
+    Stopped,
+}
+
+/// First-class multi-domain security research target.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TargetSpec {
+    /// SRC company, vendor, brand, or asset name that seeds OSINT asset discovery.
+    Organization {
+        id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        aliases: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icp_or_asn: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+    },
+    /// Authorized wildcard domain scope (e.g. `*.example.com`) with optional out-of-scope exclusions.
+    DomainWildcard {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude_hosts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+    },
+    /// Web application or HTTP/HTTPS API origin (e.g. `https://app.example.test:8443`).
+    WebOrigin {
+        origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+    },
+    /// Network host or `host:port` service (TCP/UDP/custom protocol).
+    HostPort {
+        host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+    },
+    /// IPv4/IPv6 CIDR network range (e.g. `10.0.0.0/24`).
+    Cidr {
+        cidr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+    },
+    /// Full source code repository mounted into the Case sandbox (no artificial file-count cap).
+    RepoPath {
+        id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+    },
+    /// Binary, mobile package, firmware image, or PCAP mounted into the sandbox.
+    BinaryFile {
+        id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+    },
+    /// Controlled local lab container or service target.
+    ContainerLab {
+        id: String,
+        image: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+    },
+}
+
+impl TargetSpec {
+    /// Stable identifier used across cognitive objects, executions, and filters.
+    pub fn canonical_key(&self) -> String {
+        match self {
+            Self::Organization { id, .. } => format!("org:{id}"),
+            Self::DomainWildcard { pattern, .. } => pattern.trim().to_ascii_lowercase(),
+            Self::WebOrigin { origin, .. } => origin.trim_end_matches('/').to_ascii_lowercase(),
+            Self::HostPort { host, port, .. } => match port {
+                Some(p) => format!("{}:{p}", host.to_ascii_lowercase()),
+                None => host.to_ascii_lowercase(),
+            },
+            Self::Cidr { cidr, .. } => cidr.trim().to_ascii_lowercase(),
+            Self::RepoPath { id, .. } => format!("repo:{id}"),
+            Self::BinaryFile { id, .. } => format!("binary:{id}"),
+            Self::ContainerLab { id, .. } => format!("lab:{id}"),
+        }
+    }
+
+    /// Human-readable label for dashboards and operator views (preserves Organization display names).
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Organization { name, .. } => name.clone(),
+            Self::DomainWildcard { pattern, .. } => pattern.clone(),
+            Self::WebOrigin { origin, .. } => origin.clone(),
+            Self::HostPort { host, port, .. } => match port {
+                Some(p) => format!("{host}:{p}"),
+                None => host.clone(),
+            },
+            Self::Cidr { cidr, .. } => cidr.clone(),
+            Self::RepoPath { id, .. } => format!("repo:{id}"),
+            Self::BinaryFile { id, .. } => format!("binary:{id}"),
+            Self::ContainerLab { id, .. } => format!("lab:{id}"),
+        }
+    }
+
+    /// True if this target authorizes network traffic (eligible for OSINT auto-promotion).
+    pub fn is_network_target(&self) -> bool {
+        matches!(
+            self,
+            Self::DomainWildcard { .. }
+                | Self::WebOrigin { .. }
+                | Self::HostPort { .. }
+                | Self::Cidr { .. }
+        )
+    }
+
+    /// True if this target explicitly excludes `host` via a `DomainWildcard::exclude_hosts` entry.
+    pub fn excludes_host(&self, host: &str) -> bool {
+        let host_lc = host
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        match self {
+            Self::DomainWildcard { exclude_hosts, .. } => exclude_hosts
+                .iter()
+                .any(|ex| host_matches_domain_rule(&host_lc, ex)),
+            _ => false,
+        }
+    }
+
+    /// Extract the primary hostname of a concrete network target (if applicable).
+    pub fn primary_host(&self) -> Option<String> {
+        match self {
+            Self::WebOrigin { origin, .. } => Url::parse(origin).ok().and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+            }),
+            Self::HostPort { host, .. } => {
+                Some(host.trim().trim_matches(['[', ']']).to_ascii_lowercase())
+            }
+            Self::DomainWildcard { pattern, .. } => pattern
+                .trim()
+                .strip_prefix("*.")
+                .map(|s| s.to_ascii_lowercase()),
+            _ => None,
+        }
+    }
+
+    /// Auto-correct common operator UI misclassifications when an entry typed under
+    /// `Organization` (`公司 / 品牌名`) is actually a `*.example.com` wildcard domain,
+    /// an `http(s)://...` web origin, a CIDR block, or a `host:port` endpoint.
+    pub fn normalize_user_input(self) -> Self {
+        match self {
+            Self::Organization {
+                id,
+                name,
+                aliases,
+                icp_or_asn,
+                notes,
+            } => {
+                let trimmed = name.trim();
+                let maybe_wc = trimmed
+                    .strip_prefix("https://")
+                    .or_else(|| trimmed.strip_prefix("http://"))
+                    .unwrap_or(trimmed)
+                    .trim_end_matches('/');
+                if let Some(suffix) = maybe_wc.to_ascii_lowercase().strip_prefix("*.")
+                    && is_valid_domain_label_sequence(suffix)
+                    && suffix.contains('.')
+                {
+                    return Self::DomainWildcard {
+                        pattern: format!("*.{suffix}"),
+                        exclude_hosts: Vec::new(),
+                        notes,
+                    };
+                }
+                if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && let Ok(parsed) = Url::parse(trimmed)
+                    && matches!(parsed.scheme(), "http" | "https")
+                    && parsed.host_str().is_some()
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                {
+                    let mut bare = parsed;
+                    bare.set_path("");
+                    bare.set_query(None);
+                    bare.set_fragment(None);
+                    let origin_str = bare.to_string().trim_end_matches('/').to_string();
+                    return Self::WebOrigin {
+                        origin: origin_str,
+                        notes,
+                    };
+                }
+                if let Some((addr_s, pref_s)) = trimmed.split_once('/')
+                    && let Ok(ip) = addr_s.parse::<IpAddr>()
+                    && let Ok(prefix) = pref_s.parse::<u8>()
+                {
+                    let max_p = if ip.is_ipv4() { 32 } else { 128 };
+                    if prefix <= max_p {
+                        return Self::Cidr {
+                            cidr: trimmed.to_string(),
+                            notes,
+                        };
+                    }
+                }
+                if !trimmed.contains(char::is_whitespace)
+                    && !trimmed.contains('/')
+                    && !trimmed.contains("://")
+                {
+                    if let Some(rest) = trimmed.strip_prefix('[')
+                        && let Some((ipv6_host, after)) = rest.split_once(']')
+                        && let Some(port_s) = after.strip_prefix(':')
+                        && let Ok(p) = port_s.parse::<u16>()
+                        && p > 0
+                        && ipv6_host.parse::<IpAddr>().is_ok()
+                    {
+                        return Self::HostPort {
+                            host: ipv6_host.to_string(),
+                            port: Some(p),
+                            protocol: None,
+                        };
+                    } else if let Some((h, port_s)) = trimmed.rsplit_once(':')
+                        && !h.contains(':')
+                        && !h.is_empty()
+                        && h.len() <= 253
+                        && let Ok(p) = port_s.parse::<u16>()
+                        && p > 0
+                    {
+                        return Self::HostPort {
+                            host: h.to_string(),
+                            port: Some(p),
+                            protocol: None,
+                        };
+                    }
+                }
+                Self::Organization {
+                    id,
+                    name,
+                    aliases,
+                    icp_or_asn,
+                    notes,
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Organization {
+                id,
+                name,
+                aliases,
+                icp_or_asn,
+                notes,
+            } => {
+                ensure(valid_id(id), "organization target id is invalid")?;
+                ensure(
+                    valid_text(name, 256),
+                    "organization name must be non-empty and <= 256 bytes",
+                )?;
+                ensure(aliases.len() <= 32, "organization aliases exceed 32 limit")?;
+                for alias in aliases {
+                    ensure(valid_text(alias, 128), "organization alias is invalid")?;
+                }
+                if let Some(meta) = icp_or_asn {
+                    ensure(
+                        valid_text(meta, 256),
+                        "organization icp_or_asn hint is invalid",
+                    )?;
+                }
+                if let Some(n) = notes {
+                    ensure(n.len() <= MAX_SUMMARY_BYTES, "target notes exceed limit")?;
+                }
+            }
+            Self::DomainWildcard {
+                pattern,
+                exclude_hosts,
+                notes,
+            } => {
+                let norm = pattern.trim().to_ascii_lowercase();
+                let suffix = norm.strip_prefix("*.").ok_or_else(|| {
+                    crate::Error::Denied(format!(
+                        "domain_wildcard '{pattern}' must start with '*.' (e.g. *.example.com)"
+                    ))
+                })?;
+                ensure(
+                    is_valid_domain_label_sequence(suffix) && suffix.contains('.'),
+                    "domain_wildcard suffix must be a valid domain with at least one dot (e.g. *.example.com)",
+                )?;
+                ensure(
+                    exclude_hosts.len() <= 128,
+                    "domain_wildcard exclude_hosts exceeds 128 limit",
+                )?;
+                for ex in exclude_hosts {
+                    let ex_norm = ex.trim().to_ascii_lowercase();
+                    let check = ex_norm.strip_prefix("*.").unwrap_or(&ex_norm);
+                    ensure(
+                        is_valid_domain_label_sequence(check),
+                        "domain_wildcard exclude_hosts entry must be a valid hostname or *.domain",
+                    )?;
+                }
+                if let Some(n) = notes {
+                    ensure(n.len() <= MAX_SUMMARY_BYTES, "target notes exceed limit")?;
+                }
+            }
+            Self::WebOrigin { origin, notes } => {
+                let parsed = Url::parse(origin)
+                    .map_err(|_| crate::Error::Denied(format!("invalid web origin '{origin}'")))?;
+                ensure(
+                    matches!(parsed.scheme(), "http" | "https")
+                        && parsed.host_str().is_some()
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none()
+                        && parsed.query().is_none()
+                        && parsed.fragment().is_none()
+                        && matches!(parsed.path(), "" | "/"),
+                    "web_origin must be a bare http(s)://host[:port] origin without credentials, path, or query",
+                )?;
+                if let Some(n) = notes {
+                    ensure(n.len() <= MAX_SUMMARY_BYTES, "target notes exceed limit")?;
+                }
+            }
+            Self::HostPort {
+                host,
+                port,
+                protocol,
+            } => {
+                ensure(
+                    !host.is_empty()
+                        && host.len() <= 253
+                        && !host.contains("://")
+                        && !host.contains('/')
+                        && !host.chars().any(char::is_whitespace),
+                    "host_port host must be a bare hostname or IP without scheme, path, or whitespace",
+                )?;
+                if let Some(p) = port {
+                    ensure(*p > 0, "port must be 1..=65535")?;
+                }
+                if let Some(proto) = protocol {
+                    ensure(valid_text(proto, 32), "protocol label is invalid")?;
+                }
+            }
+            Self::Cidr { cidr, notes } => {
+                let (addr_str, prefix_str) = cidr.split_once('/').ok_or_else(|| {
+                    crate::Error::Denied(format!("invalid CIDR '{cidr}': missing /prefix"))
+                })?;
+                let ip: IpAddr = addr_str
+                    .parse()
+                    .map_err(|_| crate::Error::Denied(format!("invalid CIDR IP '{addr_str}'")))?;
+                let prefix: u8 = prefix_str.parse().map_err(|_| {
+                    crate::Error::Denied(format!("invalid CIDR prefix '{prefix_str}'"))
+                })?;
+                let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+                ensure(prefix <= max_prefix, "CIDR prefix out of range")?;
+                if let Some(n) = notes {
+                    ensure(n.len() <= MAX_SUMMARY_BYTES, "target notes exceed limit")?;
+                }
+            }
+            Self::RepoPath { id, path, commit } => {
+                ensure(valid_id(id), "repo target id is invalid")?;
+                ensure(valid_text(path, 1024), "repo target path is invalid")?;
+                if let Some(c) = commit {
+                    ensure(valid_text(c, 128), "repo commit reference is invalid")?;
+                }
+            }
+            Self::BinaryFile {
+                id,
+                path,
+                sha256,
+                format,
+            } => {
+                ensure(valid_id(id), "binary target id is invalid")?;
+                ensure(valid_text(path, 1024), "binary target path is invalid")?;
+                if let Some(digest) = sha256 {
+                    ensure(valid_hash(digest), "binary sha256 must be 64 hex chars")?;
+                }
+                if let Some(fmt) = format {
+                    ensure(valid_text(fmt, 64), "binary format label is invalid")?;
+                }
+            }
+            Self::ContainerLab {
+                id,
+                image,
+                network,
+                notes,
+            } => {
+                ensure(valid_id(id), "container lab id is invalid")?;
+                ensure(valid_text(image, 256), "container lab image is invalid")?;
+                if let Some(net) = network {
+                    ensure(valid_text(net, 128), "container lab network is invalid")?;
+                }
+                if let Some(n) = notes {
+                    ensure(n.len() <= MAX_SUMMARY_BYTES, "target notes exceed limit")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check whether a network `(host, port)` falls within this target.
+    pub fn matches_network(&self, host: &str, port: Option<u16>) -> bool {
+        let host_lc = host
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        match self {
+            Self::Organization { name, .. } => {
+                let norm = name.trim().to_ascii_lowercase();
+                if let Some(suffix) = norm.strip_prefix("*.")
+                    && is_valid_domain_label_sequence(suffix)
+                    && suffix.contains('.')
+                {
+                    host_matches_domain_rule(&host_lc, &norm)
+                } else {
+                    false
+                }
+            }
+            Self::DomainWildcard {
+                pattern,
+                exclude_hosts,
+                ..
+            } => {
+                if exclude_hosts
+                    .iter()
+                    .any(|ex| host_matches_domain_rule(&host_lc, ex))
+                {
+                    return false;
+                }
+                host_matches_domain_rule(&host_lc, pattern)
+            }
+            Self::WebOrigin { origin, .. } => {
+                let Ok(parsed) = Url::parse(origin) else {
+                    return false;
+                };
+                let Some(origin_host) = parsed.host_str() else {
+                    return false;
+                };
+                let origin_lc = origin_host.trim_matches(['[', ']']).to_ascii_lowercase();
+                if origin_lc != host_lc {
+                    return false;
+                }
+                let explicit_port = parsed.port();
+                match (explicit_port, parsed.port_or_known_default(), port) {
+                    (Some(ep), _, Some(p)) => ep == p,
+                    (None, Some(80 | 443), Some(p)) => matches!(p, 80 | 443),
+                    (_, Some(op), Some(p)) => op == p,
+                    _ => true,
+                }
+            }
+            Self::HostPort {
+                host: target_host,
+                port: target_port,
+                ..
+            } => {
+                let target_lc = target_host
+                    .trim()
+                    .trim_matches(['[', ']'])
+                    .to_ascii_lowercase();
+                if target_lc != host_lc {
+                    return false;
+                }
+                match (target_port, port) {
+                    (Some(tp), Some(p)) => *tp == p,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+            }
+            Self::Cidr { cidr, .. } => {
+                let Ok(candidate) = host_lc.parse::<IpAddr>() else {
+                    return false;
+                };
+                ip_in_cidr(candidate, cidr)
+            }
+            Self::RepoPath { .. } | Self::BinaryFile { .. } | Self::ContainerLab { .. } => false,
+        }
+    }
+}
+
+fn is_valid_domain_label_sequence(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && !domain.contains("://")
+        && !domain.contains('/')
+        && !domain.contains('*')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains("..")
+        && !domain.chars().any(char::is_whitespace)
+}
+
+pub(crate) fn host_matches_domain_rule(host_lc: &str, rule: &str) -> bool {
+    let norm = rule.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    if let Some(base) = norm.strip_prefix("*.") {
+        host_lc == base || host_lc.ends_with(&format!(".{base}"))
+    } else {
+        host_lc == norm
+    }
+}
+
+/// Attribution confidence of an OSINT-discovered asset.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+/// Lifecycle status of an OSINT-discovered candidate asset.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetPromotionStatus {
+    Pending,
+    Promoted,
+    Rejected,
+}
+
+/// Candidate asset discovered via OSINT (crt.sh, DNS/DoH, RDAP, ICP, FOFA/MCP, etc.).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DiscoveredAsset {
+    pub id: String,
+    pub source_target_key: String,
+    pub target: TargetSpec,
+    pub confidence: AssetConfidence,
+    pub attribution_evidence: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub artifact_hashes: BTreeSet<String>,
+    pub status: AssetPromotionStatus,
+    pub discovered_by: String,
+    pub discovered_at_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
+}
+
+impl DiscoveredAsset {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "discovered asset id is invalid")?;
+        ensure(
+            valid_text(&self.source_target_key, 256),
+            "source_target_key is required",
+        )?;
+        self.target.validate()?;
+        ensure(
+            valid_text(&self.attribution_evidence, MAX_TEXT_BYTES),
+            "attribution_evidence is required",
+        )?;
+        ensure(
+            valid_text(&self.source, 128),
+            "discovery source is required",
+        )?;
+        ensure(
+            self.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
+            "discovered asset artifact_hashes exceeds limit",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(
+                valid_hash(h),
+                "discovered asset artifact hash must be 64 hex chars",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let (Ok(net_ip), Ok(prefix)) = (net_str.parse::<IpAddr>(), prefix_str.parse::<u32>()) else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Execution sandbox backend selected for a Case.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// Default zero-setup isolated local workspace jail under `cases/<id>/workspace/`.
+    LocalWorkspace,
+    /// Optional Docker container sandbox with configurable image and network mode.
+    Docker {
+        image: String,
+        #[serde(default)]
+        network_enabled: bool,
+    },
+}
+
+impl Default for SandboxMode {
+    fn default() -> Self {
+        Self::LocalWorkspace
+    }
+}
+
+/// Risk gate classification for runtime actions.
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskTier {
+    /// Allowed automatically (still captured into immutable artifacts).
+    Auto,
+    /// Pauses execution and pushes a live `ApprovalRequest` to the operator.
+    Approve,
+    /// Hard-blocked at the runtime boundary.
+    Deny,
+}
+
+/// Broad risk category evaluated by the Runtime Broker before executing an action.
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskActionClass {
+    /// Local sandbox analysis: code reading, decompiling, debugging, offline scripts, local lab.
+    LocalAnalysis,
+    /// Passive OSINT intelligence query to approved third-party lookup sources (crt.sh, DoH, RDAP, TI).
+    OsintQuery,
+    /// Read-only in-scope network probing (GET/HEAD, passive enumeration).
+    NetworkRead,
+    /// Mutating in-scope network requests (POST/PUT/PATCH/DELETE, state changes, uploads).
+    NetworkWrite,
+    /// Active exploit payload delivery or high-rate fuzzing against live targets.
+    ExploitDelivery,
+    /// Using operator-supplied credentials or authenticated sessions.
+    CredentialUse,
+    /// Any network egress to a host/IP outside declared Case targets.
+    OutOfScopeEgress,
+    /// Potentially destructive or irreversible operations.
+    DestructiveOp,
+}
+
+/// Operator-issued hard deny rule (Risk Gate #1, evaluated before any risk tier).
+///
+/// Binding on **every** actor — `Worker`, `Verifier` replays, and the operator's own
+/// repeater alike — so "stop touching `/sso/sendSms`" is enforced where the packets
+/// leave, not only where intents are planned. Lifted rules stay in the policy with
+/// `active = false` so re-scanning the chat that created them never resurrects them.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DenyRule {
+    pub id: String,
+    /// Human-readable label shown in the console (usually the banned path).
+    pub label: String,
+    /// Exact host (lowercase). `None` = every host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Absolute path. `/a/b` matches `/a/b` and `/a/b/...`; `/a/b*` matches any path
+    /// starting with `/a/b`; `/*` bans a whole host.
+    pub path_pattern: String,
+    pub reason: String,
+    /// `"chat"` (derived from an operator message) or `"api"` (explicit console/API ban).
+    #[serde(default)]
+    pub source: String,
+    /// Creation time of the ban that put this rule in force (see `add_deny_rule_from_chat`).
+    pub created_at_ms: u64,
+    /// `false` = lifted by the operator.
+    #[serde(default = "default_deny_rule_active")]
+    pub active: bool,
+}
+
+fn default_deny_rule_active() -> bool {
+    true
+}
+
+pub(crate) fn normalize_rule_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Lowercase, leading `/`, no trailing `/` (a bare root stays `/`).
+pub(crate) fn normalize_rule_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let with_slash = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let stripped = with_slash.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_string()
+    } else {
+        stripped.to_ascii_lowercase()
+    }
+}
+
+/// Segment-aware matching: an exact rule never bleeds into a longer sibling
+/// (`/sso/sendSms` does not match `/sso/sendSmsV2`).
+pub(crate) fn path_pattern_matches(rule: &str, path: &str) -> bool {
+    if rule.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = rule.strip_suffix('*') {
+        return !prefix.is_empty() && path.starts_with(prefix);
+    }
+    path == rule || path.starts_with(&format!("{rule}/"))
+}
+
+impl DenyRule {
+    /// `host` and `path` must already be normalized. The rule's own pattern is normalized
+    /// here as well: policies also arrive through `PATCH /policy` and hand-typed rules must
+    /// not silently fail to match because of letter case or a trailing slash.
+    pub(crate) fn matches_normalized(&self, host: &str, path: &str) -> bool {
+        if let Some(rule_host) = &self.host
+            && normalize_rule_host(rule_host) != host
+        {
+            return false;
+        }
+        path_pattern_matches(&normalize_rule_path(&self.path_pattern), path)
+    }
+}
+
+/// Lowercase the host and normalize the path of a rule before it is stored.
+pub fn normalize_deny_rule(mut rule: DenyRule) -> DenyRule {
+    rule.path_pattern = normalize_rule_path(&rule.path_pattern);
+    rule.host = rule
+        .host
+        .map(|h| normalize_rule_host(&h))
+        .filter(|h| !h.is_empty());
+    rule
+}
+
+/// Case-level security boundary enforced by `holmes-runtime` (Risk Gate #1).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct BoundaryPolicy {
+    #[serde(default)]
+    pub sandbox: SandboxMode,
+    #[serde(default = "default_risk_rules")]
+    pub risk_rules: BTreeMap<RiskActionClass, RiskTier>,
+    /// Pattern strings pre-approved by the operator (e.g. `POST https://api.test/v1/*`).
+    #[serde(default)]
+    pub approved_patterns: BTreeSet<String>,
+    /// Minimum delay in ms between live network requests to the same host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_ms: Option<u64>,
+    /// Maximum parallel worker agents for this Case (`1..=32`).
+    #[serde(default = "default_max_workers")]
+    pub max_concurrent_workers: u32,
+    /// Optional total execution budget (`None` = unbounded research).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_executions: Option<u64>,
+    /// Automatically promote High-confidence OSINT-discovered network assets into active scope.
+    #[serde(default = "default_auto_promote_assets")]
+    pub auto_promote_high_confidence_assets: bool,
+    /// Passive OSINT intelligence host allowlist (exact hosts or `*.domain` patterns).
+    #[serde(default = "default_osint_allowed_hosts")]
+    pub osint_allowed_hosts: Vec<String>,
+    /// Optional upstream HTTP/HTTPS/SOCKS5 proxy (e.g. `http://127.0.0.1:8080` for Burp Suite / corp VPN)
+    /// applied uniformly across native `http_request`, `Verifier`, `EgressProxy`, and sandbox subprocesses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy: Option<String>,
+    /// Operator-issued hard deny rules. Missing on ledgers written before this field
+    /// existed (`serde(default)`), so historical `events.jsonl` replays unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_rules: Vec<DenyRule>,
+}
+
+fn default_max_workers() -> u32 {
+    4
+}
+
+fn default_auto_promote_assets() -> bool {
+    false
+}
+
+/// Built-in passive OSINT endpoints permitted under `RiskActionClass::OsintQuery`.
+pub fn default_osint_allowed_hosts() -> Vec<String> {
+    [
+        "crt.sh",
+        "dns.google",
+        "cloudflare-dns.com",
+        "rdap.org",
+        "rdap.iana.org",
+        "rdap.arin.net",
+        "rdap.apnic.net",
+        "rdap.ripe.net",
+        "api.hackertarget.com",
+        "otx.alienvault.com",
+        "urlscan.io",
+        "web.archive.org",
+        "api.github.com",
+        "*.oast.fun",
+        "*.oast.me",
+        "*.oast.pro",
+        "*.oast.live",
+        "*.oast.site",
+        "*.interact.sh",
+        "webhook.site",
+        "api.ceye.io",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+pub fn default_risk_rules() -> BTreeMap<RiskActionClass, RiskTier> {
+    use RiskActionClass::*;
+    use RiskTier::*;
+    [
+        (LocalAnalysis, Auto),
+        (OsintQuery, Auto),
+        (NetworkRead, Auto),
+        (NetworkWrite, Approve),
+        (ExploitDelivery, Approve),
+        (CredentialUse, Approve),
+        (OutOfScopeEgress, Deny),
+        (DestructiveOp, Deny),
+    ]
+    .into_iter()
+    .collect()
+}
+
+impl Default for BoundaryPolicy {
+    fn default() -> Self {
+        Self {
+            sandbox: SandboxMode::LocalWorkspace,
+            risk_rules: default_risk_rules(),
+            approved_patterns: BTreeSet::new(),
+            rate_limit_ms: None,
+            max_concurrent_workers: default_max_workers(),
+            max_executions: None,
+            auto_promote_high_confidence_assets: default_auto_promote_assets(),
+            osint_allowed_hosts: default_osint_allowed_hosts(),
+            upstream_proxy: None,
+            deny_rules: Vec::new(),
+        }
+    }
+}
+
+impl BoundaryPolicy {
+    /// Practical default policy for authorized SRC / penetration Cases created via the platform:
+    /// allows in-scope `POST/PUT/PATCH` (`NetworkWrite`) and `auth_profiles.json` (`CredentialUse`)
+    /// without stalling every API query on manual approval, while still gating `ExploitDelivery`
+    /// (including `HTTP DELETE`) and strictly denying `OutOfScopeEgress` & `DestructiveOp`.
+    pub fn authorized_assessment_default() -> Self {
+        let mut pol = Self::default();
+        pol.risk_rules
+            .insert(RiskActionClass::NetworkWrite, RiskTier::Auto);
+        pol.risk_rules
+            .insert(RiskActionClass::CredentialUse, RiskTier::Auto);
+        pol
+    }
+    pub fn validate(&self) -> Result<()> {
+        if let SandboxMode::Docker { image, .. } = &self.sandbox {
+            ensure(valid_text(image, 256), "docker sandbox image is invalid")?;
+        }
+        ensure(
+            (1..=32).contains(&self.max_concurrent_workers),
+            "max_concurrent_workers must be in 1..=32",
+        )?;
+        if let Some(rate) = self.rate_limit_ms {
+            ensure(rate <= 60_000, "rate_limit_ms must be <= 60000")?;
+        }
+        if let Some(budget) = self.max_executions {
+            ensure(budget >= 1, "max_executions must be >= 1 when set")?;
+        }
+        ensure(
+            self.approved_patterns.len() <= 256,
+            "approved_patterns exceeds 256 limit",
+        )?;
+        for pat in &self.approved_patterns {
+            ensure(valid_text(pat, 256), "approved pattern is invalid")?;
+        }
+        ensure(
+            self.osint_allowed_hosts.len() <= 128,
+            "osint_allowed_hosts exceeds 128 limit",
+        )?;
+        for host in &self.osint_allowed_hosts {
+            let norm = host.trim().to_ascii_lowercase();
+            let check = norm.strip_prefix("*.").unwrap_or(&norm);
+            ensure(
+                is_valid_domain_label_sequence(check),
+                "osint_allowed_hosts entry must be a valid hostname or *.domain",
+            )?;
+        }
+        if let Some(raw) = self
+            .upstream_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let candidate = if raw.contains("://") {
+                raw.to_string()
+            } else {
+                format!("http://{raw}")
+            };
+            let parsed = Url::parse(&candidate).map_err(|_| {
+                crate::Error::Denied(format!(
+                    "invalid upstream_proxy '{raw}' (expected e.g. http://127.0.0.1:8080 or socks5://127.0.0.1:1080)"
+                ))
+            })?;
+            ensure(
+                matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+                    && parsed.host_str().is_some(),
+                "upstream_proxy must use http, https, socks5, or socks5h scheme",
+            )?;
+        }
+        ensure(self.deny_rules.len() <= 128, "deny_rules exceeds 128 limit")?;
+        let mut rule_ids = BTreeSet::new();
+        for rule in &self.deny_rules {
+            ensure(valid_id(&rule.id), "deny rule id is invalid")?;
+            ensure(
+                rule_ids.insert(rule.id.as_str()),
+                "deny rule ids must be unique",
+            )?;
+            ensure(valid_text(&rule.label, 256), "deny rule label is invalid")?;
+            ensure(
+                valid_text(&rule.reason, MAX_SUMMARY_BYTES),
+                "deny rule reason is invalid",
+            )?;
+            if let Some(host) = &rule.host {
+                ensure(
+                    valid_text(host, 253) && !host.contains('/'),
+                    "deny rule host is invalid",
+                )?;
+            }
+            ensure(
+                rule.path_pattern.starts_with('/')
+                    && rule.path_pattern.len() <= 256
+                    && !rule
+                        .path_pattern
+                        .chars()
+                        .any(|c| c.is_whitespace() || c == '?' || c == '#'),
+                "deny rule path_pattern must be an absolute path without whitespace, query, or fragment",
+            )?;
+            ensure(
+                !rule.path_pattern.trim_end_matches('*').contains('*'),
+                "deny rule path_pattern may only end with a single '*' glob",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Active deny rule that blocks `(host, path)`, if any.
+    pub fn denied_by(&self, host: &str, path: &str) -> Option<&DenyRule> {
+        let host = normalize_rule_host(host);
+        let path = normalize_rule_path(path);
+        self.deny_rules
+            .iter()
+            .find(|rule| rule.active && rule.matches_normalized(&host, &path))
+    }
+
+    /// Active rule that bans every path of `host` (`/*`), if any. Used where only the
+    /// host is visible, e.g. an HTTPS `CONNECT` tunnel.
+    pub fn denies_host(&self, host: &str) -> Option<&DenyRule> {
+        self.denied_by(host, "/")
+            .filter(|rule| rule.path_pattern == "/*")
+    }
+
+    /// Active host-wide (any-host) rule whose path literally appears in `text`.
+    ///
+    /// Best-effort check for free-form shell commands: it cannot see what a script does
+    /// at runtime (the `EgressProxy` covers proxy-honouring tools), but it stops a
+    /// banned path from being typed straight into a command.
+    pub fn deny_rule_mentioned_in(&self, text: &str) -> Option<&DenyRule> {
+        let text_lc = text.to_ascii_lowercase();
+        self.deny_rules.iter().find(|rule| {
+            if !rule.active || rule.host.is_some() {
+                return false;
+            }
+            let needle = normalize_rule_path(rule.path_pattern.trim_end_matches('*'));
+            needle.len() > 1 && text_lc.contains(&needle)
+        })
+    }
+
+    /// Return normalized `scheme://host:port` upstream proxy URL if configured on this Case.
+    pub fn normalized_upstream_proxy(&self) -> Option<String> {
+        let raw = self.upstream_proxy.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.contains("://") {
+            Some(raw.trim_end_matches('/').to_string())
+        } else {
+            Some(format!("http://{}", raw.trim_end_matches('/')))
+        }
+    }
+
+    /// True if `host` matches any declared passive OSINT lookup endpoint.
+    pub fn is_osint_host(&self, host: &str) -> bool {
+        let host_lc = host
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        self.osint_allowed_hosts
+            .iter()
+            .any(|rule| host_matches_domain_rule(&host_lc, rule))
+    }
+
+    /// Resolve effective risk tier for an action class and optional pattern key
+    /// (e.g. `POST https://app.test/api/orders`).
+    pub fn evaluate_risk(&self, class: RiskActionClass, pattern_key: Option<&str>) -> RiskTier {
+        let base = self.risk_rules.get(&class).copied().unwrap_or(match class {
+            RiskActionClass::LocalAnalysis
+            | RiskActionClass::OsintQuery
+            | RiskActionClass::NetworkRead => RiskTier::Auto,
+            RiskActionClass::OutOfScopeEgress | RiskActionClass::DestructiveOp => RiskTier::Deny,
+            _ => RiskTier::Approve,
+        });
+        if base == RiskTier::Approve
+            && let Some(key) = pattern_key
+            && self
+                .approved_patterns
+                .iter()
+                .any(|pattern| wildcard_matches(pattern, key))
+        {
+            return RiskTier::Auto;
+        }
+        base
+    }
+}
+
+/// Simple `*` glob matching for operator-granted approval patterns.
+pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if idx == parts.len() - 1 {
+            return rest.ends_with(part);
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Metadata recorded when the Runtime Broker captures an immutable artifact.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ArtifactMeta {
+    pub hash: String,
+    pub media_type: String,
+    pub label: String,
+    pub byte_len: u64,
+    pub captured_at_ms: u64,
+    pub captured_by: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStatus {
+    Running,
+    PendingApproval,
+    Succeeded,
+    Failed,
+    Denied,
+}
+
+/// Runtime-captured execution record (zero boilerplate required from the LLM).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ExecutionRecord {
+    pub id: String,
+    pub actor: ActorRole,
+    pub actor_id: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub args_preview: String,
+    pub status: ExecutionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub artifact_hashes: BTreeSet<String>,
+    pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Structured endpoint observation for HTTP executions (`http_request`, proxy
+    /// traffic, batches). It rides on this append instead of costing a second ledger
+    /// write per request. Missing on ledgers written before endpoint coverage existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<EndpointObservation>,
+}
+
+/// Coarse outcome of one request to an endpoint, as the runtime saw it.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointSignal {
+    /// 2xx/3xx.
+    Allowed,
+    /// 401/403.
+    AuthWall,
+    /// 404/410.
+    NotFound,
+    /// Any other 4xx.
+    ClientError,
+    /// 5xx.
+    ServerError,
+    /// 200 with an SPA catch-all HTML shell (not a real endpoint response).
+    Soft404,
+    /// WAF / rate-limit block page.
+    WafBlock,
+    /// Never sent: scope, policy, or an operator ban refused it.
+    Denied,
+    /// No HTTP status (connection error, timeout).
+    #[default]
+    TransportError,
+    /// Known from a route list or bundle but never requested.
+    Discovered,
+}
+
+impl EndpointSignal {
+    pub fn classify(status: Option<u16>, waf_blocked: bool, soft_404: bool) -> Self {
+        if waf_blocked {
+            return Self::WafBlock;
+        }
+        if soft_404 {
+            return Self::Soft404;
+        }
+        match status {
+            None => Self::TransportError,
+            Some(401 | 403) => Self::AuthWall,
+            Some(404 | 410) => Self::NotFound,
+            Some(s) if (200..400).contains(&s) => Self::Allowed,
+            Some(s) if (500..600).contains(&s) => Self::ServerError,
+            Some(_) => Self::ClientError,
+        }
+    }
+}
+
+/// One request's worth of endpoint evidence, folded into the coverage ledger.
+///
+/// `role` is who the request ran as (`none`, `verifier`, `proxy`, or a credential-vault
+/// profile such as `user_a`); `vector` separates the things worth testing separately
+/// on the same path (an id-bearing query parameter, or a GraphQL operation).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EndpointObservation {
+    pub method: String,
+    /// `scheme://host[:port]`.
+    pub origin: String,
+    /// Request path without query.
+    pub path: String,
+    /// `path` with object identifiers collapsed to `{id}`.
+    pub path_template: String,
+    pub role: String,
+    /// `""`, `param:<name>`, or `op:<graphql operation>`.
+    pub vector: String,
+    pub status: Option<u16>,
+    pub signal: EndpointSignal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    pub body_len: u64,
+    pub actor: ActorRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    /// True when the runtime saw the exchange on the wire; false when a script
+    /// self-reported it (such evidence is a claim, never proof).
+    pub on_wire: bool,
+    pub observed_at_ms: u64,
+}
+
+impl EndpointObservation {
+    pub fn validate(&self) -> Result<()> {
+        // `"*"` is the placeholder for a route that is known but never requested.
+        let placeholder = self.method == EndpointCoverageNode::DISCOVERED_METHOD;
+        ensure(
+            placeholder
+                || matches!(
+                    self.method.as_str(),
+                    "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+                ),
+            "endpoint observation method is unsupported",
+        )?;
+        ensure(
+            !placeholder
+                || (self.signal == EndpointSignal::Discovered
+                    && self.status.is_none()
+                    && !self.on_wire),
+            "the '*' method is reserved for discovered-but-unrequested routes",
+        )?;
+        ensure(
+            self.path.starts_with('/') && self.path.len() <= 512,
+            "endpoint observation path must be absolute and <= 512 bytes",
+        )?;
+        ensure(
+            !self.path_template.is_empty() && self.path_template.len() <= 512,
+            "endpoint observation path_template is invalid",
+        )?;
+        let origin = Url::parse(&self.origin)
+            .map_err(|_| crate::Error::Denied("endpoint observation origin is invalid".into()))?;
+        ensure(
+            matches!(origin.scheme(), "http" | "https") && origin.host_str().is_some(),
+            "endpoint observation origin must be a bare http(s) origin",
+        )?;
+        ensure(
+            valid_text(&self.role, 64) && self.vector.len() <= 128,
+            "endpoint observation role or vector is invalid",
+        )?;
+        ensure(
+            self.status.is_none_or(|s| s <= 599),
+            "endpoint observation status is out of range",
+        )?;
+        if let Some(ct) = &self.content_type {
+            ensure(
+                ct.len() <= 128,
+                "endpoint observation content_type is too long",
+            )?;
+        }
+        if let Some(hash) = &self.artifact_hash {
+            ensure(
+                valid_hash(hash),
+                "endpoint observation artifact hash is malformed",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of every request made to one endpoint vector under one role.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EndpointRoleOutcome {
+    pub status: Option<u16>,
+    pub signal: EndpointSignal,
+    /// False while every request for this role was self-reported by a script.
+    pub on_wire: bool,
+    pub request_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_hash: Option<String>,
+    #[serde(default)]
+    pub first_seen_revision: u64,
+    pub last_seen_revision: u64,
+    pub last_seen_at_ms: u64,
+    #[serde(default)]
+    pub last_body_len: u64,
+    /// Consecutive requests on this `(method, vector, role)` returning the same status
+    /// and near-identical body length (`<= 4` bytes delta).
+    #[serde(default)]
+    pub same_outcome_streak: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EndpointVectorCoverage {
+    /// `""` is the plain path; other keys are `param:<name>` or `op:<operation>`.
+    pub roles: BTreeMap<String, EndpointRoleOutcome>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EndpointMethodCoverage {
+    pub vectors: BTreeMap<String, EndpointVectorCoverage>,
+    pub request_count: u32,
+    pub last_status: Option<u16>,
+    /// Distinct status codes seen, capped.
+    pub statuses: Vec<u16>,
+}
+
+/// Coverage of one `origin + path_template`, with methods as children and a
+/// role matrix per vector. The planner reads it to see what has never been
+/// requested and what has only been exercised under a single identity.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EndpointCoverageNode {
+    pub key: String,
+    pub origin: String,
+    pub path_template: String,
+    pub first_seen_revision: u64,
+    pub last_seen_revision: u64,
+    /// `"*"` holds routes that are only known from a bundle or route list.
+    pub methods: BTreeMap<String, EndpointMethodCoverage>,
+    /// `runtime`, `proxy`, `script`, `discovered`.
+    pub provenance: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub intent_ids: BTreeSet<String>,
+    pub denied_attempts: u32,
+}
+
+impl EndpointCoverageNode {
+    /// Method `"*"` marks a route that is known but was never requested.
+    pub const DISCOVERED_METHOD: &'static str = "*";
+
+    /// True once any request actually left for this endpoint. A refusal is not a
+    /// request: an endpoint that was only ever denied (or only discovered) is unprobed.
+    pub fn probed(&self) -> bool {
+        self.methods.iter().any(|(method, coverage)| {
+            method != Self::DISCOVERED_METHOD
+                && coverage.vectors.values().any(|vector| {
+                    vector
+                        .roles
+                        .values()
+                        .any(|outcome| outcome.signal != EndpointSignal::Denied)
+                })
+        })
+    }
+
+    /// Known, never requested, and not under an operator ban: exactly the endpoints a
+    /// planner should still schedule.
+    pub fn unprobed(&self) -> bool {
+        !self.probed() && self.denied_attempts == 0
+    }
+
+    /// True when every request was self-reported by a script (never seen on the wire).
+    pub fn self_reported_only(&self) -> bool {
+        let mut saw_any = false;
+        for (method, coverage) in &self.methods {
+            if method == Self::DISCOVERED_METHOD {
+                continue;
+            }
+            for vector in coverage.vectors.values() {
+                for role in vector.roles.values() {
+                    if role.request_count > 0 {
+                        saw_any = true;
+                        if role.on_wire {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        saw_any
+    }
+
+    /// Vectors that returned `Allowed` for exactly one authenticated role: the
+    /// cross-role (IDOR/BOLA) comparison has never been made.
+    pub fn single_role_vectors(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for (method, coverage) in &self.methods {
+            if method == Self::DISCOVERED_METHOD {
+                continue;
+            }
+            for (vector, vc) in &coverage.vectors {
+                let allowed: Vec<&str> = vc
+                    .roles
+                    .iter()
+                    .filter(|(role, outcome)| {
+                        outcome.signal == EndpointSignal::Allowed && !is_synthetic_role(role)
+                    })
+                    .map(|(role, _)| role.as_str())
+                    .collect();
+                let tried = vc
+                    .roles
+                    .keys()
+                    .filter(|role| !is_synthetic_role(role))
+                    .count();
+                if !allowed.is_empty() && tried < 2 {
+                    out.push((method.clone(), vector.clone(), allowed.join("+")));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `none`, `verifier`, `proxy`, and `operator` are not identities from the credential vault.
+pub fn is_synthetic_role(role: &str) -> bool {
+    matches!(
+        role,
+        "none" | "verifier" | "proxy" | "operator" | "discovered"
+    )
+}
+
+/// Cap on distinct endpoints tracked per Case.
+pub const MAX_ENDPOINT_NODES: usize = 4096;
+/// Cap on observations carried by one `EndpointsObserved` event.
+pub const MAX_ENDPOINT_OBSERVATIONS_PER_EVENT: usize = 500;
+pub(crate) const MAX_ENDPOINT_VECTORS_PER_METHOD: usize = 32;
+pub(crate) const MAX_ENDPOINT_ROLES_PER_VECTOR: usize = 32;
+pub(crate) const MAX_ENDPOINT_STATUSES: usize = 12;
+pub(crate) const MAX_ENDPOINT_INTENTS: usize = 16;
+
+/// True for static assets (scripts, images, fonts, maps). They are fetched constantly
+/// while mapping a site and would bury the API endpoints the ledger exists to track.
+pub fn is_static_asset_path(path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or("");
+    let Some((_, ext)) = last.rsplit_once('.') else {
+        return false;
+    };
+    if last.len() - ext.len() <= 1 {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "js" | "mjs"
+            | "css"
+            | "map"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "svg"
+            | "ico"
+            | "webp"
+            | "avif"
+            | "bmp"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "eot"
+            | "otf"
+            | "mp3"
+            | "mp4"
+            | "webm"
+            | "wasm"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "rar"
+            | "7z"
+            | "jar"
+            | "class"
+            | "pdf"
+    )
+}
+
+/// Collapse object identifiers so `/orders/1002` and `/orders/1003` are one endpoint.
+/// Numeric, long hex, UUID, and long opaque segments become `{id}`; words stay.
+pub fn endpoint_path_template(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if segment_is_identifier(segment) {
+                "{id}"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn segment_is_identifier(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let bytes = segment.as_bytes();
+    if bytes.iter().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if bytes.len() == 36
+        && bytes.iter().filter(|b| **b == b'-').count() == 4
+        && bytes.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-')
+    {
+        return true;
+    }
+    if bytes.len() >= 8
+        && bytes.iter().all(|b| b.is_ascii_hexdigit())
+        && bytes.iter().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    bytes.len() >= 20
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && bytes.iter().any(|b| b.is_ascii_digit())
+}
+
+fn is_id_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("id")
+        || lower.ends_with("_no")
+        || lower.ends_with("number")
+        || lower.ends_with("_num")
+        || lower.ends_with("code")
+        || lower.ends_with("_sn")
+        || lower.ends_with("uid")
+}
+
+/// Name of the GraphQL operation a JSON request body carries (`operationName`, else
+/// the first root field of the document), prefixed for mutations and subscriptions.
+pub fn graphql_root_field(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let document = value.get("query").and_then(|s| s.as_str())?.trim();
+    if let Some(name) = value
+        .get("operationName")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(name.to_string());
+    }
+    let (kind, rest) = if let Some(r) = document.strip_prefix("mutation") {
+        ("mutation", r)
+    } else if let Some(r) = document.strip_prefix("subscription") {
+        ("subscription", r)
+    } else if let Some(r) = document.strip_prefix("query") {
+        ("query", r)
+    } else {
+        ("", document)
+    };
+    let after_brace = rest.split_once('{').map(|(_, r)| r).unwrap_or(rest);
+    let field: String = after_brace
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if field.is_empty() || field == "__typename" {
+        return None;
+    }
+    Some(if kind.is_empty() || kind == "query" {
+        field
+    } else {
+        format!("{kind} {field}")
+    })
+}
+
+/// What is worth testing separately on a path: a GraphQL operation, or an id-bearing
+/// query parameter. Empty when the path alone is the unit.
+pub fn endpoint_vector(path: &str, query: &str, body: Option<&str>) -> String {
+    if path.to_ascii_lowercase().contains("graphql") {
+        if let Some(op) = body.and_then(graphql_root_field) {
+            return format!("op:{op}");
+        }
+        if body.is_some_and(|b| b.trim_start().starts_with('{')) {
+            return "op:anonymous".into();
+        }
+    }
+    let mut names: Vec<&str> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('=').map(|(k, _)| k))
+        .filter(|k| is_id_param(k))
+        .collect();
+    names.sort_unstable();
+    names
+        .first()
+        .map(|k| format!("param:{k}"))
+        .unwrap_or_default()
+}
+
+/// Gen-4 workspace tool crystallization: a reusable helper script/parser/signer
+/// written by an agent for this Case and broadcast so all workers & verifiers
+/// can invoke it immediately without re-deriving target mechanics.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CrystallizedTool {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Relative path inside `workspace/tools/` (no `..` or absolute paths).
+    pub entrypoint: String,
+    /// BLAKE3 hash of the script/binary content stored in `artifacts/`.
+    pub content_hash: String,
+    pub usage: String,
+    pub created_by: String,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+impl CrystallizedTool {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "crystallized tool id is invalid")?;
+        ensure(
+            valid_text(&self.name, 128),
+            "crystallized tool name is invalid",
+        )?;
+        ensure(
+            valid_text(&self.description, MAX_SUMMARY_BYTES),
+            "crystallized tool description is invalid",
+        )?;
+        ensure(
+            valid_text(&self.entrypoint, 256)
+                && !self.entrypoint.starts_with('/')
+                && !self.entrypoint.contains("..")
+                && !self.entrypoint.contains('\\'),
+            "crystallized tool entrypoint must be a safe relative path",
+        )?;
+        ensure(
+            valid_hash(&self.content_hash),
+            "crystallized tool content_hash must be 64 hex chars",
+        )?;
+        ensure(
+            valid_text(&self.usage, MAX_TEXT_BYTES),
+            "crystallized tool usage is invalid",
+        )?;
+        Ok(())
+    }
+}
+
+/// Operator resolution for a risk-gated action.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    ApprovedOnce,
+    ApprovedPattern { pattern: String },
+    Denied { reason: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Resolved { decision: ApprovalDecision },
+}
+
+/// Risk Gate #1 record pushed to the operator when a runtime action hits `Approve`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub execution_id: String,
+    pub actor: ActorRole,
+    pub actor_id: String,
+    pub action_class: RiskActionClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_artifact_hash: Option<String>,
+    pub requested_at_ms: u64,
+    pub status: ApprovalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_note: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    Operator,
+    Lead,
+    System,
+}
+
+/// Interactive conversation / mid-run steering message recorded on the Case timeline.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub id: String,
+    pub role: ChatRole,
+    pub content: String,
+    /// True when the operator injected mid-run steering guidance.
+    #[serde(default)]
+    pub steering: bool,
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub artifact_hashes: BTreeSet<String>,
+}
+
+/// Multi-domain, reproducible verification contract required for Truth Gate #2.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VerificationSpec {
+    /// HTTP/API request replay with positive assertion and optional negative control.
+    HttpReplay {
+        method: String,
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_status",
+            alias = "status"
+        )]
+        expect_status: Option<u16>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_body_contains",
+            alias = "body_contains"
+        )]
+        expect_body_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_method: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        negative_control_headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_must_not_contain: Option<String>,
+    },
+    /// Deterministic sandbox PoC script or command (binary, reverse, crypto, protocol, mobile, multi-step Web).
+    #[serde(rename = "command_poc")]
+    CommandPoC {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_exit_code"
+        )]
+        expect_exit_code: Option<i32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_stdout_contains",
+            alias = "stdout_contains"
+        )]
+        expect_stdout_contains: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_stderr_contains",
+            alias = "stderr_contains"
+        )]
+        expect_stderr_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_artifact_hash: Option<String>,
+        #[serde(default = "default_poc_timeout")]
+        timeout_secs: u64,
+    },
+    /// Interactive browser verification (DOM/cookie/XSS/CSRF/auth flow).
+    BrowserCheck {
+        start_url: String,
+        steps: Vec<String>,
+        #[serde(alias = "expected_dom_or_cookie")]
+        expect_dom_or_cookie: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence_artifact_hash: Option<String>,
+    },
+    /// White-box static source code / dataflow proof (with optional test harness command).
+    StaticCodeProof {
+        repo_target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        file_path: String,
+        start_line: u32,
+        end_line: u32,
+        dataflow_summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_command: Option<String>,
+    },
+    /// Crash / sanitizer / debugger trace with deterministic reproducer seed.
+    CrashTrace {
+        binary_target_id: String,
+        input_artifact_hash: String,
+        runner_command: String,
+        expected_signal_or_sanitizer: String,
+    },
+}
+
+fn default_poc_timeout() -> u64 {
+    60
+}
+
+impl VerificationSpec {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::HttpReplay {
+                method,
+                url,
+                expect_status,
+                expect_body_contains,
+                ..
+            } => {
+                ensure(
+                    matches!(
+                        method.as_str(),
+                        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+                    ),
+                    "http_replay method is unsupported",
+                )?;
+                let parsed = Url::parse(url)
+                    .map_err(|_| crate::Error::Denied("http_replay url is invalid".into()))?;
+                ensure(
+                    matches!(parsed.scheme(), "http" | "https"),
+                    "http_replay url must be http or https",
+                )?;
+                ensure(
+                    expect_status.is_some()
+                        || expect_body_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty()),
+                    "http_replay must specify expect_status or expect_body_contains",
+                )?;
+            }
+            Self::CommandPoC {
+                command,
+                expect_exit_code,
+                expect_stdout_contains,
+                expect_stderr_contains,
+                script_artifact_hash,
+                timeout_secs,
+                ..
+            } => {
+                ensure(valid_text(command, 512), "command_poc command is invalid")?;
+                ensure(
+                    (1..=600).contains(timeout_secs),
+                    "command_poc timeout_secs must be in 1..=600",
+                )?;
+                ensure(
+                    expect_exit_code.is_some()
+                        || expect_stdout_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        || expect_stderr_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty()),
+                    "command_poc must specify at least one observable assertion (exit code, stdout, or stderr)",
+                )?;
+                if let Some(h) = script_artifact_hash {
+                    ensure(
+                        valid_hash(h),
+                        "command_poc script_artifact_hash is malformed",
+                    )?;
+                }
+            }
+            Self::BrowserCheck {
+                start_url,
+                steps,
+                expect_dom_or_cookie,
+                evidence_artifact_hash,
+            } => {
+                let parsed = Url::parse(start_url).map_err(|_| {
+                    crate::Error::Denied("browser_check start_url is invalid".into())
+                })?;
+                ensure(
+                    matches!(parsed.scheme(), "http" | "https"),
+                    "browser_check start_url must be http or https",
+                )?;
+                ensure(
+                    !steps.is_empty() && steps.len() <= 32,
+                    "browser_check needs 1..=32 steps",
+                )?;
+                ensure(
+                    valid_text(expect_dom_or_cookie, MAX_SUMMARY_BYTES),
+                    "browser_check expectation is invalid",
+                )?;
+                if let Some(h) = evidence_artifact_hash {
+                    ensure(
+                        valid_hash(h),
+                        "browser_check evidence_artifact_hash is malformed",
+                    )?;
+                }
+            }
+            Self::StaticCodeProof {
+                repo_target_id,
+                file_path,
+                start_line,
+                end_line,
+                dataflow_summary,
+                ..
+            } => {
+                ensure(
+                    valid_id(repo_target_id),
+                    "static_code_proof repo_target_id is invalid",
+                )?;
+                ensure(
+                    valid_text(file_path, 512) && !file_path.contains(".."),
+                    "static_code_proof file_path is invalid",
+                )?;
+                ensure(
+                    *start_line >= 1 && *end_line >= *start_line,
+                    "static_code_proof line range is invalid",
+                )?;
+                ensure(
+                    valid_text(dataflow_summary, MAX_TEXT_BYTES),
+                    "static_code_proof dataflow_summary is invalid",
+                )?;
+            }
+            Self::CrashTrace {
+                binary_target_id,
+                input_artifact_hash,
+                runner_command,
+                expected_signal_or_sanitizer,
+            } => {
+                ensure(
+                    valid_id(binary_target_id),
+                    "crash_trace binary_target_id is invalid",
+                )?;
+                ensure(
+                    valid_hash(input_artifact_hash),
+                    "crash_trace input_artifact_hash must be 64 hex chars",
+                )?;
+                ensure(
+                    valid_text(runner_command, 512),
+                    "crash_trace runner_command is invalid",
+                )?;
+                ensure(
+                    valid_text(expected_signal_or_sanitizer, 256),
+                    "crash_trace expected_signal_or_sanitizer is invalid",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationOutcome {
+    Verified,
+    Falsified,
+    Inconclusive,
+}
+
+/// Independent verification receipt produced by `ActorRole::Verifier` (or `Operator`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct VerificationReceipt {
+    pub id: String,
+    pub finding_id: String,
+    pub verifier_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_model: Option<String>,
+    pub outcome: VerificationOutcome,
+    pub summary: String,
+    pub artifact_hashes: BTreeSet<String>,
+    pub verified_at_ms: u64,
+}
+
+/// Comprehensive cross-domain security vulnerability taxonomy.
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingClass {
+    WebApi,
+    BrokenAccessControl,
+    AuthenticationBypass,
+    Injection,
+    ServerSideRequestForgery,
+    CrossSiteScripting,
+    RemoteCodeExecution,
+    MemoryCorruption,
+    CryptoProtocol,
+    BusinessLogicFlaw,
+    CodeSupplyChain,
+    CloudInfraMisconfig,
+    MobileFirmware,
+    PrivilegeEscalation,
+    SensitiveDataExposure,
+    Custom,
+}
+
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SeverityCandidate {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    Candidate,
+    Verified,
+    Signed,
+    Rejected,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FindingSignoff {
+    pub approved: bool,
+    pub reason: String,
+    pub signed_at_revision: u64,
+    pub signed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
+}
+
+/// Editorial / deduplication / verification-repair patch emitted by `Curator`, `Lead`, or `Operator`
+/// while strictly preserving Truth Gate #2 (`Curator`/`Lead` can never self-mark `Verified` or `Signed`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FindingCurationPatch {
+    pub finding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<FindingClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_candidate: Option<SeverityCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub add_artifact_hashes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub add_primitive_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_reason: Option<String>,
+}
+
+/// Evidence-bound security finding passing through `Candidate -> Verified -> Signed`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Finding {
+    pub id: String,
+    pub title: String,
+    pub class: FindingClass,
+    pub severity_candidate: SeverityCandidate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwe: Option<String>,
+    pub target: String,
+    pub summary: String,
+    pub impact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    #[serde(default)]
+    pub primitive_ids: BTreeSet<String>,
+    pub artifact_hashes: BTreeSet<String>,
+    pub verification: VerificationSpec,
+    pub status: FindingStatus,
+    pub proposed_by: String,
+    pub proposed_at_revision: u64,
+    #[serde(default)]
+    pub verifications: Vec<VerificationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signoff: Option<FindingSignoff>,
+}
+
+impl Finding {
+    pub fn validate_proposal(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "finding id is invalid")?;
+        ensure(valid_text(&self.title, 256), "finding title is invalid")?;
+        ensure(valid_text(&self.target, 256), "finding target is invalid")?;
+        ensure(
+            valid_text(&self.summary, MAX_TEXT_BYTES),
+            "finding summary is invalid",
+        )?;
+        ensure(
+            valid_text(&self.impact, MAX_TEXT_BYTES),
+            "finding impact is invalid",
+        )?;
+        ensure(
+            !self.artifact_hashes.is_empty() && self.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
+            "finding must cite between 1 and 64 captured artifact hashes",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "finding artifact hash is malformed")?;
+        }
+        self.verification.validate()?;
+        Ok(())
+    }
+}

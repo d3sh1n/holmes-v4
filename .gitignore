@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Frontend dependencies & sourcemaps
+/web/node_modules/
+/web/.vite/
+**/*.map
+
+# Local archives, temporary workspaces & runtime data
+*.tar.gz
+*.tgz
+*.zip
+/holmes-data/
+/holmes-v4-workspace/
+*.log
+
+# Secrets & local environment overrides
+.env
+.env.*
+!.env.example
+auth_profiles.json
+providers.json
+mcp.json
+mitm-ca.pem
+leases.json
+
+# OS / Editor metadata
+.DS_Store
+.idea/
+.vscode/
+*.swp

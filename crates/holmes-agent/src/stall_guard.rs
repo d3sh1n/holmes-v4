@@ -1,0 +1,704 @@
+//! 0-Token stall circuit breaker (backlog `P4-STALLGUARD`).
+//!
+//! Two levels, both deterministic. Nothing here calls a model.
+//!
+//! **Inside one attempt** ([`note_tool_result`]): a run of tool calls that fail before
+//! doing any work (a script that keeps crashing, a tool that does not exist), or a run
+//! of HTTP probes that return nothing the endpoint ledger did not already hold (same
+//! endpoint, same identity, same status), ends the probing early and sends the worker
+//! straight to its settlement phase. The turns that would have repeated the loop are
+//! never spent.
+//!
+//! **Across the Case** ([`guard_before_claim`], [`guard_while_idle`]): when the last
+//! three settled attempts each made real probes and none produced a new endpoint,
+//! primitive, or finding, the ready queue is parked and the operator is told. Parking
+//! is a ledger fact with hysteresis: it is released only by evidence — a new operator
+//! message, a policy or scope change, an operator note, a resume — never by time.
+
+use std::collections::HashMap;
+
+use holmes_kernel::{
+    ActorRole, CaseState, CaseStore, ChatMessage, ChatRole, EndpointSignal, Event, EventQuery,
+    Intent, IntentStatus,
+};
+use holmes_runtime::{RuntimeBroker, RuntimeEvent};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Consecutive tool calls that fail before doing any work before the attempt gives up.
+pub const SCRIPT_ERROR_LIMIT: u32 = 3;
+/// Consecutive HTTP probes that add nothing new before the attempt gives up.
+pub const NO_INFO_LIMIT: u32 = 6;
+/// Settled attempts in a row with zero yield before the queue is parked.
+pub const TRIP_ATTEMPTS: usize = 3;
+/// An attempt with fewer probes than this is not evidence of a stall either way.
+pub const MIN_PROBES_PER_ATTEMPT: usize = 3;
+/// Prefix of the `outcome_summary` that marks an intent parked by the guard.
+pub const PARK_MARKER: &str = "[STALLGUARD]";
+const TRIPPED_MESSAGE: &str = "🛑 StallGuard tripped";
+const RELEASED_MESSAGE: &str = "🛑 StallGuard released";
+const RESUMED_NOTE: &str = "Resumed by StallGuard after operator input.";
+/// Event types the case-level verdict is derived from.
+const VIEWED: [&str; 8] = [
+    "intent_claimed",
+    "intent_upserted",
+    "chat_message_recorded",
+    "policy_updated",
+    "targets_updated",
+    "case_resumed",
+    "asset_decision_recorded",
+    "cognition_note_recorded",
+];
+
+/// Per-attempt counters for the in-intent breakers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AttemptStall {
+    harness_errors: u32,
+    no_info: u32,
+}
+
+const CRASH_MARKERS: &[&str] = &[
+    "Traceback (most recent call last)",
+    "SyntaxError",
+    "IndentationError",
+    "ModuleNotFoundError",
+    "ImportError",
+    "NameError",
+    "UnboundLocalError",
+    "AttributeError",
+    "KeyError",
+    "ParseError",
+    "FatalError",
+    "No such file or directory",
+    "command not found",
+    "Permission denied",
+    "can't open file",
+    "syntax error near unexpected token",
+    "unexpected end of file",
+];
+
+fn first_crash_marker(text: &str) -> Option<&'static str> {
+    CRASH_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| text.contains(marker))
+}
+
+/// Tools whose result is a script run (`exit_code` + captured stderr).
+fn is_script_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "shell_exec" | "run_crystallized_tool" | "crystallize_tool"
+    )
+}
+
+/// The reason a tool call failed before doing any work, when it did.
+pub fn harness_error(tool_name: &str, content: &str, is_error: bool) -> Option<String> {
+    let value = serde_json::from_str::<Value>(content).ok();
+    if is_error {
+        let error = value
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or(content);
+        let broken_invocation = error.contains("unknown tool")
+            || error.contains("Malformed or truncated JSON arguments")
+            || (is_script_tool(tool_name)
+                && (error.contains("sandbox error") || error.contains("failed to spawn")));
+        // A policy refusal is information, not a crash: it never counts here.
+        return broken_invocation.then(|| error.chars().take(140).collect::<String>());
+    }
+    if !is_script_tool(tool_name) {
+        return None;
+    }
+    let Some(value) = value else {
+        return None;
+    };
+    let failed = value
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    if !failed {
+        return None;
+    }
+    let stderr = ["stderr", "stderr_preview"]
+        .iter()
+        .filter_map(|key| value.get(key).and_then(Value::as_str))
+        .find(|stderr| !stderr.trim().is_empty())?;
+    let marker = first_crash_marker(stderr)?;
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|line| line.contains(marker))
+        .unwrap_or(marker);
+    Some(line.trim().chars().take(140).collect::<String>())
+}
+
+/// True when an `http_request` result told the ledger nothing it did not already hold
+/// (same endpoint, vector, identity, status, AND near-identical body size).
+fn http_added_nothing(broker: &RuntimeBroker, content: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    let Some(execution_id) = value.get("execution_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(state) = broker.store().read_arc() else {
+        return false;
+    };
+    let Some(observation) = state
+        .executions
+        .get(execution_id)
+        .and_then(|execution| execution.endpoint.as_ref())
+    else {
+        return false;
+    };
+    if matches!(
+        observation.signal,
+        EndpointSignal::WafBlock | EndpointSignal::Soft404 | EndpointSignal::Denied
+    ) {
+        return true;
+    }
+    let key = format!("{}{}", observation.origin, observation.path_template);
+    state
+        .endpoints
+        .get(&key)
+        .and_then(|node| node.methods.get(&observation.method))
+        .and_then(|method| method.vectors.get(&observation.vector))
+        .and_then(|vector| vector.roles.get(&observation.role))
+        .is_some_and(|outcome| outcome.request_count > 1 && outcome.same_outcome_streak >= 1)
+}
+
+/// True when every row in an `http_batch` result either errored/blocked or repeated an
+/// already-known `(endpoint, method, vector, role, status, body_len)` outcome.
+fn http_batch_added_nothing(broker: Option<&RuntimeBroker>, content: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    let Some(rows) = value.get("results").and_then(Value::as_array) else {
+        return false;
+    };
+    if rows.is_empty() {
+        return true;
+    }
+    let state_opt = broker.and_then(|b| b.store().read_arc().ok());
+    for row in rows {
+        if row.get("error").is_some() {
+            continue;
+        }
+        let sig = row.get("signal").and_then(Value::as_str).unwrap_or("");
+        if matches!(
+            sig,
+            "waf_block"
+                | "WafBlock"
+                | "soft_404"
+                | "Soft404"
+                | "denied"
+                | "Denied"
+                | "transport_error"
+                | "TransportError"
+        ) {
+            continue;
+        }
+        if let (Some(state), Some(art_prefix)) = (
+            state_opt.as_ref(),
+            row.get("artifact").and_then(Value::as_str),
+        ) {
+            let matched_obs = state.executions.values().find_map(|e| {
+                e.endpoint.as_ref().filter(|obs| {
+                    obs.artifact_hash
+                        .as_deref()
+                        .is_some_and(|h| h.starts_with(art_prefix))
+                })
+            });
+            if let Some(obs) = matched_obs {
+                let key = format!("{}{}", obs.origin, obs.path_template);
+                let repeated = state
+                    .endpoints
+                    .get(&key)
+                    .and_then(|n| n.methods.get(&obs.method))
+                    .and_then(|m| m.vectors.get(&obs.vector))
+                    .and_then(|v| v.roles.get(&obs.role))
+                    .is_some_and(|o| o.request_count > 1 && o.same_outcome_streak >= 1);
+                if !repeated {
+                    return false;
+                }
+                continue;
+            }
+        }
+        // Without a broker snapshot we conservatively assume an unblocked row added signal.
+        return false;
+    }
+    true
+}
+
+/// Feed one tool result to the in-intent breakers. `Some(reason)` when the attempt
+/// should stop probing now.
+pub fn note_tool_result(
+    broker: Option<&RuntimeBroker>,
+    tool_name: &str,
+    content: &str,
+    is_error: bool,
+    stall: &mut AttemptStall,
+) -> Option<String> {
+    if let Some(error) = harness_error(tool_name, content, is_error) {
+        stall.harness_errors = stall.harness_errors.saturating_add(1);
+        stall.no_info = 0;
+        return (stall.harness_errors >= SCRIPT_ERROR_LIMIT).then(|| {
+            format!(
+                "{} consecutive tool calls failed before doing any work (last: {error}).",
+                stall.harness_errors
+            )
+        });
+    }
+    if matches!(tool_name, "http_request" | "http_batch") {
+        let nothing_new = is_error
+            || if tool_name == "http_request" {
+                broker.is_some_and(|broker| http_added_nothing(broker, content))
+            } else {
+                http_batch_added_nothing(broker, content)
+            };
+        if nothing_new {
+            stall.no_info = stall.no_info.saturating_add(1);
+            stall.harness_errors = 0;
+            return (stall.no_info >= NO_INFO_LIMIT).then(|| {
+                format!(
+                    "{} consecutive HTTP probes returned nothing not already in the endpoint ledger (same endpoint, identity, and status).",
+                    stall.no_info
+                )
+            });
+        }
+    }
+    stall.harness_errors = 0;
+    stall.no_info = 0;
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Case-level guard: derived from the ledger, with hysteresis
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuardAction {
+    Proceed,
+    /// The guard is tripped: do not claim.
+    Tripped,
+    /// The guard just released parked intents after operator input.
+    Released,
+}
+
+/// Per-mission memo so idle workers do not re-derive the verdict on every poll.
+#[derive(Debug, Default)]
+pub struct GuardCache {
+    revision: u64,
+    tripped: bool,
+}
+
+/// True for an intent the guard parked and the operator has not released yet.
+pub fn is_guard_parked(intent: &Intent) -> bool {
+    intent.status == IntentStatus::Parked
+        && intent
+            .outcome_summary
+            .as_deref()
+            .is_some_and(|summary| summary.starts_with(PARK_MARKER))
+}
+
+struct Attempt {
+    intent_id: String,
+    claim_rev: u64,
+    claim_ts: u64,
+    settle_rev: u64,
+    settle_ts: u64,
+}
+
+/// `"[Explore/Open p=60] title"` -> `"Open"`.
+pub fn upserted_status(summary: &str) -> Option<&str> {
+    let rest = summary.strip_prefix('[')?;
+    let (kind, tail) = rest.split_once('/')?;
+    if kind.is_empty() {
+        return None;
+    }
+    let (status, _) = tail.split_once(' ')?;
+    Some(status)
+}
+
+fn is_operator_input(ev: &holmes_kernel::EventRecordView) -> bool {
+    match ev.event_type.as_str() {
+        "chat_message_recorded" | "cognition_note_recorded" => ev.actor == ActorRole::Operator,
+        "policy_updated" | "targets_updated" | "case_resumed" | "asset_decision_recorded" => true,
+        _ => false,
+    }
+}
+
+struct Verdict {
+    tripped: bool,
+    /// Operator evidence recorded after the trip that justifies releasing.
+    release: Option<String>,
+    should_trip: bool,
+    streak: usize,
+}
+
+fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
+    let mut views = store
+        .query_events(&EventQuery {
+            event_types: Some(VIEWED.iter().map(|s| s.to_string()).collect()),
+            newest_first: true,
+            limit: 500,
+            ..EventQuery::default()
+        })
+        .map(|page| page.events)
+        .unwrap_or_default();
+    views.reverse();
+    let system_note = |prefix: &str| {
+        views.iter().rev().find(|ev| {
+            ev.event_type == "chat_message_recorded"
+                && ev.actor == ActorRole::Runtime
+                && ev.summary.starts_with(&format!("[System] {prefix}"))
+        })
+    };
+    let tripped = state.intents.values().any(is_guard_parked);
+    if tripped {
+        let trip_note = system_note(TRIPPED_MESSAGE);
+        let trip_rev = trip_note.map(|ev| ev.revision);
+        let fallback_trip_ts = state
+            .chat_messages
+            .iter()
+            .rev()
+            .find(|m| m.role == ChatRole::System && m.content.starts_with(TRIPPED_MESSAGE))
+            .map(|m| m.timestamp_ms);
+        let release = match (trip_rev, fallback_trip_ts) {
+            (Some(rev), _) => views
+                .iter()
+                .rev()
+                .find(|ev| ev.revision > rev && is_operator_input(ev))
+                .map(|ev| ev.summary.chars().take(120).collect::<String>()),
+            (None, Some(ts)) => views
+                .iter()
+                .rev()
+                .find(|ev| ev.timestamp_ms > ts && is_operator_input(ev))
+                .map(|ev| ev.summary.chars().take(120).collect::<String>()),
+            (None, None) => None,
+        };
+        return Verdict {
+            tripped: true,
+            release,
+            should_trip: false,
+            streak: 0,
+        };
+    }
+    // Attempts settle when a `Claimed` intent is upserted with any other status.
+    let release_rev = system_note(RELEASED_MESSAGE)
+        .map(|ev| ev.revision)
+        .unwrap_or(0);
+    let mut open: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut attempts: Vec<Attempt> = Vec::new();
+    for ev in &views {
+        match ev.event_type.as_str() {
+            "intent_claimed" => {
+                if let Some((claim_rev, claim_ts)) = open.remove(&ev.subject_id) {
+                    attempts.push(Attempt {
+                        intent_id: ev.subject_id.clone(),
+                        claim_rev,
+                        claim_ts,
+                        settle_rev: ev.revision,
+                        settle_ts: ev.timestamp_ms,
+                    });
+                }
+                open.insert(ev.subject_id.clone(), (ev.revision, ev.timestamp_ms));
+            }
+            "intent_upserted" => {
+                if upserted_status(&ev.summary).is_some_and(|status| status != "Claimed")
+                    && let Some((claim_rev, claim_ts)) = open.remove(&ev.subject_id)
+                {
+                    attempts.push(Attempt {
+                        intent_id: ev.subject_id.clone(),
+                        claim_rev,
+                        claim_ts,
+                        settle_rev: ev.revision,
+                        settle_ts: ev.timestamp_ms,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    attempts.sort_by_key(|attempt| attempt.settle_rev);
+    let mut probes_by_intent: HashMap<&str, Vec<u64>> = HashMap::new();
+    for execution in state.executions.values() {
+        if let Some(intent_id) = execution.intent_id.as_deref() {
+            probes_by_intent
+                .entry(intent_id)
+                .or_default()
+                .push(execution.started_at_ms);
+        }
+    }
+    let mut streak = 0usize;
+    for attempt in attempts.iter().rev() {
+        if attempt.settle_rev <= release_rev {
+            break;
+        }
+        let probes = probes_by_intent
+            .get(attempt.intent_id.as_str())
+            .map(|starts| {
+                starts
+                    .iter()
+                    .filter(|started| {
+                        **started >= attempt.claim_ts && **started <= attempt.settle_ts
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        // An attempt that barely probed says nothing about a stall: skip it.
+        if probes < MIN_PROBES_PER_ATTEMPT {
+            continue;
+        }
+        let in_window =
+            |revision: u64| revision > attempt.claim_rev && revision <= attempt.settle_rev;
+        let newly_exercised_roles: usize = state
+            .endpoints
+            .values()
+            .flat_map(|node| node.methods.iter())
+            .filter(|(method, _)| *method != holmes_kernel::EndpointCoverageNode::DISCOVERED_METHOD)
+            .flat_map(|(_, coverage)| coverage.vectors.values())
+            .flat_map(|vc| vc.roles.values())
+            .filter(|outcome| {
+                !matches!(
+                    outcome.signal,
+                    EndpointSignal::Denied | EndpointSignal::Discovered
+                ) && in_window(outcome.first_seen_revision)
+            })
+            .count();
+        let yield_count = state
+            .findings
+            .values()
+            .filter(|finding| in_window(finding.proposed_at_revision))
+            .count()
+            + state
+                .primitives
+                .values()
+                .filter(|primitive| in_window(primitive.recorded_at_revision))
+                .count()
+            + state
+                .endpoints
+                .values()
+                .filter(|node| in_window(node.first_seen_revision))
+                .count()
+            + newly_exercised_roles;
+        if yield_count > 0 {
+            break;
+        }
+        streak += 1;
+        if streak >= TRIP_ATTEMPTS {
+            break;
+        }
+    }
+    Verdict {
+        tripped: false,
+        release: None,
+        should_trip: streak >= TRIP_ATTEMPTS,
+        streak,
+    }
+}
+
+fn system_reply(broker: &RuntimeBroker, text: String) {
+    let message = ChatMessage {
+        id: format!("msg-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        role: ChatRole::System,
+        content: text,
+        steering: false,
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        artifact_hashes: Default::default(),
+    };
+    if let Ok(state) =
+        broker
+            .store()
+            .record_chat(ActorRole::Runtime, "runtime-broker", message.clone())
+    {
+        let _ = broker.events().send(RuntimeEvent::ChatMessage {
+            case_id: state.case_id.clone(),
+            message,
+        });
+    }
+}
+
+/// Move one intent with compare-and-set, re-reading on conflict. `edit` returns `None`
+/// to leave the intent alone once its state no longer matches.
+fn edit_intent(
+    broker: &RuntimeBroker,
+    intent_id: &str,
+    edit: impl Fn(&Intent) -> Option<Intent>,
+) -> bool {
+    for _ in 0..6 {
+        let Ok(state) = broker.store().read_arc() else {
+            return false;
+        };
+        let Some(current) = state.intents.get(intent_id) else {
+            return false;
+        };
+        let Some(next) = edit(current) else {
+            return false;
+        };
+        match broker.store().append_event(
+            state.revision,
+            ActorRole::Runtime,
+            "stall-guard",
+            Event::IntentUpserted { intent: next },
+        ) {
+            Ok(_) => return true,
+            Err(holmes_kernel::Error::Conflict { .. }) => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Park every Open, ready intent. Idempotent, and it never touches an intent a worker
+/// has claimed in the meantime.
+fn park_ready_intents(broker: &RuntimeBroker, state: &CaseState, reason: &str) -> usize {
+    let ids: Vec<String> = state
+        .intents
+        .values()
+        .filter(|intent| intent.status == IntentStatus::Open && state.is_intent_dag_ready(intent))
+        .map(|intent| intent.id.clone())
+        .collect();
+    ids.into_iter()
+        .filter(|id| {
+            edit_intent(broker, id, |current| {
+                (current.status == IntentStatus::Open).then(|| {
+                    let mut next = current.clone();
+                    next.status = IntentStatus::Parked;
+                    next.claimed_by = None;
+                    next.lease_expires_at_ms = None;
+                    next.outcome_summary = Some(format!("{PARK_MARKER} {reason}"));
+                    next
+                })
+            })
+        })
+        .count()
+}
+
+fn release_parked_intents(broker: &RuntimeBroker, state: &CaseState) -> usize {
+    let ids: Vec<String> = state
+        .intents
+        .values()
+        .filter(|intent| is_guard_parked(intent))
+        .map(|intent| intent.id.clone())
+        .collect();
+    ids.into_iter()
+        .filter(|id| {
+            edit_intent(broker, id, |current| {
+                is_guard_parked(current).then(|| {
+                    let mut next = current.clone();
+                    next.status = IntentStatus::Open;
+                    // Replace the marker: a later, legitimate park must not look like ours.
+                    next.outcome_summary = Some(RESUMED_NOTE.into());
+                    next
+                })
+            })
+        })
+        .count()
+}
+
+fn stall_reason(streak: usize) -> String {
+    format!(
+        "the last {streak} settled worker attempts made real probes yet produced no new endpoint, primitive, or finding."
+    )
+}
+
+/// Called by a worker that has a ready intent to claim. `Tripped` means: do not claim.
+pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> GuardAction {
+    let Ok(state) = broker.store().read_arc() else {
+        return GuardAction::Proceed;
+    };
+    if cache.revision == state.revision {
+        return if cache.tripped {
+            GuardAction::Tripped
+        } else {
+            GuardAction::Proceed
+        };
+    }
+    let verdict = evaluate(&state, broker.store());
+    let action = match verdict {
+        Verdict {
+            tripped: true,
+            release: Some(evidence),
+            ..
+        } => {
+            let released = release_parked_intents(broker, &state);
+            system_reply(
+                broker,
+                format!(
+                    "{RELEASED_MESSAGE}: operator input recorded ({evidence}). {released} intent(s) are back in the queue."
+                ),
+            );
+            GuardAction::Released
+        }
+        Verdict {
+            tripped: true,
+            release: None,
+            ..
+        } => {
+            // A newly scheduled intent must not sneak past a tripped guard.
+            park_ready_intents(
+                broker,
+                &state,
+                "the queue is parked pending operator input.",
+            );
+            GuardAction::Tripped
+        }
+        Verdict {
+            should_trip: true,
+            streak,
+            ..
+        } => {
+            let reason = stall_reason(streak);
+            let parked = park_ready_intents(broker, &state, &reason);
+            system_reply(
+                broker,
+                format!(
+                    "{TRIPPED_MESSAGE}: {reason} {parked} intent(s) are parked and no worker will probe until you respond. \
+                     Send a chat message with a new direction (scope, credentials, a specific hypothesis), change policy or targets, \
+                     or resume the Case to release them."
+                ),
+            );
+            GuardAction::Tripped
+        }
+        _ => GuardAction::Proceed,
+    };
+    if let Ok(after) = broker.store().read_arc() {
+        cache.revision = after.revision;
+        cache.tripped = matches!(action, GuardAction::Tripped);
+    }
+    action
+}
+
+/// Called by an idle worker: a tripped guard keeps watching for operator input, and
+/// nothing else can end it.
+pub fn guard_while_idle(broker: &RuntimeBroker) -> GuardAction {
+    let Ok(state) = broker.store().read_arc() else {
+        return GuardAction::Proceed;
+    };
+    if !state.intents.values().any(is_guard_parked) {
+        return GuardAction::Proceed;
+    }
+    match evaluate(&state, broker.store()) {
+        Verdict {
+            tripped: true,
+            release: Some(evidence),
+            ..
+        } => {
+            let released = release_parked_intents(broker, &state);
+            system_reply(
+                broker,
+                format!(
+                    "{RELEASED_MESSAGE}: operator input recorded ({evidence}). {released} intent(s) are back in the queue."
+                ),
+            );
+            GuardAction::Released
+        }
+        _ => GuardAction::Tripped,
+    }
+}

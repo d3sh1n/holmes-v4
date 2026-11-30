@@ -1,0 +1,439 @@
+//! Cross-Intent hot-context capsules (backlog `P4-LINEAGE-CAPSULE`).
+//!
+//! A worker that runs out of turns, or a continuation of an `Exhausted` intent, used to
+//! start from nothing: the previous attempt's context window was gone and only a
+//! one-line summary survived. A capsule keeps what actually happened: an index of every
+//! tool call the attempt made (tool, arguments, outcome, captured artifact), the
+//! artifacts it produced, and the findings it proposed.
+//!
+//! The capsule is stored as a content-addressed artifact, so it is evidence like any
+//! other: immutable, hash-cited, and readable on demand with `fs_read("artifact:…")`.
+//! The next worker on the same line gets a bounded rendering of it in its system
+//! prompt. Nothing here calls a model.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use holmes_kernel::{ActorRole, Intent, IntentStatus};
+use holmes_runtime::RuntimeBroker;
+use serde::Serialize;
+use serde_json::Value;
+
+/// Media type of a persisted capsule.
+pub const CAPSULE_MEDIA_TYPE: &str = "application/vnd.holmes.lineage-capsule+json";
+/// Tool calls kept in the stored capsule.
+const MAX_CAPSULE_TOOL_CALLS: usize = 200;
+/// Artifacts listed in the stored capsule.
+const MAX_CAPSULE_ARTIFACTS: usize = 64;
+/// Tool calls shown in a prompt, and the prompt's hard character budget.
+const MAX_PROMPT_CALLS: usize = 40;
+const MAX_PROMPT_CHARS: usize = 3600;
+/// Characters kept for one argument preview / result gist.
+const ARGS_PREVIEW_CHARS: usize = 140;
+const GIST_CHARS: usize = 110;
+
+fn clip(text: &str, max_chars: usize) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        clean.chars().take(max_chars).collect::<String>() + "…"
+    }
+}
+
+/// One tool call the attempt made.
+#[derive(Clone, Debug, Serialize)]
+pub struct TraceCall {
+    pub seq: usize,
+    pub tool: String,
+    pub args: String,
+    pub ok: bool,
+    pub ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    pub gist: String,
+    /// Set when this call created a new finding on the ledger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
+}
+
+/// Everything an attempt did, collected as it goes (so context compaction cannot lose it).
+#[derive(Debug, Default)]
+pub struct AttemptTrace {
+    pub started_at_ms: Option<u64>,
+    pub turns: usize,
+    calls: Vec<TraceCall>,
+}
+
+impl AttemptTrace {
+    pub fn start(now_ms: u64) -> Self {
+        Self {
+            started_at_ms: Some(now_ms),
+            turns: 0,
+            calls: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    pub fn calls(&self) -> &[TraceCall] {
+        &self.calls
+    }
+
+    /// Index one tool result.
+    pub fn record(&mut self, tool: &str, args: &Value, content: &str, is_error: bool, ms: u64) {
+        let value = serde_json::from_str::<Value>(content).ok();
+        let artifact = value
+            .as_ref()
+            .and_then(|v| v.get("artifact_hash"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| extract_artifact_hash(content));
+        let gist = value
+            .as_ref()
+            .map(|v| gist_of(v, is_error))
+            .unwrap_or_else(|| clip(content, GIST_CHARS));
+        let args_text = if args.is_null() || args.as_object().is_some_and(|o| o.is_empty()) {
+            String::new()
+        } else {
+            clip(&args.to_string(), ARGS_PREVIEW_CHARS)
+        };
+        // A proposal that was folded into an existing finding created nothing new.
+        let finding_id = (tool == "propose_finding")
+            .then(|| {
+                value.as_ref().and_then(|v| {
+                    (v.get("deduplicated").and_then(Value::as_bool) != Some(true))
+                        .then(|| v.get("finding_id"))
+                        .flatten()
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+            })
+            .flatten();
+        self.calls.push(TraceCall {
+            seq: self.calls.len() + 1,
+            tool: tool.to_string(),
+            args: args_text,
+            ok: !is_error,
+            ms,
+            artifact,
+            gist,
+            finding_id,
+        });
+    }
+}
+
+fn extract_artifact_hash(content: &str) -> Option<String> {
+    let start = content.find("\"artifact_hash\"")? + "\"artifact_hash\"".len();
+    let rest = content[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let hash = &rest[..rest.find('"')?];
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_string())
+}
+
+/// A one-line outcome for a tool result.
+fn gist_of(value: &Value, is_error: bool) -> String {
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        return clip(&format!("error: {error}"), GIST_CHARS);
+    }
+    if let Some(status) = value.get("status").and_then(Value::as_u64) {
+        let len = value.get("body_len").and_then(Value::as_u64).unwrap_or(0);
+        let signal = value
+            .get("signal")
+            .and_then(Value::as_str)
+            .map(|signal| format!(" {signal}"))
+            .unwrap_or_default();
+        return format!("status={status}{signal} len={len}");
+    }
+    if let Some(rows) = value.get("results").and_then(Value::as_array) {
+        let blocked = rows.iter().filter(|row| row.get("error").is_some()).count();
+        return format!("batch {} row(s), {blocked} failed", rows.len());
+    }
+    if let Some(receipts) = value.get("receipts_harvested").and_then(Value::as_u64) {
+        return format!(
+            "exit={:?} receipts_harvested={receipts}",
+            value.get("exit_code")
+        );
+    }
+    if let Some(exit) = value.get("exit_code") {
+        return format!("exit={exit}");
+    }
+    if let Some(finding) = value.get("finding_id").and_then(Value::as_str) {
+        let dedup = value.get("deduplicated").and_then(Value::as_bool);
+        return match dedup {
+            Some(true) => format!("deduplicated into {finding}"),
+            _ => format!("finding {finding}"),
+        };
+    }
+    if let Some(revision) = value.get("revision").and_then(Value::as_u64) {
+        return format!("revision={revision}");
+    }
+    let _ = is_error;
+    clip(&value.to_string(), GIST_CHARS)
+}
+
+#[derive(Serialize)]
+struct Capsule<'a> {
+    schema: &'static str,
+    intent_id: &'a str,
+    intent_title: &'a str,
+    kind: &'a str,
+    worker_id: &'a str,
+    escalation_tier: u8,
+    started_at_ms: Option<u64>,
+    finished_at_ms: u64,
+    turns: usize,
+    /// `completed`, `exhausted`, `reopened`, `parked`, `pruned`: how the attempt ended.
+    outcome: &'a str,
+    /// The attempt's own one-line takeaway: settlement summary, else the intent's
+    /// `outcome_summary`, else the worker's final text.
+    #[serde(skip_serializing_if = "str_is_empty")]
+    takeaway: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement_summary: Option<String>,
+    /// Capsule of the attempt before this one on the same intent, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prior_capsule: Option<&'a str>,
+    tool_calls: Vec<&'a TraceCall>,
+    artifacts: Vec<String>,
+    findings_proposed: Vec<String>,
+}
+
+fn str_is_empty(text: &str) -> bool {
+    text.is_empty()
+}
+
+fn outcome_label(status: IntentStatus) -> &'static str {
+    match status {
+        IntentStatus::Completed => "completed",
+        IntentStatus::Exhausted => "exhausted",
+        IntentStatus::Open => "reopened",
+        IntentStatus::Parked => "parked",
+        IntentStatus::Pruned => "pruned",
+        IntentStatus::Merged => "merged",
+        IntentStatus::Claimed => "claimed",
+    }
+}
+
+/// Store a capsule for the attempt that just ended and return its hash. `None` when
+/// the attempt made no tool call: there is nothing to carry over.
+#[allow(clippy::too_many_arguments)]
+pub fn persist_capsule(
+    broker: &RuntimeBroker,
+    worker_id: &str,
+    intent: &Intent,
+    trace: &AttemptTrace,
+    final_status: IntentStatus,
+    final_text: &str,
+    settlement_summary: Option<&str>,
+    finished_at_ms: u64,
+) -> Option<String> {
+    if trace.is_empty() {
+        return None;
+    }
+    let state = broker.store().read_arc().ok()?;
+    let started = trace.started_at_ms.unwrap_or(0);
+    let mut ordered_artifacts: Vec<String> = Vec::new();
+    let mut seen_artifacts: BTreeSet<String> = BTreeSet::new();
+    let mut findings: BTreeSet<String> = BTreeSet::new();
+    let mut execs: Vec<_> = state
+        .executions
+        .values()
+        .filter(|execution| {
+            execution.intent_id.as_deref() == Some(intent.id.as_str())
+                && execution.started_at_ms >= started
+        })
+        .collect();
+    execs.sort_by_key(|e| (e.started_at_ms, e.id.as_str()));
+    for execution in execs {
+        for hash in &execution.artifact_hashes {
+            if seen_artifacts.insert(hash.clone()) {
+                ordered_artifacts.push(hash.clone());
+            }
+        }
+    }
+    for call in &trace.calls {
+        if let Some(hash) = &call.artifact {
+            if seen_artifacts.insert(hash.clone()) {
+                ordered_artifacts.push(hash.clone());
+            } else if let Some(pos) = ordered_artifacts.iter().position(|h| h == hash) {
+                let moved = ordered_artifacts.remove(pos);
+                ordered_artifacts.push(moved);
+            }
+        }
+        if let Some(finding) = &call.finding_id {
+            findings.insert(finding.clone());
+        }
+    }
+    let newest_first: Vec<String> = ordered_artifacts
+        .into_iter()
+        .rev()
+        .take(MAX_CAPSULE_ARTIFACTS)
+        .collect();
+    let kind = format!("{:?}", intent.kind);
+    let finished_at_ms = if finished_at_ms > 0 {
+        finished_at_ms
+    } else {
+        started
+    };
+    let capsule = Capsule {
+        schema: "holmes.lineage_capsule.v1",
+        intent_id: &intent.id,
+        intent_title: &intent.title,
+        kind: &kind,
+        worker_id,
+        escalation_tier: intent.escalation_tier,
+        started_at_ms: trace.started_at_ms,
+        finished_at_ms,
+        turns: trace.turns,
+        outcome: outcome_label(final_status),
+        takeaway: clip(
+            settlement_summary
+                .or(intent.outcome_summary.as_deref())
+                .unwrap_or(final_text),
+            600,
+        ),
+        settlement_summary: settlement_summary.map(|s| clip(s, 600)),
+        prior_capsule: intent.lineage_capsule_hash.as_deref(),
+        tool_calls: trace
+            .calls
+            .iter()
+            .skip(trace.calls.len().saturating_sub(MAX_CAPSULE_TOOL_CALLS))
+            .collect(),
+        artifacts: newest_first,
+        findings_proposed: findings.into_iter().collect(),
+    };
+    let bytes = serde_json::to_vec_pretty(&capsule).ok()?;
+    let meta = broker
+        .store()
+        .store_artifact(
+            ActorRole::Runtime,
+            worker_id,
+            CAPSULE_MEDIA_TYPE,
+            format!("lineage-capsule: {}", intent.id),
+            &bytes,
+        )
+        .ok()?;
+    Some(meta.hash)
+}
+
+/// The capsule an intent hands to its next worker: its own previous attempt first,
+/// then its parent's latest attempt. Bounded for the system prompt.
+pub fn lineage_prompt(broker: &RuntimeBroker, intent: &Intent) -> Option<String> {
+    let state = broker.store().read_arc().ok()?;
+    let mut sources: Vec<(&str, String)> = Vec::new();
+    if let Some(hash) = &intent.lineage_capsule_hash {
+        sources.push(("earlier attempt on this intent", hash.clone()));
+    }
+    if let Some(parent_id) = &intent.parent_intent_id
+        && parent_id != &intent.id
+        && let Some(parent) = state.intents.get(parent_id)
+        && let Some(hash) = &parent.lineage_capsule_hash
+        && !sources.iter().any(|(_, h)| h == hash)
+    {
+        sources.push(("parent intent", hash.clone()));
+    }
+    if sources.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (kind, hash) in &sources {
+        let block = render_capsule(broker, kind, hash);
+        if out.len() + block.len() > MAX_PROMPT_CHARS {
+            break;
+        }
+        out.push_str(&block);
+        out.push('\n');
+    }
+    (!out.is_empty()).then(|| out)
+}
+
+fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str) -> String {
+    let Ok(bytes) = broker.store().read_artifact(hash) else {
+        return format!("Capsule {hash} could not be read.\n");
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return format!("Capsule {hash} is not readable JSON.\n");
+    };
+    let text = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let settlement = text("/settlement_summary");
+    let takeaway = if settlement.is_empty() {
+        text("/takeaway")
+    } else {
+        settlement
+    };
+    let mut lines = vec![format!(
+        "From {kind} `{}` ({}): attempt by {} — {} turn(s), ended {}. Takeaway: {}",
+        text("/intent_id"),
+        clip(&text("/intent_title"), 80),
+        text("/worker_id"),
+        value.get("turns").and_then(Value::as_u64).unwrap_or(0),
+        text("/outcome"),
+        clip(&takeaway, 220)
+    )];
+    if let Some(calls) = value.get("tool_calls").and_then(Value::as_array) {
+        lines.push(format!("Already tried ({} call(s)):", calls.len()));
+        for call in calls.iter().rev().take(MAX_PROMPT_CALLS).rev() {
+            let args = call.get("args").and_then(Value::as_str).unwrap_or("");
+            let artifact = call
+                .get("artifact")
+                .and_then(Value::as_str)
+                .map(|hash| format!(" artifact={}", &hash[..12.min(hash.len())]))
+                .unwrap_or_default();
+            lines.push(format!(
+                " {}. {}{}{} → {}{}",
+                call.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                call.get("tool").and_then(Value::as_str).unwrap_or("?"),
+                if args.is_empty() { "" } else { " " },
+                clip(args, 90),
+                call.get("gist").and_then(Value::as_str).unwrap_or("?"),
+                artifact
+            ));
+        }
+    }
+    if let Some(findings) = value.get("findings_proposed").and_then(Value::as_array)
+        && !findings.is_empty()
+    {
+        let ids: Vec<&str> = findings.iter().filter_map(Value::as_str).collect();
+        lines.push(format!("Findings already proposed: {}", ids.join(", ")));
+    }
+    lines.push(format!(
+        "Do not repeat these calls unless something changed. Full capsule: fs_read(\"artifact:{hash}\")."
+    ));
+    lines.join("\n") + "\n"
+}
+
+/// Capsules available for an intent, newest first, for the console.
+pub fn capsule_index(
+    state: &holmes_kernel::CaseState,
+    intent: &Intent,
+) -> BTreeMap<String, String> {
+    let mut index = BTreeMap::new();
+    let mut push = |role: &str, hash: &str| {
+        if let Some(meta) = state.artifacts.get(hash)
+            && meta.media_type == CAPSULE_MEDIA_TYPE
+        {
+            index.insert(role.to_string(), hash.to_string());
+        }
+    };
+    if let Some(hash) = &intent.lineage_capsule_hash {
+        push("last_attempt", hash);
+    }
+    if let Some(parent) = &intent.parent_intent_id
+        && let Some(hash) = state
+            .intents
+            .get(parent)
+            .and_then(|parent| parent.lineage_capsule_hash.as_deref())
+    {
+        push("parent", hash);
+    }
+    index
+}

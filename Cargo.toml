@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/holmes-kernel",
+    "crates/holmes-runtime",
+    "crates/holmes-agent",
+    "crates/holmes-server",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "4.0.0"
+license = "MIT"

@@ -1,0 +1,1120 @@
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../api";
+import { t, type Lang } from "../i18n";
+import { formatTargetLabel, parseTargetSpec } from "../targetUtils";
+import type {
+  AssetProgramSnapshot,
+  AuthProfileEntry,
+  SandboxMode,
+  TargetSpec,
+} from "../types";
+
+export type ProgramTab = "cases" | "scope" | "cognition" | "vault";
+
+export function ProgramWorkbench({
+  programId,
+  lang,
+  initialTab,
+  activeMissions,
+  onTabChange,
+  onOpenCase,
+  onDeleteCase,
+  onProgramMutated,
+  onBack,
+}: {
+  programId: string;
+  lang: Lang;
+  initialTab?: ProgramTab;
+  activeMissions: Set<string>;
+  onTabChange?: (tab: ProgramTab) => void;
+  onOpenCase: (caseId: string, tab?: "exec" | "findings", findingId?: string) => void;
+  onDeleteCase: (e: React.MouseEvent, caseId: string) => Promise<void>;
+  onProgramMutated: () => Promise<void>;
+  onBack: () => void;
+}) {
+  const [snap, setSnap] = useState<AssetProgramSnapshot | null>(null);
+  const [tab, setTabState] = useState<ProgramTab>(initialTab || "cases");
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Spawn child Case form state
+  const [newCaseId, setNewCaseId] = useState("");
+  const [newObj, setNewObj] = useState("");
+  const [selectedFocusKeys, setSelectedFocusKeys] = useState<string[]>([]);
+  const [extraTargetKind, setExtraTargetKind] = useState<TargetSpec["kind"]>("web_origin");
+  const [extraTargetVal, setExtraTargetVal] = useState("");
+  const [newSandbox, setNewSandbox] = useState<"local_workspace" | "docker">("local_workspace");
+  const [dockerImg, setDockerImg] = useState("kalilinux/kali-rolling");
+  const [newWorkers, setNewWorkers] = useState(2);
+  const [goalPreset, setGoalPreset] = useState<"none" | "src" | "web" | "hybrid">("web");
+
+  // Add Scope target state
+  const [addKind, setAddKind] = useState<TargetSpec["kind"]>("domain_wildcard");
+  const [addVal, setAddVal] = useState("");
+  const [addId, setAddId] = useState("target-extra");
+  const [addAliases, setAddAliases] = useState("");
+  const [addIcp, setAddIcp] = useState("");
+  const [addExcl, setAddExcl] = useState("");
+
+  // Shared Vault & Recon state
+  const [authProfiles, setAuthProfiles] = useState<AuthProfileEntry[]>([]);
+  const [newRoleName, setNewRoleName] = useState("");
+  const [newRoleKind, setNewRoleKind] = useState<"Cookie" | "Authorization">("Cookie");
+  const [newRoleVal, setNewRoleVal] = useState("");
+  const [newRoleNotes, setNewRoleNotes] = useState("");
+  const [reconText, setReconText] = useState("");
+  const [reconDirty, setReconDirty] = useState(false);
+  const [progReport, setProgReport] = useState<{ format: "md" | "json"; text: string } | null>(
+    null
+  );
+
+  const selectTab = (next: ProgramTab) => {
+    setTabState(next);
+    onTabChange?.(next);
+  };
+
+  const flash = (msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => setNotice((prev) => (prev === msg ? null : prev)), 3000);
+  };
+
+  const refresh = useCallback(async () => {
+    try {
+      const data = await api.getProgram(programId);
+      setSnap(data);
+      if (!reconDirty) {
+        setReconText(data.shared_recon || "");
+      }
+      if (data.shared_auth_profiles) {
+        try {
+          const parsed = JSON.parse(data.shared_auth_profiles);
+          setAuthProfiles(Array.isArray(parsed) ? (parsed as AuthProfileEntry[]) : []);
+        } catch {
+          setAuthProfiles([]);
+        }
+      } else {
+        setAuthProfiles([]);
+      }
+      setError(null);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, [programId, reconDirty]);
+
+  useEffect(() => {
+    setSnap(null);
+    setReconDirty(false);
+    setSelectedFocusKeys([]);
+    setNewCaseId("");
+    setNewObj("");
+    setExtraTargetVal("");
+    void refresh();
+  }, [programId, refresh]);
+
+  useEffect(() => {
+    if (initialTab) setTabState(initialTab);
+  }, [initialTab]);
+
+  if (!snap) {
+    return (
+      <div className="content">
+        <button className="btn btn-sm" onClick={onBack}>
+          ← {t(lang, "backToDashboard")}
+        </button>
+        <p style={{ color: "var(--text-dim)", marginTop: 14 }}>
+          {error ? `Error: ${error}` : t(lang, "loadingPlatform")}
+        </p>
+      </div>
+    );
+  }
+
+  const { program, overview, cases, findings } = snap;
+  const targetEntries = Object.entries(program.targets);
+  const discoveredList = Object.values(program.discovered_assets || {}).sort(
+    (a, b) => b.discovered_at_revision - a.discovered_at_revision
+  );
+
+  function buildPresetGoals(preset: "none" | "src" | "web" | "hybrid") {
+    if (preset === "none") return [];
+    if (preset === "src") {
+      return lang === "zh"
+        ? [
+            { title: "OSINT 资产测绘：收集企业主域名、子域名、关联云存储及对外暴露系统并纳入 Scope", priority: 90 },
+            { title: "全量基础与认证面审计：排查敏感配置/信息泄露、前端硬编码密钥与弱加密、登录枚举/会话缺陷、CORS/重定向及组件安全", priority: 80 },
+            { title: "全量深度漏洞挖掘：覆盖注入/XSS/SSRF/文件上传、未授权接口、多角色越权与业务逻辑缺陷，高/中/低危随发现随取证入库", priority: 70 },
+          ]
+        : [
+            { title: "OSINT discovery: enumerate domains, subdomains, and linked cloud assets into Scope", priority: 90 },
+            { title: "Pre-auth & config audit: info leaks, hardcoded JS keys/crypto, auth enumeration, session/CORS/redirect flaws", priority: 80 },
+            { title: "Full-spectrum vuln testing: injection/XSS/SSRF, unauthenticated APIs, IDOR, and business logic (log all severities)", priority: 70 },
+          ];
+    }
+    if (preset === "web") {
+      return lang === "zh"
+        ? [
+            { title: "全量攻击面测绘：梳理接口路由、前端 JS 包密钥/加密逻辑、配置暴露面与认证会话机制", priority: 90 },
+            { title: "全量漏洞验证：覆盖信息泄露、配置缺陷、认证枚举、CORS/重定向、注入/XSS/SSRF、越权与业务逻辑", priority: 80 },
+            { title: "全等级实时取证入库：将所有已验证的高/中/低危安全问题即时通过 Truth Gate #2 提交可复现报告", priority: 70 },
+          ]
+        : [
+            { title: "Full surface mapping: API routes, JS bundle secrets/crypto, config exposure, and session mechanics", priority: 90 },
+            { title: "Comprehensive vuln testing: info leaks, misconfigs, auth/enumeration, CORS/redirect, injection/XSS/SSRF, IDOR & logic", priority: 80 },
+            { title: "Immediate multi-severity reporting: submit deterministic PoCs for all confirmed High/Medium/Low findings", priority: 70 },
+          ];
+    }
+    return lang === "zh"
+      ? [
+          { title: "白盒全量审计：梳理鉴权中间件、硬编码凭证/密钥、安全配置缺陷与危险 Sink", priority: 90 },
+          { title: "黑白盒联动验证：逐一复现高/中/低危全等级漏洞并提交确定性证据包", priority: 75 },
+        ]
+      : [
+          { title: "Comprehensive white-box audit: auth middleware, hardcoded secrets, misconfigs, and dangerous sinks", priority: 90 },
+          { title: "Live verification: validate and report confirmed vulnerabilities across all severity tiers", priority: 75 },
+        ];
+  }
+
+  async function handleSpawnCase(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    const extraTargets: TargetSpec[] = [];
+    if (extraTargetVal.trim()) {
+      const parsed = parseTargetSpec(
+        extraTargetKind,
+        extraTargetVal,
+        `t-${targetEntries.length + 1}`,
+        {}
+      );
+      if (parsed.error || !parsed.target) {
+        setError(parsed.error || "Invalid extra target");
+        return;
+      }
+      extraTargets.push(parsed.target);
+    }
+    const focus = [...selectedFocusKeys];
+    for (const et of extraTargets) {
+      // Newly added target will also be focused on by backend
+      if (et.kind === "web_origin" && !focus.includes(et.origin)) {
+        focus.push(et.origin);
+      }
+    }
+    const defaultObj =
+      focus.length > 0
+        ? lang === "zh"
+          ? `对 ${focus.join(", ")} 开展全量安全评估与渗透测试，全面覆盖敏感信息/配置泄露、硬编码密钥与弱加密、认证枚举与会话缺陷、CORS/重定向、注入/XSS/SSRF、越权及业务逻辑等高/中/低危全等级安全问题并逐一取证入库`
+          : `Comprehensive full-spectrum security assessment of ${focus.join(", ")} across all vulnerability classes and severity tiers (Critical/High/Medium/Low/Info)`
+        : lang === "zh"
+          ? `针对 ${program.name} 开展资产测绘与全量安全评估（高/中/低危全等级漏洞完整覆盖并逐一取证入库）`
+          : `Comprehensive asset discovery and full-spectrum security assessment for ${program.name}`;
+    const objective = newObj.trim() || defaultObj;
+    const sandbox: SandboxMode =
+      newSandbox === "docker"
+        ? { mode: "docker", image: dockerImg, network_enabled: true }
+        : { mode: "local_workspace" };
+    try {
+      const created = await api.createCase({
+        case_id: newCaseId.trim() || undefined,
+        program_id: program.id,
+        focus_target_keys: focus,
+        objective,
+        targets: extraTargets,
+        sandbox,
+        max_concurrent_workers: Math.max(1, Math.min(8, newWorkers || 2)),
+        initial_goals: buildPresetGoals(goalPreset),
+      });
+      await onProgramMutated();
+      onOpenCase(created.case_id, "exec");
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleAddProgramTarget() {
+    setError(null);
+    const parsed = parseTargetSpec(addKind, addVal, addId, {
+      aliasesRaw: addAliases,
+      icpOrAsn: addIcp,
+      excludeHostsRaw: addExcl,
+    });
+    if (parsed.error || !parsed.target) {
+      setError(parsed.error || "Invalid target");
+      return;
+    }
+    try {
+      await api.updateProgramTargets(program.id, [parsed.target], []);
+      setAddVal("");
+      setAddAliases("");
+      setAddIcp("");
+      setAddExcl("");
+      flash(t(lang, "targetAdded"));
+      await refresh();
+      await onProgramMutated();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleRemoveProgramTarget(key: string) {
+    try {
+      await api.updateProgramTargets(program.id, [], [key]);
+      flash(t(lang, "targetAdded"));
+      await refresh();
+      await onProgramMutated();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleDecideAsset(assetId: string, approve: boolean) {
+    try {
+      await api.decideProgramAsset(
+        program.id,
+        assetId,
+        approve,
+        approve ? "Promoted at AssetProgram level" : "Rejected at AssetProgram level"
+      );
+      flash(t(lang, "assetDecisionSaved"));
+      await refresh();
+      await onProgramMutated();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handlePrepareCaseForTarget(targetSpec: TargetSpec) {
+    // Ensure target is promoted in Program Scope first, then jump to Cases tab pre-focused on it!
+    try {
+      await api.updateProgramTargets(program.id, [targetSpec], []);
+      await refresh();
+      const label = formatTargetLabel(targetSpec);
+      const key =
+        targetSpec.kind === "web_origin"
+          ? targetSpec.origin.replace(/\/+$/, "")
+          : targetSpec.kind === "domain_wildcard"
+            ? targetSpec.pattern
+            : label;
+      setSelectedFocusKeys([key]);
+      setNewObj(
+        lang === "zh"
+          ? `全量安全评估 ${label}，全面覆盖敏感配置/信息泄露、前端硬编码密钥、认证会话与枚举缺陷、CORS/重定向、注入/XSS/SSRF、越权及业务逻辑等高/中/低危全等级漏洞`
+          : `Full-spectrum security assessment of ${label} across all vulnerability classes and severities`
+      );
+      selectTab("cases");
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function persistSharedAuth(nextList: AuthProfileEntry[]) {
+    try {
+      await api.writeProgramSharedFile(
+        program.id,
+        "auth_profiles.json",
+        JSON.stringify(nextList, null, 2)
+      );
+      setAuthProfiles(nextList);
+      flash(t(lang, "credSaved"));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleDeleteWholeProgram() {
+    if (!window.confirm(`${t(lang, "deleteProgramConfirm")}\n\nAsset: ${program.name} (${program.id})`)) {
+      return;
+    }
+    try {
+      await api.deleteProgram(program.id, true);
+      await onProgramMutated();
+      onBack();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
+      <div className="wb-header">
+        <div className="wb-header-row">
+          <div className="topbar-title" style={{ flex: 1 }}>
+            <button className="btn btn-sm td-nowrap" onClick={onBack}>
+              ← {t(lang, "backToDashboard")}
+            </button>
+            <h1>
+              <span style={{ color: "var(--cyan)", fontWeight: 700 }}>🏢 {program.name}</span>
+              <span className="mono" style={{ color: "var(--text-muted)", marginLeft: 8, fontSize: 12.5 }}>
+                ({program.id})
+              </span>
+              {program.description && (
+                <span style={{ color: "var(--text-dim)", marginLeft: 10, fontWeight: 400, fontSize: 13 }}>
+                  · {program.description}
+                </span>
+              )}
+            </h1>
+          </div>
+          <div className="row" style={{ gap: 6 }}>
+            <span className="badge b-cyan">
+              {overview.cases_count} Cases · {overview.targets_count} Scope
+            </span>
+            <span className="badge b-violet">
+              {overview.product_models_count}M · {overview.primitives_count}P · {overview.dead_ends_count}D
+            </span>
+            <span className="badge b-green">
+              {overview.findings_verified}/{overview.findings_total} {t(lang, "colFindings")}
+            </span>
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={async () => {
+                try {
+                  const txt = await api.exportProgramReport(programId, "md");
+                  setProgReport({
+                    format: "md",
+                    text: typeof txt === "string" ? txt : JSON.stringify(txt, null, 2),
+                  });
+                } catch (e) {
+                  setError((e as Error).message);
+                }
+              }}
+            >
+              📄 {lang === "zh" ? "导出资产汇总报告" : "Export Asset Report"}
+            </button>
+            <button className="btn btn-sm" onClick={() => void refresh()}>
+              ↻ {t(lang, "refresh")}
+            </button>
+            <button className="btn btn-sm btn-danger" onClick={() => void handleDeleteWholeProgram()}>
+              {t(lang, "delete")}
+            </button>
+          </div>
+        </div>
+
+        <div className="tab-bar" style={{ padding: "4px 0 0", background: "transparent", borderBottom: "none" }}>
+          {(
+            [
+              ["cases", `${t(lang, "progTabCases")} (${cases.length})`],
+              [
+                "scope",
+                `${t(lang, "progTabScope")} (${targetEntries.length} + ${discoveredList.length} OSINT)`,
+              ],
+              [
+                "cognition",
+                `${t(lang, "progTabCognition")} (${
+                  overview.product_models_count + overview.primitives_count + findings.length
+                })`,
+              ],
+              ["vault", `${t(lang, "progTabVault")} (${authProfiles.length})`],
+            ] as Array<[ProgramTab, string]>
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              className={`tab-btn ${tab === id ? "active" : ""}`}
+              onClick={() => selectTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {error && (
+        <div className="alert-strip alert-error">
+          <span>{error}</span>
+          <button className="btn-ghost-xs" onClick={() => setError(null)}>
+            ✕
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div className="alert-strip alert-ok">
+          <span>✓ {notice}</span>
+          <button className="btn-ghost-xs" onClick={() => setNotice(null)}>
+            ✕
+          </button>
+        </div>
+      )}
+
+      <div className="content">
+        {progReport && (
+          <div className="panel" style={{ borderColor: "rgba(56, 189, 248, 0.45)" }}>
+            <h3>
+              <span>
+                📄 {lang === "zh" ? "资产级 SRC 汇总报告（含原始 HTTP 证据包）" : "Consolidated Asset Report"}
+              </span>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(progReport.text);
+                    flash(lang === "zh" ? "报告已复制到剪贴板" : "Copied report");
+                  }}
+                >
+                  {lang === "zh" ? "复制 Markdown" : "Copy"}
+                </button>
+                <button className="btn btn-sm" onClick={() => setProgReport(null)}>
+                  ✕
+                </button>
+              </div>
+            </h3>
+            <pre
+              className="mono"
+              style={{
+                maxHeight: 340,
+                overflow: "auto",
+                background: "var(--bg-deep)",
+                padding: 12,
+                borderRadius: 6,
+                fontSize: 12,
+                whiteSpace: "pre-wrap",
+              }}
+            >
+              {progReport.text}
+            </pre>
+          </div>
+        )}
+        {/* TAB 1: MOUNTED CASES + QUICK SPAWN */}
+        {tab === "cases" && (
+          <>
+            <div className="panel">
+              <h3>
+                <span>+ {t(lang, "spawnCaseUnderProgram")}</span>
+                <span className="badge b-cyan">{t(lang, "sharedCognitionTitle").split("（")[0]}</span>
+              </h3>
+              <form onSubmit={handleSpawnCase}>
+                <div className="form-field">
+                  <label>{t(lang, "focusTargetsLabel")}</label>
+                  <div className="row" style={{ gap: 6, marginTop: 4 }}>
+                    {targetEntries.map(([key, spec]) => {
+                      const active = selectedFocusKeys.includes(key);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`filter-chip mono ${active ? "active" : ""}`}
+                          onClick={() =>
+                            setSelectedFocusKeys((prev) =>
+                              prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+                            )
+                          }
+                        >
+                          {active ? "✓ " : ""}
+                          {formatTargetLabel(spec)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="target-add-row" style={{ marginBottom: 10 }}>
+                  <select
+                    className="select"
+                    style={{ flex: "0 0 185px" }}
+                    value={extraTargetKind}
+                    onChange={(e) => setExtraTargetKind(e.target.value as TargetSpec["kind"])}
+                  >
+                    <option value="web_origin">{t(lang, "kindWebOrigin")}</option>
+                    <option value="domain_wildcard">{t(lang, "kindDomainWildcard")}</option>
+                    <option value="host_port">{t(lang, "kindHostPort")}</option>
+                    <option value="repo_path">{t(lang, "kindRepoPath")}</option>
+                  </select>
+                  <input
+                    className="input mono"
+                    style={{ flex: "1 1 260px" }}
+                    value={extraTargetVal}
+                    onChange={(e) => setExtraTargetVal(e.target.value)}
+                    placeholder={t(lang, "extraSubTargetLabel")}
+                  />
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "230px 1fr", gap: 10 }}>
+                  <div className="form-field">
+                    <label>{t(lang, "caseIdOptional")}</label>
+                    <input
+                      className="input mono"
+                      value={newCaseId}
+                      onChange={(e) => setNewCaseId(e.target.value)}
+                      placeholder={`${program.id}-case-${cases.length + 1}`}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>{t(lang, "caseObjectiveLabel")}</label>
+                    <input
+                      className="input"
+                      value={newObj}
+                      onChange={(e) => setNewObj(e.target.value)}
+                      placeholder={
+                        lang === "zh"
+                          ? "留空将根据所选聚焦目标自动生成专项研究指令…"
+                          : "Leave blank to auto-generate objective from selected focus targets…"
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                    gap: 10,
+                  }}
+                >
+                  <div className="form-field">
+                    <label>{t(lang, "goalPresetsLabel")}</label>
+                    <select
+                      className="select"
+                      value={goalPreset}
+                      onChange={(e) =>
+                        setGoalPreset(e.target.value as "none" | "src" | "web" | "hybrid")
+                      }
+                    >
+                      <option value="web">{t(lang, "goalPresetWeb")}</option>
+                      <option value="src">{t(lang, "goalPresetSrc")}</option>
+                      <option value="hybrid">{t(lang, "goalPresetHybrid")}</option>
+                      <option value="none">{lang === "zh" ? "不预设 Goal" : "None"}</option>
+                    </select>
+                  </div>
+                  <div className="form-field">
+                    <label>{t(lang, "sandboxBackend")}</label>
+                    <select
+                      className="select"
+                      value={newSandbox}
+                      onChange={(e) => setNewSandbox(e.target.value as "local_workspace" | "docker")}
+                    >
+                      <option value="local_workspace">{t(lang, "sandboxLocal")}</option>
+                      <option value="docker">{t(lang, "sandboxDocker")}</option>
+                    </select>
+                  </div>
+                  {newSandbox === "docker" && (
+                    <div className="form-field">
+                      <label>{t(lang, "dockerImage")}</label>
+                      <input
+                        className="input mono"
+                        value={dockerImg}
+                        onChange={(e) => setDockerImg(e.target.value)}
+                      />
+                    </div>
+                  )}
+                  <div className="form-field">
+                    <label>{t(lang, "workersLabel")}</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={1}
+                      max={8}
+                      value={newWorkers}
+                      onChange={(e) => setNewWorkers(Number(e.target.value) || 2)}
+                    />
+                  </div>
+                </div>
+
+                <button className="btn btn-primary" type="submit">
+                  {t(lang, "createAndEnter")}
+                </button>
+              </form>
+            </div>
+
+            <div className="panel">
+              <h3>
+                {t(lang, "progTabCases")} ({cases.length})
+              </h3>
+              {cases.length === 0 ? (
+                <div className="empty">{t(lang, "noCasesYet")}</div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="compact-table">
+                    <thead>
+                      <tr>
+                        <th>{t(lang, "colCase")}</th>
+                        <th>{t(lang, "colFocus")}</th>
+                        <th>{t(lang, "colObjective")}</th>
+                        <th>{t(lang, "colPrimsGaps")}</th>
+                        <th>{t(lang, "colFindings")}</th>
+                        <th>{t(lang, "colAction")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {cases.map((c) => {
+                        const running = activeMissions.has(c.case_id);
+                        const focusText =
+                          c.focus_targets && c.focus_targets.length > 0
+                            ? c.focus_targets.join(", ")
+                            : lang === "zh"
+                              ? "全资产范围"
+                              : "All Asset Scope";
+                        return (
+                          <tr
+                            key={c.case_id}
+                            style={{ cursor: "pointer" }}
+                            onClick={() => onOpenCase(c.case_id, "exec")}
+                          >
+                            <td className="td-nowrap">
+                              <span
+                                className="row mono"
+                                style={{ gap: 6, flexWrap: "nowrap", color: "var(--cyan)" }}
+                              >
+                                <span className={`pulse-dot ${running ? "live" : ""}`} />
+                                {c.case_id}
+                              </span>
+                            </td>
+                            <td className="mono td-cmd" style={{ maxWidth: 220 }}>
+                              {focusText}
+                            </td>
+                            <td className="td-cmd">{c.objective}</td>
+                            <td className="mono td-nowrap">
+                              {c.primitives_count}P / {c.open_gaps_count}G
+                            </td>
+                            <td className="td-nowrap">
+                              <span className="badge b-green">
+                                {c.findings_verified}/{c.findings_total}
+                              </span>
+                            </td>
+                            <td className="td-nowrap">
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                onClick={async (e) => {
+                                  await onDeleteCase(e, c.case_id);
+                                  await refresh();
+                                }}
+                              >
+                                {t(lang, "delete")}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* TAB 2: UNIFIED ASSET SCOPE & OSINT DISCOVERED ASSETS */}
+        {tab === "scope" && (
+          <>
+            <div className="panel">
+              <h3>
+                {t(lang, "targetsManagerTitle")} ({targetEntries.length})
+              </h3>
+              <div className="row" style={{ gap: 6, marginBottom: 12 }}>
+                {targetEntries.map(([key, spec]) => (
+                  <span key={key} className="target-pill mono">
+                    <span className="badge b-cyan">{spec.kind}</span>
+                    <span>{formatTargetLabel(spec)}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost-xs"
+                      title={t(lang, "spawnCaseFromAsset")}
+                      onClick={() => void handlePrepareCaseForTarget(spec)}
+                    >
+                      ⚡
+                    </button>
+                    {targetEntries.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() => void handleRemoveProgramTarget(key)}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+
+              <div className="target-add-row">
+                <select
+                  className="select"
+                  style={{ flex: "0 0 215px" }}
+                  value={addKind}
+                  onChange={(e) => setAddKind(e.target.value as TargetSpec["kind"])}
+                >
+                  <option value="organization">{t(lang, "kindOrganization")}</option>
+                  <option value="domain_wildcard">{t(lang, "kindDomainWildcard")}</option>
+                  <option value="web_origin">{t(lang, "kindWebOrigin")}</option>
+                  <option value="host_port">{t(lang, "kindHostPort")}</option>
+                  <option value="cidr">{t(lang, "kindCidr")}</option>
+                  <option value="repo_path">{t(lang, "kindRepoPath")}</option>
+                  <option value="binary_file">{t(lang, "kindBinaryFile")}</option>
+                </select>
+                {(addKind === "repo_path" || addKind === "binary_file") && (
+                  <input
+                    className="input mono"
+                    style={{ flex: "0 0 130px" }}
+                    value={addId}
+                    onChange={(e) => setAddId(e.target.value)}
+                  />
+                )}
+                <input
+                  className="input mono"
+                  style={{ flex: "1 1 220px" }}
+                  value={addVal}
+                  onChange={(e) => setAddVal(e.target.value)}
+                  placeholder={
+                    addKind === "domain_wildcard"
+                      ? "*.lixiangoa.com"
+                      : addKind === "web_origin"
+                        ? "https://user-center-api.lixiangoa.com"
+                        : t(lang, "targetValue")
+                  }
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary td-nowrap"
+                  onClick={() => void handleAddProgramTarget()}
+                >
+                  + {t(lang, "add")}
+                </button>
+              </div>
+              {addKind === "organization" && (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8 }}>
+                  <input
+                    className="input input-compact"
+                    value={addAliases}
+                    onChange={(e) => setAddAliases(e.target.value)}
+                    placeholder={t(lang, "orgAliasesLabel")}
+                  />
+                  <input
+                    className="input input-compact mono"
+                    value={addIcp}
+                    onChange={(e) => setAddIcp(e.target.value)}
+                    placeholder={t(lang, "orgIcpLabel")}
+                  />
+                </div>
+              )}
+              {addKind === "domain_wildcard" && (
+                <div style={{ marginTop: 8 }}>
+                  <input
+                    className="input input-compact mono"
+                    value={addExcl}
+                    onChange={(e) => setAddExcl(e.target.value)}
+                    placeholder={t(lang, "wildcardExcludeLabel")}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="panel">
+              <h3>
+                {t(lang, "discoveredAssetsTitle")} ({discoveredList.length})
+              </h3>
+              {discoveredList.length === 0 ? (
+                <div className="empty">{t(lang, "noDiscoveredAssets")}</div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {discoveredList.map((a) => (
+                    <div key={a.id} className="policy-item" style={{ gap: 10, flexWrap: "wrap" }}>
+                      <div style={{ flex: "1 1 260px", minWidth: 0 }}>
+                        <div className="row" style={{ gap: 6 }}>
+                          <span
+                            className={`badge ${
+                              a.status === "promoted"
+                                ? "b-cyan"
+                                : a.status === "rejected"
+                                  ? "b-red"
+                                  : "b-amber"
+                            }`}
+                          >
+                            {a.status}
+                          </span>
+                          <span className="badge b-green">{a.confidence}</span>
+                          <span className="badge b-violet mono">{a.source}</span>
+                          <span className="mono" style={{ color: "var(--cyan)", fontWeight: 600 }}>
+                            {formatTargetLabel(a.target)}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 4 }}>
+                          {a.attribution_evidence}
+                        </div>
+                      </div>
+                      <div className="row" style={{ gap: 6, marginLeft: "auto", flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => void handlePrepareCaseForTarget(a.target)}
+                        >
+                          {t(lang, "spawnCaseFromAsset")}
+                        </button>
+                        {a.status !== "promoted" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ok"
+                            onClick={() => void handleDecideAsset(a.id, true)}
+                          >
+                            {t(lang, "assetPromote")}
+                          </button>
+                        )}
+                        {a.status !== "rejected" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => void handleDecideAsset(a.id, false)}
+                          >
+                            {t(lang, "assetReject")}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* TAB 3: SHARED COGNITION (MODELS, INVARIANTS, PRIMITIVES, DEAD-ENDS) & FINDINGS */}
+        {tab === "cognition" && (
+          <>
+            <div className="panel">
+              <h3>{t(lang, "sharedCognitionTitle")}</h3>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div>
+                  <div className="stat-label" style={{ marginBottom: 6 }}>
+                    ProductModels ({Object.keys(program.product_models).length}) & Invariants (
+                    {Object.keys(program.invariants).length})
+                  </div>
+                  {Object.keys(program.product_models).length === 0 &&
+                  Object.keys(program.invariants).length === 0 ? (
+                    <div className="empty">
+                      {lang === "zh"
+                        ? "尚无沉淀的业务模型或不变量；任一下属 Case 探明后会自动汇聚至此并供全资产共享。"
+                        : "No shared ProductModels or Invariants yet."}
+                    </div>
+                  ) : (
+                    <>
+                      {Object.values(program.product_models).map((pm) => {
+                        const cur = pm.versions[String(pm.current_version)];
+                        return (
+                          <div key={pm.id} className="chat-bubble" style={{ marginBottom: 8 }}>
+                            <strong className="mono">
+                              {pm.id}@v{pm.current_version}
+                            </strong>{" "}
+                            <span className="badge b-muted">{pm.target}</span>
+                            {cur?.entries.map((e) => (
+                              <div key={e.id} style={{ fontSize: 12, marginTop: 4 }}>
+                                <span className="badge b-violet">{e.kind}</span> {e.statement}
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })}
+                      {Object.values(program.invariants).map((inv) => {
+                        const cur = inv.versions[String(inv.current_version)];
+                        return (
+                          <div key={inv.id} className="chat-bubble" style={{ marginBottom: 6 }}>
+                            <span className="badge b-amber">
+                              INV {inv.id}@v{inv.current_version}
+                            </span>{" "}
+                            {cur?.statement}
+                          </div>
+                        );
+                      })}
+                    </>
+                  )}
+                </div>
+
+                <div>
+                  <div className="stat-label" style={{ marginBottom: 6 }}>
+                    Primitives ({Object.keys(program.primitives).length}) & DeadEnds (
+                    {Object.keys(program.dead_ends).length})
+                  </div>
+                  {Object.keys(program.primitives).length === 0 &&
+                  Object.keys(program.dead_ends).length === 0 ? (
+                    <div className="empty">{t(lang, "noPrimsYet")}</div>
+                  ) : (
+                    <>
+                      {Object.values(program.primitives).map((p) => (
+                        <div key={p.id} className="chat-bubble" style={{ marginBottom: 6 }}>
+                          <span className="badge b-green">{p.kind}</span>{" "}
+                          <strong className="mono">{p.id}</strong> ({p.target}) — {p.summary}
+                        </div>
+                      ))}
+                      {Object.values(program.dead_ends).map((de) => (
+                        <div key={de.fingerprint} className="chat-bubble" style={{ marginBottom: 6 }}>
+                          <span className="badge b-red">DEAD-END</span>{" "}
+                          <span className="mono">{de.fingerprint}</span> ({de.target}) — {de.reason}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="panel">
+              <h3>
+                {t(lang, "colFindings")} ({findings.length})
+              </h3>
+              {findings.length === 0 ? (
+                <div className="empty">{t(lang, "noFindingsYet")}</div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="compact-table">
+                    <thead>
+                      <tr>
+                        <th>{t(lang, "colCase")}</th>
+                        <th>{t(lang, "colStatus")}</th>
+                        <th>{t(lang, "colSeverity")}</th>
+                        <th>{t(lang, "colTitle")}</th>
+                        <th>{t(lang, "colTarget")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {findings.map(({ case_id, finding }) => (
+                        <tr
+                          key={`${case_id}:${finding.id}`}
+                          style={{ cursor: "pointer" }}
+                          onClick={() => onOpenCase(case_id, "findings", finding.id)}
+                        >
+                          <td className="mono td-nowrap" style={{ color: "var(--cyan)" }}>
+                            {case_id}
+                          </td>
+                          <td className="td-nowrap">
+                            <span className="badge b-cyan">{finding.status}</span>
+                          </td>
+                          <td className="td-nowrap">
+                            <span className="badge b-red">{finding.severity_candidate}</span>
+                          </td>
+                          <td>{finding.title}</td>
+                          <td className="mono td-cmd">{finding.target}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* TAB 4: SHARED CREDENTIAL VAULT & RECON BOARD */}
+        {tab === "vault" && (
+          <>
+            <div className="panel">
+              <h3>
+                {t(lang, "credVaultTitle")} ({authProfiles.length})
+              </h3>
+              <p style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-dim)" }}>
+                {t(lang, "credVaultHint")}
+              </p>
+              <div className="target-add-row" style={{ marginBottom: 8, flexWrap: "nowrap" }}>
+                <input
+                  className="input mono"
+                  style={{ flex: "0 0 130px" }}
+                  placeholder={t(lang, "credRolePlaceholder")}
+                  value={newRoleName}
+                  onChange={(e) => setNewRoleName(e.target.value)}
+                />
+                <select
+                  className="select mono"
+                  style={{ flex: "0 0 130px" }}
+                  value={newRoleKind}
+                  onChange={(e) => setNewRoleKind(e.target.value as "Cookie" | "Authorization")}
+                >
+                  <option value="Cookie">Cookie</option>
+                  <option value="Authorization">Authorization</option>
+                </select>
+                <input
+                  className="input mono"
+                  style={{ flex: "1 1 180px", minWidth: 120 }}
+                  placeholder={t(lang, "credHeaderPlaceholder")}
+                  value={newRoleVal}
+                  onChange={(e) => setNewRoleVal(e.target.value)}
+                />
+                <input
+                  className="input"
+                  style={{ flex: "0 1 120px", minWidth: 80 }}
+                  placeholder={lang === "zh" ? "备注" : "Notes"}
+                  value={newRoleNotes}
+                  onChange={(e) => setNewRoleNotes(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary td-nowrap"
+                  onClick={() => {
+                    if (!newRoleName.trim() || !newRoleVal.trim()) return;
+                    const entry: AuthProfileEntry = {
+                      id: newRoleName.trim(),
+                      role: newRoleName.trim(),
+                      header_name: newRoleKind,
+                      header_value: newRoleVal.trim(),
+                      notes: newRoleNotes.trim() || undefined,
+                    };
+                    const next = [...authProfiles.filter((p) => p.role !== entry.role), entry];
+                    setNewRoleName("");
+                    setNewRoleVal("");
+                    setNewRoleNotes("");
+                    void persistSharedAuth(next);
+                  }}
+                >
+                  + {t(lang, "add")}
+                </button>
+              </div>
+              {authProfiles.map((p, idx) => (
+                <div key={p.id} className="policy-item" style={{ marginBottom: 6 }}>
+                  <div className="row" style={{ gap: 6, flex: 1, minWidth: 0 }}>
+                    <span className="badge b-cyan mono">{p.role}</span>
+                    <span className="badge b-violet mono">{p.header_name}</span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 12,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        maxWidth: 360,
+                      }}
+                    >
+                      {p.header_value}
+                    </span>
+                    {p.notes && (
+                      <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>({p.notes})</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    onClick={() =>
+                      void persistSharedAuth(authProfiles.filter((_, i) => i !== idx))
+                    }
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="panel">
+              <h3>
+                {t(lang, "reconStateTitle")}
+                <button
+                  className="btn btn-primary btn-sm"
+                  onClick={async () => {
+                    try {
+                      await api.writeProgramSharedFile(program.id, "RECON_STATE.md", reconText);
+                      setReconDirty(false);
+                      flash(t(lang, "reconSaved"));
+                    } catch (err) {
+                      setError((err as Error).message);
+                    }
+                  }}
+                >
+                  {t(lang, "save")}
+                </button>
+              </h3>
+              <textarea
+                className="textarea mono"
+                rows={9}
+                value={reconText}
+                placeholder="# Asset-wide SSO endpoints, shared JWT keys, gateway headers, common architecture notes..."
+                onChange={(e) => {
+                  setReconText(e.target.value);
+                  setReconDirty(true);
+                }}
+              />
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

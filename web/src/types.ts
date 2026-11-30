@@ -1,0 +1,583 @@
+export type SandboxMode =
+  | { mode: "local_workspace" }
+  | { mode: "docker"; image: string; network_enabled: boolean };
+
+export type RiskTier = "auto" | "approve" | "deny";
+
+export interface DenyRule {
+  id: string;
+  label: string;
+  /** Exact host; absent = every host. */
+  host?: string | null;
+  /** `/a/b` also covers `/a/b/...`; `/admin*` bans a whole prefix; `/*` bans a host. */
+  path_pattern: string;
+  reason: string;
+  /** `chat` (derived from an operator message) or `api` (explicit ban). */
+  source: string;
+  created_at_ms: number;
+  /** `false` = lifted by the operator (kept as history). */
+  active: boolean;
+}
+
+export interface BoundaryPolicy {
+  sandbox: SandboxMode;
+  risk_rules: Record<string, RiskTier>;
+  approved_patterns: string[];
+  rate_limit_ms?: number | null;
+  max_concurrent_workers: number;
+  max_executions?: number | null;
+  auto_promote_high_confidence_assets?: boolean;
+  osint_allowed_hosts?: string[];
+  upstream_proxy?: string | null;
+  /** Operator hard bans: the runtime refuses every request to these paths. */
+  deny_rules?: DenyRule[];
+}
+
+export type TargetSpec =
+  | {
+      kind: "organization";
+      id: string;
+      name: string;
+      aliases?: string[];
+      icp_or_asn?: string;
+      notes?: string;
+    }
+  | {
+      kind: "domain_wildcard";
+      pattern: string;
+      exclude_hosts?: string[];
+      notes?: string;
+    }
+  | { kind: "web_origin"; origin: string; notes?: string }
+  | { kind: "host_port"; host: string; port?: number; protocol?: string }
+  | { kind: "cidr"; cidr: string; notes?: string }
+  | { kind: "repo_path"; id: string; path: string; commit?: string }
+  | { kind: "binary_file"; id: string; path: string; sha256?: string; format?: string }
+  | { kind: "container_lab"; id: string; image: string; network?: string; notes?: string };
+
+export type AssetConfidence = "high" | "medium" | "low";
+export type AssetPromotionStatus = "pending" | "promoted" | "rejected";
+
+export interface DiscoveredAsset {
+  id: string;
+  source_target_key: string;
+  target: TargetSpec;
+  confidence: AssetConfidence;
+  attribution_evidence: string;
+  source: string;
+  artifact_hashes: string[];
+  status: AssetPromotionStatus;
+  discovered_by: string;
+  discovered_at_revision: number;
+  decision_reason?: string;
+}
+
+export type GoalStatus = "open" | "in_progress" | "completed" | "abandoned";
+
+export interface Goal {
+  id: string;
+  parent_id?: string;
+  title: string;
+  target?: string;
+  status: GoalStatus;
+  assigned_to?: string;
+  priority: number;
+  updated_at_revision: number;
+}
+
+export interface EventRecordView {
+  revision: number;
+  timestamp_ms: number;
+  actor: string;
+  actor_id: string;
+  event_type: string;
+  subject_id: string;
+  target?: string;
+  summary: string;
+  artifact_hashes?: string[];
+}
+
+export interface CaseOverview {
+  case_id: string;
+  program_id?: string;
+  focus_targets?: string[];
+  objective: string;
+  revision: number;
+  head_hash: string;
+  operational_state: "active" | "paused" | "stopped";
+  sandbox: SandboxMode;
+  target_keys: string[];
+  target_labels?: string[];
+  executions_count: number;
+  artifacts_count: number;
+  crystallized_tools_count: number;
+  product_models_count: number;
+  invariants_count: number;
+  hypotheses_count: number;
+  goals_count?: number;
+  open_intents_count: number;
+  primitives_count: number;
+  open_gaps_count: number;
+  dead_ends_count: number;
+  stale_references_count: number;
+  pending_approvals_count: number;
+  pending_assets_count?: number;
+  findings_total: number;
+  findings_verified: number;
+  findings_signed: number;
+  endpoints_tracked?: number;
+  endpoints_unprobed?: number;
+  latest_event?: EventRecordView;
+}
+
+export interface AssetProgramOverview {
+  id: string;
+  name: string;
+  description: string;
+  target_keys: string[];
+  target_labels: string[];
+  targets_count: number;
+  discovered_assets_count: number;
+  pending_assets_count: number;
+  product_models_count: number;
+  invariants_count: number;
+  primitives_count: number;
+  dead_ends_count: number;
+  cases_count: number;
+  active_missions_count: number;
+  findings_total: number;
+  findings_verified: number;
+  updated_at_ms: number;
+}
+
+export interface AssetProgram {
+  id: string;
+  name: string;
+  description: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  targets: Record<string, TargetSpec>;
+  auto_promote_high_confidence_assets: boolean;
+  osint_allowed_hosts: string[];
+  discovered_assets: Record<string, DiscoveredAsset>;
+  product_models: Record<
+    string,
+    {
+      id: string;
+      target: string;
+      current_version: number;
+      versions: Record<
+        string,
+        {
+          version: number;
+          entries: Array<{ id: string; kind: string; statement: string; basis: string }>;
+        }
+      >;
+    }
+  >;
+  invariants: Record<
+    string,
+    {
+      id: string;
+      target: string;
+      current_version: number;
+      versions: Record<string, { version: number; statement: string; conditions: string[] }>;
+    }
+  >;
+  primitives: Record<
+    string,
+    { id: string; kind: string; target: string; summary: string; verified: boolean }
+  >;
+  dead_ends: Record<string, { fingerprint: string; target: string; reason: string }>;
+  source_cases: string[];
+}
+
+export interface AssetProgramSnapshot {
+  overview: AssetProgramOverview;
+  program: AssetProgram;
+  cases: CaseOverview[];
+  findings: Array<{ case_id: string; finding: Finding }>;
+  shared_recon?: string | null;
+  shared_auth_profiles?: string | null;
+}
+
+export interface GlobalOverview {
+  version: string;
+  programs?: AssetProgramOverview[];
+  cases: CaseOverview[];
+  corrupt_cases?: Array<{ case_id: string; error: string }>;
+  active_missions: string[];
+  providers_configured: number;
+  mcp_servers_connected: number;
+  docker_available: boolean;
+}
+
+export interface ExecutionRecord {
+  id: string;
+  actor: string;
+  actor_id: string;
+  tool: string;
+  target?: string;
+  args_preview: string;
+  status: string;
+  exit_code?: number;
+  artifact_hashes: string[];
+  started_at_ms: number;
+  finished_at_ms?: number;
+  error?: string;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  execution_id: string;
+  actor: string;
+  actor_id: string;
+  action_class: string;
+  target?: string;
+  summary: string;
+  requested_at_ms: number;
+  status: { state: "pending" } | { state: "resolved"; decision: Record<string, unknown> };
+  operator_note?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "operator" | "lead" | "system";
+  content: string;
+  steering?: boolean;
+  timestamp_ms: number;
+}
+
+export interface Finding {
+  id: string;
+  title: string;
+  class: string;
+  severity_candidate: "critical" | "high" | "medium" | "low" | "info";
+  cwe?: string;
+  target: string;
+  summary: string;
+  impact: string;
+  remediation?: string;
+  artifact_hashes: string[];
+  verification: Record<string, unknown>;
+  status: "candidate" | "verified" | "signed" | "rejected";
+  proposed_by: string;
+  proposed_at_revision: number;
+  verifications: Array<{
+    id: string;
+    verifier_id: string;
+    verifier_model?: string;
+    outcome: "verified" | "falsified" | "inconclusive";
+    summary: string;
+    artifact_hashes: string[];
+    verified_at_ms: number;
+  }>;
+  signoff?: {
+    approved: boolean;
+    reason: string;
+    signed_at_revision: number;
+    merged_into?: string;
+  };
+}
+
+export interface TokenUsageSnapshot {
+  input_tokens: number;
+  output_tokens: number;
+  llm_calls: number;
+}
+
+export interface TraceActorSummary {
+  actor_id: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  errors: number;
+}
+
+export interface TraceEntry {
+  ts_ms?: number;
+  kind: "llm_call" | "tool_exec" | string;
+  actor?: string;
+  actor_id?: string;
+  intent_id?: string;
+  model?: string;
+  turn?: number;
+  latency_ms?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  prompt_chars?: number;
+  tool_calls?: string[];
+  text_preview?: string;
+  compacted?: boolean;
+  error?: string | null;
+  tool_name?: string;
+  args_preview?: string;
+  duration_ms?: number;
+  is_error?: boolean;
+  output_chars?: number;
+  folded?: boolean;
+  artifact_hash?: string | null;
+  error_preview?: string | null;
+}
+
+export interface CaseTraceReport {
+  exists: boolean;
+  llm_calls: number;
+  llm_errors: number;
+  compactions: number;
+  tool_calls: number;
+  tool_errors: number;
+  folded_outputs: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  by_actor: TraceActorSummary[];
+  recent: TraceEntry[];
+  recon_state?: string | null;
+  auth_profiles?: string | null;
+}
+
+export interface AuthProfileEntry {
+  id: string;
+  role: string;
+  header_name: string;
+  header_value: string;
+  notes?: string;
+}
+
+export interface CuratorJobStatus {
+  running: boolean;
+  phase: string;
+  batches_done: number;
+  batches_total: number;
+  merged_count: number;
+  updated_count: number;
+  archived_count: number;
+  active_findings_after: number;
+  last_error?: string | null;
+  updated_at_ms: number;
+}
+
+export interface CaseSnapshot {
+  mission_running: boolean;
+  token_usage?: TokenUsageSnapshot;
+  curator_status?: CuratorJobStatus;
+  overview: CaseOverview;
+  program?: AssetProgram | null;
+  state: {
+    case_id: string;
+    program_id?: string;
+    focus_targets?: string[];
+    objective: string;
+    revision: number;
+    operational_state: string;
+    targets: Record<string, TargetSpec>;
+    discovered_assets?: Record<string, DiscoveredAsset>;
+    policy: BoundaryPolicy;
+    executions: Record<string, ExecutionRecord>;
+    approvals: Record<string, ApprovalRequest>;
+    crystallized_tools: Record<
+      string,
+      {
+        id: string;
+        name: string;
+        description: string;
+        entrypoint: string;
+        content_hash?: string;
+        usage: string;
+        created_by: string;
+      }
+    >;
+    chat_messages: ChatMessage[];
+    product_models: Record<
+      string,
+      {
+        id: string;
+        target: string;
+        current_version: number;
+        versions: Record<
+          string,
+          {
+            version: number;
+            entries: Array<{ id: string; kind: string; statement: string; basis: string }>;
+          }
+        >;
+      }
+    >;
+    invariants: Record<
+      string,
+      {
+        id: string;
+        target: string;
+        current_version: number;
+        versions: Record<string, { version: number; statement: string; conditions: string[] }>;
+      }
+    >;
+    hypotheses: Record<
+      string,
+      {
+        id: string;
+        target: string;
+        title: string;
+        mechanism: string;
+        status: string;
+        competing_hypothesis_ids: string[];
+        falsification_conditions: string[];
+      }
+    >;
+    goals?: Record<string, Goal>;
+    intents: Record<
+      string,
+      {
+        id: string;
+        title: string;
+        description: string;
+        kind: string;
+        target?: string;
+        priority: number;
+        status: string;
+        claimed_by?: string;
+        depends_on_intent_ids?: string[];
+        required_capabilities?: string[];
+        source_primitive_ids: string[];
+        fills_gap_ids: string[];
+        outcome_summary?: string;
+        evidence_artifact_hashes?: string[];
+        attempt_count?: number;
+        escalation_tier?: number;
+        /** Intent this one continues; the next worker inherits its capsule. */
+        parent_intent_id?: string | null;
+        /** Capsule (content-addressed artifact) left by the last finished attempt. */
+        lineage_capsule_hash?: string | null;
+      }
+    >;
+    primitives: Record<
+      string,
+      {
+        id: string;
+        kind: string;
+        target: string;
+        summary: string;
+        verified: boolean;
+        artifact_hashes?: string[];
+      }
+    >;
+    gaps: Record<
+      string,
+      {
+        id: string;
+        target: string;
+        description: string;
+        required_capability: string;
+        status: string;
+        bridged_by_primitive_ids: string[];
+      }
+    >;
+    dead_ends: Record<string, { fingerprint: string; target: string; reason: string }>;
+    findings: Record<string, Finding>;
+  };
+  stale_references: Array<{
+    owner_kind: string;
+    owner_id: string;
+    referenced_kind: string;
+    referenced_id: string;
+    referenced_version: number;
+    current_version: number;
+  }>;
+  graph: AttackGraphView;
+}
+
+export interface AttackGraphView {
+  case_id: string;
+  revision: number;
+  nodes: Array<{ id: string; kind: string; label: string; status: string }>;
+  edges: Array<{ from: string; to: string; relation: string }>;
+}
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  kind: "open_ai_compatible" | "anthropic" | "gemini";
+  base_url: string;
+  api_key: string;
+  default_model: string;
+  fast_model?: string;
+}
+
+export interface McpServerConfig {
+  name: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+}
+
+export interface MindPalaceHit {
+  id: string;
+  kind: string;
+  title: string;
+  class: string;
+  mechanism: string;
+  invariant_pattern: string;
+  tags: string[];
+  source_case_id: string;
+  expires_at_ms: number;
+}
+
+// --- Endpoint coverage ledger (P4-ENDPOINT-LEDGER) ---
+export type EndpointSignal =
+  | "allowed"
+  | "auth_wall"
+  | "not_found"
+  | "client_error"
+  | "server_error"
+  | "soft_404"
+  | "waf_block"
+  | "denied"
+  | "transport_error"
+  | "discovered";
+
+export interface EndpointRoleOutcome {
+  status: number | null;
+  signal: EndpointSignal;
+  /** False while every request for this role was self-reported by a script. */
+  on_wire: boolean;
+  request_count: number;
+  artifact_hash?: string | null;
+  last_seen_revision: number;
+  last_seen_at_ms: number;
+}
+
+export interface EndpointVectorCoverage {
+  /** "" is the plain path; other keys are "param:<name>" or "op:<operation>". */
+  roles: Record<string, EndpointRoleOutcome>;
+}
+
+export interface EndpointMethodCoverage {
+  vectors: Record<string, EndpointVectorCoverage>;
+  request_count: number;
+  last_status: number | null;
+  statuses: number[];
+}
+
+export interface EndpointCoverageNode {
+  key: string;
+  origin: string;
+  path_template: string;
+  first_seen_revision: number;
+  last_seen_revision: number;
+  /** "*" marks a route known from a bundle or route list that was never requested. */
+  methods: Record<string, EndpointMethodCoverage>;
+  provenance: string[];
+  intent_ids?: string[];
+  denied_attempts: number;
+}
+
+export interface EndpointCoverageView {
+  case_id: string;
+  revision: number;
+  total: number;
+  unprobed: number;
+  single_role: number;
+  self_reported_only: number;
+  denied_attempts: number;
+  endpoints: EndpointCoverageNode[];
+}

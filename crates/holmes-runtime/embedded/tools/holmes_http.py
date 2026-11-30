@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""holmes_http -- request helper for scripts run inside a Holmes v4 Case sandbox.
+
+Every request made through :func:`request` is also appended as one JSON line to the
+file named by the environment variable ``HOLMES_HTTP_RECEIPTS`` (the sandbox sets it
+per intent). After the script exits, the Holmes runtime harvests those lines and folds
+them into the Case's endpoint ledger, so traffic sent by a custom script is no longer
+invisible to the planner.
+
+The receipts are SELF-REPORTED evidence: the runtime did not see these exchanges on
+the wire, so they can be listed as coverage but never cited as proof of a
+vulnerability. Prefer the native ``http_batch`` / ``http_request`` tools whenever the
+target does not need custom signing, encryption, or multi-step stateful logic.
+
+    import holmes_http
+    r = holmes_http.request("GET", "https://app.example.com/api/orders/1002",
+                            role="user_a", headers={"Authorization": "Bearer ..."})
+    print(r.status_code, r.text[:200])
+
+Only the standard library is used. Proxy settings (``HTTP_PROXY`` / ``HTTPS_PROXY`` /
+``NO_PROXY``) are honoured, so the Case EgressProxy still gates and captures traffic.
+"""
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+__all__ = ["request", "Response", "holmes_get", "holmes_post"]
+
+_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
+
+def _receipt(record):
+    """Append one JSON line to the receipt file. Never raises: a broken receipt must
+    not break the caller's script."""
+    path = os.environ.get("HOLMES_HTTP_RECEIPTS")
+    if not path:
+        return
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        line = json.dumps(record, ensure_ascii=True, separators=(",", ":"))
+        # One write of a short line in append mode is atomic on POSIX, so threads in a
+        # ThreadPoolExecutor never interleave partial lines.
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
+
+
+class Response(object):
+    def __init__(self, status_code, body, headers):
+        self.status_code = status_code
+        self.text = body
+        self.headers = dict((k.lower(), v) for k, v in headers.items())
+        self.content = body.encode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+    def __repr__(self):
+        return "<holmes_http.Response %s>" % self.status_code
+
+
+def request(method, url, headers=None, body=None, role="none", timeout=15):
+    """Send one HTTP request and return a :class:`Response`.
+
+    ``role`` is the credential-vault identity the request runs as (for example
+    ``"user_a"``); it is a label for the endpoint ledger, credentials themselves go in
+    ``headers``. ``body`` may be a ``str`` or ``bytes``.
+    """
+    method = str(method).upper()
+    if method not in _METHODS:
+        raise ValueError("unsupported HTTP method: %s" % method)
+    data = body.encode("utf-8") if isinstance(body, str) else body
+    req = urllib.request.Request(url, data=data, method=method)
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    started = time.time()
+
+    def emit(status, raw, hdrs):
+        _receipt({
+            "ts": int(started * 1000),
+            "method": method,
+            "url": url,
+            "status": int(status),
+            "role": str(role)[:64],
+            "content_type": (hdrs.get("Content-Type") or "")[:128] or None,
+            "body_len": len(raw),
+            "duration_ms": int((time.time() - started) * 1000),
+        })
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            text = raw.decode("utf-8", "replace")
+            emit(resp.status, raw, resp.headers)
+            return Response(resp.status, text, resp.headers)
+    except urllib.error.HTTPError as err:
+        raw = err.read()
+        text = raw.decode("utf-8", "replace")
+        # Local refusal from Holmes EgressProxy never reached the target and is already
+        # recorded as `Denied` on the ledger; do not misreport it as a target 403 AuthWall.
+        blocked_by_proxy = (
+            err.headers.get("X-Holmes-Proxy-Blocked") == "1"
+            or (err.code == 403 and b"blocked by Holmes boundary policy" in raw)
+        )
+        if not blocked_by_proxy:
+            emit(err.code, raw, err.headers)
+        return Response(err.code, text, err.headers)
+    # Transport errors (DNS, refused, timeout) are re-raised and produce no receipt:
+    # as far as this script can tell nothing reached the target.
+
+
+def holmes_get(url, role="none", headers=None, timeout=15):
+    return request("GET", url, headers=headers, role=role, timeout=timeout)
+
+
+def holmes_post(url, body=None, role="none", headers=None, timeout=15):
+    return request("POST", url, headers=headers, body=body, role=role, timeout=timeout)

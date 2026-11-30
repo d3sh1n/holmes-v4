@@ -1,0 +1,280 @@
+//! Compact, high-cohesion event set and hash-chained ledger framing for Holmes v4.
+
+use serde::{Deserialize, Serialize};
+
+use crate::cognition::{
+    CognitionNote, DeadEnd, Gap, Goal, Hypothesis, ImplementationAssumption, Intent, Invariant,
+    Primitive, ProductModel,
+};
+use crate::mind_palace::EpisodicCard;
+use crate::model::{
+    ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, ChatMessage,
+    CrystallizedTool, DiscoveredAsset, EndpointObservation, ExecutionRecord, Finding,
+    FindingCurationPatch, TargetSpec, VerificationReceipt,
+};
+
+/// One tamper-evident line in `events.jsonl`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LedgerEntry {
+    pub revision: u64,
+    pub timestamp_ms: u64,
+    pub prev_hash: String,
+    pub hash: String,
+    pub actor: ActorRole,
+    pub actor_id: String,
+    pub event: Event,
+}
+
+impl LedgerEntry {
+    pub const GENESIS_PREV_HASH: &'static str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Deterministic BLAKE3 digest binding revision, clock, actor, previous hash, and payload.
+    pub fn compute_hash(
+        revision: u64,
+        timestamp_ms: u64,
+        prev_hash: &str,
+        actor: ActorRole,
+        actor_id: &str,
+        event: &Event,
+    ) -> crate::Result<String> {
+        let payload =
+            serde_json::to_vec(&(revision, timestamp_ms, prev_hash, actor, actor_id, event))?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"holmes-v4-ledger-entry\0");
+        hasher.update(&payload);
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    pub fn verify_hash(&self) -> crate::Result<bool> {
+        let expected = Self::compute_hash(
+            self.revision,
+            self.timestamp_ms,
+            &self.prev_hash,
+            self.actor,
+            &self.actor_id,
+            &self.event,
+        )?;
+        Ok(self.hash == expected)
+    }
+
+    /// Forward-compatible tamper verification against the exact raw JSON `"event"` bytes
+    /// stored on disk. Prevents schema evolution (adding `#[serde(default)]` fields to
+    /// `BoundaryPolicy`, `TargetSpec`, `Finding`, etc.) from invalidating historical ledgers
+    /// while still detecting any single-byte modification in `events.jsonl`.
+    pub fn verify_raw_line(line: &str) -> crate::Result<bool> {
+        #[derive(Deserialize)]
+        struct RawLedgerLine<'a> {
+            revision: u64,
+            timestamp_ms: u64,
+            prev_hash: &'a str,
+            hash: &'a str,
+            actor: ActorRole,
+            actor_id: &'a str,
+            #[serde(borrow)]
+            event: &'a serde_json::value::RawValue,
+        }
+        let raw: RawLedgerLine<'_> = serde_json::from_str(line)?;
+        let payload = serde_json::to_vec(&(
+            raw.revision,
+            raw.timestamp_ms,
+            raw.prev_hash,
+            raw.actor,
+            raw.actor_id,
+            raw.event,
+        ))?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"holmes-v4-ledger-entry\0");
+        hasher.update(&payload);
+        let expected = hasher.finalize().to_hex().to_string();
+        Ok(raw.hash == expected)
+    }
+}
+
+/// Complete Holmes v4 event vocabulary (~24 high-cohesion events replacing v3's 80+ bureaucratic events).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    // --- Lifecycle & Boundary ---
+    CaseOpened {
+        case_id: String,
+        objective: String,
+        targets: Vec<TargetSpec>,
+        policy: BoundaryPolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        focus_targets: Vec<String>,
+    },
+    ProgramLinked {
+        program_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        focus_targets: Vec<String>,
+    },
+    TargetsUpdated {
+        add: Vec<TargetSpec>,
+        remove_keys: Vec<String>,
+        reason: String,
+    },
+    AssetDiscovered {
+        asset: DiscoveredAsset,
+    },
+    AssetDecisionRecorded {
+        asset_id: String,
+        approve: bool,
+        reason: String,
+    },
+    PolicyUpdated {
+        policy: BoundaryPolicy,
+        reason: String,
+    },
+    CasePaused {
+        reason: String,
+    },
+    CaseResumed {
+        reason: String,
+    },
+    CaseStopped {
+        reason: String,
+    },
+    CaseReopened {
+        reason: String,
+    },
+
+    // --- Automatic Runtime Capture & Risk Gate #1 ---
+    ArtifactRegistered {
+        meta: ArtifactMeta,
+    },
+    ExecutionRecorded {
+        record: ExecutionRecord,
+    },
+    /// Batched endpoint observations that are not tied to a single execution:
+    /// script self-receipts (`source = "script"`) and routes learned from a bundle or
+    /// route list without being requested (`source = "discovered"`). On-wire requests
+    /// ride on `ExecutionRecorded` instead, so they cost no extra append.
+    EndpointsObserved {
+        observations: Vec<EndpointObservation>,
+        source: String,
+    },
+    ApprovalRequested {
+        request: ApprovalRequest,
+    },
+    ApprovalResolved {
+        request_id: String,
+        decision: ApprovalDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_note: Option<String>,
+    },
+    ToolCrystallized {
+        tool: CrystallizedTool,
+    },
+
+    // --- Interactive Chat & Steering ---
+    ChatMessageRecorded {
+        message: ChatMessage,
+    },
+
+    // --- Lightweight Business-Logic Cognition & Stale-Ref Chain ---
+    ProductModelUpserted {
+        model: ProductModel,
+    },
+    InvariantUpserted {
+        invariant: Invariant,
+    },
+    AssumptionUpserted {
+        assumption: ImplementationAssumption,
+    },
+    HypothesisUpserted {
+        hypothesis: Hypothesis,
+    },
+    CognitionNoteRecorded {
+        note: CognitionNote,
+    },
+
+    // --- Dual-Frequency & Gen-4 Bidirectional Blackboard ---
+    GoalUpserted {
+        goal: Goal,
+    },
+    IntentUpserted {
+        intent: Intent,
+    },
+    IntentClaimed {
+        intent_id: String,
+        worker_id: String,
+        lease_expires_at_ms: u64,
+    },
+    PrimitiveRecorded {
+        primitive: Primitive,
+    },
+    GapUpserted {
+        gap: Gap,
+    },
+    DeadEndRecorded {
+        dead_end: DeadEnd,
+    },
+
+    // --- Truth Gate #2: Multi-Domain Verifiable Findings ---
+    FindingProposed {
+        finding: Finding,
+    },
+    FindingCurated {
+        patch: FindingCurationPatch,
+    },
+    FindingVerified {
+        receipt: VerificationReceipt,
+    },
+    FindingSigned {
+        finding_id: String,
+        approved: bool,
+        reason: String,
+    },
+
+    // --- Cross-Case Prior Memory ---
+    MindPalaceLinked {
+        directory: String,
+    },
+    EpisodicCardImported {
+        card: EpisodicCard,
+    },
+}
+
+impl Event {
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            Self::CaseOpened { .. } => "case_opened",
+            Self::ProgramLinked { .. } => "program_linked",
+            Self::TargetsUpdated { .. } => "targets_updated",
+            Self::AssetDiscovered { .. } => "asset_discovered",
+            Self::AssetDecisionRecorded { .. } => "asset_decision_recorded",
+            Self::PolicyUpdated { .. } => "policy_updated",
+            Self::CasePaused { .. } => "case_paused",
+            Self::CaseResumed { .. } => "case_resumed",
+            Self::CaseStopped { .. } => "case_stopped",
+            Self::CaseReopened { .. } => "case_reopened",
+            Self::ArtifactRegistered { .. } => "artifact_registered",
+            Self::ExecutionRecorded { .. } => "execution_recorded",
+            Self::EndpointsObserved { .. } => "endpoints_observed",
+            Self::ApprovalRequested { .. } => "approval_requested",
+            Self::ApprovalResolved { .. } => "approval_resolved",
+            Self::ToolCrystallized { .. } => "tool_crystallized",
+            Self::ChatMessageRecorded { .. } => "chat_message_recorded",
+            Self::ProductModelUpserted { .. } => "product_model_upserted",
+            Self::InvariantUpserted { .. } => "invariant_upserted",
+            Self::AssumptionUpserted { .. } => "assumption_upserted",
+            Self::HypothesisUpserted { .. } => "hypothesis_upserted",
+            Self::CognitionNoteRecorded { .. } => "cognition_note_recorded",
+            Self::GoalUpserted { .. } => "goal_upserted",
+            Self::IntentUpserted { .. } => "intent_upserted",
+            Self::IntentClaimed { .. } => "intent_claimed",
+            Self::PrimitiveRecorded { .. } => "primitive_recorded",
+            Self::GapUpserted { .. } => "gap_upserted",
+            Self::DeadEndRecorded { .. } => "dead_end_recorded",
+            Self::FindingProposed { .. } => "finding_proposed",
+            Self::FindingCurated { .. } => "finding_curated",
+            Self::FindingVerified { .. } => "finding_verified",
+            Self::FindingSigned { .. } => "finding_signed",
+            Self::MindPalaceLinked { .. } => "mind_palace_linked",
+            Self::EpisodicCardImported { .. } => "episodic_card_imported",
+        }
+    }
+}

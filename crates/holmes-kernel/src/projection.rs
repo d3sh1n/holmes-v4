@@ -1,0 +1,1609 @@
+//! Read-only projections & queries for Holmes v4:
+//! - `CaseOverview` (O(1) multi-Case dashboard & SSE summary)
+//! - `EventQuery` / `EventQueryPage` / `EventRecordView` (structured event feed)
+//! - `AnchorView` & `BlackboardView` (compact resumable recovery)
+//! - `ScopedContextLens` (per-Worker focused neighborhood projection — cuts token bloat 70–80%)
+//! - `AttackGraphView` (nodes + edges for interactive Web UI graph)
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::cognition::{
+    CognitionNote, DeadEnd, Gap, GapStatus, Goal, Hypothesis, HypothesisStatus,
+    ImplementationAssumption, Intent, IntentStatus, Invariant, NoteKind, Primitive, ProductModel,
+    StaleReference,
+};
+use crate::events::{Event, LedgerEntry};
+use crate::model::{
+    ActorRole, ApprovalStatus, CaseOperationalState, CrystallizedTool, DiscoveredAsset,
+    EndpointCoverageNode, FindingStatus, SandboxMode, TargetSpec,
+};
+use crate::state::CaseState;
+
+const MAX_EVENT_QUERY_LIMIT: usize = 500;
+const MAX_SUMMARY_PREVIEW_BYTES: usize = 200;
+
+const MAX_BB_GOALS: usize = 20;
+const MAX_BB_MODELS: usize = 15;
+const MAX_BB_INVARIANTS: usize = 30;
+const MAX_BB_ASSUMPTIONS: usize = 30;
+const MAX_BB_HYPOTHESES: usize = 30;
+const MAX_BB_INTENTS: usize = 40;
+const MAX_BB_PRIMITIVES: usize = 40;
+const MAX_BB_GAPS: usize = 30;
+const MAX_BB_DEAD_ENDS: usize = 40;
+const MAX_BB_TOOLS: usize = 25;
+const MAX_BB_HINTS: usize = 20;
+const MAX_BB_STALE: usize = 30;
+
+fn parse_target_host_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        let u = Url::parse(s).ok()?;
+        let host = u.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
+        return Some((host, u.port_or_known_default()));
+    }
+    if s.starts_with("repo:")
+        || s.starts_with("binary:")
+        || s.starts_with("lab:")
+        || s.starts_with("org:")
+        || s.starts_with("*.")
+    {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = rest[..end].to_ascii_lowercase();
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok());
+        return Some((host, port));
+    }
+    if let Some((h, p)) = s.rsplit_once(':')
+        && !h.contains(':')
+        && !h.contains('/')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return Some((h.to_ascii_lowercase(), Some(port)));
+    }
+    if !s.contains('/') && !s.chars().any(char::is_whitespace) {
+        return Some((s.to_ascii_lowercase(), None));
+    }
+    None
+}
+
+pub(crate) fn targets_match(
+    candidate: &str,
+    focus: &str,
+    consolidated_hosts: &BTreeSet<String>,
+) -> bool {
+    let focus_trim = focus.trim().trim_end_matches('/');
+    if focus_trim.is_empty() || focus_trim == "*" {
+        return true;
+    }
+    let cand_trim = candidate.trim().trim_end_matches('/');
+    if cand_trim.eq_ignore_ascii_case(focus_trim) {
+        return true;
+    }
+    if let (Some((h1, p1)), Some((h2, p2))) = (
+        parse_target_host_port(cand_trim),
+        parse_target_host_port(focus_trim),
+    ) {
+        if h1 != h2 {
+            return false;
+        }
+        if p1.is_none() || p2.is_none() || p1 == p2 {
+            return true;
+        }
+        if consolidated_hosts.contains(&h1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn clip_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &text[..cut])
+}
+
+/// Compact metadata view of one verified ledger entry (exhaustive match, zero JSON DOM overhead).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EventRecordView {
+    pub revision: u64,
+    pub timestamp_ms: u64,
+    pub actor: ActorRole,
+    pub actor_id: String,
+    pub event_type: String,
+    pub subject_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_hashes: Vec<String>,
+}
+
+pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView {
+    let mut artifacts = Vec::new();
+    let (subject_id, target, summary): (String, Option<String>, String) = match &entry.event {
+        Event::CaseOpened {
+            case_id, objective, ..
+        } => (case_id.clone(), None, objective.clone()),
+        Event::ProgramLinked {
+            program_id,
+            focus_targets,
+        } => (
+            program_id.clone(),
+            focus_targets.first().cloned(),
+            format!("linked to asset program '{program_id}'"),
+        ),
+        Event::TargetsUpdated {
+            add,
+            remove_keys,
+            reason,
+        } => (
+            String::new(),
+            add.first().map(|t| t.canonical_key()),
+            format!("+{} -{} targets: {reason}", add.len(), remove_keys.len()),
+        ),
+        Event::AssetDiscovered { asset } => {
+            artifacts.extend(asset.artifact_hashes.iter().cloned());
+            (
+                asset.id.clone(),
+                Some(asset.target.canonical_key()),
+                format!(
+                    "[{:?}] {} via {} ({})",
+                    asset.confidence,
+                    asset.target.canonical_key(),
+                    asset.source,
+                    asset.attribution_evidence
+                ),
+            )
+        }
+        Event::AssetDecisionRecorded {
+            asset_id,
+            approve,
+            reason,
+        } => (
+            asset_id.clone(),
+            None,
+            format!(
+                "{}: {reason}",
+                if *approve { "promoted" } else { "rejected" }
+            ),
+        ),
+        Event::PolicyUpdated { reason, .. } => (String::new(), None, reason.clone()),
+        Event::CasePaused { reason }
+        | Event::CaseResumed { reason }
+        | Event::CaseStopped { reason }
+        | Event::CaseReopened { reason } => (String::new(), None, reason.clone()),
+        Event::ArtifactRegistered { meta } => {
+            artifacts.push(meta.hash.clone());
+            (
+                meta.hash.clone(),
+                None,
+                format!(
+                    "{} ({}, {} bytes)",
+                    meta.label, meta.media_type, meta.byte_len
+                ),
+            )
+        }
+        Event::ExecutionRecorded { record } => {
+            artifacts.extend(record.artifact_hashes.iter().cloned());
+            (
+                record.id.clone(),
+                record.target.clone(),
+                format!(
+                    "{} [{:?}] {}",
+                    record.tool, record.status, record.args_preview
+                ),
+            )
+        }
+        Event::EndpointsObserved {
+            observations,
+            source,
+        } => {
+            artifacts.extend(observations.iter().filter_map(|o| o.artifact_hash.clone()));
+            (
+                String::new(),
+                observations.first().map(|o| o.origin.clone()),
+                format!("{source}: {} endpoint observation(s)", observations.len()),
+            )
+        }
+        Event::ApprovalRequested { request } => {
+            if let Some(h) = &request.details_artifact_hash {
+                artifacts.push(h.clone());
+            }
+            (
+                request.id.clone(),
+                request.target.clone(),
+                format!("[{:?}] {}", request.action_class, request.summary),
+            )
+        }
+        Event::ApprovalResolved {
+            request_id,
+            decision,
+            ..
+        } => (request_id.clone(), None, format!("{decision:?}")),
+        Event::ToolCrystallized { tool } => {
+            artifacts.push(tool.content_hash.clone());
+            (
+                tool.id.clone(),
+                tool.target.clone(),
+                format!("{} ({}) — {}", tool.name, tool.entrypoint, tool.description),
+            )
+        }
+        Event::ChatMessageRecorded { message } => {
+            artifacts.extend(message.artifact_hashes.iter().cloned());
+            (
+                message.id.clone(),
+                None,
+                format!("[{:?}] {}", message.role, message.content),
+            )
+        }
+        Event::ProductModelUpserted { model } => (
+            format!("{}@v{}", model.id, model.version),
+            Some(model.target.clone()),
+            format!("{} entries", model.entries.len()),
+        ),
+        Event::InvariantUpserted { invariant } => {
+            artifacts.extend(invariant.artifact_hashes.iter().cloned());
+            (
+                format!("{}@v{}", invariant.id, invariant.version),
+                Some(invariant.target.clone()),
+                invariant.statement.clone(),
+            )
+        }
+        Event::AssumptionUpserted { assumption } => {
+            artifacts.extend(assumption.artifact_hashes.iter().cloned());
+            (
+                format!("{}@v{}", assumption.id, assumption.version),
+                Some(assumption.target.clone()),
+                assumption.statement.clone(),
+            )
+        }
+        Event::HypothesisUpserted { hypothesis } => {
+            artifacts.extend(hypothesis.supporting_artifacts.iter().cloned());
+            artifacts.extend(hypothesis.contrary_artifacts.iter().cloned());
+            (
+                hypothesis.id.clone(),
+                Some(hypothesis.target.clone()),
+                format!("[{:?}] {}", hypothesis.status, hypothesis.title),
+            )
+        }
+        Event::CognitionNoteRecorded { note } => {
+            artifacts.extend(note.artifact_hashes.iter().cloned());
+            (
+                note.id.clone(),
+                note.target.clone(),
+                format!("[{:?}] {}", note.kind, note.content),
+            )
+        }
+        Event::GoalUpserted { goal } => (
+            goal.id.clone(),
+            goal.target.clone(),
+            format!("[{:?}] {}", goal.status, goal.title),
+        ),
+        Event::IntentUpserted { intent } => (
+            intent.id.clone(),
+            intent.target.clone(),
+            format!(
+                "[{:?}/{:?} p={}] {}",
+                intent.kind, intent.status, intent.priority, intent.title
+            ),
+        ),
+        Event::IntentClaimed {
+            intent_id,
+            worker_id,
+            ..
+        } => (intent_id.clone(), None, format!("claimed by {worker_id}")),
+        Event::PrimitiveRecorded { primitive } => {
+            artifacts.extend(primitive.artifact_hashes.iter().cloned());
+            (
+                primitive.id.clone(),
+                Some(primitive.target.clone()),
+                format!("[{}] {}", primitive.kind, primitive.summary),
+            )
+        }
+        Event::GapUpserted { gap } => (
+            gap.id.clone(),
+            Some(gap.target.clone()),
+            format!("[{:?}] need: {}", gap.status, gap.required_capability),
+        ),
+        Event::DeadEndRecorded { dead_end } => {
+            artifacts.extend(dead_end.artifact_hashes.iter().cloned());
+            (
+                dead_end.fingerprint.clone(),
+                Some(dead_end.target.clone()),
+                dead_end.reason.clone(),
+            )
+        }
+        Event::FindingProposed { finding } => {
+            artifacts.extend(finding.artifact_hashes.iter().cloned());
+            (
+                finding.id.clone(),
+                Some(finding.target.clone()),
+                format!(
+                    "[{:?}/{:?}] {}",
+                    finding.severity_candidate, finding.class, finding.title
+                ),
+            )
+        }
+        Event::FindingCurated { patch } => {
+            artifacts.extend(patch.add_artifact_hashes.iter().cloned());
+            let summary = if let Some(ref into) = patch.merged_into {
+                format!("curated: merged into `{into}`")
+            } else if let Some(ref r) = patch.archive_reason {
+                format!("curated: archived ({r})")
+            } else {
+                format!(
+                    "curated: updated {}",
+                    patch.title.as_deref().unwrap_or(&patch.finding_id)
+                )
+            };
+            (patch.finding_id.clone(), patch.target.clone(), summary)
+        }
+        Event::FindingVerified { receipt } => {
+            artifacts.extend(receipt.artifact_hashes.iter().cloned());
+            (
+                receipt.finding_id.clone(),
+                None,
+                format!("[{:?}] {}", receipt.outcome, receipt.summary),
+            )
+        }
+        Event::FindingSigned {
+            finding_id,
+            approved,
+            reason,
+        } => (
+            finding_id.clone(),
+            None,
+            format!(
+                "{}: {reason}",
+                if *approved { "signed" } else { "rejected" }
+            ),
+        ),
+        Event::MindPalaceLinked { directory } => (String::new(), None, directory.clone()),
+        Event::EpisodicCardImported { card } => (
+            card.id.clone(),
+            None,
+            format!("[{:?}] {}", card.class, card.title),
+        ),
+    };
+
+    EventRecordView {
+        revision: entry.revision,
+        timestamp_ms: entry.timestamp_ms,
+        actor: entry.actor,
+        actor_id: entry.actor_id.clone(),
+        event_type: entry.event.event_type().to_string(),
+        subject_id,
+        target,
+        summary: clip_utf8(&summary, MAX_SUMMARY_PREVIEW_BYTES),
+        artifact_hashes: artifacts,
+    }
+}
+
+/// Filter & pagination parameters for `CaseStore::query_events`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EventQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_types: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<ActorRole>,
+    #[serde(default)]
+    pub has_artifacts_only: bool,
+    #[serde(default)]
+    pub newest_first: bool,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EventQueryPage {
+    pub case_id: String,
+    pub head_revision: u64,
+    pub head_hash: String,
+    pub total_matching: usize,
+    pub events: Vec<EventRecordView>,
+    pub has_more: bool,
+}
+
+pub(crate) fn run_event_query(
+    state: &CaseState,
+    views: &[EventRecordView],
+    query: &EventQuery,
+) -> EventQueryPage {
+    let limit = if query.limit == 0 {
+        100
+    } else {
+        query.limit.min(MAX_EVENT_QUERY_LIMIT)
+    };
+    let matches = |ev: &&EventRecordView| -> bool {
+        if let Some(since) = query.since_revision
+            && ev.revision <= since
+        {
+            return false;
+        }
+        if let Some(before) = query.before_revision
+            && ev.revision >= before
+        {
+            return false;
+        }
+        if let Some(types) = &query.event_types
+            && !types.contains(&ev.event_type)
+        {
+            return false;
+        }
+        if let Some(target) = &query.target
+            && ev.target.as_deref() != Some(target.as_str())
+        {
+            return false;
+        }
+        if let Some(actor) = query.actor
+            && ev.actor != actor
+        {
+            return false;
+        }
+        if query.has_artifacts_only && ev.artifact_hashes.is_empty() {
+            return false;
+        }
+        true
+    };
+
+    let filtered: Vec<&EventRecordView> = views.iter().filter(matches).collect();
+    let total_matching = filtered.len();
+    let events: Vec<EventRecordView> = if query.newest_first {
+        filtered.into_iter().rev().take(limit).cloned().collect()
+    } else {
+        filtered.into_iter().take(limit).cloned().collect()
+    };
+    let has_more = total_matching > events.len();
+    EventQueryPage {
+        case_id: state.case_id.clone(),
+        head_revision: state.revision,
+        head_hash: state.head_hash.clone(),
+        total_matching,
+        events,
+        has_more,
+    }
+}
+
+/// Single-call summary for multi-Case Web dashboards, tables, and live SSE pulses.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CaseOverview {
+    pub case_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_targets: Vec<String>,
+    pub objective: String,
+    pub revision: u64,
+    pub head_hash: String,
+    pub operational_state: CaseOperationalState,
+    pub sandbox: SandboxMode,
+    pub target_keys: Vec<String>,
+    #[serde(default)]
+    pub target_labels: Vec<String>,
+    pub executions_count: usize,
+    pub artifacts_count: usize,
+    pub crystallized_tools_count: usize,
+    pub product_models_count: usize,
+    pub invariants_count: usize,
+    pub hypotheses_count: usize,
+    #[serde(default)]
+    pub goals_count: usize,
+    pub open_intents_count: usize,
+    pub primitives_count: usize,
+    pub open_gaps_count: usize,
+    pub dead_ends_count: usize,
+    pub stale_references_count: usize,
+    pub pending_approvals_count: usize,
+    #[serde(default)]
+    pub pending_assets_count: usize,
+    pub findings_total: usize,
+    pub findings_verified: usize,
+    pub findings_signed: usize,
+    #[serde(default)]
+    pub endpoints_tracked: usize,
+    /// Endpoints known from bundles or route lists that no request has reached yet.
+    #[serde(default)]
+    pub endpoints_unprobed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_event: Option<EventRecordView>,
+}
+
+pub(crate) fn build_case_overview(
+    state: &CaseState,
+    latest_event: Option<EventRecordView>,
+) -> CaseOverview {
+    let findings_verified = state
+        .findings
+        .values()
+        .filter(|f| matches!(f.status, FindingStatus::Verified | FindingStatus::Signed))
+        .count();
+    let findings_signed = state
+        .findings
+        .values()
+        .filter(|f| f.status == FindingStatus::Signed)
+        .count();
+    let open_gaps_count = state
+        .gaps
+        .values()
+        .filter(|g| g.status == GapStatus::Open)
+        .count();
+    CaseOverview {
+        case_id: state.case_id.clone(),
+        program_id: state.program_id.clone(),
+        focus_targets: state.focus_targets.clone(),
+        objective: state.objective.clone(),
+        revision: state.revision,
+        head_hash: state.head_hash.clone(),
+        operational_state: state.operational_state,
+        sandbox: state.policy.sandbox.clone(),
+        target_keys: state.targets.keys().cloned().collect(),
+        target_labels: state
+            .targets
+            .values()
+            .map(TargetSpec::display_label)
+            .collect(),
+        executions_count: state.executions.len(),
+        artifacts_count: state.artifacts.len(),
+        crystallized_tools_count: state.crystallized_tools.len(),
+        product_models_count: state.product_models.len(),
+        invariants_count: state.invariants.len(),
+        hypotheses_count: state.hypotheses.len(),
+        goals_count: state.goals.len(),
+        open_intents_count: state.open_intents_count(),
+        primitives_count: state.primitives.len(),
+        open_gaps_count,
+        dead_ends_count: state.dead_ends.len(),
+        stale_references_count: state.stale_references().len(),
+        pending_approvals_count: state.pending_approvals_count(),
+        pending_assets_count: state.pending_assets_count(),
+        findings_total: state
+            .findings
+            .values()
+            .filter(|f| f.status != FindingStatus::Rejected)
+            .count(),
+        findings_verified,
+        findings_signed,
+        endpoints_tracked: state.endpoints.len(),
+        endpoints_unprobed: state
+            .endpoints
+            .values()
+            .filter(|node| node.unprobed())
+            .count(),
+        latest_event,
+    }
+}
+
+/// Minimal session-resume anchor injected after context compaction or agent restart.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AnchorView {
+    pub case_id: String,
+    pub objective: String,
+    pub revision: u64,
+    pub head_hash: String,
+    pub operational_state: CaseOperationalState,
+    pub targets: Vec<String>,
+    pub pending_approvals: usize,
+    pub open_intents: usize,
+    pub open_gaps: usize,
+    pub stale_references: usize,
+    pub findings_summary: String,
+}
+
+/// Compact global cognitive blackboard for Lead & Async Strategist.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct BlackboardView {
+    pub anchor: AnchorView,
+    pub goals: Vec<Goal>,
+    pub product_models: Vec<ProductModel>,
+    pub invariants: Vec<Invariant>,
+    pub assumptions: Vec<ImplementationAssumption>,
+    pub active_hypotheses: Vec<Hypothesis>,
+    pub open_intents: Vec<Intent>,
+    pub primitives: Vec<Primitive>,
+    pub open_gaps: Vec<Gap>,
+    pub dead_ends: Vec<DeadEnd>,
+    pub crystallized_tools: Vec<CrystallizedTool>,
+    pub operator_hints: Vec<CognitionNote>,
+    pub stale_references: Vec<StaleReference>,
+}
+
+/// Gen-3/4 per-Worker focused context projection: feeds ONLY the target
+/// neighborhood relevant to a worker's active task (cuts token bloat 70–80%).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ScopedContextLens {
+    pub case_id: String,
+    pub objective: String,
+    pub revision: u64,
+    pub focus_target: String,
+    pub product_models: Vec<ProductModel>,
+    pub invariants: Vec<Invariant>,
+    pub assumptions: Vec<ImplementationAssumption>,
+    pub related_hypotheses: Vec<Hypothesis>,
+    pub relevant_primitives: Vec<Primitive>,
+    pub open_gaps: Vec<Gap>,
+    pub dead_ends: Vec<DeadEnd>,
+    pub available_tools: Vec<CrystallizedTool>,
+    pub operator_hints: Vec<CognitionNote>,
+    pub stale_references: Vec<StaleReference>,
+    #[serde(default)]
+    pub goals: Vec<Goal>,
+    #[serde(default)]
+    pub discovered_assets: Vec<DiscoveredAsset>,
+    #[serde(default)]
+    pub osint_allowed_hosts: Vec<String>,
+}
+
+impl CaseState {
+    pub fn anchor_view(&self) -> AnchorView {
+        let verified = self
+            .findings
+            .values()
+            .filter(|f| matches!(f.status, FindingStatus::Verified | FindingStatus::Signed))
+            .count();
+        let signed = self
+            .findings
+            .values()
+            .filter(|f| f.status == FindingStatus::Signed)
+            .count();
+        AnchorView {
+            case_id: self.case_id.clone(),
+            objective: self.objective.clone(),
+            revision: self.revision,
+            head_hash: self.head_hash.clone(),
+            operational_state: self.operational_state,
+            targets: self.targets.keys().cloned().collect(),
+            pending_approvals: self.pending_approvals_count(),
+            open_intents: self.open_intents_count(),
+            open_gaps: self
+                .gaps
+                .values()
+                .filter(|g| g.status == GapStatus::Open)
+                .count(),
+            stale_references: self.stale_references().len(),
+            findings_summary: format!(
+                "{} total ({verified} verified, {signed} signed)",
+                self.findings.len()
+            ),
+        }
+    }
+
+    pub(crate) fn consolidated_host_set(&self) -> BTreeSet<String> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for target in self.targets.values() {
+            if let TargetSpec::HostPort { host, .. } = target {
+                let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+                *counts.entry(h).or_default() += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .filter_map(|(h, c)| (c > 1).then_some(h))
+            .collect()
+    }
+
+    pub fn blackboard_view(&self) -> BlackboardView {
+        let mut goals: Vec<Goal> = self.goals.values().cloned().collect();
+        goals.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| b.updated_at_revision.cmp(&a.updated_at_revision))
+        });
+        goals.truncate(MAX_BB_GOALS);
+
+        let mut product_models: Vec<ProductModel> = self
+            .product_models
+            .values()
+            .filter_map(|v| v.current().cloned())
+            .collect();
+        product_models.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        product_models.truncate(MAX_BB_MODELS);
+
+        let mut invariants: Vec<Invariant> = self
+            .invariants
+            .values()
+            .filter_map(|v| v.current().cloned())
+            .collect();
+        invariants.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        invariants.truncate(MAX_BB_INVARIANTS);
+
+        let mut assumptions: Vec<ImplementationAssumption> = self
+            .assumptions
+            .values()
+            .filter_map(|v| v.current().cloned())
+            .collect();
+        assumptions.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        assumptions.truncate(MAX_BB_ASSUMPTIONS);
+
+        let mut active_hypotheses: Vec<Hypothesis> = self
+            .hypotheses
+            .values()
+            .filter(|h| {
+                !matches!(
+                    h.status,
+                    HypothesisStatus::Refuted | HypothesisStatus::DeadEnd
+                )
+            })
+            .cloned()
+            .collect();
+        active_hypotheses.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        active_hypotheses.truncate(MAX_BB_HYPOTHESES);
+
+        let mut open_intents: Vec<Intent> = self
+            .intents
+            .values()
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    IntentStatus::Open
+                        | IntentStatus::Claimed
+                        | IntentStatus::Parked
+                        | IntentStatus::Exhausted
+                )
+            })
+            .cloned()
+            .collect();
+        open_intents.sort_by(|a, b| {
+            self.intent_search_score(b)
+                .cmp(&self.intent_search_score(a))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        open_intents.truncate(MAX_BB_INTENTS);
+
+        let mut primitives: Vec<Primitive> = self.primitives.values().cloned().collect();
+        primitives.sort_by(|a, b| {
+            b.verified
+                .cmp(&a.verified)
+                .then_with(|| b.recorded_at_revision.cmp(&a.recorded_at_revision))
+        });
+        primitives.truncate(MAX_BB_PRIMITIVES);
+
+        let mut open_gaps: Vec<Gap> = self
+            .gaps
+            .values()
+            .filter(|g| g.status == GapStatus::Open)
+            .cloned()
+            .collect();
+        open_gaps.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        open_gaps.truncate(MAX_BB_GAPS);
+
+        let mut dead_ends: Vec<DeadEnd> = self.dead_ends.values().cloned().collect();
+        dead_ends.sort_by(|a, b| b.recorded_at_revision.cmp(&a.recorded_at_revision));
+        dead_ends.truncate(MAX_BB_DEAD_ENDS);
+
+        let mut crystallized_tools: Vec<CrystallizedTool> =
+            self.crystallized_tools.values().cloned().collect();
+        crystallized_tools.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        crystallized_tools.truncate(MAX_BB_TOOLS);
+
+        let mut operator_hints: Vec<CognitionNote> = self
+            .notes
+            .values()
+            .filter(|n| n.kind == NoteKind::OperatorHint)
+            .cloned()
+            .collect();
+        operator_hints.sort_by(|a, b| b.recorded_at_revision.cmp(&a.recorded_at_revision));
+        operator_hints.truncate(MAX_BB_HINTS);
+
+        let mut stale_references = self.stale_references();
+        stale_references.truncate(MAX_BB_STALE);
+
+        BlackboardView {
+            anchor: self.anchor_view(),
+            goals,
+            product_models,
+            invariants,
+            assumptions,
+            active_hypotheses,
+            open_intents,
+            primitives,
+            open_gaps,
+            dead_ends,
+            crystallized_tools,
+            operator_hints,
+            stale_references,
+        }
+    }
+
+    /// Build a focused neighborhood lens for a worker operating on `focus_target`.
+    /// Normalizes equivalent host/scheme/port representations (e.g. `http://10.0.0.1` <-> `10.0.0.1:80`
+    /// <-> `10.0.0.1`, plus consolidated multi-port hosts) and supports `*` / empty wildcard fallback.
+    pub fn scoped_lens(&self, focus_target: &str) -> ScopedContextLens {
+        let consolidated = self.consolidated_host_set();
+        let matches_focus = |t: &str| targets_match(t, focus_target, &consolidated);
+
+        let mut stale: Vec<StaleReference> = self
+            .stale_references()
+            .into_iter()
+            .filter(|s| {
+                self.invariants
+                    .get(&s.owner_id)
+                    .is_some_and(|i| matches_focus(&i.target))
+                    || self
+                        .assumptions
+                        .get(&s.owner_id)
+                        .is_some_and(|a| matches_focus(&a.target))
+                    || self
+                        .hypotheses
+                        .get(&s.owner_id)
+                        .is_some_and(|h| matches_focus(&h.target))
+            })
+            .collect();
+        stale.truncate(MAX_BB_STALE);
+
+        let mut product_models: Vec<ProductModel> = self
+            .product_models
+            .values()
+            .filter(|v| matches_focus(&v.target))
+            .filter_map(|v| v.current().cloned())
+            .collect();
+        product_models.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        product_models.truncate(MAX_BB_MODELS);
+
+        let mut invariants: Vec<Invariant> = self
+            .invariants
+            .values()
+            .filter(|v| matches_focus(&v.target))
+            .filter_map(|v| v.current().cloned())
+            .collect();
+        invariants.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        invariants.truncate(MAX_BB_INVARIANTS);
+
+        let mut assumptions: Vec<ImplementationAssumption> = self
+            .assumptions
+            .values()
+            .filter(|v| matches_focus(&v.target))
+            .filter_map(|v| v.current().cloned())
+            .collect();
+        assumptions.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        assumptions.truncate(MAX_BB_ASSUMPTIONS);
+
+        let mut related_hypotheses: Vec<Hypothesis> = self
+            .hypotheses
+            .values()
+            .filter(|h| {
+                matches_focus(&h.target)
+                    && !matches!(
+                        h.status,
+                        HypothesisStatus::Refuted | HypothesisStatus::DeadEnd
+                    )
+            })
+            .cloned()
+            .collect();
+        related_hypotheses.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        related_hypotheses.truncate(MAX_BB_HYPOTHESES);
+
+        // Keep target primitives PLUS cross-target verified primitives for chaining awareness.
+        let mut relevant_primitives: Vec<Primitive> = self
+            .primitives
+            .values()
+            .filter(|p| matches_focus(&p.target) || p.verified)
+            .cloned()
+            .collect();
+        relevant_primitives.sort_by(|a, b| {
+            b.verified
+                .cmp(&a.verified)
+                .then_with(|| b.recorded_at_revision.cmp(&a.recorded_at_revision))
+        });
+        relevant_primitives.truncate(MAX_BB_PRIMITIVES);
+
+        let mut open_gaps: Vec<Gap> = self
+            .gaps
+            .values()
+            .filter(|g| g.status == GapStatus::Open && matches_focus(&g.target))
+            .cloned()
+            .collect();
+        open_gaps.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+        open_gaps.truncate(MAX_BB_GAPS);
+
+        let mut dead_ends: Vec<DeadEnd> = self
+            .dead_ends
+            .values()
+            .filter(|d| matches_focus(&d.target))
+            .cloned()
+            .collect();
+        dead_ends.sort_by(|a, b| b.recorded_at_revision.cmp(&a.recorded_at_revision));
+        dead_ends.truncate(MAX_BB_DEAD_ENDS);
+
+        let mut available_tools: Vec<CrystallizedTool> = self
+            .crystallized_tools
+            .values()
+            .filter(|t| t.target.as_deref().is_none_or(matches_focus))
+            .cloned()
+            .collect();
+        available_tools.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        available_tools.truncate(MAX_BB_TOOLS);
+
+        let mut operator_hints: Vec<CognitionNote> = self
+            .notes
+            .values()
+            .filter(|n| {
+                n.kind == NoteKind::OperatorHint && n.target.as_deref().is_none_or(matches_focus)
+            })
+            .cloned()
+            .collect();
+        operator_hints.sort_by(|a, b| b.recorded_at_revision.cmp(&a.recorded_at_revision));
+        operator_hints.truncate(MAX_BB_HINTS);
+
+        let mut goals: Vec<Goal> = self.goals.values().cloned().collect();
+        goals.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+        goals.truncate(MAX_BB_GOALS);
+
+        let mut discovered_assets: Vec<DiscoveredAsset> =
+            self.discovered_assets.values().cloned().collect();
+        discovered_assets.sort_by(|a, b| b.discovered_at_revision.cmp(&a.discovered_at_revision));
+        discovered_assets.truncate(40);
+
+        ScopedContextLens {
+            case_id: self.case_id.clone(),
+            objective: self.objective.clone(),
+            revision: self.revision,
+            focus_target: focus_target.to_string(),
+            product_models,
+            invariants,
+            assumptions,
+            related_hypotheses,
+            relevant_primitives,
+            open_gaps,
+            dead_ends,
+            available_tools,
+            operator_hints,
+            stale_references: stale,
+            goals,
+            discovered_assets,
+            osint_allowed_hosts: self.policy.osint_allowed_hosts.clone(),
+        }
+    }
+
+    /// Build a causal Attack & Cognition Graph for the Web SPA visualizer.
+    pub fn attack_graph(&self) -> AttackGraphView {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        let mut push_node = |id: String, kind: &str, label: String, status: String| {
+            if seen.insert(id.clone()) {
+                nodes.push(AttackGraphNode {
+                    id,
+                    kind: kind.to_string(),
+                    label,
+                    status,
+                });
+            }
+        };
+
+        for (key, spec) in &self.targets {
+            let label = match spec {
+                TargetSpec::Organization { name, .. } => format!("{name} ({key})"),
+                _ => key.clone(),
+            };
+            push_node(
+                format!("target:{key}"),
+                "target",
+                clip_utf8(&label, 72),
+                match spec {
+                    TargetSpec::Organization { .. } => "osint_seed",
+                    TargetSpec::DomainWildcard { .. } => "wildcard_scope",
+                    _ => "in_scope",
+                }
+                .into(),
+            );
+        }
+        for asset in self.discovered_assets.values() {
+            let dest_key = asset.target.canonical_key();
+            let dest_nid = format!("target:{dest_key}");
+            push_node(
+                dest_nid.clone(),
+                "target",
+                clip_utf8(&dest_key, 72),
+                format!("{:?}", asset.status).to_ascii_lowercase(),
+            );
+            edges.push(AttackGraphEdge {
+                from: format!("target:{}", asset.source_target_key),
+                to: dest_nid,
+                relation: format!("osint:{}", asset.source),
+            });
+        }
+        for goal in self.goals.values() {
+            let nid = format!("goal:{}", goal.id);
+            push_node(
+                nid.clone(),
+                "goal",
+                clip_utf8(&goal.title, 72),
+                format!("{:?}", goal.status).to_ascii_lowercase(),
+            );
+            if let Some(pid) = &goal.parent_id {
+                edges.push(AttackGraphEdge {
+                    from: format!("goal:{pid}"),
+                    to: nid.clone(),
+                    relation: "sub_goal".into(),
+                });
+            }
+            if let Some(target) = &goal.target {
+                edges.push(AttackGraphEdge {
+                    from: nid,
+                    to: format!("target:{target}"),
+                    relation: "targets".into(),
+                });
+            }
+        }
+        for chain in self.product_models.values() {
+            if let Some(pm) = chain.current() {
+                let nid = format!("pm:{}", pm.id);
+                push_node(
+                    nid.clone(),
+                    "product_model",
+                    format!("{} v{}", pm.id, pm.version),
+                    format!("{} entries", pm.entries.len()),
+                );
+                edges.push(AttackGraphEdge {
+                    from: format!("target:{}", pm.target),
+                    to: nid,
+                    relation: "modeled_by".into(),
+                });
+            }
+        }
+        for chain in self.invariants.values() {
+            if let Some(inv) = chain.current() {
+                let nid = format!("inv:{}", inv.id);
+                push_node(
+                    nid.clone(),
+                    "invariant",
+                    clip_utf8(&inv.statement, 80),
+                    format!("v{}", inv.version),
+                );
+                edges.push(AttackGraphEdge {
+                    from: format!("pm:{}", inv.product_model_ref.object_id),
+                    to: nid,
+                    relation: "constrains".into(),
+                });
+            }
+        }
+        for hyp in self.hypotheses.values() {
+            let nid = format!("hyp:{}", hyp.id);
+            push_node(
+                nid.clone(),
+                "hypothesis",
+                clip_utf8(&hyp.title, 80),
+                format!("{:?}", hyp.status).to_ascii_lowercase(),
+            );
+            if let Some(inv) = &hyp.invariant_ref {
+                edges.push(AttackGraphEdge {
+                    from: format!("inv:{}", inv.object_id),
+                    to: nid.clone(),
+                    relation: "targets".into(),
+                });
+            } else {
+                edges.push(AttackGraphEdge {
+                    from: format!("target:{}", hyp.target),
+                    to: nid.clone(),
+                    relation: "hypothesizes".into(),
+                });
+            }
+            for other in &hyp.competing_hypothesis_ids {
+                edges.push(AttackGraphEdge {
+                    from: nid.clone(),
+                    to: format!("hyp:{other}"),
+                    relation: "competes_with".into(),
+                });
+            }
+        }
+        for prim in self.primitives.values() {
+            let nid = format!("prim:{}", prim.id);
+            push_node(
+                nid.clone(),
+                "primitive",
+                format!("{}: {}", prim.kind, clip_utf8(&prim.summary, 60)),
+                if prim.verified {
+                    "verified"
+                } else {
+                    "observed"
+                }
+                .into(),
+            );
+            edges.push(AttackGraphEdge {
+                from: format!("target:{}", prim.target),
+                to: nid,
+                relation: "yields_primitive".into(),
+            });
+        }
+        for gap in self.gaps.values() {
+            let nid = format!("gap:{}", gap.id);
+            push_node(
+                nid.clone(),
+                "gap",
+                clip_utf8(&gap.required_capability, 70),
+                format!("{:?}", gap.status).to_ascii_lowercase(),
+            );
+            if let Some(inv_id) = &gap.target_invariant_id {
+                edges.push(AttackGraphEdge {
+                    from: nid.clone(),
+                    to: format!("inv:{inv_id}"),
+                    relation: "needed_to_break".into(),
+                });
+            } else {
+                edges.push(AttackGraphEdge {
+                    from: format!("target:{}", gap.target),
+                    to: nid.clone(),
+                    relation: "missing_cap".into(),
+                });
+            }
+            for pid in &gap.bridged_by_primitive_ids {
+                edges.push(AttackGraphEdge {
+                    from: format!("prim:{pid}"),
+                    to: nid.clone(),
+                    relation: "bridges".into(),
+                });
+            }
+        }
+        // Render active, parked, and capability-chained Intent frontier nodes on the causal graph!
+        for intent in self.intents.values() {
+            if matches!(intent.status, IntentStatus::Pruned | IntentStatus::Merged) {
+                continue;
+            }
+            let nid = format!("intent:{}", intent.id);
+            let ready = self.is_intent_dag_ready(intent);
+            let score = self.intent_search_score(intent);
+            let st_str = if intent.status == IntentStatus::Open && !ready {
+                format!("dag_blocked · S{score}")
+            } else {
+                format!(
+                    "{} · S{score}",
+                    format!("{:?}", intent.status).to_ascii_lowercase()
+                )
+            };
+            push_node(nid.clone(), "intent", clip_utf8(&intent.title, 70), st_str);
+            for dep in &intent.depends_on_intent_ids {
+                edges.push(AttackGraphEdge {
+                    from: format!("intent:{dep}"),
+                    to: nid.clone(),
+                    relation: "unlocks".into(),
+                });
+            }
+            for pid in &intent.source_primitive_ids {
+                edges.push(AttackGraphEdge {
+                    from: format!("prim:{pid}"),
+                    to: nid.clone(),
+                    relation: "powers".into(),
+                });
+            }
+            for gid in &intent.fills_gap_ids {
+                edges.push(AttackGraphEdge {
+                    from: nid.clone(),
+                    to: format!("gap:{gid}"),
+                    relation: "fills_gap".into(),
+                });
+            }
+            if intent.depends_on_intent_ids.is_empty()
+                && intent.source_primitive_ids.is_empty()
+                && let Some(t) = &intent.target
+            {
+                edges.push(AttackGraphEdge {
+                    from: format!("target:{t}"),
+                    to: nid,
+                    relation: format!("{:?}", intent.kind).to_ascii_lowercase(),
+                });
+            }
+        }
+        for finding in self.findings.values() {
+            let nid = format!("finding:{}", finding.id);
+            push_node(
+                nid.clone(),
+                "finding",
+                clip_utf8(&finding.title, 80),
+                format!("{:?}", finding.status).to_ascii_lowercase(),
+            );
+            if let Some(hid) = &finding.hypothesis_id {
+                edges.push(AttackGraphEdge {
+                    from: format!("hyp:{hid}"),
+                    to: nid.clone(),
+                    relation: "proves".into(),
+                });
+            }
+            for pid in &finding.primitive_ids {
+                edges.push(AttackGraphEdge {
+                    from: format!("prim:{pid}"),
+                    to: nid.clone(),
+                    relation: "chains_into".into(),
+                });
+            }
+        }
+        // Highlight pending risk approvals on the graph if any exist.
+        for req in self.approvals.values() {
+            if matches!(req.status, ApprovalStatus::Pending) {
+                let nid = format!("approval:{}", req.id);
+                push_node(
+                    nid.clone(),
+                    "approval",
+                    clip_utf8(&req.summary, 70),
+                    "pending".into(),
+                );
+                if let Some(target) = &req.target {
+                    edges.push(AttackGraphEdge {
+                        from: format!("target:{target}"),
+                        to: nid,
+                        relation: "gated_by".into(),
+                    });
+                }
+            }
+        }
+
+        AttackGraphView {
+            case_id: self.case_id.clone(),
+            revision: self.revision,
+            nodes,
+            edges,
+        }
+    }
+
+    /// Compact coverage brief for planner prompts. Built with no tokens: what is
+    /// known but never requested, and what has only ever been exercised under one
+    /// identity (so a cross-role comparison was never made). Empty when nothing is
+    /// tracked for `focus`.
+    pub fn endpoint_coverage_brief(&self, focus: Option<&str>) -> String {
+        let consolidated = self.consolidated_host_set();
+        let in_focus = |origin: &str| focus.is_none_or(|f| targets_match(origin, f, &consolidated));
+        let nodes: Vec<&EndpointCoverageNode> = self
+            .endpoints
+            .values()
+            .filter(|node| in_focus(&node.origin))
+            .collect();
+        if nodes.is_empty() {
+            return String::new();
+        }
+        let mut unprobed: Vec<&EndpointCoverageNode> = nodes
+            .iter()
+            .copied()
+            .filter(|node| node.unprobed())
+            .collect();
+        unprobed.sort_by(|a, b| a.path_template.cmp(&b.path_template));
+        let mut singles: Vec<(String, &EndpointCoverageNode)> = nodes
+            .iter()
+            .copied()
+            .filter(|node| node.probed())
+            .flat_map(|node| {
+                node.single_role_vectors()
+                    .into_iter()
+                    .map(move |(method, vector, roles)| {
+                        let label = if vector.is_empty() {
+                            format!("{method} {}", node.path_template)
+                        } else {
+                            format!("{method} {} ({vector})", node.path_template)
+                        };
+                        (format!("{label} [{roles}]"), node)
+                    })
+            })
+            .collect();
+        singles.sort_by(|a, b| a.0.cmp(&b.0));
+        let self_reported = nodes
+            .iter()
+            .filter(|node| node.self_reported_only())
+            .count();
+        let denied: u32 = nodes.iter().map(|node| node.denied_attempts).sum();
+
+        let mut lines = vec![format!(
+            "[ENDPOINT COVERAGE — {} endpoints tracked · {} never requested · {} single-identity only · {denied} refused attempt(s)]",
+            nodes.len(),
+            unprobed.len(),
+            singles.len()
+        )];
+        if !unprobed.is_empty() {
+            let listed: Vec<String> = unprobed
+                .iter()
+                .take(16)
+                .map(|node| node.path_template.clone())
+                .collect();
+            let extra = unprobed.len().saturating_sub(listed.len());
+            lines.push(format!(
+                "Never requested (known from bundles/route lists): {}{}",
+                listed.join(" · "),
+                if extra > 0 {
+                    format!(" · (+{extra} more)")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        if !singles.is_empty() {
+            let listed: Vec<String> = singles
+                .iter()
+                .take(12)
+                .map(|(label, _)| label.clone())
+                .collect();
+            let extra = singles.len().saturating_sub(listed.len());
+            lines.push(format!(
+                "Single identity only — a cross-role (IDOR/BOLA) comparison was never made: {}{}",
+                listed.join(" · "),
+                if extra > 0 {
+                    format!(" · (+{extra} more)")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        if self_reported > 0 {
+            lines.push(format!(
+                "Self-reported only (a script claims these were requested; the runtime never saw them): {self_reported} endpoint(s)"
+            ));
+        }
+        lines.join("\n")
+    }
+
+    /// Paged, filtered view of the endpoint coverage ledger for the console and
+    /// `read_endpoint_coverage`.
+    pub fn endpoint_coverage_view(&self, filter: &EndpointCoverageFilter) -> EndpointCoverageView {
+        let consolidated = self.consolidated_host_set();
+        let mut nodes: Vec<EndpointCoverageNode> = self
+            .endpoints
+            .values()
+            .filter(|node| {
+                filter
+                    .origin
+                    .as_deref()
+                    .is_none_or(|focus| targets_match(&node.origin, focus, &consolidated))
+            })
+            .filter(|node| !filter.unprobed_only || node.unprobed())
+            .filter(|node| !filter.single_role_only || (!node.single_role_vectors().is_empty()))
+            .filter(|node| !filter.self_reported_only || node.self_reported_only())
+            .cloned()
+            .collect();
+        nodes.sort_by(|a, b| {
+            a.path_template
+                .cmp(&b.path_template)
+                .then_with(|| a.origin.cmp(&b.origin))
+        });
+        nodes.truncate(if filter.limit == 0 {
+            100
+        } else {
+            filter.limit.min(500)
+        });
+        let all = self.endpoints.values();
+        EndpointCoverageView {
+            case_id: self.case_id.clone(),
+            revision: self.revision,
+            total: self.endpoints.len(),
+            unprobed: all.clone().filter(|node| node.unprobed()).count(),
+            single_role: all
+                .clone()
+                .filter(|node| !node.single_role_vectors().is_empty())
+                .count(),
+            self_reported_only: all.clone().filter(|node| node.self_reported_only()).count(),
+            denied_attempts: all.map(|node| node.denied_attempts).sum(),
+            endpoints: nodes,
+        }
+    }
+
+    /// Compact `< 50`-line 3-tier War-Board summary injected into Lead & Strategist deltas:
+    /// displays DAG-ready vs Blocked/Parked Intents (with live Best-First Search scores),
+    /// Open/Bridged Gaps, Primitives, and 1-sentence worker `outcome_summary` + `artifact:<hash>` pointers.
+    pub fn war_board_summary(&self) -> String {
+        let mut lines = Vec::new();
+        let mut active: Vec<&Intent> = self
+            .intents
+            .values()
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    IntentStatus::Open | IntentStatus::Claimed | IntentStatus::Parked
+                )
+            })
+            .collect();
+        active.sort_by(|a, b| {
+            self.intent_search_score(b)
+                .cmp(&self.intent_search_score(a))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let exhausted_recent: Vec<&Intent> = {
+            let mut v: Vec<&Intent> = self
+                .intents
+                .values()
+                .filter(|i| i.status == IntentStatus::Exhausted)
+                .collect();
+            v.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+            v.truncate(8);
+            v
+        };
+
+        let completed_recent: Vec<&Intent> = {
+            let mut v: Vec<&Intent> = self
+                .intents
+                .values()
+                .filter(|i| i.status == IntentStatus::Completed && i.outcome_summary.is_some())
+                .collect();
+            v.sort_by(|a, b| b.updated_at_revision.cmp(&a.updated_at_revision));
+            v.truncate(8);
+            v
+        };
+
+        lines.push(format!(
+            "[LIVE ATTACK GRAPH WAR-BOARD · r{} · Findings={} · Primitives={} · Gaps={} · Active/Parked={} · Exhausted={}]",
+            self.revision,
+            self.findings.len(),
+            self.primitives.len(),
+            self.gaps.len(),
+            active.len(),
+            exhausted_recent.len()
+        ));
+
+        let active_findings: Vec<&crate::Finding> = self
+            .findings
+            .values()
+            .filter(|f| f.status != FindingStatus::Rejected)
+            .collect();
+        if !active_findings.is_empty() {
+            lines.push(
+                "Registered Findings (ALREADY ON LEDGER — do NOT re-propose duplicates under a new ID!):"
+                    .into(),
+            );
+            for f in active_findings.into_iter().take(24) {
+                lines.push(format!(
+                    "- [{:?} | {:?}] `{}` on `{}`: {}",
+                    f.status,
+                    f.severity_candidate,
+                    f.id,
+                    f.target,
+                    clip_utf8(&f.title, 90)
+                ));
+            }
+        }
+
+        if !active.is_empty() {
+            lines.push("Frontier Intents (ranked by Best-First Graph Search score):".into());
+            for i in active.iter().take(12) {
+                let ready = self.is_intent_dag_ready(i);
+                let state_tag = match i.status {
+                    IntentStatus::Claimed => {
+                        format!("CLAIMED({})", i.claimed_by.as_deref().unwrap_or("?"))
+                    }
+                    IntentStatus::Parked => format!("PARKED(needs={:?})", i.required_capabilities),
+                    IntentStatus::Open if !ready => format!(
+                        "DAG_BLOCKED(deps={:?}, caps={:?})",
+                        i.depends_on_intent_ids, i.required_capabilities
+                    ),
+                    _ => "READY".to_string(),
+                };
+                lines.push(format!(
+                    "- [score={} | T{} | {}] `{}` ({:?} on {:?}): {}",
+                    self.intent_search_score(i),
+                    if i.escalation_tier >= 2 { 2 } else { 1 },
+                    state_tag,
+                    i.id,
+                    i.kind,
+                    i.target,
+                    clip_utf8(&i.title, 90)
+                ));
+            }
+        }
+
+        if !exhausted_recent.is_empty() {
+            lines.push(
+                "Exhausted Intents (UNFINISHED — cut off by turn budget after Settlement; Strategist MUST dispatch a continuation intent if target surface is not yet fully covered):"
+                    .into(),
+            );
+            for ex in exhausted_recent {
+                lines.push(format!(
+                    "- [EXHAUSTED] `{}` (on {:?}): {} -> checkpoint: {}",
+                    ex.id,
+                    ex.target,
+                    clip_utf8(&ex.title, 70),
+                    clip_utf8(
+                        ex.outcome_summary
+                            .as_deref()
+                            .unwrap_or("partial progress saved"),
+                        160
+                    )
+                ));
+            }
+        }
+
+        if !self.gaps.is_empty() {
+            lines.push("Capability Gaps:".into());
+            for g in self.gaps.values().take(8) {
+                lines.push(format!(
+                    "- [{:?}] `{}` on `{}` needs `{}` (bridged_by={:?})",
+                    g.status, g.id, g.target, g.required_capability, g.bridged_by_primitive_ids
+                ));
+            }
+        }
+
+        if !completed_recent.is_empty() {
+            lines.push(
+                "Recent Completed Intent Takeaways (drill down via fs_read(\"artifact:<hash>\")):"
+                    .into(),
+            );
+            for c in completed_recent {
+                let arts: Vec<&str> = c
+                    .evidence_artifact_hashes
+                    .iter()
+                    .take(2)
+                    .map(|s| s.as_str())
+                    .collect();
+                lines.push(format!(
+                    "- `{}`: {} (artifacts={:?})",
+                    c.id,
+                    clip_utf8(c.outcome_summary.as_deref().unwrap_or(""), 160),
+                    arts
+                ));
+            }
+        }
+
+        lines.join("\n")
+    }
+}
+
+/// Filter parameters for `CaseState::endpoint_coverage_view`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EndpointCoverageFilter {
+    /// Restrict to one target (same matching rules as `ScopedContextLens` focus).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub unprobed_only: bool,
+    #[serde(default)]
+    pub single_role_only: bool,
+    #[serde(default)]
+    pub self_reported_only: bool,
+    /// Page size (0 = 100, hard cap 500).
+    #[serde(default)]
+    pub limit: usize,
+}
+
+/// One page of the endpoint coverage ledger with Case-wide totals.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EndpointCoverageView {
+    pub case_id: String,
+    pub revision: u64,
+    pub total: usize,
+    pub unprobed: usize,
+    pub single_role: usize,
+    pub self_reported_only: usize,
+    pub denied_attempts: u32,
+    pub endpoints: Vec<EndpointCoverageNode>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AttackGraphNode {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AttackGraphEdge {
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AttackGraphView {
+    pub case_id: String,
+    pub revision: u64,
+    pub nodes: Vec<AttackGraphNode>,
+    pub edges: Vec<AttackGraphEdge>,
+}

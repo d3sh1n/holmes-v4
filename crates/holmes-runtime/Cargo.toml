@@ -1,0 +1,24 @@
+[package]
+name = "holmes-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Holmes v4 execution runtime: isolated local workspace & optional Docker sandbox, transparent scope-enforcing egress proxy, live async risk approval hub, auto-artifact broker, and multi-domain verification runner."
+
+[dependencies]
+holmes-kernel = { path = "../holmes-kernel" }
+blake3 = "1"
+futures-util = "0.3"
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

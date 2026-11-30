@@ -1,0 +1,6 @@
+target/
+web/node_modules/
+.git/
+*.tar
+*.tar.gz
+*.tgz

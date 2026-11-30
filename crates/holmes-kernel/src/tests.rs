@@ -1,0 +1,2670 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+
+use crate::cognition::{
+    CognitionNote, CognitiveBasis, DeadEnd, Gap, GapStatus, Hypothesis, HypothesisStatus,
+    ImplementationAssumption, Intent, IntentAffinity, IntentKind, IntentStatus, Invariant,
+    NoteKind, Primitive, ProductModel, ProductModelEntry, ProductModelEntryKind, RequirementSource,
+    VersionedObjectRef,
+};
+use crate::events::Event;
+use crate::mind_palace::{EpisodicCard, MindPalaceKind, MindPalaceSearchQuery, MindPalaceStore};
+use crate::model::{
+    ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, BoundaryPolicy,
+    CaseOperationalState, CrystallizedTool, ExecutionRecord, ExecutionStatus, Finding,
+    FindingClass, FindingStatus, RiskActionClass, RiskTier, SandboxMode, SeverityCandidate,
+    TargetSpec, VerificationOutcome, VerificationReceipt, VerificationSpec,
+};
+use crate::projection::EventQuery;
+use crate::store::CaseStore;
+use crate::{Error, unix_millis};
+
+fn open_default_case(dir: &std::path::Path) -> CaseStore {
+    let store = CaseStore::new(dir);
+    store
+        .open_case(
+            "case-v4",
+            "Verify multi-tenant order refund invariants and binary helper safety",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://app.example.test:8443".into(),
+                    notes: Some("primary web api".into()),
+                },
+                TargetSpec::RepoPath {
+                    id: "order-svc".into(),
+                    path: "/srv/repos/order-svc".into(),
+                    commit: Some("a1b2c3d".into()),
+                },
+                TargetSpec::BinaryFile {
+                    id: "signer-bin".into(),
+                    path: "/srv/bins/signer".into(),
+                    sha256: None,
+                    format: Some("elf64".into()),
+                },
+                TargetSpec::Cidr {
+                    cidr: "10.20.0.0/16".into(),
+                    notes: Some("lab subnet".into()),
+                },
+            ],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    store
+}
+
+#[test]
+fn multi_domain_targets_and_boundary_policy_evaluation() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case"));
+    let state = store.read_arc().unwrap();
+
+    assert_eq!(state.targets.len(), 4);
+    assert!(state.is_network_in_scope("app.example.test", Some(8443)));
+    assert!(!state.is_network_in_scope("app.example.test", Some(443)));
+    assert!(state.is_network_in_scope("10.20.5.9", Some(8080)));
+    assert!(!state.is_network_in_scope("10.21.0.1", Some(8080)));
+    assert!(!state.is_network_in_scope("evil.external.test", Some(443)));
+
+    // Risk policy defaults & wildcard pattern approval.
+    let mut policy = state.policy.clone();
+    assert_eq!(
+        policy.evaluate_risk(RiskActionClass::LocalAnalysis, None),
+        RiskTier::Auto
+    );
+    assert_eq!(
+        policy.evaluate_risk(RiskActionClass::NetworkRead, None),
+        RiskTier::Auto
+    );
+    assert_eq!(
+        policy.evaluate_risk(
+            RiskActionClass::NetworkWrite,
+            Some("POST https://app.example.test:8443/api/refund")
+        ),
+        RiskTier::Approve
+    );
+    assert_eq!(
+        policy.evaluate_risk(RiskActionClass::OutOfScopeEgress, None),
+        RiskTier::Deny
+    );
+    policy
+        .approved_patterns
+        .insert("POST https://app.example.test:8443/api/*".into());
+    assert_eq!(
+        policy.evaluate_risk(
+            RiskActionClass::NetworkWrite,
+            Some("POST https://app.example.test:8443/api/refund")
+        ),
+        RiskTier::Auto
+    );
+    assert_eq!(
+        policy.evaluate_risk(
+            RiskActionClass::NetworkWrite,
+            Some("DELETE https://app.example.test:8443/admin/users")
+        ),
+        RiskTier::Approve
+    );
+
+    // Invalid targets rejected fail-closed.
+    assert!(
+        TargetSpec::WebOrigin {
+            origin: "https://user:pass@app.test".into(),
+            notes: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        TargetSpec::Cidr {
+            cidr: "10.0.0.1/33".into(),
+            notes: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        BoundaryPolicy {
+            sandbox: SandboxMode::Docker {
+                image: "   ".into(),
+                network_enabled: false,
+            },
+            ..BoundaryPolicy::default()
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn risk_gate_enforces_operator_only_approval_and_pattern_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case"));
+
+    let req = ApprovalRequest {
+        id: "appr-1".into(),
+        execution_id: "exec-1".into(),
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        action_class: RiskActionClass::NetworkWrite,
+        target: Some("https://app.example.test:8443".into()),
+        summary: "POST /api/refund with concurrent replay".into(),
+        details_artifact_hash: None,
+        requested_at_ms: unix_millis(),
+        status: ApprovalStatus::Pending,
+        resolved_at_ms: None,
+        operator_note: None,
+    };
+    let state = store.request_approval(req).unwrap();
+    assert_eq!(state.pending_approvals_count(), 1);
+
+    // Lead or Worker CANNOT self-approve a risk gate.
+    for role in [ActorRole::Lead, ActorRole::Worker, ActorRole::Strategist] {
+        let err = store
+            .append_event(
+                state.revision,
+                role,
+                "agent-1",
+                Event::ApprovalResolved {
+                    request_id: "appr-1".into(),
+                    decision: ApprovalDecision::ApprovedOnce,
+                    operator_note: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Denied(_)),
+            "expected Denied for {role:?}"
+        );
+    }
+
+    // Operator grants a pattern -> automatically activates in BoundaryPolicy.
+    let state = store
+        .resolve_approval(
+            state.revision,
+            "appr-1",
+            ApprovalDecision::ApprovedPattern {
+                pattern: "POST https://app.example.test:8443/api/refund*".into(),
+            },
+            Some("approved against test order only".into()),
+        )
+        .unwrap();
+    assert_eq!(state.pending_approvals_count(), 0);
+    assert_eq!(
+        state.policy.evaluate_risk(
+            RiskActionClass::NetworkWrite,
+            Some("POST https://app.example.test:8443/api/refund?id=42")
+        ),
+        RiskTier::Auto
+    );
+
+    // Resolving a second time is rejected.
+    assert!(
+        store
+            .resolve_approval(
+                state.revision,
+                "appr-1",
+                ApprovalDecision::ApprovedOnce,
+                None
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_signoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case"));
+
+    let poc_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "text/x-python",
+            "refund_race_poc.py",
+            b"print('DOUBLE_REFUND_CONFIRMED')\n",
+        )
+        .unwrap();
+    let bogus_hash = "f".repeat(64);
+
+    // 1. Finding citing an unregistered artifact hash is rejected.
+    let bad_finding = Finding {
+        id: "f-bad".into(),
+        title: "Forged finding".into(),
+        class: FindingClass::BusinessLogicFlaw,
+        severity_candidate: SeverityCandidate::High,
+        cwe: Some("CWE-362".into()),
+        target: "https://app.example.test:8443".into(),
+        summary: "claimed without real evidence".into(),
+        impact: "double credit".into(),
+        remediation: None,
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: [bogus_hash].into(),
+        verification: VerificationSpec::CommandPoC {
+            command: "python3".into(),
+            args: vec!["refund_race_poc.py".into()],
+            cwd: None,
+            expect_exit_code: Some(0),
+            expect_stdout_contains: Some("DOUBLE_REFUND_CONFIRMED".into()),
+            expect_stderr_contains: None,
+            script_artifact_hash: Some(poc_art.hash.clone()),
+            timeout_secs: 30,
+        },
+        status: FindingStatus::Signed, // must be forced to Candidate!
+        proposed_by: "lead-1".into(),
+        proposed_at_revision: 0,
+        verifications: Vec::new(),
+        signoff: None,
+    };
+    assert!(
+        store
+            .propose_finding(ActorRole::Lead, "lead-1", bad_finding)
+            .is_err()
+    );
+
+    // 2. Valid multi-domain CommandPoC finding enters strictly as Candidate.
+    let finding = Finding {
+        id: "f-race-1".into(),
+        title: "Async refund worker double-credits under concurrent requests".into(),
+        class: FindingClass::BusinessLogicFlaw,
+        severity_candidate: SeverityCandidate::Critical,
+        cwe: Some("CWE-362".into()),
+        target: "https://app.example.test:8443".into(),
+        summary: "Two concurrent POST /api/refund calls bypass entry status check".into(),
+        impact: "Attacker duplicates refund payout".into(),
+        remediation: Some(
+            "Use atomic DB CAS status transition + unique refund idempotency key".into(),
+        ),
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: [poc_art.hash.clone()].into(),
+        verification: VerificationSpec::CommandPoC {
+            command: "python3".into(),
+            args: vec!["refund_race_poc.py".into()],
+            cwd: None,
+            expect_exit_code: Some(0),
+            expect_stdout_contains: Some("DOUBLE_REFUND_CONFIRMED".into()),
+            expect_stderr_contains: None,
+            script_artifact_hash: Some(poc_art.hash.clone()),
+            timeout_secs: 30,
+        },
+        status: FindingStatus::Signed,
+        proposed_by: "lead-1".into(),
+        proposed_at_revision: 0,
+        verifications: Vec::new(),
+        signoff: None,
+    };
+    let state = store
+        .propose_finding(ActorRole::Lead, "lead-1", finding)
+        .unwrap();
+    assert_eq!(state.findings["f-race-1"].status, FindingStatus::Candidate);
+
+    // 3. Operator CANNOT approve-sign before independent verification.
+    assert!(
+        store
+            .sign_finding(state.revision, "f-race-1", true, "premature sign")
+            .is_err()
+    );
+
+    // 4. Proposer CANNOT self-verify, neither as Lead nor by reusing actor_id as Verifier.
+    let verify_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "text/plain",
+            "verifier_stdout.txt",
+            b"DOUBLE_REFUND_CONFIRMED\n",
+        )
+        .unwrap();
+    let self_receipt = VerificationReceipt {
+        id: "ver-self".into(),
+        finding_id: "f-race-1".into(),
+        verifier_id: "lead-1".into(),
+        verifier_model: Some("model-a".into()),
+        outcome: VerificationOutcome::Verified,
+        summary: "self check".into(),
+        artifact_hashes: [verify_art.hash.clone()].into(),
+        verified_at_ms: unix_millis(),
+    };
+    assert!(
+        store
+            .verify_finding(ActorRole::Lead, "lead-1", self_receipt.clone())
+            .is_err()
+    );
+    assert!(
+        store
+            .verify_finding(ActorRole::Verifier, "lead-1", self_receipt)
+            .is_err()
+    );
+
+    // 5. Independent Verifier promotes Candidate -> Verified.
+    let ok_receipt = VerificationReceipt {
+        id: "ver-1".into(),
+        finding_id: "f-race-1".into(),
+        verifier_id: "verifier-clean-1".into(),
+        verifier_model: Some("independent-model".into()),
+        outcome: VerificationOutcome::Verified,
+        summary: "Fresh sandbox run reproduced DOUBLE_REFUND_CONFIRMED deterministically".into(),
+        artifact_hashes: [verify_art.hash.clone()].into(),
+        verified_at_ms: unix_millis(),
+    };
+    let state = store
+        .verify_finding(ActorRole::Verifier, "verifier-clean-1", ok_receipt)
+        .unwrap();
+    assert_eq!(state.findings["f-race-1"].status, FindingStatus::Verified);
+
+    // 6. Operator signs the verified finding -> Signed!
+    let state = store
+        .sign_finding(
+            state.revision,
+            "f-race-1",
+            true,
+            "Reviewed PoC and verifier output; confirmed critical race",
+        )
+        .unwrap();
+    assert_eq!(state.findings["f-race-1"].status, FindingStatus::Signed);
+    assert!(
+        state.findings["f-race-1"]
+            .signoff
+            .as_ref()
+            .unwrap()
+            .approved
+    );
+
+    // 7. Also validate non-Web StaticCodeProof & CrashTrace specs pass cleanly.
+    let seed_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/octet-stream",
+            "crash_seed.bin",
+            b"\xde\xad\xbe\xef",
+        )
+        .unwrap();
+    let crash_finding = Finding {
+        id: "f-heap-1".into(),
+        title: "Heap buffer overflow in signer TLV parser".into(),
+        class: FindingClass::MemoryCorruption,
+        severity_candidate: SeverityCandidate::High,
+        cwe: Some("CWE-122".into()),
+        target: "binary:signer-bin".into(),
+        summary: "Oversized TLV length triggers 32-byte heap OOB write".into(),
+        impact: "Arbitrary code execution in signer daemon".into(),
+        remediation: None,
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: [seed_art.hash.clone()].into(),
+        verification: VerificationSpec::CrashTrace {
+            binary_target_id: "signer-bin".into(),
+            input_artifact_hash: seed_art.hash.clone(),
+            runner_command: "./signer --verify crash_seed.bin".into(),
+            expected_signal_or_sanitizer: "AddressSanitizer: heap-buffer-overflow".into(),
+        },
+        status: FindingStatus::Candidate,
+        proposed_by: "worker-re".into(),
+        proposed_at_revision: 0,
+        verifications: Vec::new(),
+        signoff: None,
+    };
+    let state = store
+        .propose_finding(ActorRole::Worker, "worker-re", crash_finding)
+        .unwrap();
+    assert_eq!(
+        state.findings["f-heap-1"].class,
+        FindingClass::MemoryCorruption
+    );
+}
+
+#[test]
+fn business_logic_cognition_stale_references_and_calibration() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case"));
+    let target = "https://app.example.test:8443".to_string();
+
+    // 1. Define ProductModel v1.
+    store
+        .upsert_product_model(
+            ActorRole::Lead,
+            "lead-1",
+            ProductModel {
+                id: "pm-order".into(),
+                target: target.clone(),
+                version: 1,
+                entries: vec![
+                    ProductModelEntry {
+                        id: "e-order".into(),
+                        kind: ProductModelEntryKind::Entity,
+                        statement: "Order with status paid|refunding|refunded".into(),
+                        basis: CognitiveBasis::Observed,
+                        artifact_hashes: BTreeSet::new(),
+                    },
+                    ProductModelEntry {
+                        id: "tb-async".into(),
+                        kind: ProductModelEntryKind::TrustBoundary,
+                        statement: "HTTP gateway enqueues refund job to async MQ worker".into(),
+                        basis: CognitiveBasis::Observed,
+                        artifact_hashes: BTreeSet::new(),
+                    },
+                ],
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    // 2. CalibratedExpectation requires an Operator-confirmed calibration note.
+    let uncalibrated_inv = Invariant {
+        id: "inv-once".into(),
+        target: target.clone(),
+        version: 1,
+        product_model_ref: VersionedObjectRef {
+            object_id: "pm-order".into(),
+            version: 1,
+        },
+        subjects: vec!["e-order".into()],
+        statement: "A paid order may be refunded at most once".into(),
+        conditions: vec!["order.status == paid".into()],
+        requirement_source: RequirementSource::CalibratedExpectation {
+            note_id: "cal-1".into(),
+        },
+        artifact_hashes: BTreeSet::new(),
+        updated_at_revision: 0,
+    };
+    assert!(
+        store
+            .upsert_invariant(ActorRole::Lead, "lead-1", uncalibrated_inv.clone())
+            .is_err()
+    );
+
+    // Operator confirms calibration note -> now CalibratedExpectation succeeds.
+    store
+        .record_note(
+            ActorRole::Operator,
+            "operator",
+            CognitionNote {
+                id: "cal-1".into(),
+                kind: NoteKind::IntentCalibration,
+                target: Some(target.clone()),
+                content: "Confirmed: single-refund-per-order is a hard financial invariant".into(),
+                artifact_hashes: BTreeSet::new(),
+                calibrated_confirmed: Some(true),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_invariant(ActorRole::Lead, "lead-1", uncalibrated_inv)
+        .unwrap();
+
+    // 3. Record ImplementationAssumption v1 + active Hypothesis referencing v1.
+    store
+        .upsert_assumption(
+            ActorRole::Lead,
+            "lead-1",
+            ImplementationAssumption {
+                id: "asm-lock".into(),
+                target: target.clone(),
+                version: 1,
+                invariant_ref: VersionedObjectRef {
+                    object_id: "inv-once".into(),
+                    version: 1,
+                },
+                statement: "Async MQ consumer omits per-order idempotency lock".into(),
+                basis: CognitiveBasis::Inferred,
+                artifact_hashes: BTreeSet::new(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_hypothesis(
+            ActorRole::Lead,
+            "lead-1",
+            Hypothesis {
+                id: "h-race".into(),
+                target: target.clone(),
+                title: "Concurrent /api/refund double-enqueues payout".into(),
+                mechanism: "TOCTOU between HTTP status check and MQ publish".into(),
+                conditions: vec!["Two simultaneous POST /api/refund calls".into()],
+                status: HypothesisStatus::Active,
+                competing_hypothesis_ids: ["h-idempotent".into()].into(),
+                expected_observations: vec!["Wallet balance increases by 2x order amount".into()],
+                falsification_conditions: vec!["Wallet balance increases by exactly 1x".into()],
+                product_model_ref: Some(VersionedObjectRef {
+                    object_id: "pm-order".into(),
+                    version: 1,
+                }),
+                invariant_ref: Some(VersionedObjectRef {
+                    object_id: "inv-once".into(),
+                    version: 1,
+                }),
+                assumption_ref: Some(VersionedObjectRef {
+                    object_id: "asm-lock".into(),
+                    version: 1,
+                }),
+                supporting_artifacts: BTreeSet::new(),
+                contrary_artifacts: BTreeSet::new(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    assert!(store.read_arc().unwrap().stale_references().is_empty());
+
+    // 4. Revise ProductModel v1 -> v2 (discovered Redis lock on HTTP entry!).
+    let state = store
+        .upsert_product_model(
+            ActorRole::Lead,
+            "lead-1",
+            ProductModel {
+                id: "pm-order".into(),
+                target: target.clone(),
+                version: 2,
+                entries: vec![
+                    ProductModelEntry {
+                        id: "e-order".into(),
+                        kind: ProductModelEntryKind::Entity,
+                        statement: "Order with status paid|refunding|refunded".into(),
+                        basis: CognitiveBasis::Observed,
+                        artifact_hashes: BTreeSet::new(),
+                    },
+                    ProductModelEntry {
+                        id: "tb-redis-lock".into(),
+                        kind: ProductModelEntryKind::TrustBoundary,
+                        statement: "HTTP gateway holds Redis mutex per order_id on /api/refund"
+                            .into(),
+                        basis: CognitiveBasis::Observed,
+                        artifact_hashes: BTreeSet::new(),
+                    },
+                ],
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    // Downstream Invariant v1 and Hypothesis h-race are AUTOMATICALLY flagged stale!
+    let stale = state.stale_references();
+    assert_eq!(stale.len(), 2);
+    assert!(stale.iter().any(|s| s.owner_kind == "invariant"
+        && s.owner_id == "inv-once"
+        && s.current_version == 2));
+    assert!(
+        stale.iter().any(|s| s.owner_kind == "hypothesis"
+            && s.owner_id == "h-race"
+            && s.current_version == 2)
+    );
+}
+
+#[test]
+fn dual_frequency_blackboard_sticky_affinity_primitive_gap_and_scoped_lens() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case"));
+    let web_target = "https://app.example.test:8443".to_string();
+    let bin_target = "binary:signer-bin".to_string();
+
+    let ssrf_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/json",
+            "ssrf_probe.json",
+            br#"{"status":200,"body":"internal-admin-ok"}"#,
+        )
+        .unwrap();
+    let helper_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "text/x-python",
+            "tools/sign_req.py",
+            b"def sign(payload): return payload\n",
+        )
+        .unwrap();
+
+    // Register a crystallized workspace helper tool (rejects path traversal).
+    assert!(
+        store
+            .register_crystallized_tool(
+                ActorRole::Worker,
+                "worker-re",
+                CrystallizedTool {
+                    id: "tool-bad".into(),
+                    name: "escape".into(),
+                    description: "bad path".into(),
+                    target: None,
+                    entrypoint: "../etc/passwd".into(),
+                    content_hash: helper_art.hash.clone(),
+                    usage: "none".into(),
+                    created_by: "worker-re".into(),
+                    created_at_ms: unix_millis(),
+                    verified: false,
+                },
+            )
+            .is_err()
+    );
+    store
+        .register_crystallized_tool(
+            ActorRole::Worker,
+            "worker-re",
+            CrystallizedTool {
+                id: "tool-signer".into(),
+                name: "custom_signer".into(),
+                description: "Reimplements custom HMAC header extracted from signer-bin".into(),
+                target: None,
+                entrypoint: "sign_req.py".into(),
+                content_hash: helper_art.hash.clone(),
+                usage: "python3 workspace/tools/sign_req.py <body.json>".into(),
+                created_by: "worker-re".into(),
+                created_at_ms: unix_millis(),
+                verified: true,
+            },
+        )
+        .unwrap();
+
+    // Forward Primitive + Backward Gap + DeadEnd + OperatorHint.
+    store
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-web",
+            Primitive {
+                id: "prim-ssrf".into(),
+                kind: "internal_ssrf".into(),
+                target: web_target.clone(),
+                summary: "Webhook fetcher reaches 127.0.0.1:9090".into(),
+                conditions: vec!["Authenticated user".into()],
+                artifact_hashes: [ssrf_art.hash.clone()].into(),
+                reusable_tool_id: Some("tool-signer".into()),
+                verified: true,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_gap(
+            ActorRole::Strategist,
+            "strategist-1",
+            Gap {
+                id: "gap-rce".into(),
+                target: bin_target.clone(),
+                target_invariant_id: None,
+                description: "Need internal unauthenticated endpoint or command sink on :9090"
+                    .into(),
+                required_capability: "internal_exec_endpoint".into(),
+                status: GapStatus::Open,
+                bridged_by_primitive_ids: ["prim-ssrf".into()].into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_dead_end(
+            ActorRole::Worker,
+            "worker-web",
+            DeadEnd {
+                fingerprint: "waf:sqli:/api/search".into(),
+                target: web_target.clone(),
+                reason: "Strict parameterized query confirmed in repo + WAF blocks SQL keywords"
+                    .into(),
+                artifact_hashes: BTreeSet::new(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_note(
+            ActorRole::Operator,
+            "operator",
+            CognitionNote {
+                id: "hint-1".into(),
+                kind: NoteKind::OperatorHint,
+                target: Some(bin_target.clone()),
+                content: "Check TLV length integer overflow in parse_packet()".into(),
+                artifact_hashes: BTreeSet::new(),
+                calibrated_confirmed: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    // Intents: one stateless gap-filling Chain intent + one sticky DeepDive intent.
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-chain".into(),
+                title: "Chain SSRF to internal :9090 admin".into(),
+                description: "Probe 127.0.0.1:9090 endpoints via prim-ssrf".into(),
+                kind: IntentKind::Chain,
+                affinity: IntentAffinity::Stateless,
+                target: Some(web_target.clone()),
+                priority: 90,
+                status: IntentStatus::Open,
+                source_primitive_ids: ["prim-ssrf".into()].into(),
+                fills_gap_ids: ["gap-rce".into()].into(),
+                hypothesis_id: None,
+                claimed_by: None,
+                lease_expires_at_ms: None,
+                merged_into: None,
+                prune_reason: None,
+                updated_at_revision: 0,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let state = store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-re-sticky".into(),
+                title: "Reverse signer-bin TLV parser".into(),
+                description: "Keep hot disassembly state in worker-re".into(),
+                kind: IntentKind::DeepDive,
+                affinity: IntentAffinity::Sticky {
+                    worker_id: "worker-re".into(),
+                },
+                target: Some(bin_target.clone()),
+                priority: 50,
+                status: IntentStatus::Open,
+                source_primitive_ids: BTreeSet::new(),
+                fills_gap_ids: BTreeSet::new(),
+                hypothesis_id: None,
+                claimed_by: None,
+                lease_expires_at_ms: None,
+                merged_into: None,
+                prune_reason: None,
+                updated_at_revision: 0,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // Sticky affinity: worker-web cannot claim worker-re's sticky intent.
+    assert!(
+        store
+            .claim_intent(state.revision, "int-re-sticky", "worker-web", 60_000)
+            .is_err()
+    );
+    // Worker-re sees its sticky intent ranked #1 even though priority 50 < 90.
+    let claimable_re = state.next_claimable_intents("worker-re", unix_millis(), 10);
+    assert_eq!(claimable_re[0].id, "int-re-sticky");
+    assert_eq!(claimable_re[1].id, "int-chain");
+
+    // Atomic CAS claim prevents double-claim on int-chain.
+    let rev = state.revision;
+    let claimed = store
+        .claim_intent(rev, "int-chain", "worker-web", 60_000)
+        .unwrap();
+    assert_eq!(claimed.intents["int-chain"].status, IntentStatus::Claimed);
+    // Stale revision fails with Conflict; current revision fails with Denied (active lease).
+    assert!(matches!(
+        store.claim_intent(rev, "int-chain", "worker-re", 60_000),
+        Err(Error::Conflict { .. })
+    ));
+    assert!(matches!(
+        store.claim_intent(claimed.revision, "int-chain", "worker-re", 60_000),
+        Err(Error::Denied(_))
+    ));
+
+    // ScopedContextLens focuses strictly on bin_target while keeping cross-target verified primitives + global tools!
+    let lens = store.scoped_lens(&bin_target).unwrap();
+    assert_eq!(lens.open_gaps.len(), 1);
+    assert_eq!(lens.operator_hints.len(), 1);
+    assert!(
+        lens.dead_ends.is_empty(),
+        "web dead-end filtered out of binary lens"
+    );
+    assert_eq!(
+        lens.relevant_primitives.len(),
+        1,
+        "verified cross-target primitive stays visible for chaining"
+    );
+    assert_eq!(
+        lens.available_tools.len(),
+        1,
+        "global crystallized tool visible"
+    );
+
+    // Attack graph links targets, primitives, and gaps.
+    let graph = store.attack_graph().unwrap();
+    assert!(graph.nodes.iter().any(|n| n.id == "prim:prim-ssrf"));
+    assert!(graph.nodes.iter().any(|n| n.id == "gap:gap-rce"));
+    assert!(
+        graph.edges.iter().any(|e| e.from == "prim:prim-ssrf"
+            && e.to == "gap:gap-rce"
+            && e.relation == "bridges")
+    );
+}
+
+#[test]
+fn mind_palace_acl_ttl_revocation_and_case_import() {
+    let temp = tempfile::tempdir().unwrap();
+    let mp_dir = temp.path().join("mind-palace");
+    let mp = MindPalaceStore::new(&mp_dir);
+
+    let card = EpisodicCard {
+        id: "card-async-race".into(),
+        title: "HTTP entry check without async worker state CAS".into(),
+        class: FindingClass::BusinessLogicFlaw,
+        mechanism:
+            "Queue producer checks mutable status non-atomically; consumer lacks idempotency key"
+                .into(),
+        invariant_pattern: "Single state-consuming payout per order".into(),
+        signals: vec!["202 Accepted + background job ID".into()],
+        verification_hint: "Send 2 concurrent state-mutating requests and diff downstream balance"
+            .into(),
+        tags: ["race".into(), "async".into(), "finance".into()].into(),
+        source_case_id: "case-source".into(),
+        published_at_ms: unix_millis(),
+    };
+    mp.publish(
+        MindPalaceKind::EpisodicCard,
+        card,
+        None,
+        ["case-v4".into()].into(),
+        30,
+    )
+    .unwrap();
+
+    // Unauthorized Case sees zero hits.
+    let denied_search = mp
+        .search_for_case("case-stranger", &MindPalaceSearchQuery::default())
+        .unwrap();
+    assert!(denied_search.hits.is_empty());
+    assert!(
+        mp.resolve_card_for_case("case-stranger", "card-async-race")
+            .is_err()
+    );
+
+    // Authorized Case links Mind Palace, searches by tag, and imports card as a prior.
+    let store = open_default_case(&temp.path().join("case"));
+    let rev = store.read_arc().unwrap().revision;
+    store.link_mind_palace(rev, &mp_dir).unwrap();
+    let hits = mp
+        .search_for_case(
+            "case-v4",
+            &MindPalaceSearchQuery {
+                tag: Some("race".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.hits.len(), 1);
+    let state = store
+        .import_mind_palace_card(ActorRole::Lead, "lead-1", "card-async-race")
+        .unwrap();
+    assert!(state.imported_cards.contains_key("card-async-race"));
+
+    // Revocation immediately blocks further reads and prune cleans disk.
+    mp.revoke("card-async-race").unwrap();
+    assert!(
+        mp.search_for_case("case-v4", &MindPalaceSearchQuery::default())
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert_eq!(mp.prune().unwrap(), 1);
+}
+
+#[test]
+fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case"));
+
+    let art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "text/plain",
+            "nmap.txt",
+            b"80/tcp open http\n8443/tcp open https\n",
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_artifact(&art.hash).unwrap(),
+        b"80/tcp open http\n8443/tcp open https\n"
+    );
+
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-1".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: "shell_exec".into(),
+            target: Some("10.20.0.0/16".into()),
+            args_preview: "nmap -sT 10.20.0.10".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [art.hash.clone()].into(),
+            started_at_ms: unix_millis(),
+            finished_at_ms: Some(unix_millis()),
+            intent_id: None,
+            error: None,
+            endpoint: None,
+        })
+        .unwrap();
+
+    // Overview + EventQuery filters exercise incremental tail-replay cache cleanly.
+    let overview = store.overview().unwrap();
+    assert_eq!(overview.revision, 3);
+    assert_eq!(overview.executions_count, 1);
+    assert_eq!(overview.artifacts_count, 1);
+    assert_eq!(
+        overview.latest_event.as_ref().unwrap().event_type,
+        "execution_recorded"
+    );
+
+    let page = store
+        .query_events(&EventQuery {
+            has_artifacts_only: true,
+            newest_first: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total_matching, 2);
+    assert_eq!(page.events[0].event_type, "execution_recorded");
+    assert_eq!(page.events[1].event_type, "artifact_registered");
+
+    // Lifecycle fence: stopped Case rejects mutations until Operator reopens.
+    let rev = overview.revision;
+    let paused = store
+        .append_event(
+            rev,
+            ActorRole::Operator,
+            "operator",
+            Event::CasePaused {
+                reason: "reviewing".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(paused.operational_state, CaseOperationalState::Paused);
+    let stopped = store
+        .append_event(
+            paused.revision,
+            ActorRole::Operator,
+            "operator",
+            Event::CaseStopped {
+                reason: "done".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(stopped.operational_state, CaseOperationalState::Stopped);
+    assert!(
+        store
+            .record_execution(ExecutionRecord {
+                id: "exec-blocked".into(),
+                actor: ActorRole::Runtime,
+                actor_id: "runtime-broker".into(),
+                tool: "shell_exec".into(),
+                target: None,
+                args_preview: "id".into(),
+                status: ExecutionStatus::Succeeded,
+                exit_code: Some(0),
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: unix_millis(),
+                finished_at_ms: Some(unix_millis()),
+                intent_id: None,
+                error: None,
+                endpoint: None,
+            })
+            .is_err()
+    );
+    let reopened = store
+        .append_event(
+            stopped.revision,
+            ActorRole::Operator,
+            "operator",
+            Event::CaseReopened {
+                reason: "follow-up".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(reopened.operational_state, CaseOperationalState::Active);
+
+    // Tampering with artifact bytes on disk fails closed.
+    let art_path = store.artifacts_dir().join(&art.hash);
+    fs::write(&art_path, b"TAMPERED").unwrap();
+    assert!(store.read_artifact(&art.hash).is_err());
+
+    // Tampering with events.jsonl fails closed with Error::Corrupt.
+    let tampered = fs::read_to_string(store.ledger_path())
+        .unwrap()
+        .replace("nmap -sT 10.20.0.10", "nmap -sT 10.20.0.99");
+    fs::write(store.ledger_path(), tampered).unwrap();
+    assert!(matches!(store.read_arc(), Err(Error::Corrupt { .. })));
+
+    // Verify `VerificationSpec::StaticCodeProof` & `HttpReplay` & `BrowserCheck` validation.
+    assert!(
+        VerificationSpec::HttpReplay {
+            method: "POST".into(),
+            url: "https://app.example.test:8443/api/refund".into(),
+            headers: BTreeMap::new(),
+            body: Some("{}".into()),
+            expect_status: Some(200),
+            expect_body_contains: None,
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        VerificationSpec::StaticCodeProof {
+            repo_target_id: "order-svc".into(),
+            commit: Some("a1b2c3d".into()),
+            file_path: "src/refund.rs".into(),
+            start_line: 42,
+            end_line: 68,
+            dataflow_summary: "Missing SELECT FOR UPDATE before enqueue".into(),
+            harness_command: Some("cargo test refund_race".into()),
+        }
+        .validate()
+        .is_ok()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_ledger_and_artifact_are_rejected_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case"));
+    let art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "text/plain",
+            "sample.txt",
+            b"real-bytes",
+        )
+        .unwrap();
+
+    // Replace artifact file with a symlink -> read_artifact must fail closed.
+    let decoy = temp.path().join("decoy.txt");
+    fs::write(&decoy, b"real-bytes").unwrap();
+    let art_path = store.artifacts_dir().join(&art.hash);
+    fs::remove_file(&art_path).unwrap();
+    symlink(&decoy, &art_path).unwrap();
+    assert!(store.read_artifact(&art.hash).is_err());
+
+    // Replace events.jsonl with a symlink -> read_arc must fail closed.
+    let ledger_backup = temp.path().join("ledger_backup.jsonl");
+    fs::copy(store.ledger_path(), &ledger_backup).unwrap();
+    fs::remove_file(store.ledger_path()).unwrap();
+    symlink(&ledger_backup, store.ledger_path()).unwrap();
+    assert!(store.read_arc().is_err());
+}
+
+#[test]
+fn scoped_lens_normalizes_targets_ipv6_scope_and_worker_lease_lifecycle() {
+    // 1. IPv6 bracket normalization in TargetSpec::matches_network.
+    let ipv6_target = TargetSpec::HostPort {
+        host: "::1".into(),
+        port: Some(8080),
+        protocol: Some("http".into()),
+    };
+    assert!(ipv6_target.matches_network("[::1]", Some(8080)));
+    assert!(ipv6_target.matches_network("::1", Some(8080)));
+    assert!(!ipv6_target.matches_network("[::1]", Some(9090)));
+
+    // 2. ScopedContextLens normalizes http://host <-> host:80 <-> bare host AND multi-port host consolidation.
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-norm"));
+    store
+        .open_case(
+            "case-norm",
+            "Verify target normalization and lease renewal",
+            vec![
+                TargetSpec::HostPort {
+                    host: "10.0.178.80".into(),
+                    port: Some(80),
+                    protocol: Some("http".into()),
+                },
+                TargetSpec::HostPort {
+                    host: "10.0.178.80".into(),
+                    port: Some(389),
+                    protocol: Some("ldap".into()),
+                },
+                TargetSpec::HostPort {
+                    host: "10.0.178.99".into(),
+                    port: Some(80),
+                    protocol: Some("http".into()),
+                },
+            ],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+
+    store
+        .upsert_product_model(
+            ActorRole::Lead,
+            "lead-1",
+            ProductModel {
+                id: "pm-web".into(),
+                target: "http://10.0.178.80/".into(),
+                version: 1,
+                entries: vec![ProductModelEntry {
+                    id: "op-login".into(),
+                    kind: ProductModelEntryKind::Operation,
+                    statement: "POST /login issues JWT".into(),
+                    basis: CognitiveBasis::Observed,
+                    artifact_hashes: BTreeSet::new(),
+                }],
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_dead_end(
+            ActorRole::Lead,
+            "lead-1",
+            DeadEnd {
+                fingerprint: "de-sqli-login".into(),
+                target: "10.0.178.80".into(),
+                reason: "Parameterized query".into(),
+                artifact_hashes: BTreeSet::new(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_dead_end(
+            ActorRole::Lead,
+            "lead-1",
+            DeadEnd {
+                fingerprint: "de-ldap-anon".into(),
+                target: "10.0.178.80:389".into(),
+                reason: "Anonymous LDAP bind disabled".into(),
+                artifact_hashes: BTreeSet::new(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_dead_end(
+            ActorRole::Lead,
+            "lead-1",
+            DeadEnd {
+                fingerprint: "de-other-host".into(),
+                target: "10.0.178.99:80".into(),
+                reason: "Unrelated host".into(),
+                artifact_hashes: BTreeSet::new(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    let lens = store.scoped_lens("10.0.178.80:80").unwrap();
+    assert_eq!(lens.product_models.len(), 1);
+    assert_eq!(lens.dead_ends.len(), 2);
+    assert!(
+        !lens
+            .dead_ends
+            .iter()
+            .any(|d| d.fingerprint == "de-other-host")
+    );
+
+    let wildcard_lens = store.scoped_lens("*").unwrap();
+    assert_eq!(wildcard_lens.dead_ends.len(), 3);
+
+    // 3. Lease renewal, IntentUpserted lease preservation, and owner-checked finish_or_reopen.
+    let st = store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-lease-1".into(),
+                title: "Deep dive auth".into(),
+                description: "Inspect JWT signing".into(),
+                kind: IntentKind::DeepDive,
+                affinity: IntentAffinity::Stateless,
+                target: Some("10.0.178.80:80".into()),
+                priority: 80,
+                status: IntentStatus::Open,
+                source_primitive_ids: BTreeSet::new(),
+                fills_gap_ids: BTreeSet::new(),
+                hypothesis_id: None,
+                claimed_by: None,
+                lease_expires_at_ms: None,
+                merged_into: None,
+                prune_reason: None,
+                updated_at_revision: 0,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let claimed = store
+        .claim_intent(st.revision, "int-lease-1", "worker-1", 60_000)
+        .unwrap();
+    let orig_exp = claimed.intents["int-lease-1"].lease_expires_at_ms.unwrap();
+
+    // Upserting priority while Claimed with None lease fields must preserve active worker lease!
+    let mut reprioritized = claimed.intents["int-lease-1"].clone();
+    reprioritized.priority = 95;
+    reprioritized.claimed_by = None;
+    reprioritized.lease_expires_at_ms = None;
+    let after_upsert = store
+        .upsert_intent(ActorRole::Strategist, "strategist-1", reprioritized)
+        .unwrap();
+    assert_eq!(
+        after_upsert.intents["int-lease-1"].claimed_by.as_deref(),
+        Some("worker-1")
+    );
+    assert_eq!(
+        after_upsert.intents["int-lease-1"].lease_expires_at_ms,
+        Some(orig_exp)
+    );
+
+    // Renewing lease extends expiry cleanly for the owner, survives cache eviction / full replay,
+    // and fails for another worker!
+    let renewed = store
+        .renew_intent_lease("int-lease-1", "worker-1", 300_000)
+        .unwrap();
+    let renewed_exp = renewed.intents["int-lease-1"].lease_expires_at_ms.unwrap();
+    assert!(renewed_exp > orig_exp);
+    crate::cache::invalidate(&store.ledger_path());
+    let replayed = store.read_arc().unwrap();
+    assert_eq!(
+        replayed.intents["int-lease-1"].lease_expires_at_ms,
+        Some(renewed_exp)
+    );
+    assert!(
+        store
+            .renew_intent_lease("int-lease-1", "worker-2", 300_000)
+            .is_err()
+    );
+
+    // Non-owner cannot release; owner reopening transitions back to Open cleanly!
+    assert!(
+        store
+            .finish_or_reopen_intent("worker-2", "int-lease-1", IntentStatus::Completed)
+            .unwrap()
+            .is_none()
+    );
+    let reopened = store
+        .finish_or_reopen_intent("worker-1", "int-lease-1", IntentStatus::Open)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.intents["int-lease-1"].status, IntentStatus::Open);
+    assert!(reopened.intents["int-lease-1"].claimed_by.is_none());
+}
+
+#[test]
+fn runtime_expire_approval_stays_fail_closed_and_direct_cache_append_stays_consistent() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case-exp"));
+    let req = ApprovalRequest {
+        id: "appr-timeout-1".into(),
+        execution_id: "exec-t1".into(),
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        action_class: RiskActionClass::NetworkWrite,
+        target: Some("https://app.example.test:8443".into()),
+        summary: "POST /api/transfer".into(),
+        details_artifact_hash: None,
+        requested_at_ms: unix_millis(),
+        status: ApprovalStatus::Pending,
+        resolved_at_ms: None,
+        operator_note: None,
+    };
+    let st = store.request_approval(req).unwrap();
+    assert_eq!(st.pending_approvals_count(), 1);
+
+    // Runtime MUST NOT be allowed to approve!
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Runtime,
+                "approval-hub",
+                Event::ApprovalResolved {
+                    request_id: "appr-timeout-1".into(),
+                    decision: ApprovalDecision::ApprovedOnce,
+                    operator_note: None,
+                },
+            )
+            .is_err()
+    );
+
+    // Runtime fail-closed auto-denial cleanly clears zombie pending count.
+    let expired = store
+        .expire_approval("appr-timeout-1", "approval request timed out")
+        .unwrap();
+    assert_eq!(expired.pending_approvals_count(), 0);
+
+    // Direct post-append cache update keeps event queries and full replay 100% consistent.
+    let page = store.query_events(&EventQuery::default()).unwrap();
+    assert_eq!(page.total_matching, expired.revision as usize);
+}
+
+#[test]
+fn organization_wildcard_exclusions_osint_hosts_and_auto_promotion_guard() {
+    use crate::{AssetConfidence, AssetPromotionStatus, DiscoveredAsset};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-src-kernel"));
+    let policy = BoundaryPolicy::default();
+    assert!(!policy.auto_promote_high_confidence_assets);
+    assert!(policy.is_osint_host("crt.sh"));
+    assert!(policy.is_osint_host("dns.google"));
+    assert!(!policy.is_osint_host("evil.attacker.invalid"));
+
+    let st = store
+        .open_case(
+            "case-src-kernel",
+            "SRC wildcard & org policy test",
+            vec![
+                TargetSpec::Organization {
+                    id: "demo-src".into(),
+                    name: "示例科技有限公司".into(),
+                    aliases: vec!["DemoCloud".into()],
+                    icp_or_asn: Some("AS65001".into()),
+                    notes: None,
+                },
+                TargetSpec::DomainWildcard {
+                    pattern: "*.demo.test".into(),
+                    exclude_hosts: vec!["pay.demo.test".into(), "*.thirdparty.demo.test".into()],
+                    notes: None,
+                },
+            ],
+            policy,
+        )
+        .unwrap();
+
+    // Wildcard matches apex and normal subdomains, but strictly rejects exclusions.
+    assert!(st.is_network_in_scope("demo.test", Some(443)));
+    assert!(st.is_network_in_scope("api.demo.test", Some(443)));
+    assert!(!st.is_network_in_scope("pay.demo.test", Some(443)));
+    assert!(!st.is_network_in_scope("cdn.thirdparty.demo.test", Some(443)));
+    assert!(!st.is_network_in_scope("otherdemo.test", Some(443)));
+
+    // Local filesystem targets MUST NEVER auto-promote via OSINT even with High confidence.
+    let after_local = store
+        .record_discovered_asset(
+            ActorRole::Worker,
+            "worker-1",
+            DiscoveredAsset {
+                id: "asset-local-1".into(),
+                source_target_key: "org:demo-src".into(),
+                target: TargetSpec::RepoPath {
+                    id: "leaked".into(),
+                    path: "/etc".into(),
+                    commit: None,
+                },
+                confidence: AssetConfidence::High,
+                attribution_evidence: "Should never auto-mount local paths".into(),
+                source: "osint".into(),
+                artifact_hashes: BTreeSet::new(),
+                status: AssetPromotionStatus::Pending,
+                discovered_by: "worker-1".into(),
+                discovered_at_revision: 0,
+                decision_reason: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        after_local.discovered_assets["asset-local-1"].status,
+        AssetPromotionStatus::Pending
+    );
+    assert!(!after_local.targets.contains_key("repo:leaked"));
+}
+
+#[test]
+fn legacy_ledger_raw_hash_forward_compat_and_verification_spec_aliases() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("legacy-case-1");
+    fs::create_dir_all(case_dir.join("logs")).unwrap();
+    fs::create_dir_all(case_dir.join("artifacts")).unwrap();
+    fs::create_dir_all(case_dir.join("workspace")).unwrap();
+
+    // Simulate a legacy CaseOpened event written BEFORE `osint_allowed_hosts` and
+    // `auto_promote_high_confidence_assets` were added to `BoundaryPolicy`.
+    let legacy_event_json = r#"{"type":"case_opened","case_id":"legacy-case-1","objective":"Legacy hash test","targets":[{"kind":"web_origin","origin":"https://legacy.example.test","notes":null}],"policy":{"risk_rules":{"local_analysis":"auto","network_read":"auto"},"approved_patterns":[],"sandbox":{"mode":"local_workspace"},"allow_loopback_targets":true,"max_concurrent_workers":2,"rate_limit_ms":null}}"#;
+    let prev_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    let ts_ms: u64 = 1_700_000_000_000;
+
+    let raw_ev = serde_json::value::RawValue::from_string(legacy_event_json.to_string()).unwrap();
+    let hash_bytes = serde_json::to_vec(&(
+        1u64,
+        ts_ms,
+        prev_hash,
+        ActorRole::Operator,
+        "operator",
+        &raw_ev,
+    ))
+    .unwrap();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"holmes-v4-ledger-entry\0");
+    hasher.update(&hash_bytes);
+    let entry_hash = hasher.finalize().to_hex().to_string();
+
+    let line = format!(
+        r#"{{"revision":1,"timestamp_ms":{ts_ms},"prev_hash":"{prev_hash}","hash":"{entry_hash}","actor":"operator","actor_id":"operator","event":{legacy_event_json}}}"#
+    );
+    fs::write(case_dir.join("events.jsonl"), format!("{line}\n")).unwrap();
+
+    // 1. Replaying the legacy ledger succeeds with forward-compatible RawValue hash check!
+    let store = CaseStore::new(&case_dir);
+    let state = store.read_arc().unwrap();
+    assert_eq!(state.revision, 1);
+    assert_eq!(state.case_id, "legacy-case-1");
+    assert!(!state.policy.auto_promote_high_confidence_assets);
+
+    // 2. Any 1-byte tamper in events.jsonl STILL fails closed!
+    let tampered_dir = temp.path().join("legacy-case-tampered");
+    fs::create_dir_all(&tampered_dir).unwrap();
+    let tampered = line.replace("Legacy hash test", "Legacy hash Xest");
+    fs::write(tampered_dir.join("events.jsonl"), format!("{tampered}\n")).unwrap();
+    let store_tampered = CaseStore::new(&tampered_dir);
+    assert!(store_tampered.read_arc().is_err());
+
+    // 3. Tolerant serde aliases on VerificationSpec accept LLM-emitted `expected_*` keys.
+    let http_spec: VerificationSpec = serde_json::from_str(
+        r#"{"kind":"http_replay","method":"GET","url":"http://127.0.0.1:8080/api","expected_status":200,"expected_body_contains":"admin_secret"}"#,
+    )
+    .unwrap();
+    match http_spec {
+        VerificationSpec::HttpReplay {
+            expect_status,
+            expect_body_contains,
+            ..
+        } => {
+            assert_eq!(expect_status, Some(200));
+            assert_eq!(expect_body_contains.as_deref(), Some("admin_secret"));
+        }
+        other => panic!("unexpected spec: {other:?}"),
+    }
+
+    let cmd_spec: VerificationSpec = serde_json::from_str(
+        r#"{"kind":"command_poc","command":"python3","args":["poc.py"],"expected_exit_code":0,"expected_stdout_contains":"PWNED"}"#,
+    )
+    .unwrap();
+    match cmd_spec {
+        VerificationSpec::CommandPoC {
+            expect_exit_code,
+            expect_stdout_contains,
+            ..
+        } => {
+            assert_eq!(expect_exit_code, Some(0));
+            assert_eq!(expect_stdout_contains.as_deref(), Some("PWNED"));
+        }
+        other => panic!("unexpected spec: {other:?}"),
+    }
+}
+
+#[test]
+fn reactive_dag_gating_auto_gap_bridging_parked_wakeup_and_best_first_scoring() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case-reactive-graph"));
+    let target = "https://app.example.test:8443".to_string();
+
+    // 1. Create Step-1 (login) and Step-2 (admin export depending on Step-1).
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-step1-login".into(),
+                title: "Register & obtain session token".into(),
+                description: "Probe /api/register".into(),
+                target: Some(target.clone()),
+                priority: 60,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-step2-export".into(),
+                title: "Test authenticated /api/export IDOR".into(),
+                description: "Requires step1 session".into(),
+                target: Some(target.clone()),
+                priority: 95, // Higher raw priority, BUT gated by depends_on_intent_ids!
+                depends_on_intent_ids: ["int-step1-login".into()].into(),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // Step-2 MUST NOT be claimable before Step-1 completes!
+    let st_init = store.read_arc().unwrap();
+    let ready_now = st_init.next_claimable_intents("worker-1", unix_millis(), 5);
+    assert_eq!(ready_now.len(), 1);
+    assert_eq!(ready_now[0].id, "int-step1-login");
+
+    // 2. Park an intent waiting on `auth_session` AND record an unbridged Gap on `/api/admin/audit`.
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-2",
+            Intent {
+                id: "int-parked-billing".into(),
+                title: "Re-test /api/billing/invoices with session".into(),
+                description: "Returned 401 without cookie".into(),
+                target: Some(target.clone()),
+                priority: 70,
+                status: IntentStatus::Parked,
+                required_capabilities: ["auth_session".into()].into(),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_gap(
+            ActorRole::Worker,
+            "worker-2",
+            Gap {
+                id: "gap-admin-audit".into(),
+                target: target.clone(),
+                target_invariant_id: None,
+                description: "Endpoint /api/admin/audit returned 401 Unauthorized".into(),
+                required_capability: "authenticated_cookie".into(),
+                status: GapStatus::Open,
+                bridged_by_primitive_ids: BTreeSet::new(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    // 3. Record an `auth_session` Primitive -> Reactive Graph Propagation fires!
+    let sess_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/json",
+            "login_200.json",
+            br#"{"set_cookies":["sid=xyz987"]}"#,
+        )
+        .unwrap();
+    let after_prim = store
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            Primitive {
+                id: "prim-login-cookie".into(),
+                kind: "login_session".into(),
+                target: target.clone(),
+                summary: "Valid user session cookie sid=xyz987 from /api/register".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [sess_art.hash].into(),
+                reusable_tool_id: None,
+                verified: true,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    // Verify:
+    // (a) `gap-admin-audit` automatically transitioned to `Bridged`!
+    assert_eq!(
+        after_prim.gaps["gap-admin-audit"].status,
+        GapStatus::Bridged
+    );
+    assert!(
+        after_prim.gaps["gap-admin-audit"]
+            .bridged_by_primitive_ids
+            .contains("prim-login-cookie")
+    );
+    // (b) `int-parked-billing` automatically woke from `Parked` -> `Open` and attached `prim-login-cookie`!
+    assert_eq!(
+        after_prim.intents["int-parked-billing"].status,
+        IntentStatus::Open
+    );
+    assert!(
+        after_prim.intents["int-parked-billing"]
+            .source_primitive_ids
+            .contains("prim-login-cookie")
+    );
+    // (c) An `int-autochain-*` Chain intent was automatically synthesized for `gap-admin-audit`
+    //     and ranks #1 in Best-First Graph Search!
+    let ranked = after_prim.next_claimable_intents("worker-1", unix_millis(), 10);
+    assert!(ranked[0].id.starts_with("int-autochain-gap-admin-audit"));
+    assert_eq!(ranked[0].kind, IntentKind::Chain);
+}
+
+#[test]
+fn target_auto_normalization_and_default_web_port_sibling_scope() {
+    // 1. Misclassified Organization targets auto-normalize to DomainWildcard / WebOrigin / Cidr / HostPort.
+    let wc = TargetSpec::Organization {
+        id: "org-1".into(),
+        name: "*.ExampleCorp.test".into(),
+        aliases: Vec::new(),
+        icp_or_asn: None,
+        notes: Some("wildcard typed in default org field".into()),
+    }
+    .normalize_user_input();
+    assert!(matches!(
+        &wc,
+        TargetSpec::DomainWildcard { pattern, .. } if pattern == "*.examplecorp.test"
+    ));
+    assert!(wc.matches_network("www.examplecorp.test", Some(443)));
+
+    let url_org = TargetSpec::Organization {
+        id: "org-2".into(),
+        name: "https://posuat.examplecorp.test/portal/login?redirect=/".into(),
+        aliases: Vec::new(),
+        icp_or_asn: None,
+        notes: None,
+    }
+    .normalize_user_input();
+    assert!(matches!(
+        &url_org,
+        TargetSpec::WebOrigin { origin, .. } if origin == "https://posuat.examplecorp.test"
+    ));
+    // Default HTTPS WebOrigin permits both :443 and :80 sibling connectivity probes on the exact host,
+    // while blocking arbitrary non-standard ports like :8443.
+    assert!(url_org.matches_network("posuat.examplecorp.test", Some(443)));
+    assert!(url_org.matches_network("posuat.examplecorp.test", Some(80)));
+    assert!(!url_org.matches_network("posuat.examplecorp.test", Some(8443)));
+
+    // Explicit custom port WebOrigin stays strictly locked to that port.
+    let custom_port_origin = TargetSpec::WebOrigin {
+        origin: "https://posuat.examplecorp.test:8443".into(),
+        notes: None,
+    };
+    assert!(custom_port_origin.matches_network("posuat.examplecorp.test", Some(8443)));
+    assert!(!custom_port_origin.matches_network("posuat.examplecorp.test", Some(443)));
+    assert!(!custom_port_origin.matches_network("posuat.examplecorp.test", Some(80)));
+
+    // Legacy Organization entry on disk whose name is `*.domain` still matches network scope,
+    // whereas real company names remain OSINT-only (`false`).
+    let legacy_org_wc = TargetSpec::Organization {
+        id: "legacy".into(),
+        name: "*.legacycorp.test".into(),
+        aliases: Vec::new(),
+        icp_or_asn: None,
+        notes: None,
+    };
+    assert!(legacy_org_wc.matches_network("shop.legacycorp.test", Some(443)));
+    let real_org = TargetSpec::Organization {
+        id: "acme".into(),
+        name: "Acme Holdings Ltd.".into(),
+        aliases: Vec::new(),
+        icp_or_asn: None,
+        notes: None,
+    };
+    assert!(!real_org.matches_network("acme.com", Some(443)));
+}
+
+// ---------------------------------------------------------------------------
+// Slice P4-S0-ENFORCE: operator deny rules
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deny_rules_match_validate_and_stay_compatible_with_old_ledgers() {
+    use crate::model::{DenyRule, normalize_deny_rule, path_pattern_matches};
+
+    // Ledgers written before the field existed replay unchanged: absent on disk => empty.
+    let default = BoundaryPolicy::default();
+    assert!(default.deny_rules.is_empty());
+    let as_json = serde_json::to_value(&default).unwrap();
+    assert!(
+        as_json.get("deny_rules").is_none(),
+        "empty rules are not written, so new ledgers keep the old shape"
+    );
+    let replayed: BoundaryPolicy = serde_json::from_value(as_json).unwrap();
+    assert!(replayed.deny_rules.is_empty());
+    // A rule stored before `source` / `active` existed defaults to active.
+    let legacy_rule: DenyRule = serde_json::from_value(serde_json::json!({
+        "id": "ban-legacy",
+        "label": "/legacy",
+        "path_pattern": "/legacy",
+        "reason": "r",
+        "created_at_ms": 1
+    }))
+    .unwrap();
+    assert!(legacy_rule.active);
+    assert_eq!(legacy_rule.source, "");
+
+    // Segment-aware matching: a rule never bleeds into a longer sibling.
+    assert!(path_pattern_matches("/sso/sendsms", "/sso/sendsms"));
+    assert!(path_pattern_matches("/sso/sendsms", "/sso/sendsms/"));
+    assert!(path_pattern_matches("/sso/sendsms", "/sso/sendsms/repeat"));
+    assert!(!path_pattern_matches("/sso/sendsms", "/sso/sendsmsv2"));
+    assert!(path_pattern_matches("/admin*", "/admin/users"));
+    assert!(path_pattern_matches("/*", "/anything"));
+    assert!(!path_pattern_matches("", "/anything"));
+
+    let rule = |host: Option<&str>, path: &str| DenyRule {
+        id: format!("ban-{}", path.trim_start_matches('/').replace('/', "-")),
+        label: path.into(),
+        host: host.map(ToOwned::to_owned),
+        path_pattern: path.into(),
+        reason: "operator ban".into(),
+        source: "chat".into(),
+        created_at_ms: 1,
+        active: true,
+    };
+    let mut policy = BoundaryPolicy::default();
+    policy.deny_rules = vec![
+        rule(None, "/sso/sendSms"),
+        rule(Some("admin.example.com"), "/console"),
+        DenyRule {
+            id: "ban-blocked-host".into(),
+            ..rule(Some("blocked.example.com"), "/*")
+        },
+    ];
+    policy.validate().unwrap();
+    // Matching normalizes case, trailing slashes and bracketed hosts.
+    assert_eq!(
+        policy.denied_by("127.0.0.1", "/SSO/SendSms/").unwrap().id,
+        "ban-sso-sendSms"
+    );
+    assert_eq!(
+        policy
+            .denied_by("admin.example.com.", "/console/deep")
+            .unwrap()
+            .id,
+        "ban-console"
+    );
+    assert!(
+        policy.denied_by("other.example.com", "/console").is_none(),
+        "a host-scoped rule stays on its host"
+    );
+    assert!(
+        policy.denied_by("127.0.0.1", "/sso/sendSmsV2").is_none(),
+        "a longer sibling path is allowed"
+    );
+    // Host-wide rules are the only ones a CONNECT tunnel can see.
+    assert!(policy.denies_host("blocked.example.com").is_some());
+    assert!(policy.denies_host("127.0.0.1").is_none());
+    // Free-form command text: any-host rules only.
+    assert_eq!(
+        policy
+            .deny_rule_mentioned_in("curl https://x.test/SSO/SENDSMS")
+            .unwrap()
+            .id,
+        "ban-sso-sendSms"
+    );
+    assert!(
+        policy
+            .deny_rule_mentioned_in("curl https://x.test/console")
+            .is_none()
+    );
+    // A lifted rule stops matching.
+    policy.deny_rules[0].active = false;
+    policy.validate().unwrap();
+    assert!(policy.denied_by("127.0.0.1", "/sso/sendSms").is_none());
+    assert!(policy.deny_rule_mentioned_in("curl /sso/sendSms").is_none());
+
+    // Rules are normalized before they are stored ...
+    let normalized = normalize_deny_rule(rule(Some("Admin.EXAMPLE.com."), "/Console/"));
+    assert_eq!(normalized.host.as_deref(), Some("admin.example.com"));
+    assert_eq!(normalized.path_pattern, "/console");
+    // ... and malformed rules are rejected.
+    for bad in ["sso/sendSms", "/a**b", "/a?x=1", "/a b"] {
+        let mut p = BoundaryPolicy::default();
+        p.deny_rules = vec![rule(None, bad)];
+        assert!(p.validate().is_err(), "{bad} must be rejected");
+    }
+    let mut dup = BoundaryPolicy::default();
+    dup.deny_rules = vec![
+        DenyRule {
+            id: "ban-x".into(),
+            ..rule(None, "/a")
+        },
+        DenyRule {
+            id: "ban-x".into(),
+            ..rule(None, "/b")
+        },
+    ];
+    assert!(dup.validate().is_err(), "rule ids must be unique");
+}
+
+#[test]
+fn deny_rule_lifecycle_never_resurrects_a_lifted_ban_from_old_chat() {
+    use crate::model::DenyRule;
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case-deny-lifecycle"));
+    let chat_rule = |ts: u64| DenyRule {
+        id: "ban-sms".into(),
+        label: "/sso/sendSms".into(),
+        host: None,
+        path_pattern: "/SSO/SendSms/".into(),
+        reason: "Operator: stop".into(),
+        source: "chat".into(),
+        created_at_ms: ts,
+        active: true,
+    };
+
+    // A ban message at t=100 registers the rule, normalized.
+    let rev = store.read_arc().unwrap().revision;
+    let st = store
+        .add_deny_rule_from_chat(rev, chat_rule(100))
+        .unwrap()
+        .expect("first ban message registers a rule");
+    let rule = &st.policy.deny_rules[0];
+    assert_eq!(rule.path_pattern, "/sso/sendsms");
+    assert!(rule.active);
+    assert!(
+        st.policy
+            .denied_by("10.0.0.1", "/sso/sendSms/repeat")
+            .is_some(),
+        "every actor and every host"
+    );
+    // Only an operator may change the policy.
+    let rev = st.revision;
+    let operator_only = store
+        .append_event(
+            rev,
+            ActorRole::Lead,
+            "lead-1",
+            Event::PolicyUpdated {
+                policy: BoundaryPolicy::default(),
+                reason: "model tries to clear its bans".into(),
+            },
+        )
+        .map(|_| ());
+    assert!(matches!(operator_only, Err(Error::Denied(_))));
+
+    // The operator lifts it; the rule stays as inactive history.
+    let rev = store.read_arc().unwrap().revision;
+    let st = store.lift_deny_rule(rev, "ban-sms").unwrap();
+    assert_eq!(st.policy.deny_rules.len(), 1);
+    assert!(!st.policy.deny_rules[0].active);
+    assert!(st.policy.denied_by("10.0.0.1", "/sso/sendSms").is_none());
+
+    // Re-scanning the OLD message must not bring the ban back ...
+    let rev = st.revision;
+    assert!(
+        store
+            .add_deny_rule_from_chat(rev, chat_rule(100))
+            .unwrap()
+            .is_none()
+    );
+    assert!(!store.read_arc().unwrap().policy.deny_rules[0].active);
+    // ... but a NEW ban message re-activates it in place.
+    let st = store
+        .add_deny_rule_from_chat(rev, chat_rule(200))
+        .unwrap()
+        .expect("a fresh ban message re-activates the rule");
+    let rule = &st.policy.deny_rules[0];
+    assert_eq!(st.policy.deny_rules.len(), 1);
+    assert!(rule.active);
+    assert_eq!(rule.created_at_ms, 200);
+
+    // An explicit operator ban (console/API) re-activates it as well and is stamped `api`.
+    let rev = st.revision;
+    let st = store.lift_deny_rule(rev, "ban-sms").unwrap();
+    let st = store
+        .add_deny_rule(
+            st.revision,
+            DenyRule {
+                source: "api".into(),
+                ..chat_rule(300)
+            },
+        )
+        .unwrap();
+    let rule = &st.policy.deny_rules[0];
+    assert!(rule.active);
+    assert_eq!(rule.source, "api");
+
+    // Lifting is idempotent-safe: unknown ids and double lifts are errors, not silent no-ops.
+    let rev = st.revision;
+    let st = store.lift_deny_rule(rev, "ban-sms").unwrap();
+    assert!(store.lift_deny_rule(st.revision, "ban-sms").is_err());
+    assert!(store.lift_deny_rule(st.revision, "nope").is_err());
+}
+
+use crate::{
+    EndpointCoverageFilter, EndpointObservation, EndpointSignal, endpoint_path_template,
+    endpoint_vector, graphql_root_field, is_static_asset_path,
+};
+
+// ---------------------------------------------------------------------------
+// P4-ENDPOINT-LEDGER: deterministic fold, templates, vectors, projections
+// ---------------------------------------------------------------------------
+
+fn ledger_obs(
+    method: &str,
+    path: &str,
+    role: &str,
+    status: Option<u16>,
+    signal: EndpointSignal,
+    on_wire: bool,
+) -> EndpointObservation {
+    // `path` may carry a query for convenience; a real observation never does.
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    EndpointObservation {
+        method: method.into(),
+        origin: "http://127.0.0.1:8080".into(),
+        path: path.into(),
+        path_template: endpoint_path_template(path),
+        role: role.into(),
+        vector: endpoint_vector(path, query, None),
+        status,
+        signal,
+        content_type: None,
+        body_len: 10,
+        actor: ActorRole::Worker,
+        execution_id: None,
+        artifact_hash: None,
+        intent_id: Some("int-1".into()),
+        on_wire,
+        observed_at_ms: 1,
+    }
+}
+
+fn ledger_exec(store: &CaseStore, id: u32, observation: EndpointObservation) {
+    store
+        .record_execution(ExecutionRecord {
+            id: format!("exec-{id}"),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: "http_request".into(),
+            target: None,
+            args_preview: format!("{} {}", observation.method, observation.path),
+            status: ExecutionStatus::Succeeded,
+            exit_code: observation.status.map(|s| s as i32),
+            artifact_hashes: BTreeSet::new(),
+            started_at_ms: 0,
+            finished_at_ms: Some(1),
+            intent_id: None,
+            error: None,
+            endpoint: Some(observation),
+        })
+        .unwrap();
+}
+
+#[test]
+fn endpoint_ledger_folds_observations_by_template_vector_and_role() {
+    // Path templating: object identifiers collapse, words and versions stay.
+    assert_eq!(
+        endpoint_path_template("/api/v1/orders/1002/items/3"),
+        "/api/v1/orders/{id}/items/{id}"
+    );
+    assert_eq!(
+        endpoint_path_template("/api/v1/orders/me"),
+        "/api/v1/orders/me"
+    );
+    assert_eq!(
+        endpoint_path_template("/api/v1/users/550e8400-e29b-41d4-a716-446655440000"),
+        "/api/v1/users/{id}"
+    );
+    assert_eq!(
+        endpoint_path_template("/api/v1/sum/deadbeef1"),
+        "/api/v1/sum/{id}"
+    );
+    // A file name is not an identifier, however many hex characters it holds.
+    assert_eq!(
+        endpoint_path_template("/static/js/app.a1b2c3d4.js"),
+        "/static/js/app.a1b2c3d4.js"
+    );
+    assert_eq!(endpoint_path_template("/graphql"), "/graphql");
+    assert!(is_static_asset_path("/static/js/app.js") && is_static_asset_path("/a/b.png"));
+    assert!(!is_static_asset_path("/api/config.json"));
+    assert!(!is_static_asset_path("/robots.txt"));
+    assert!(!is_static_asset_path("/api.v2/users"));
+
+    // Vectors: GraphQL by operation, REST by id-bearing parameter.
+    assert_eq!(
+        graphql_root_field(r#"{"query":"{ allOrders { id } }"}"#).as_deref(),
+        Some("allOrders")
+    );
+    assert_eq!(
+        graphql_root_field(
+            r#"{"operationName":"Export","query":"query Export { batchExport { rows } }"}"#
+        )
+        .as_deref(),
+        Some("Export")
+    );
+    assert_eq!(
+        graphql_root_field(r#"{"query":"mutation Rename { renameOrder(id: 1) { ok } }"}"#)
+            .as_deref(),
+        Some("mutation renameOrder")
+    );
+    assert_eq!(graphql_root_field("not json"), None);
+    assert_eq!(
+        endpoint_vector("/graphql", "", Some(r#"{"query":"{ allOrders { id } }"}"#)),
+        "op:allOrders"
+    );
+    assert_eq!(
+        endpoint_vector("/api/users", "page=2&userId=5", None),
+        "param:userId"
+    );
+    assert_eq!(endpoint_vector("/api/users", "page=2&q=x", None), "");
+
+    // Signal classification.
+    assert_eq!(
+        EndpointSignal::classify(Some(200), false, false),
+        EndpointSignal::Allowed
+    );
+    assert_eq!(
+        EndpointSignal::classify(Some(200), false, true),
+        EndpointSignal::Soft404
+    );
+    assert_eq!(
+        EndpointSignal::classify(Some(403), true, false),
+        EndpointSignal::WafBlock
+    );
+    assert_eq!(
+        EndpointSignal::classify(Some(401), false, false),
+        EndpointSignal::AuthWall
+    );
+    assert_eq!(
+        EndpointSignal::classify(Some(404), false, false),
+        EndpointSignal::NotFound
+    );
+    assert_eq!(
+        EndpointSignal::classify(None, false, false),
+        EndpointSignal::TransportError
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(temp.path());
+    let o = "http://127.0.0.1:8080";
+
+    // Three requests to two order ids fold into ONE endpoint; roles are the children.
+    ledger_exec(
+        &store,
+        1,
+        ledger_obs(
+            "GET",
+            "/api/v1/orders/1002",
+            "user_a",
+            Some(200),
+            EndpointSignal::Allowed,
+            true,
+        ),
+    );
+    ledger_exec(
+        &store,
+        2,
+        ledger_obs(
+            "GET",
+            "/api/v1/orders/1003",
+            "user_b",
+            Some(200),
+            EndpointSignal::Allowed,
+            true,
+        ),
+    );
+    ledger_exec(
+        &store,
+        3,
+        ledger_obs(
+            "GET",
+            "/api/v1/orders/1004",
+            "none",
+            Some(401),
+            EndpointSignal::AuthWall,
+            true,
+        ),
+    );
+    ledger_exec(
+        &store,
+        4,
+        ledger_obs(
+            "GET",
+            "/api/v1/profile",
+            "user_a",
+            Some(200),
+            EndpointSignal::Allowed,
+            true,
+        ),
+    );
+    let mut gql = ledger_obs(
+        "POST",
+        "/graphql",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        true,
+    );
+    gql.vector = endpoint_vector("/graphql", "", Some(r#"{"query":"{ allOrders { id } }"}"#));
+    ledger_exec(&store, 5, gql);
+    ledger_exec(
+        &store,
+        6,
+        ledger_obs(
+            "GET",
+            "/api/items?userId=5",
+            "user_a",
+            Some(200),
+            EndpointSignal::Allowed,
+            true,
+        ),
+    );
+    ledger_exec(
+        &store,
+        7,
+        ledger_obs(
+            "GET",
+            "/static/js/app.abc123.js",
+            "none",
+            Some(200),
+            EndpointSignal::Allowed,
+            true,
+        ),
+    );
+    ledger_exec(
+        &store,
+        8,
+        ledger_obs(
+            "GET",
+            "/api/v1/sso/sendSms",
+            "none",
+            None,
+            EndpointSignal::Denied,
+            true,
+        ),
+    );
+
+    let state = store.read_arc().unwrap();
+    let orders = &state.endpoints[&format!("{o}/api/v1/orders/{{id}}")];
+    assert!(orders.probed());
+    assert_eq!(orders.methods.len(), 1);
+    let get = &orders.methods["GET"];
+    assert_eq!(get.request_count, 3);
+    assert_eq!(get.statuses, vec![200, 401]);
+    let roles = &get.vectors[""].roles;
+    assert_eq!(roles.len(), 3);
+    assert_eq!(roles["user_a"].status, Some(200));
+    assert!(roles["user_a"].on_wire && roles["user_a"].request_count == 1);
+    assert_eq!(roles["none"].signal, EndpointSignal::AuthWall);
+    assert_eq!(orders.intent_ids, BTreeSet::from(["int-1".to_string()]));
+    // Two authenticated identities were compared here: not a single-identity gap.
+    assert!(orders.single_role_vectors().is_empty());
+
+    let profile = &state.endpoints[&format!("{o}/api/v1/profile")];
+    assert_eq!(
+        profile.single_role_vectors(),
+        vec![("GET".to_string(), "".to_string(), "user_a".to_string())]
+    );
+    let items = &state.endpoints[&format!("{o}/api/items")];
+    assert!(items.methods["GET"].vectors.contains_key("param:userId"));
+    let graphql = &state.endpoints[&format!("{o}/graphql")];
+    assert!(graphql.methods["POST"].vectors.contains_key("op:allOrders"));
+    // Static assets never enter; a refusal is still an observation.
+    assert!(!state.endpoints.keys().any(|k| k.ends_with(".js")));
+    let sms = &state.endpoints[&format!("{o}/api/v1/sso/sendSms")];
+    assert_eq!(sms.denied_attempts, 1);
+    assert_eq!(
+        sms.methods["GET"].vectors[""].roles["none"].signal,
+        EndpointSignal::Denied
+    );
+    assert_eq!(sms.methods["GET"].vectors[""].roles["none"].status, None);
+
+    // Script receipts are self-reported until the runtime sees the endpoint itself.
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-1",
+            Event::EndpointsObserved {
+                observations: vec![ledger_obs(
+                    "GET",
+                    "/api/v1/export",
+                    "user_a",
+                    Some(200),
+                    EndpointSignal::Allowed,
+                    false,
+                )],
+                source: "script".into(),
+            },
+        )
+        .unwrap();
+    let export_key = format!("{o}/api/v1/export");
+    let state = store.read_arc().unwrap();
+    let export_node = &state.endpoints[&export_key];
+    assert!(export_node.self_reported_only());
+    assert_eq!(
+        export_node.provenance,
+        BTreeSet::from(["script".to_string()])
+    );
+    assert_eq!(export_node.single_role_vectors().len(), 1);
+    ledger_exec(
+        &store,
+        9,
+        ledger_obs(
+            "GET",
+            "/api/v1/export",
+            "user_a",
+            Some(200),
+            EndpointSignal::Allowed,
+            true,
+        ),
+    );
+    let state = store.read_arc().unwrap();
+    let export_node = &state.endpoints[&export_key];
+    assert!(!export_node.self_reported_only());
+    assert_eq!(
+        export_node.provenance,
+        BTreeSet::from(["runtime".to_string(), "script".to_string()])
+    );
+    assert_eq!(
+        export_node.methods["GET"].vectors[""].roles["user_a"].request_count,
+        2
+    );
+
+    // Routes known from a bundle enter as "discovered", which is not "probed".
+    let mut discovered = ledger_obs(
+        "*",
+        "/api/v1/admin/config",
+        "none",
+        None,
+        EndpointSignal::Discovered,
+        false,
+    );
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-1",
+            Event::EndpointsObserved {
+                observations: vec![discovered.clone()],
+                source: "discovered".into(),
+            },
+        )
+        .unwrap();
+    let config_key = format!("{o}/api/v1/admin/config");
+    let state = store.read_arc().unwrap();
+    assert!(!state.endpoints[&config_key].probed());
+    drop(state);
+    // The "*" placeholder cannot carry a status, and an empty batch is not an event.
+    discovered.status = Some(200);
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Worker,
+                "worker-1",
+                Event::EndpointsObserved {
+                    observations: vec![discovered],
+                    source: "discovered".into(),
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Worker,
+                "worker-1",
+                Event::EndpointsObserved {
+                    observations: vec![],
+                    source: "script".into(),
+                },
+            )
+            .is_err()
+    );
+    // A malformed observation never reaches the ledger.
+    let mut malformed = ledger_obs(
+        "GET",
+        "/x",
+        "none",
+        Some(200),
+        EndpointSignal::Allowed,
+        true,
+    );
+    malformed.path = "no-leading-slash".into();
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Worker,
+                "worker-1",
+                Event::EndpointsObserved {
+                    observations: vec![malformed],
+                    source: "script".into(),
+                },
+            )
+            .is_err()
+    );
+    let revision_before = store.read_arc().unwrap().revision;
+    ledger_exec(
+        &store,
+        10,
+        ledger_obs(
+            "GET",
+            "/api/v1/admin/config",
+            "none",
+            Some(200),
+            EndpointSignal::Allowed,
+            true,
+        ),
+    );
+    assert_eq!(store.read_arc().unwrap().revision, revision_before + 1);
+    let state = store.read_arc().unwrap();
+    assert!(state.endpoints[&config_key].probed());
+    // Once every known route has been requested the brief has nothing left to list.
+    assert!(
+        !state
+            .endpoint_coverage_brief(None)
+            .contains("Never requested")
+    );
+    drop(state);
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-1",
+            Event::EndpointsObserved {
+                observations: vec![ledger_obs(
+                    "*",
+                    "/api/v1/never-probed",
+                    "none",
+                    None,
+                    EndpointSignal::Discovered,
+                    false,
+                )],
+                source: "discovered".into(),
+            },
+        )
+        .unwrap();
+    let state = store.read_arc().unwrap();
+
+    // Planner brief and console view.
+    let brief = state.endpoint_coverage_brief(None);
+    assert!(brief.starts_with("[ENDPOINT COVERAGE — "), "{brief}");
+    assert!(brief.contains("Never requested"), "{brief}");
+    assert!(brief.contains("Single identity only"), "{brief}");
+    assert!(brief.contains("/api/v1/profile [user_a]"), "{brief}");
+    assert!(
+        state
+            .endpoint_coverage_brief(Some("other.example.test"))
+            .is_empty()
+    );
+    let all = state.endpoint_coverage_view(&EndpointCoverageFilter::default());
+    assert_eq!(all.total, state.endpoints.len());
+    assert!(all.unprobed >= 1);
+    let single = state.endpoint_coverage_view(&EndpointCoverageFilter {
+        single_role_only: true,
+        ..EndpointCoverageFilter::default()
+    });
+    assert!(
+        single
+            .endpoints
+            .iter()
+            .all(|n| !n.single_role_vectors().is_empty())
+    );
+    assert!(single.endpoints.len() >= 2);
+    let limited = state.endpoint_coverage_view(&EndpointCoverageFilter {
+        limit: 2,
+        ..EndpointCoverageFilter::default()
+    });
+    assert_eq!(limited.endpoints.len(), 2);
+    assert_eq!(
+        store.overview().unwrap().endpoints_tracked,
+        state.endpoints.len()
+    );
+    let page = store
+        .query_events(&EventQuery {
+            event_types: Some(BTreeSet::from(["endpoints_observed".to_string()])),
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert_eq!(page.events.len(), 3);
+    assert!(page.events[0].summary.contains("endpoint observation(s)"));
+
+    // Ledgers written before endpoint coverage existed stay replayable: the field is
+    // simply absent, and the ledger is not part of the serialized Case payload.
+    let old_record: Event = serde_json::from_value(serde_json::json!({
+        "type": "execution_recorded",
+        "record": {
+            "id": "exec-old", "actor": "worker", "actor_id": "w", "tool": "http_request",
+            "args_preview": "GET /", "status": "succeeded", "artifact_hashes": [], "started_at_ms": 0
+        }
+    }))
+    .unwrap();
+    match old_record {
+        Event::ExecutionRecorded { record } => assert!(record.endpoint.is_none()),
+        other => panic!("unexpected {other:?}"),
+    }
+    let json = serde_json::to_value(&*state).unwrap();
+    assert!(json.get("endpoints").is_none());
+    let restored: crate::CaseState = serde_json::from_value(json).unwrap();
+    assert!(restored.endpoints.is_empty());
+}
+
+#[test]
+fn intent_lineage_fields_validate_persist_across_upserts_and_replay_old_ledgers() {
+    // Validation: no self-parent, no malformed parent id, capsule must be a real hash.
+    let mut child = Intent {
+        id: "int-child".into(),
+        title: "Child".into(),
+        description: "continues the parent".into(),
+        ..Intent::default()
+    };
+    child.parent_intent_id = Some("int-child".into());
+    assert!(child.validate().is_err());
+    child.parent_intent_id = Some("bad id".into());
+    assert!(child.validate().is_err());
+    child.parent_intent_id = Some("int-parent".into());
+    assert!(child.validate().is_ok());
+    child.lineage_capsule_hash = Some("short".into());
+    assert!(child.validate().is_err());
+    child.lineage_capsule_hash = Some("b".repeat(64));
+    assert!(child.validate().is_ok());
+
+    // Ledgers written before lineage existed deserialize with both fields absent, and
+    // an intent that carries neither does not grow the keys on the way out.
+    let old: Intent = serde_json::from_value(serde_json::json!({
+        "id": "int-old", "title": "t", "description": "d", "kind": "explore", "status": "open",
+        "priority": 50, "source_primitive_ids": [], "fills_gap_ids": [], "attempt_count": 0,
+        "escalation_tier": 0, "updated_at_revision": 0
+    }))
+    .unwrap();
+    assert!(old.parent_intent_id.is_none() && old.lineage_capsule_hash.is_none());
+    let json = serde_json::to_value(&old).unwrap();
+    assert!(json.get("parent_intent_id").is_none() && json.get("lineage_capsule_hash").is_none());
+
+    // The fold keeps lineage across upserts that omit it, and replaces it when stated.
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(temp.path());
+    child.status = IntentStatus::Open;
+    store
+        .upsert_intent(ActorRole::Strategist, "strategist-1", child.clone())
+        .unwrap();
+    let mut again = child.clone();
+    again.parent_intent_id = None;
+    again.lineage_capsule_hash = Some("c".repeat(64));
+    store
+        .upsert_intent(ActorRole::Worker, "worker-1", again)
+        .unwrap();
+    let state = store.read_arc().unwrap();
+    let stored = &state.intents["int-child"];
+    assert_eq!(stored.parent_intent_id.as_deref(), Some("int-parent"));
+    let capsule_hash = "c".repeat(64);
+    assert_eq!(
+        stored.lineage_capsule_hash.as_deref(),
+        Some(capsule_hash.as_str())
+    );
+    let json = serde_json::to_value(stored).unwrap();
+    assert_eq!(json["parent_intent_id"], "int-parent");
+    assert_eq!(json["lineage_capsule_hash"], "c".repeat(64));
+    let revision = state.revision;
+    drop(state);
+    // A malformed lineage is refused at append time and writes nothing.
+    for bad_parent in ["bad id", "int-child"] {
+        let mut bad = child.clone();
+        bad.parent_intent_id = Some(bad_parent.into());
+        assert!(
+            store
+                .upsert_intent(ActorRole::Strategist, "strategist-1", bad)
+                .is_err()
+        );
+    }
+    let mut bad_hash = child.clone();
+    bad_hash.lineage_capsule_hash = Some("nope".into());
+    assert!(
+        store
+            .upsert_intent(ActorRole::Strategist, "strategist-1", bad_hash)
+            .is_err()
+    );
+    let state = store.read_arc().unwrap();
+    assert_eq!(state.revision, revision);
+    // A parent need not have finished (or even exist yet) for the child to be recorded.
+    let mut orphan = child.clone();
+    orphan.id = "int-orphan".into();
+    orphan.parent_intent_id = Some("int-not-yet-created".into());
+    assert!(
+        store
+            .upsert_intent(ActorRole::Strategist, "strategist-1", orphan)
+            .is_ok()
+    );
+}
+
+#[test]
+fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservation() {
+    use crate::FindingCurationPatch;
+    use crate::program::{AssetProgramStore, extract_apex_domain};
+
+    assert!(!crate::valid_id("."));
+    assert!(!crate::valid_id(".."));
+    assert!(!crate::valid_id("..."));
+    assert!(crate::valid_id("prog-1.v2"));
+
+    let temp = tempfile::tempdir().unwrap();
+    let pstore = AssetProgramStore::new(temp.path().join("programs"));
+    for bad in [".", "..", ".hidden"] {
+        assert!(pstore.program_dir(bad).is_err(), "accepted '{bad}'");
+    }
+
+    assert_eq!(extract_apex_domain("portal.acme.com.au"), "acme.com.au");
+    assert_eq!(extract_apex_domain("portal.other.com.au"), "other.com.au");
+    assert_eq!(extract_apex_domain("api.shop.co.nz"), "shop.co.nz");
+    assert_eq!(extract_apex_domain("erp.corp.com.br"), "corp.com.br");
+    assert_eq!(extract_apex_domain("app1.vercel.app"), "app1.vercel.app");
+    assert_eq!(extract_apex_domain("app2.vercel.app"), "app2.vercel.app");
+
+    let store = open_default_case(&temp.path().join("case"));
+    let art = store
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "ev", b"body")
+        .unwrap();
+    let make_finding = |id: &str| Finding {
+        id: id.into(),
+        title: format!("Title {id}"),
+        class: FindingClass::BrokenAccessControl,
+        severity_candidate: SeverityCandidate::High,
+        cwe: None,
+        target: "http://127.0.0.1:8080".into(),
+        summary: "summary".into(),
+        impact: "impact".into(),
+        remediation: None,
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: [art.hash.clone()].into(),
+        verification: VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: "http://127.0.0.1:8080/api/orders/1".into(),
+            headers: BTreeMap::new(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("body".into()),
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+        },
+        status: FindingStatus::Candidate,
+        proposed_by: "worker-1".into(),
+        proposed_at_revision: 0,
+        verifications: Vec::new(),
+        signoff: None,
+    };
+    store
+        .propose_finding(ActorRole::Worker, "worker-1", make_finding("f-verified"))
+        .unwrap();
+    store
+        .propose_finding(ActorRole::Worker, "worker-1", make_finding("f-candidate"))
+        .unwrap();
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "verifier-1",
+            VerificationReceipt {
+                id: "ver-1".into(),
+                finding_id: "f-verified".into(),
+                verifier_id: "verifier-1".into(),
+                verifier_model: None,
+                outcome: VerificationOutcome::Verified,
+                summary: "replayed ok".into(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verified_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+    // Non-operator cannot downgrade/hide a Verified finding inside an unverified Candidate.
+    let bad_merge = store.curate_finding(
+        ActorRole::Curator,
+        "curator-1",
+        FindingCurationPatch {
+            finding_id: "f-verified".into(),
+            merged_into: Some("f-candidate".into()),
+            archive_reason: Some("dup".into()),
+            ..Default::default()
+        },
+    );
+    assert!(bad_merge.is_err());
+
+    // Merging Candidate into Verified succeeds.
+    store
+        .curate_finding(
+            ActorRole::Curator,
+            "curator-1",
+            FindingCurationPatch {
+                finding_id: "f-candidate".into(),
+                merged_into: Some("f-verified".into()),
+                archive_reason: Some("dup".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-verified"].status,
+        FindingStatus::Verified
+    );
+
+    // IntentUpserted preserves attempt_count when omitted (0).
+    let mut it = Intent {
+        id: "int-attempts".into(),
+        title: "Check attempts".into(),
+        description: "desc".into(),
+        status: IntentStatus::Open,
+        attempt_count: 3,
+        ..Intent::default()
+    };
+    store
+        .upsert_intent(ActorRole::Worker, "w1", it.clone())
+        .unwrap();
+    it.attempt_count = 0;
+    it.priority = 200;
+    store
+        .upsert_intent(ActorRole::Strategist, "s1", it)
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-attempts"].attempt_count,
+        3
+    );
+
+    // Operator-removed targets and Rejected assets stay in `suppressed_target_keys`.
+    let t_extra = TargetSpec::WebOrigin {
+        origin: "https://sub.acme.com.au".into(),
+        notes: None,
+    };
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .update_targets(rev, vec![t_extra.clone()], Vec::new(), "add extra")
+        .unwrap();
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .update_targets(
+            rev,
+            Vec::new(),
+            vec![t_extra.canonical_key()],
+            "operator removed sub",
+        )
+        .unwrap();
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .suppressed_target_keys
+            .contains(&t_extra.canonical_key())
+    );
+}

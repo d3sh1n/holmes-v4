@@ -1,0 +1,2163 @@
+use holmes_agent::McpServerConfig;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::{AppState, build_router};
+
+#[tokio::test]
+async fn full_server_rest_auth_spa_shell_findings_sarif_and_mind_palace() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Health endpoint is open & carries hardened security headers.
+    let health = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status().as_u16(), 200);
+    assert_eq!(
+        health
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        health
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+
+    // 2. Embedded React SPA serves index.html at `/`.
+    let spa = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(spa.status().as_u16(), 200);
+    let spa_html = spa.text().await.unwrap();
+    assert!(spa_html.contains("Holmes v4"));
+
+    // 3. Unauthenticated `/api/overview` is rejected with 401.
+    let unauth = client
+        .get(format!("{base}/api/overview"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // 4. Create a multi-domain Case via authenticated REST POST.
+    let created: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-server-1",
+            "objective": "Full-stack v4 server smoke test",
+            "targets": [
+                { "kind": "web_origin", "origin": "https://app.example.test" },
+                { "kind": "cidr", "cidr": "10.0.0.0/24" }
+            ],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["case_id"], "case-server-1");
+
+    // 5. Run direct sandbox command + inspect immutable artifact via API.
+    let shell_res: Value = client
+        .post(format!("{base}/api/cases/case-server-1/shell"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "command": "sh",
+            "args": ["-c", "echo SERVER_SANDBOX_OK"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shell_res["exit_code"], 0);
+    let art_hash = shell_res["artifact_hash"].as_str().unwrap();
+
+    let art_res: Value = client
+        .get(format!(
+            "{base}/api/cases/case-server-1/artifacts/{art_hash}"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        art_res["content"]
+            .as_str()
+            .unwrap()
+            .contains("SERVER_SANDBOX_OK")
+    );
+
+    // 6. Operator hint + pause/resume + SARIF 2.1.0 export.
+    let hint_resp = client
+        .post(format!("{base}/api/cases/case-server-1/hint"))
+        .bearer_auth(&token)
+        .json(&json!({ "target": null, "content": "Check auth token reuse" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hint_resp.status().as_u16(), 200);
+
+    let pause_resp = client
+        .post(format!("{base}/api/cases/case-server-1/control"))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "pause", "reason": "operator review" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status().as_u16(), 200);
+
+    let sarif: Value = client
+        .get(format!(
+            "{base}/api/cases/case-server-1/report?format=sarif"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "Holmes v4");
+
+    // 7. Save provider and verify API key is masked on readback.
+    let save_p = client
+        .post(format!("{base}/api/settings/providers"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "glm",
+            "name": "BigModel",
+            "kind": "open_ai_compatible",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "api_key": "sk-super-secret-value-9999",
+            "default_model": "glm-4.5",
+            "fast_model": "glm-4-air"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_p.status().as_u16(), 200);
+
+    let provs: Value = client
+        .get(format!("{base}/api/settings/providers"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let returned_key = provs["providers"][0]["api_key"].as_str().unwrap();
+    assert!(!returned_key.contains("super-secret"));
+    assert!(returned_key.contains("..."));
+
+    // 8. Mind Palace publish & query round-trip.
+    let mp_pub = client
+        .post(format!("{base}/api/mind-palace"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "card-1",
+            "title": "JWT alg none fallback",
+            "class": "authentication_bypass",
+            "mechanism": "Verifier falls back to unsigned decode when kid header missing",
+            "invariant_pattern": "All authenticated endpoints verify asymmetric signature",
+            "verification_hint": "Replay request with alg=none token and compare 200 vs 401 control",
+            "tags": ["jwt", "auth"],
+            "source_case_id": "case-server-1",
+            "ttl_days": 30
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mp_pub.status().as_u16(), 200);
+
+    let mp_list: Value = client
+        .get(format!("{base}/api/mind-palace?text=JWT"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mp_list["hits"].as_array().unwrap().len(), 1);
+
+    server.abort();
+}
+
+async fn raw_http_status(addr: std::net::SocketAddr, host_header: &str) -> u16 {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req =
+        format!("GET /api/health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf).await;
+    let first_line = String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    first_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn dns_rebinding_non_loopback_and_wrong_port_hosts_are_rejected_with_403() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token)
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    assert_eq!(
+        raw_http_status(addr, &format!("evil.attacker:{}", addr.port())).await,
+        403
+    );
+    assert_eq!(raw_http_status(addr, "127.0.0.1:1").await, 403);
+    assert_eq!(
+        raw_http_status(addr, &format!("localhost:{}", addr.port())).await,
+        200
+    );
+    assert_eq!(
+        raw_http_status(addr, &format!("[::1]:{}", addr.port())).await,
+        200
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn save_provider_preserves_secret_on_blank_or_masked_update_and_mcp_persists() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Initial save with real secret.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/settings/providers"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "glm",
+                "name": "BigModel",
+                "kind": "open_ai_compatible",
+                "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                "api_key": "sk-super-secret-value-9999",
+                "default_model": "glm-4.5",
+                "fast_model": "glm-4-air"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let masked_key: String = client
+        .get(format!("{base}/api/settings/providers"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["providers"][0]["api_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Update model with blank api_key -> original secret preserved on disk.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/settings/providers"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "glm",
+                "name": "BigModel",
+                "kind": "open_ai_compatible",
+                "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                "api_key": "",
+                "default_model": "glm-4.6",
+                "fast_model": "glm-4-air"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let disk: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("platform/providers.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disk[0]["default_model"], "glm-4.6");
+    assert_eq!(disk[0]["api_key"], "sk-super-secret-value-9999");
+
+    // 3. Update model echoing back masked api_key -> original secret STILL preserved.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/settings/providers"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "glm",
+                "name": "BigModel",
+                "kind": "open_ai_compatible",
+                "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                "api_key": masked_key,
+                "default_model": "glm-4.7",
+                "fast_model": "glm-4-air"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let disk2: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("platform/providers.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disk2[0]["default_model"], "glm-4.7");
+    assert_eq!(disk2[0]["api_key"], "sk-super-secret-value-9999");
+
+    // 4. Persisted MCP config survives restart & keeps 0o600 permissions on Unix.
+    state
+        .save_mcp_configs_disk(&[McpServerConfig {
+            name: "droid-asc".into(),
+            command: "python3".into(),
+            args: vec!["server.py".into()],
+            env: Default::default(),
+            enabled: true,
+        }])
+        .unwrap();
+    let mcp_path = temp.path().join("platform/mcp.json");
+    assert!(mcp_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&mcp_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let reloaded = AppState::new(temp.path(), token).unwrap();
+    let loaded_mcps = reloaded.mcp_configs.lock().await;
+    assert_eq!(loaded_mcps.len(), 1);
+    assert_eq!(loaded_mcps[0].name, "droid-asc");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn web_console_trace_workspace_write_and_settings_delete_endpoints() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Create a case for workspace & trace checks.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": "case-console-1",
+                "objective": "Verify Web Console trace, workspace write, and settings delete APIs",
+                "targets": [{ "kind": "web_origin", "origin": "http://127.0.0.1:8080" }],
+                "sandbox": { "mode": "local_workspace" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+
+    // 2. GET /api/cases/{id}/trace before trace.jsonl exists -> exists=false, zeroed metrics.
+    let trace_empty: Value = client
+        .get(format!("{base}/api/cases/case-console-1/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trace_empty["exists"], false);
+    assert_eq!(trace_empty["llm_calls"], 0);
+    assert_eq!(trace_empty["tool_calls"], 0);
+    assert!(trace_empty["recon_state"].is_null());
+
+    // Populate logs/trace.jsonl with valid + malformed lines and verify aggregation.
+    let logs_dir = temp.path().join("case-console-1/logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let trace_lines = [
+        json!({
+            "ts_ms": 1700000001000u64,
+            "kind": "llm_call",
+            "actor_id": "lead",
+            "model": "glm-5",
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "compacted": true,
+            "duration_ms": 950
+        })
+        .to_string(),
+        json!({
+            "ts_ms": 1700000002000u64,
+            "kind": "llm_call",
+            "actor_id": "worker-1",
+            "model": "glm-5",
+            "input_tokens": 500,
+            "output_tokens": 0,
+            "error": "upstream timeout"
+        })
+        .to_string(),
+        json!({
+            "ts_ms": 1700000003000u64,
+            "kind": "tool_exec",
+            "actor_id": "lead",
+            "tool": "http_request",
+            "is_error": true,
+            "folded": true,
+            "duration_ms": 140
+        })
+        .to_string(),
+        "not-valid-json-line".to_string(),
+    ]
+    .join("\n");
+    std::fs::write(logs_dir.join("trace.jsonl"), trace_lines).unwrap();
+
+    let trace_pop: Value = client
+        .get(format!("{base}/api/cases/case-console-1/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trace_pop["exists"], true);
+    assert_eq!(trace_pop["llm_calls"], 2);
+    assert_eq!(trace_pop["llm_errors"], 1);
+    assert_eq!(trace_pop["compactions"], 1);
+    assert_eq!(trace_pop["tool_calls"], 1);
+    assert_eq!(trace_pop["tool_errors"], 1);
+    assert_eq!(trace_pop["folded_outputs"], 1);
+    assert_eq!(trace_pop["total_input_tokens"], 1700);
+    assert_eq!(trace_pop["total_output_tokens"], 300);
+    assert_eq!(trace_pop["by_actor"].as_array().unwrap().len(), 2);
+    assert_eq!(trace_pop["recent"].as_array().unwrap().len(), 3);
+
+    // 3. POST /api/cases/{id}/workspace/file write + append + readback + traversal reject.
+    let wr: Value = client
+        .post(format!("{base}/api/cases/case-console-1/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "RECON_STATE.md",
+            "content": "# Recon\n- host: 127.0.0.1:8080\n"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wr["path"], "RECON_STATE.md");
+    assert!(wr["artifact_hash"].as_str().unwrap().len() >= 16);
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-console-1/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "RECON_STATE.md",
+                "content": "- token: session=abc\n",
+                "append": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let readback: Value = client
+        .get(format!(
+            "{base}/api/cases/case-console-1/workspace/file?path=RECON_STATE.md"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let content = readback["content"].as_str().unwrap();
+    assert!(content.contains("# Recon"));
+    assert!(content.contains("- token: session=abc"));
+
+    // Verify GET /trace also embeds recon_state cleanly without requiring a separate 400-prone probe.
+    let trace_with_recon: Value = client
+        .get(format!("{base}/api/cases/case-console-1/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        trace_with_recon["recon_state"]
+            .as_str()
+            .unwrap()
+            .contains("- token: session=abc")
+    );
+
+    let traversal_status = client
+        .post(format!("{base}/api/cases/case-console-1/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "../escape.txt",
+            "content": "nope"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(traversal_status, 400);
+
+    // 4. DELETE /api/settings/providers/{provider_id} removes provider and persists empty list.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/settings/providers"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "glm-temp",
+                "name": "Temp GLM",
+                "kind": "open_ai_compatible",
+                "base_url": "https://open.bigmodel.cn/api/coding/paas/v4",
+                "api_key": "sk-temp-123456",
+                "default_model": "glm-5",
+                "fast_model": "glm-4.5-air"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let del_prov = client
+        .delete(format!("{base}/api/settings/providers/glm-temp"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_prov.status().as_u16(), 200);
+    assert_eq!(del_prov.json::<Value>().await.unwrap()["deleted"], true);
+
+    let del_prov_again = client
+        .delete(format!("{base}/api/settings/providers/glm-temp"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_prov_again.status().as_u16(), 404);
+
+    let provs_after: Value = client
+        .get(format!("{base}/api/settings/providers"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(provs_after["providers"].as_array().unwrap().is_empty());
+
+    // 5. DELETE /api/settings/mcp/{server_name} removes persisted MCP config.
+    {
+        let mut guard = state.mcp_configs.lock().await;
+        guard.push(McpServerConfig {
+            name: "temp-mcp".into(),
+            command: "echo".into(),
+            args: vec!["hi".into()],
+            env: Default::default(),
+            enabled: true,
+        });
+        state.save_mcp_configs_disk(&guard).unwrap();
+    }
+
+    let del_mcp = client
+        .delete(format!("{base}/api/settings/mcp/temp-mcp"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_mcp.status().as_u16(), 200);
+    assert_eq!(del_mcp.json::<Value>().await.unwrap()["deleted"], true);
+
+    let del_mcp_again = client
+        .delete(format!("{base}/api/settings/mcp/temp-mcp"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_mcp_again.status().as_u16(), 404);
+
+    let mcps_after: Value = client
+        .get(format!("{base}/api/settings/mcp"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(mcps_after["servers"].as_array().unwrap().is_empty());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn src_organization_wildcard_goals_and_osint_asset_promotion_e2e() {
+    use holmes_kernel::{
+        ActorRole, AssetConfidence, AssetPromotionStatus, CaseStore, DiscoveredAsset, TargetSpec,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Open an SRC Case seeded only by Organization + DomainWildcard + initial_goals.
+    let create_resp = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "src-acme-1",
+            "objective": "Acme Corp SRC full-scope OSINT & vulnerability research",
+            "targets": [
+                {
+                    "kind": "organization",
+                    "id": "acme-corp",
+                    "name": "Acme Corporation",
+                    "aliases": ["AcmePay", "AcmeCloud"],
+                    "icp_or_asn": "AS64512"
+                },
+                {
+                    "kind": "domain_wildcard",
+                    "pattern": "*.acme.test",
+                    "exclude_hosts": ["pay.acme.test"]
+                }
+            ],
+            "sandbox": { "mode": "local_workspace" },
+            "auto_promote_high_confidence_assets": true,
+            "initial_goals": [
+                { "id": "goal-osint", "title": "Enumerate org root domains & subdomains", "priority": 90 },
+                { "id": "goal-vuln", "parent_id": "goal-osint", "title": "Hunt auth bypass & IDOR", "priority": 70 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status().as_u16(), 201);
+
+    // 2. Verify initial goals + policy + targets loaded cleanly.
+    let snap: Value = client
+        .get(format!("{base}/api/cases/src-acme-1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["state"]["goals"].as_object().unwrap().len(), 2);
+    assert_eq!(snap["overview"]["goals_count"], 2);
+    assert_eq!(
+        snap["state"]["policy"]["auto_promote_high_confidence_assets"],
+        true
+    );
+
+    // 3. Operator adds & updates a Goal via POST /api/cases/{id}/goals.
+    let goal_resp: Value = client
+        .post(format!("{base}/api/cases/src-acme-1/goals"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "goal-osint",
+            "title": "Enumerate org root domains & subdomains",
+            "status": "completed",
+            "priority": 90
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(goal_resp["goal"]["status"], "completed");
+
+    // 4. Record High-confidence (auto-promoted), Medium-confidence (pending), and Excluded (auto-rejected) assets.
+    let store = CaseStore::new(temp.path().join("src-acme-1"));
+    store
+        .record_discovered_asset(
+            ActorRole::Worker,
+            "worker-osint",
+            DiscoveredAsset {
+                id: "asset-high-1".into(),
+                source_target_key: "org:acme-corp".into(),
+                target: TargetSpec::WebOrigin {
+                    origin: "https://portal.acmepay.test".into(),
+                    notes: None,
+                },
+                confidence: AssetConfidence::High,
+                attribution_evidence: "TLS SAN + ICP filing matches Acme Corporation".into(),
+                source: "crt.sh".into(),
+                artifact_hashes: Default::default(),
+                status: AssetPromotionStatus::Pending,
+                discovered_by: "worker-osint".into(),
+                discovered_at_revision: 0,
+                decision_reason: None,
+            },
+        )
+        .unwrap();
+    store
+        .record_discovered_asset(
+            ActorRole::Worker,
+            "worker-osint",
+            DiscoveredAsset {
+                id: "asset-med-1".into(),
+                source_target_key: "org:acme-corp".into(),
+                target: TargetSpec::WebOrigin {
+                    origin: "https://staging-partner.test".into(),
+                    notes: None,
+                },
+                confidence: AssetConfidence::Medium,
+                attribution_evidence: "Shared favicon hash with AcmePay".into(),
+                source: "fofa".into(),
+                artifact_hashes: Default::default(),
+                status: AssetPromotionStatus::Pending,
+                discovered_by: "worker-osint".into(),
+                discovered_at_revision: 0,
+                decision_reason: None,
+            },
+        )
+        .unwrap();
+    let st_after = store
+        .record_discovered_asset(
+            ActorRole::Worker,
+            "worker-osint",
+            DiscoveredAsset {
+                id: "asset-excl-1".into(),
+                source_target_key: "*.acme.test".into(),
+                target: TargetSpec::WebOrigin {
+                    origin: "https://pay.acme.test".into(),
+                    notes: None,
+                },
+                confidence: AssetConfidence::High,
+                attribution_evidence: "Subdomain from crt.sh".into(),
+                source: "crt.sh".into(),
+                artifact_hashes: Default::default(),
+                status: AssetPromotionStatus::Pending,
+                discovered_by: "worker-osint".into(),
+                discovered_at_revision: 0,
+                decision_reason: None,
+            },
+        )
+        .unwrap();
+
+    // High-confidence asset auto-promoted into live targets; medium stays pending; excluded auto-rejected.
+    assert!(st_after.targets.contains_key("https://portal.acmepay.test"));
+    assert!(!st_after.targets.contains_key("https://pay.acme.test"));
+    assert_eq!(
+        st_after.discovered_assets["asset-high-1"].status,
+        AssetPromotionStatus::Promoted
+    );
+    assert_eq!(
+        st_after.discovered_assets["asset-med-1"].status,
+        AssetPromotionStatus::Pending
+    );
+    assert_eq!(
+        st_after.discovered_assets["asset-excl-1"].status,
+        AssetPromotionStatus::Rejected
+    );
+
+    // 5. Operator promotes the medium-confidence asset via REST decision endpoint.
+    let decide_resp = client
+        .post(format!(
+            "{base}/api/cases/src-acme-1/assets/asset-med-1/decision"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": st_after.revision,
+            "approve": true,
+            "reason": "Confirmed in SRC scope"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decide_resp.status().as_u16(), 200);
+
+    let snap2: Value = client
+        .get(format!("{base}/api/cases/src-acme-1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        snap2["state"]["targets"]
+            .as_object()
+            .unwrap()
+            .contains_key("https://staging-partner.test")
+    );
+    assert_eq!(snap2["overview"]["pending_assets_count"], 0);
+    // Graph contains both goal nodes and osint-discovered edges.
+    let graph_nodes = snap2["graph"]["nodes"].as_array().unwrap();
+    assert!(graph_nodes.iter().any(|n| n["kind"] == "goal"));
+    let graph_edges = snap2["graph"]["edges"].as_array().unwrap();
+    assert!(
+        graph_edges
+            .iter()
+            .any(|e| e["relation"].as_str() == Some("osint:crt.sh"))
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn case_delete_http_repeater_auth_vault_and_provider_test_routes_work() {
+    use axum::{Router, routing::any};
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
+
+    // 1. Mock loopback target + mock OpenAI-compatible provider server.
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_app = Router::new()
+        .route(
+            "/echo",
+            any(|headers: axum::http::HeaderMap| async move {
+                let role = headers
+                    .get("x-test-role")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("anon")
+                    .to_string();
+                format!("repeater-ok:{role}")
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            any(|| async move {
+                axum::Json(json!({
+                    "id": "chatcmpl-ping",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "OK" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 2 }
+                }))
+            }),
+        );
+    let mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    // 2. Holmes server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 3. Create case targeting mock loopback server.
+    let create = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-repeater-1",
+            "objective": "Test HTTP repeater, auth_profiles, and delete",
+            "targets": [{
+                "kind": "web_origin",
+                "origin": format!("http://{mock_addr}"),
+                "notes": null
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status().as_u16(), 201);
+
+    // 4. Operator HTTP Repeater (`POST /api/cases/{id}/http`) captures immutable artifact!
+    let rep: Value = client
+        .post(format!("{base}/api/cases/case-repeater-1/http"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "method": "GET",
+            "url": format!("http://{mock_addr}/echo"),
+            "headers": { "X-Test-Role": "vip_user" },
+            "follow_redirects": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rep["status"], 200);
+    assert!(
+        rep["body_preview"]
+            .as_str()
+            .unwrap()
+            .contains("repeater-ok:vip_user")
+    );
+    assert!(!rep["artifact_hash"].as_str().unwrap().is_empty());
+
+    // 5. Multi-role `auth_profiles.json` round-trips through `/trace`.
+    let write_res = client
+        .post(format!("{base}/api/cases/case-repeater-1/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "auth_profiles.json",
+            "content": r#"[{"id":"user_a","role":"user_a","header_name":"Cookie","header_value":"sid=111"}]"#,
+            "append": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write_res.status().as_u16(), 200);
+    let trace_res: Value = client
+        .get(format!("{base}/api/cases/case-repeater-1/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        trace_res["auth_profiles"]
+            .as_str()
+            .unwrap()
+            .contains("user_a")
+    );
+
+    // 6. Test unsaved provider (`id` omitted) AND saved provider (`id` + blank `api_key`).
+    let unsaved_ping: Value = client
+        .post(format!("{base}/api/settings/providers/test"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "Unsaved Form LLM",
+            "kind": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "sk-unsaved-secret",
+            "default_model": "mock-t2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unsaved_ping["ok"], true);
+    client
+        .post(format!("{base}/api/settings/providers"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "mock-llm",
+            "name": "Local Mock LLM",
+            "kind": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "sk-mock-secret-123456",
+            "default_model": "mock-t2",
+            "fast_model": "mock-t1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let ping_res: Value = client
+        .post(format!("{base}/api/settings/providers/test"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "mock-llm",
+            "name": "Local Mock LLM",
+            "kind": "open_ai_compatible",
+            "base_url": format!("http://{mock_addr}/v1"),
+            "api_key": "",
+            "default_model": "mock-t2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ping_res["ok"], true);
+    assert_eq!(ping_res["reply_preview"], "OK");
+
+    // 7. Delete case (`DELETE /api/cases/{id}`) cleans up directory and overview.
+    let del_res = client
+        .delete(format!("{base}/api/cases/case-repeater-1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status().as_u16(), 200);
+    assert!(!temp.path().join("case-repeater-1").exists());
+
+    let ov_after: Value = client
+        .get(format!("{base}/api/overview"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_after["cases"].as_array().unwrap().len(), 0);
+
+    server.abort();
+    mock_srv.abort();
+}
+
+#[tokio::test]
+async fn asset_program_mounts_multiple_cases_and_shares_scope_vault_and_cognition() {
+    use holmes_agent::load_shared_workspace_snapshot;
+    use holmes_kernel::{
+        ActorRole, CaseStore, CognitiveBasis, DeadEnd, Primitive, ProductModel, ProductModelEntry,
+        ProductModelEntryKind,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Create top-level AssetProgram `lixiang` with wildcard + SSO origin.
+    let prog_res = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "lixiang",
+            "name": "理想汽车 SRC",
+            "description": "统一资产与认知库",
+            "targets": [
+                { "kind": "domain_wildcard", "pattern": "*.lixiangoa.com", "exclude_hosts": [] },
+                { "kind": "web_origin", "origin": "https://sso.lixiangoa.com", "notes": null }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prog_res.status().as_u16(), 201);
+
+    // 2. Spawn Case 1 under `lixiang` focused on `https://user-center-api.lixiangoa.com`.
+    let c1: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "lixiang-user-center",
+            "program_id": "lixiang",
+            "objective": "Audit user-center-api",
+            "targets": [
+                { "kind": "web_origin", "origin": "https://user-center-api.lixiangoa.com", "notes": null }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(c1["program_id"], "lixiang");
+
+    // Case 1 inherited parent Scope (`*.lixiangoa.com` + `sso.lixiangoa.com`) AND set `focus_targets`.
+    let store1 = CaseStore::new(temp.path().join("lixiang-user-center"));
+    let st1 = store1.read_arc().unwrap();
+    assert_eq!(st1.program_id.as_deref(), Some("lixiang"));
+    assert!(st1.targets.contains_key("*.lixiangoa.com"));
+    assert!(st1.targets.contains_key("https://sso.lixiangoa.com"));
+    assert_eq!(
+        st1.focus_targets,
+        vec!["https://user-center-api.lixiangoa.com".to_string()]
+    );
+
+    // 3. Case 1 records ProductModel, Primitive, DeadEnd, and auth_profiles.json.
+    let art = store1
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/json",
+            "jwt_probe.json",
+            br#"{"alg":"HS256","iss":"sso.lixiangoa.com"}"#,
+        )
+        .unwrap();
+    store1
+        .upsert_product_model(
+            ActorRole::Lead,
+            "lead-1",
+            ProductModel {
+                id: "pm-sso".into(),
+                target: "https://sso.lixiangoa.com".into(),
+                version: 1,
+                entries: vec![ProductModelEntry {
+                    id: "e1".into(),
+                    kind: ProductModelEntryKind::TrustBoundary,
+                    statement: "Unified OAuth2 JWT cookie across *.lixiangoa.com".into(),
+                    basis: CognitiveBasis::Observed,
+                    artifact_hashes: Default::default(),
+                }],
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store1
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            Primitive {
+                id: "prim-jwt-leak".into(),
+                kind: "token_exchange".into(),
+                target: "https://user-center-api.lixiangoa.com".into(),
+                summary: "Refresh endpoint issues wildcard-scoped session token".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [art.hash].into(),
+                reusable_tool_id: None,
+                verified: true,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store1
+        .record_dead_end(
+            ActorRole::Worker,
+            "worker-1",
+            DeadEnd {
+                fingerprint: "waf:sqli:gateway".into(),
+                target: "*.lixiangoa.com".into(),
+                reason: "Edge gateway strips union/sleep tokens".into(),
+                artifact_hashes: Default::default(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    client
+        .post(format!(
+            "{base}/api/cases/lixiang-user-center/workspace/file"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "auth_profiles.json",
+            "content": r#"[{"id":"emp_a","role":"emp_a","header_name":"Cookie","header_value":"oa_sso=tok123"}]"#,
+            "append": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Trigger Program sync via GET /api/cases/lixiang-user-center.
+    let _ = client
+        .get(format!("{base}/api/cases/lixiang-user-center"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+
+    // 4. Spawn Case 2 under `lixiang` focused on `https://mall-api.lixiangoa.com`.
+    let c2_res = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "lixiang-mall-api",
+            "program_id": "lixiang",
+            "objective": "Audit mall-api with shared cognition",
+            "targets": [
+                { "kind": "web_origin", "origin": "https://mall-api.lixiangoa.com", "notes": null }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c2_res.status().as_u16(), 201);
+
+    // Verify Program snapshot aggregates both Cases AND all shared cognition!
+    let prog_snap: Value = client
+        .get(format!("{base}/api/programs/lixiang"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prog_snap["overview"]["cases_count"], 2);
+    assert_eq!(prog_snap["overview"]["targets_count"], 4);
+    assert_eq!(prog_snap["overview"]["product_models_count"], 1);
+    assert_eq!(prog_snap["overview"]["primitives_count"], 2);
+    assert_eq!(prog_snap["overview"]["dead_ends_count"], 1);
+
+    // Verify Case 2's live agent context receives Case 1's ProductModel, Primitive, DeadEnd & Auth Vault!
+    let broker2 = state.ensure_live_broker("lixiang-mall-api").await.unwrap();
+    let shared_snap = load_shared_workspace_snapshot(&broker2);
+    assert!(shared_snap.contains("理想汽车 SRC"));
+    assert!(shared_snap.contains("pm-sso@v1"));
+    assert!(shared_snap.contains("prim-jwt-leak"));
+    assert!(shared_snap.contains("waf:sqli:gateway"));
+    assert!(shared_snap.contains("oa_sso=tok123"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_report() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use holmes_agent::{McpRegistry, ToolContext, ToolExecutor};
+    use holmes_kernel::{
+        ActorRole, Finding, FindingClass, FindingStatus, Intent, IntentKind, IntentStatus,
+        RiskActionClass, RiskTier, SeverityCandidate, VerificationSpec,
+    };
+
+    // Mock target backend: POST /api/orders/detail (IDOR) + SPA Soft-404 on /api/fake.
+    let tgt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tgt_addr = tgt_listener.local_addr().unwrap();
+    let tgt_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = tgt_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let req_lc = req.to_ascii_lowercase();
+                let (status, ct, body) = if first.starts_with("POST /api/orders/detail") {
+                    if req_lc.contains("cookie: sid=user_b") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"order_id":888,"secret_owner":"ceo@acme.com"}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "401 Unauthorized",
+                            "application/json",
+                            r#"{"code":401,"error":"unauthorized"}"#.to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "200 OK",
+                        "text/html",
+                        r#"<!doctype html><html><body><div id="app"></div></body></html>"#
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let target_origin = format!("http://127.0.0.1:{}", tgt_addr.port());
+    let client = reqwest::Client::new();
+
+    // 1. Create Case under Program `acme-src` -> default policy allows NetworkWrite (`POST`) & CredentialUse!
+    let create_res = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "acme-orders",
+            "program_id": "acme-src",
+            "program_name": "Acme SRC",
+            "objective": "Verify full SRC workflow",
+            "targets": [{ "kind": "web_origin", "origin": target_origin, "notes": null }],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status().as_u16(), 201);
+
+    let broker = state.ensure_live_broker("acme-orders").await.unwrap();
+    {
+        let st = broker.store().read_arc().unwrap();
+        assert_eq!(
+            st.policy.evaluate_risk(RiskActionClass::NetworkWrite, None),
+            RiskTier::Auto,
+            "Platform Cases must allow in-scope POST/NetworkWrite without deadlocking"
+        );
+    }
+
+    // 2. Park an auth-gated intent on `acme-orders`, then save shared `auth_profiles.json` at the
+    //    PARENT AssetProgram level -> verify child Case wakes `Parked` intent immediately!
+    broker
+        .store()
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-parked-orders".into(),
+                title: "Test /api/orders/detail IDOR".into(),
+                description: "Blocked by 401 SSO".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(target_origin.clone()),
+                priority: 70,
+                status: IntentStatus::Parked,
+                required_capabilities: ["auth_session".to_string()].into(),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let shared_res = client
+        .post(format!("{base}/api/programs/acme-src/shared/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "filename": "auth_profiles.json",
+            "content": r#"[
+                {"id":"user_b","role":"user_b","header_name":"Cookie","header_value":"sid=user_b"},
+                {"id":"expired_u","role":"expired_u","header_name":"Cookie","header_value":"sid=expired"}
+            ]"#
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared_res.status().as_u16(), 200);
+    assert_eq!(
+        broker.store().read_arc().unwrap().intents["int-parked-orders"].status,
+        IntentStatus::Open,
+        "Saving Program shared auth_profiles.json must wake Parked child Case intents!"
+    );
+
+    // 3. Verify `auth_expired_warning` triggers on expired profile AND `oob_probe` captures local SSRF callback!
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let w_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: None,
+    };
+    let exp_probe = exec
+        .execute(
+            &w_ctx,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{target_origin}/api/orders/detail"),
+                "auth_profile": "expired_u",
+                "body": {"order_id": 888}
+            }),
+        )
+        .await;
+    assert!(
+        exp_probe.content.contains("auth_expired_warning"),
+        "expected auth_expired_warning on 401 with named profile: {}",
+        exp_probe.content
+    );
+
+    let oob_start = exec
+        .execute(&w_ctx, "oob_probe", json!({ "action": "start_local" }))
+        .await;
+    let oob_val: Value = serde_json::from_str(&oob_start.content).unwrap();
+    let cb_url = oob_val["callback_url"].as_str().unwrap().to_string();
+    let cb_tok = oob_val["token"].as_str().unwrap().to_string();
+    let _ = client.get(&cb_url).send().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let oob_poll = exec
+        .execute(
+            &w_ctx,
+            "oob_probe",
+            json!({ "action": "poll_local", "token": cb_tok }),
+        )
+        .await;
+    let poll_val: Value = serde_json::from_str(&oob_poll.content).unwrap();
+    assert_eq!(poll_val["hit_count"], 1);
+    assert!(
+        broker
+            .store()
+            .read_arc()
+            .unwrap()
+            .primitives
+            .contains_key(&format!("prim-{cb_tok}")),
+        "OOB callback hit must auto-record verified ssrf_pivot Primitive!"
+    );
+
+    // 4. Capture real POST IDOR evidence, verify Soft-404 rejection + POST negative-control Verifier,
+    //    sign off Finding -> verify Mind Palace EpisodicCard auto-distillation AND inline Raw HTTP in MD reports!
+    let idor_hit = exec
+        .execute(
+            &w_ctx,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{target_origin}/api/orders/detail"),
+                "auth_profile": "user_b",
+                "body": {"order_id": 888}
+            }),
+        )
+        .await;
+    let idor_art = serde_json::from_str::<Value>(&idor_hit.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4a. SPA Soft-404 finding must be FALSIFIED by Verifier!
+    broker
+        .store()
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-soft404".into(),
+                title: "Fake SPA 200".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: None,
+                target: target_origin.clone(),
+                summary: "SPA shell".into(),
+                impact: "None".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [idor_art.clone()].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{target_origin}/api/fake-endpoint"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("app".into()),
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+    let v_fake: Value = client
+        .post(format!(
+            "{base}/api/cases/acme-orders/findings/f-soft404/verify"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v_fake["outcome"], "falsified");
+
+    // 4b. Real POST IDOR finding with POST negative control promotes to Verified -> Approved -> Mind Palace + Raw HTTP Report!
+    let mut pos_hdrs = BTreeMap::new();
+    pos_hdrs.insert("Cookie".into(), "sid=user_b".into());
+    pos_hdrs.insert("Content-Type".into(), "application/json".into());
+    broker
+        .store()
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-post-idor".into(),
+                title: "POST /api/orders/detail BOLA".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-639".into()),
+                target: target_origin.clone(),
+                summary: "user_b can read order 888 belonging to ceo@acme.com".into(),
+                impact: "Cross-account order data exposure".into(),
+                remediation: Some("Enforce order owner check".into()),
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [idor_art].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "POST".into(),
+                    url: format!("{target_origin}/api/orders/detail"),
+                    headers: pos_hdrs,
+                    body: Some(r#"{"order_id":888}"#.into()),
+                    expect_status: Some(200),
+                    expect_body_contains: Some("ceo@acme.com".into()),
+                    negative_control_url: Some(format!("{target_origin}/api/orders/detail")),
+                    negative_control_method: Some("POST".into()),
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: Some(r#"{"order_id":888}"#.into()),
+                    negative_control_must_not_contain: Some("ceo@acme.com".into()),
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+            },
+        )
+        .unwrap();
+
+    let v_real: Value = client
+        .post(format!(
+            "{base}/api/cases/acme-orders/findings/f-post-idor/verify"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v_real["outcome"], "verified");
+
+    let cur_rev = broker.store().read_arc().unwrap().revision;
+    let sign_res = client
+        .post(format!(
+            "{base}/api/cases/acme-orders/findings/f-post-idor/sign"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": cur_rev,
+            "approved": true,
+            "reason": "Confirmed SRC High IDOR"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sign_res.status().as_u16(), 200);
+
+    // Confirm Mind Palace automatically received the distilled EpisodicCard!
+    let mp_list: Value = client
+        .get(format!("{base}/api/mind-palace?text=orders"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mp_list["hits"].as_array().unwrap().len(), 1);
+
+    // Confirm both Case Markdown report AND AssetProgram consolidated report inline raw HTTP packets!
+    let md_case = client
+        .get(format!("{base}/api/cases/acme-orders/report?format=md"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(md_case.contains("POST /api/orders/detail HTTP/1.1"));
+    assert!(md_case.contains("ceo@acme.com"));
+
+    let md_prog = client
+        .get(format!("{base}/api/programs/acme-src/report?format=md"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(md_prog.contains("Acme SRC"));
+    assert!(md_prog.contains("POST /api/orders/detail HTTP/1.1"));
+
+    server.abort();
+    tgt_srv.abort();
+}
+
+#[tokio::test]
+async fn bans_api_is_operator_only_and_wired_into_the_runtime() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Loopback target that counts what actually reaches it.
+    let tgt = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tgt_port = tgt.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = std::sync::Arc::clone(&hits);
+    let tgt_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = tgt.accept().await else {
+                break;
+            };
+            let h = std::sync::Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = match s.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                        break;
+                    }
+                }
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    let origin = format!("http://127.0.0.1:{tgt_port}");
+    let banned_url = format!("{origin}/sso/sendSms");
+    let replay = |url: String| json!({ "method": "GET", "url": url });
+
+    let created = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-bans-api",
+            "objective": "o",
+            "targets": [{ "kind": "web_origin", "origin": origin, "notes": null }],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 201);
+    let case_url = format!("{base}/api/cases/case-bans-api");
+
+    // Control: the operator's repeater reaches the target before any ban.
+    let ok = client
+        .post(format!("{case_url}/http"))
+        .bearer_auth(&token)
+        .json(&replay(banned_url.clone()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status().as_u16(), 200);
+    let seen_before = hits.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The ban API needs the operator token and a well-formed path.
+    let anon = client
+        .post(format!("{case_url}/bans"))
+        .json(&json!({ "path_pattern": "/sso/sendSms" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status().as_u16(), 401);
+    let bad = client
+        .post(format!("{case_url}/bans"))
+        .bearer_auth(&token)
+        .json(&json!({ "path_pattern": "sso/sendSms" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+
+    // Add: the rule is normalized and stamped `api`.
+    let added = client
+        .post(format!("{case_url}/bans"))
+        .bearer_auth(&token)
+        .json(&json!({ "path_pattern": "/SSO/SendSms/", "reason": "stop SMS" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status().as_u16(), 200);
+    let added: Value = added.json().await.unwrap();
+    assert_eq!(added["rule"]["path_pattern"], "/sso/sendsms");
+    assert_eq!(added["rule"]["source"], "api");
+
+    // ... and it binds the operator's own repeater: refused, nothing reaches the target.
+    let refused = client
+        .post(format!("{case_url}/http"))
+        .bearer_auth(&token)
+        .json(&replay(banned_url.clone()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 409);
+    let body: Value = refused.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("operator ban"),
+        "{body}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), seen_before);
+
+    // A ban typed into the chat is registered immediately, without waiting for a Lead turn.
+    let chat = client
+        .post(format!("{case_url}/chat"))
+        .bearer_auth(&token)
+        .json(&json!({ "content": "继续测 /api/orders，但不要碰 /api/orders/detail" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status().as_u16(), 200);
+    let case: Value = client
+        .get(&case_url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rules = case["state"]["policy"]["deny_rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 2, "{rules:?}");
+    let chat_rule = rules.iter().filter(|r| r["source"] == "api").count();
+    assert_eq!(chat_rule, 1);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["path_pattern"] == "/api/orders/detail"
+                && r["source"] == "chat"
+                && r["active"] == true),
+        "{rules:?}"
+    );
+    assert!(
+        !rules.iter().any(|r| r["path_pattern"] == "/api/orders"),
+        "the clause without a negation cue is not banned"
+    );
+
+    // Lift: the rule stays as inactive history and access is restored.
+    let rule_id = added["rule"]["id"].as_str().unwrap().to_string();
+    let lifted = client
+        .delete(format!("{case_url}/bans/{rule_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lifted.status().as_u16(), 200);
+    let again = client
+        .delete(format!("{case_url}/bans/{rule_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status().as_u16(), 409, "a ban cannot be lifted twice");
+    let ok = client
+        .post(format!("{case_url}/http"))
+        .bearer_auth(&token)
+        .json(&replay(banned_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status().as_u16(), 200);
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        seen_before + 1
+    );
+    let case: Value = client
+        .get(&case_url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lifted_rule = case["state"]["policy"]["deny_rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == rule_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(lifted_rule["active"], false);
+
+    server.abort();
+    tgt_srv.abort();
+}
+
+#[tokio::test]
+async fn endpoints_api_serves_the_ledger_without_bloating_the_case_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let tgt = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tgt_port = tgt.local_addr().unwrap().port();
+    let tgt_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = tgt.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = match s.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                        break;
+                    }
+                }
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    let origin = format!("http://127.0.0.1:{tgt_port}");
+
+    let created = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-endpoints-api",
+            "objective": "o",
+            "targets": [{ "kind": "web_origin", "origin": origin, "notes": null }],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 201);
+    let case_url = format!("{base}/api/cases/case-endpoints-api");
+
+    // Two order ids sent from the operator's repeater fold into one endpoint.
+    for path in ["/api/orders/1", "/api/orders/2"] {
+        let ok = client
+            .post(format!("{case_url}/http"))
+            .bearer_auth(&token)
+            .json(&json!({ "method": "GET", "url": format!("{origin}{path}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status().as_u16(), 200);
+    }
+
+    // Operator only.
+    let anon = client
+        .get(format!("{case_url}/endpoints"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status().as_u16(), 401);
+
+    let get_view = |query: &str| {
+        let client = client.clone();
+        let token = token.clone();
+        let url = format!("{case_url}/endpoints{query}");
+        async move {
+            client
+                .get(url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .expect("endpoints route responds 2xx")
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let view = get_view("").await;
+    assert_eq!(view["total"], 1);
+    assert_eq!(view["endpoints"][0]["path_template"], "/api/orders/{id}");
+    let get = &view["endpoints"][0]["methods"]["GET"];
+    assert_eq!(get["request_count"], 2);
+    // The operator may paste any credential, so the repeater is never labelled anonymous.
+    assert_eq!(get["vectors"][""]["roles"]["operator"]["status"], 200);
+    assert_eq!(get["vectors"][""]["roles"]["operator"]["on_wire"], true);
+    assert!(get["vectors"][""]["roles"].get("none").is_none());
+    assert_eq!(
+        get_view("?unprobed=1").await["endpoints"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    // A synthetic role is never an "identity": no single-identity gap here.
+    let single = get_view("?single_role=1").await;
+    assert_eq!(single["endpoints"].as_array().unwrap().len(), 0);
+    assert_eq!(single["single_role"], 0);
+    assert_eq!(
+        get_view("?origin=other.example.test").await["endpoints"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // The Case payload carries counts, never the ledger itself.
+    let case: Value = client
+        .get(&case_url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(case["overview"]["endpoints_tracked"], 1);
+    assert_eq!(case["overview"]["endpoints_unprobed"], 0);
+    assert!(case["state"].get("endpoints").is_none());
+
+    // The console ships the panel.
+    let shell = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let script_start = shell.find("/assets/").expect("bundle reference");
+    let script_end = script_start + shell[script_start..].find('"').unwrap();
+    let bundle_path = &shell[script_start..script_end];
+    let bundle = client
+        .get(format!("{base}{bundle_path}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        bundle.contains("Endpoint coverage ledger"),
+        "panel strings missing"
+    );
+    assert!(bundle.contains("/endpoints"));
+
+    server.abort();
+    tgt_srv.abort();
+}
+
+#[tokio::test]
+async fn program_routes_reject_dot_traversal_and_host_scoped_bans_stay_distinct() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Seed a real program and verify `%2e%2e` / `.` cannot touch `<root>/platform/`.
+    let created_prog = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "acme-src",
+            "name": "Acme SRC",
+            "description": "test",
+            "targets": [{ "kind": "web_origin", "origin": "https://app.acme.com.au", "notes": null }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_prog.status().as_u16(), 201);
+
+    // Send raw un-normalized HTTP paths over TCP (like `curl --path-as-is`) so `%2e%2e`
+    // reaches the server route directly instead of being collapsed by client URL parsing.
+    for encoded in ["%2e%2e", "%2e", ".hidden"] {
+        let mut raw_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw_req = format!(
+            "DELETE /api/programs/{encoded}?delete_cases=true HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        raw_sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        raw_sock.read_to_end(&mut resp_buf).await.unwrap();
+        let status_line = String::from_utf8_lossy(&resp_buf)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            status_line.starts_with("HTTP/1.1 400"),
+            "DELETE accepted '{encoded}': {status_line}"
+        );
+    }
+    assert!(
+        temp.path()
+            .join("platform/programs/acme-src/program.json")
+            .is_file()
+    );
+
+    // Host-scoped `/*` bans get distinct rule IDs instead of colliding on `ban-`.
+    let created_case = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-host-bans",
+            "objective": "o",
+            "targets": [
+                { "kind": "web_origin", "origin": "https://a.acme.com.au", "notes": null },
+                { "kind": "web_origin", "origin": "https://b.acme.com.au", "notes": null }
+            ],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_case.status().as_u16(), 201);
+
+    let b1: Value = client
+        .post(format!("{base}/api/cases/case-host-bans/bans"))
+        .bearer_auth(&token)
+        .json(&json!({ "host": "a.acme.com.au", "path_pattern": "/*" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b2: Value = client
+        .post(format!("{base}/api/cases/case-host-bans/bans"))
+        .bearer_auth(&token)
+        .json(&json!({ "host": "b.acme.com.au", "path_pattern": "/*" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(b1["rule"]["id"], b2["rule"]["id"]);
+
+    server.abort();
+}
