@@ -2835,6 +2835,24 @@ impl RuntimeBroker {
                     );
                 }
 
+                // Truth Gate #2 (#85): BrokenAccessControl / PrivilegeEscalation cannot be proven
+                // by an error-status (`>= 400`) response (e.g. a shared downstream SDK 401/500
+                // emitted before/without enforcing path `:id` ownership).
+                if ok
+                    && matches!(
+                        finding.class,
+                        holmes_kernel::FindingClass::BrokenAccessControl
+                            | holmes_kernel::FindingClass::PrivilegeEscalation
+                    )
+                    && pos.status >= 400
+                {
+                    ok = false;
+                    notes.push(format!(
+                        "falsified: {:?} http_replay returned error status {} (must prove successful unauthorized data read or state change, not a shared 4xx/5xx error)",
+                        finding.class, pos.status
+                    ));
+                }
+
                 // Reflected/HTTP CrossSiteScripting contract: JSON / plain-text responses and
                 // HTML/Unicode-escaped reflections (`\u003c`, `&lt;`) are not executable XSS (#40).
                 if ok && finding.class == holmes_kernel::FindingClass::CrossSiteScripting {
@@ -3004,6 +3022,58 @@ impl RuntimeBroker {
                                 "falsified: unauthenticated baseline returned identical {} response (len={}; public resource, not BrokenAccessControl)",
                                 anon_resp.status,
                                 anon_body.len()
+                            ));
+                        }
+                    }
+                }
+                // Truth Gate #2 (#85): Ignored-path-ID sentinel control for authenticated
+                // idempotent GET/HEAD BrokenAccessControl claims. Scoped specifically to
+                // BrokenAccessControl (not vertical PrivilegeEscalation against caller's own
+                // tenant admin route): if replacing the path object ID with a synthetic
+                // non-existent sentinel returns the exact same 2xx response under the same
+                // credentials, the handler ignores the path ID (e.g. reads `ctx.state.orgId`).
+                if ok
+                    && finding.class == holmes_kernel::FindingClass::BrokenAccessControl
+                    && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+                    && (200..300).contains(&pos.status)
+                    && headers.keys().any(|k| is_credential_header_name(k))
+                    && let Some(sentinel_url) = substitute_sentinel_object_id(url)
+                    && negative_control_url.as_deref() != Some(sentinel_url.as_str())
+                {
+                    if let Ok(sentinel_resp) = self
+                        .http_request(
+                            ActorRole::Verifier,
+                            verifier_id,
+                            HttpProbeRequest {
+                                method: method.clone(),
+                                url: sentinel_url,
+                                headers: headers.clone(),
+                                body: body.clone(),
+                                timeout_secs: Some(20),
+                                intent_id: None,
+                                session_slot: None,
+                                follow_redirects: false,
+                                auth_role: None,
+                            },
+                        )
+                        .await
+                    {
+                        let sentinel_body = self
+                            .load_captured_json_str(&sentinel_resp.artifact_hash, "/response/body")
+                            .unwrap_or_else(|| sentinel_resp.body_preview.clone());
+                        let same_content = match expect_body_contains.as_deref() {
+                            Some(n) if !n.trim().is_empty() => sentinel_body.contains(n),
+                            _ => sentinel_body == pos_full_body,
+                        };
+                        if sentinel_resp.status == pos.status
+                            && same_content
+                            && sentinel_body.len().abs_diff(pos_full_body.len()) <= 16
+                        {
+                            ok = false;
+                            notes.push(format!(
+                                "falsified: handler ignored path object identifier (non-existent sentinel ID returned identical {} response, len={})",
+                                sentinel_resp.status,
+                                sentinel_body.len()
                             ));
                         }
                     }
@@ -5262,4 +5332,52 @@ pub fn normalize_workspace_rel_path(spec: &str) -> &str {
         break;
     }
     if s == "." { "" } else { s }
+}
+
+/// Replace the last concrete UUID or pure-numeric object-identifier path segment in `raw_url`
+/// with a synthetic non-existent sentinel ID for Truth Gate #2 ignored-path-ID verification (`#85`).
+/// Never rewrites version prefixes like `v1` or non-ID route words.
+pub(crate) fn substitute_sentinel_object_id(raw_url: &str) -> Option<String> {
+    let mut parsed = Url::parse(raw_url).ok()?;
+    let segments: Vec<String> = parsed.path_segments()?.map(ToOwned::to_owned).collect();
+    let mut replaced_idx = None;
+    let mut replacement = String::new();
+    for (idx, seg) in segments.iter().enumerate().rev() {
+        let bytes = seg.as_bytes();
+        let is_uuid = bytes.len() == 36
+            && bytes.iter().filter(|b| **b == b'-').count() == 4
+            && bytes.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-');
+        let is_numeric_id = !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit());
+        if is_uuid {
+            let sentinel = if seg.eq_ignore_ascii_case("00000000-0000-4000-8000-00000000dead") {
+                "00000000-0000-4000-8000-00000000beef"
+            } else {
+                "00000000-0000-4000-8000-00000000dead"
+            };
+            replaced_idx = Some(idx);
+            replacement = sentinel.to_string();
+            break;
+        }
+        if is_numeric_id {
+            let sentinel = if seg == "999999991" {
+                "999999992"
+            } else {
+                "999999991"
+            };
+            replaced_idx = Some(idx);
+            replacement = sentinel.to_string();
+            break;
+        }
+    }
+    let idx = replaced_idx?;
+    let mut next_segments = segments;
+    next_segments[idx] = replacement;
+    let leading_slash = parsed.path().starts_with('/');
+    let mut new_path = next_segments.join("/");
+    if leading_slash && !new_path.starts_with('/') {
+        new_path.insert(0, '/');
+    }
+    parsed.set_path(&new_path);
+    let out = parsed.to_string();
+    (out != raw_url).then_some(out)
 }

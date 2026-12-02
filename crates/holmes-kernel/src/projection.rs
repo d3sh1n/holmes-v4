@@ -1371,6 +1371,24 @@ impl CaseState {
             .filter(|node| node.unprobed())
             .collect();
         unprobed.sort_by(|a, b| a.path_template.cmp(&b.path_template));
+        let mut unprobed_methods: Vec<(u8, String)> = nodes
+            .iter()
+            .copied()
+            .flat_map(|node| {
+                node.unprobed_methods().into_iter().map(move |method| {
+                    // Prioritize state-changing write/delete methods ahead of read verbs.
+                    let rank = match method.as_str() {
+                        "DELETE" => 0,
+                        "PATCH" | "PUT" => 1,
+                        "POST" => 2,
+                        _ => 3,
+                    };
+                    (rank, format!("{method} {}", node.path_template))
+                })
+            })
+            .collect();
+        unprobed_methods.sort();
+        unprobed_methods.dedup();
         let mut singles: Vec<(String, &EndpointCoverageNode)> = nodes
             .iter()
             .copied()
@@ -1401,6 +1419,23 @@ impl CaseState {
             unprobed.len(),
             singles.len()
         )];
+        if !unprobed_methods.is_empty() {
+            let listed: Vec<String> = unprobed_methods
+                .iter()
+                .take(16)
+                .map(|(_, label)| label.clone())
+                .collect();
+            let extra = unprobed_methods.len().saturating_sub(listed.len());
+            lines.push(format!(
+                "Unprobed discovered methods (never let GET 404 hide write/delete methods): {}{}",
+                listed.join(" · "),
+                if extra > 0 {
+                    format!(" · (+{extra} more)")
+                } else {
+                    String::new()
+                }
+            ));
+        }
         if !unprobed.is_empty() {
             let listed: Vec<String> = unprobed
                 .iter()
@@ -1463,6 +1498,7 @@ impl CaseState {
                     .is_none_or(|focus| targets_match(&node.origin, focus, &consolidated))
             })
             .filter(|node| !filter.unprobed_only || node.unprobed())
+            .filter(|node| !filter.unprobed_methods_only || !node.unprobed_methods().is_empty())
             .filter(|node| !filter.single_role_only || (!node.single_role_vectors().is_empty()))
             .filter(|node| !filter.self_reported_only || node.self_reported_only())
             .cloned()
@@ -1486,6 +1522,10 @@ impl CaseState {
             matched_total,
             dropped_nodes: self.endpoint_nodes_dropped,
             unprobed: all.clone().filter(|node| node.unprobed()).count(),
+            unprobed_methods: all
+                .clone()
+                .filter(|node| !node.unprobed_methods().is_empty())
+                .count(),
             single_role: all
                 .clone()
                 .filter(|node| !node.single_role_vectors().is_empty())
@@ -1664,6 +1704,8 @@ pub struct EndpointCoverageFilter {
     #[serde(default)]
     pub unprobed_only: bool,
     #[serde(default)]
+    pub unprobed_methods_only: bool,
+    #[serde(default)]
     pub single_role_only: bool,
     #[serde(default)]
     pub self_reported_only: bool,
@@ -1683,6 +1725,8 @@ pub struct EndpointCoverageView {
     #[serde(default)]
     pub dropped_nodes: u64,
     pub unprobed: usize,
+    #[serde(default)]
+    pub unprobed_methods: usize,
     pub single_role: usize,
     pub self_reported_only: usize,
     pub denied_attempts: u32,

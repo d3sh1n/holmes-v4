@@ -1475,6 +1475,7 @@ impl CaseState {
             );
         }
         let denied = obs.signal == EndpointSignal::Denied;
+        let discovered = obs.signal == EndpointSignal::Discovered;
         let Some(node) = self.endpoints.get_mut(&key) else {
             return;
         };
@@ -1489,7 +1490,7 @@ impl CaseState {
             node.denied_attempts = node.denied_attempts.saturating_add(1);
         }
         let method = node.methods.entry(obs.method.clone()).or_default();
-        if !denied {
+        if !denied && !discovered {
             method.request_count = method.request_count.saturating_add(1);
             method.last_status = obs.status;
         } else if method.request_count == 0 && method.last_status.is_none() {
@@ -1513,8 +1514,28 @@ impl CaseState {
             return;
         }
         let outcome = vector.roles.entry(obs.role.clone()).or_default();
+        // A later static discovery must NEVER overwrite an already-probed or denied outcome.
+        if discovered {
+            if outcome.request_count > 0 || outcome.last_seen_revision > 0 {
+                return;
+            }
+            outcome.status = None;
+            outcome.signal = EndpointSignal::Discovered;
+            outcome.on_wire = false;
+            outcome.request_count = 0;
+            outcome.first_seen_revision = 0;
+            outcome.last_seen_revision = revision;
+            outcome.last_seen_at_ms = obs.observed_at_ms;
+            return;
+        }
         // A later Denied attempt must NEVER clobber a previously recorded real probe outcome (`#55.4`).
-        if denied && outcome.request_count > 0 && outcome.signal != EndpointSignal::Denied {
+        if denied
+            && outcome.request_count > 0
+            && !matches!(
+                outcome.signal,
+                EndpointSignal::Denied | EndpointSignal::Discovered
+            )
+        {
             outcome.last_seen_revision = revision;
             outcome.last_seen_at_ms = obs.observed_at_ms;
             return;

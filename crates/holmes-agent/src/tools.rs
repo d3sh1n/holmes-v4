@@ -1898,12 +1898,18 @@ impl ToolExecutor {
             }
 
             "read_endpoint_coverage" => {
+                let unprobed_methods_only = args
+                    .get("unprobed_methods")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let unprobed_only = args
+                    .get("unprobed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!unprobed_methods_only);
                 let filter = EndpointCoverageFilter {
                     origin: opt_str(&args, "origin"),
-                    unprobed_only: args
-                        .get("unprobed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
+                    unprobed_only,
+                    unprobed_methods_only,
                     single_role_only: args
                         .get("single_role")
                         .and_then(Value::as_bool)
@@ -1925,13 +1931,14 @@ impl ToolExecutor {
                         "totals": {
                             "endpoints": view.total,
                             "never_requested": view.unprobed,
+                            "unprobed_methods": view.unprobed_methods,
                             "single_identity_only": view.single_role,
                             "self_reported_only": view.self_reported_only,
                             "refused_attempts": view.denied_attempts,
                         },
                         "returned": endpoints.len(),
                         "endpoints": endpoints,
-                        "legend": "roles: status number = seen on the wire by the runtime; `200?` = script self-report only; signal name = no HTTP status.",
+                        "legend": "roles: status number = seen on the wire by the runtime; `200?` = script self-report only; signal name = no HTTP status. `unprobed_methods` lists discovered HTTP verbs (e.g. DELETE/PATCH/POST) never probed on that path even if GET returned 404.",
                     }),
                     None,
                 ))
@@ -3554,6 +3561,22 @@ impl ToolExecutor {
                             .into(),
                     );
                 }
+                // Truth Gate #2 pre-check (#85): BrokenAccessControl / PrivilegeEscalation cannot
+                // be proven by an error-status (`>= 400`) HTTP replay (e.g. shared downstream SDK
+                // 401/500 when the handler ignored a path `:id`).
+                if matches!(
+                    class,
+                    FindingClass::BrokenAccessControl | FindingClass::PrivilegeEscalation
+                ) && let Some(VerificationSpec::HttpReplay {
+                    expect_status: Some(status),
+                    ..
+                }) = derived_verification.as_ref()
+                    && *status >= 400
+                {
+                    return Err(format!(
+                        "Rejected by Truth Gate #2: `{class:?}` cannot use an error-status `http_replay` (`expect_status: {status}`). Prove actual unauthorized data disclosure or successful state change (2xx/3xx with victim-specific proof / negative control), or file error/existence leakage under `sensitive_data_exposure`."
+                    ));
+                }
                 let verification =
                     derived_verification.unwrap_or_else(|| dedup_only_probe(&target_raw));
                 let finding = Finding {
@@ -4236,12 +4259,13 @@ fn http_batch_tool_def() -> ToolDefinition {
 fn endpoint_coverage_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "read_endpoint_coverage".into(),
-        description: "Read the Case's structured endpoint ledger: every endpoint is keyed by origin + path template, with the HTTP methods, GraphQL operations / id parameters, and credential roles it was requested under. Lists what is known but never requested, and what was only ever tried under a single identity (a cross-role IDOR/BOLA comparison was never made). Self-reported script requests are flagged: the runtime did not see them on the wire.".into(),
+        description: "Read the Case's structured endpoint ledger: every endpoint is keyed by origin + path template, with the HTTP methods, GraphQL operations / id parameters, and credential roles it was requested under. Lists what is known but never requested, concrete HTTP methods (e.g. DELETE/PATCH/POST) discovered from frontend bundles that were never probed even if GET returned 404, and what was only ever tried under a single identity (a cross-role IDOR/BOLA comparison was never made). Self-reported script requests are flagged: the runtime did not see them on the wire.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "origin": { "type": "string", "description": "Restrict to one in-scope target (origin, host, or host:port)" },
-                "unprobed": { "type": "boolean", "description": "Only endpoints no request has reached yet (default true)" },
+                "unprobed": { "type": "boolean", "description": "Only endpoints no request has reached yet (default true unless unprobed_methods=true)" },
+                "unprobed_methods": { "type": "boolean", "description": "Only endpoints carrying discovered concrete HTTP methods (e.g. DELETE/PATCH/POST) that have never been probed yet (default false)" },
                 "single_role": { "type": "boolean", "description": "Only endpoints that returned 2xx for exactly one credential role (default false)" },
                 "self_reported": { "type": "boolean", "description": "Only endpoints whose evidence is entirely script self-reports (default false)" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
@@ -4280,10 +4304,12 @@ fn compact_coverage_node(node: &EndpointCoverageNode) -> Value {
             json!({ "method": method, "requests": coverage.request_count, "vectors": vectors })
         })
         .collect();
+    let unprobed_methods = node.unprobed_methods();
     json!({
         "endpoint": node.path_template,
         "origin": node.origin,
         "probed": node.probed(),
+        "unprobed_methods": unprobed_methods,
         "self_reported_only": node.self_reported_only(),
         "denied_attempts": node.denied_attempts,
         "methods": methods,
@@ -6543,7 +6569,7 @@ async fn execute_web_surface_probe(
     let script_re =
         regex::Regex::new(r#"(?i)<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["']"#).unwrap();
     let route_re = regex::Regex::new(
-        r#"["'`](/(?:api|v1|v2|v3|admin|manage|internal|graphql|oauth|sso|auth|user|users|account|order|orders|export|import|upload|download|file|actuator|swagger|openapi|system|tenant|org|role|config|debug)[a-zA-Z0-9_./{}\-:]*)["'`]"#,
+        r#"["'`](/(?:api|v1|v2|v3|admin|manage|internal|graphql|oauth|sso|auth|user|users|account|accounts|order|orders|project|projects|org|orgs|organization|organizations|team|teams|dataset|datasets|billing|subscription|subscriptions|invite|invites|join|reset-password|run|runs|template|templates|radar|radars|webhook|webhooks|key|keys|token|tokens|export|import|upload|download|file|files|actuator|swagger|openapi|system|tenant|tenants|role|roles|config|debug)(?:[a-zA-Z0-9_./{}\-:]|\$\{[^}`"'\s]{1,40}\})*)["'`]"#,
     )
     .unwrap();
     let url_re =
@@ -6557,7 +6583,12 @@ async fn execute_web_surface_probe(
     )
     .unwrap();
 
-    let mut combined_corpus = root_res.body_preview.clone();
+    const MAX_BUNDLE_SCAN_BYTES: usize = 512 * 1024;
+    const MAX_INLINE_SOURCEMAP_BUDGET: usize = 256 * 1024;
+
+    let mut combined_corpus =
+        load_http_artifact_body(broker, &root_res.artifact_hash, MAX_BUNDLE_SCAN_BYTES)
+            .unwrap_or_else(|| root_res.body_preview.clone());
     let mut script_urls = Vec::new();
     let effective_base = root_res
         .final_url
@@ -6565,7 +6596,7 @@ async fn execute_web_surface_probe(
         .and_then(|u| url::Url::parse(u).ok())
         .unwrap_or_else(|| base_url.clone());
 
-    for cap in script_re.captures_iter(&root_res.body_preview) {
+    for cap in script_re.captures_iter(&combined_corpus) {
         if let Some(src) = cap.get(1).map(|m| m.as_str())
             && let Ok(joined) = effective_base.join(src)
         {
@@ -6579,6 +6610,7 @@ async fn execute_web_surface_probe(
     let mut inspected_scripts = Vec::new();
     let mut exposed_sourcemaps = Vec::new();
     let mut artifact_hashes = vec![root_res.artifact_hash.clone()];
+    let mut inline_sourcemap_budget = MAX_INLINE_SOURCEMAP_BUDGET;
 
     for (idx, js_url) in script_urls.into_iter().take(max_scripts).enumerate() {
         if let Ok(js_res) = broker
@@ -6603,8 +6635,30 @@ async fn execute_web_surface_probe(
         {
             inspected_scripts.push(js_url.clone());
             artifact_hashes.push(js_res.artifact_hash.clone());
+            let js_body =
+                load_http_artifact_body(broker, &js_res.artifact_hash, MAX_BUNDLE_SCAN_BYTES)
+                    .unwrap_or_else(|| js_res.body_preview.clone());
             combined_corpus.push('\n');
-            combined_corpus.push_str(&js_res.body_preview);
+            combined_corpus.push_str(&js_body);
+
+            // Detect & bounded-decode inline base64 SourceMaps (`sourceMappingURL=data:application/json;...base64,...`)
+            // so original `.ts/.tsx` API calls & payload enum branches are harvested without external `.map` files.
+            if inline_sourcemap_budget > 0 {
+                let inline_maps =
+                    extract_inline_sourcemap_sources(&js_body, &mut inline_sourcemap_budget);
+                if !inline_maps.sources_text.is_empty() {
+                    combined_corpus.push('\n');
+                    combined_corpus.push_str(&inline_maps.sources_text);
+                }
+                if inline_maps.map_count > 0 && exposed_sourcemaps.len() < 8 {
+                    exposed_sourcemaps.push(json!({
+                        "map_url": format!("{js_url}#inline-sourcemap"),
+                        "inline_maps": inline_maps.map_count,
+                        "extracted_source_files": inline_maps.source_names,
+                        "artifact_hash": js_res.artifact_hash,
+                    }));
+                }
+            }
 
             // Check `.map` SourceMap exposure on primary bundles (verify genuine JSON source map, NOT SPA HTML!).
             if idx < 2 {
@@ -6644,76 +6698,22 @@ async fn execute_web_surface_probe(
 
     let mut api_routes = BTreeSet::new();
     for cap in route_re.captures_iter(&combined_corpus) {
-        if let Some(r) = cap.get(1).map(|m| m.as_str())
-            && !r.ends_with(".js")
-            && !r.ends_with(".css")
-            && !r.ends_with(".png")
-            && !r.ends_with(".svg")
-            && api_routes.len() < 80
+        if let Some(raw) = cap.get(1).map(|m| m.as_str())
+            && let Some(norm) = normalize_discovered_route(raw)
+            && api_routes.len() < 120
         {
-            api_routes.insert(r.to_string());
+            api_routes.insert(norm);
         }
     }
 
-    // Routes quoted in the bundles enter the endpoint ledger as known-but-unrequested,
-    // so the planner can see what is left to test. One event for the whole set.
-    // An operator-banned route is not something to "still test": leave it out.
-    let banned_routes: BTreeSet<String> = broker
-        .store()
-        .read_arc()
-        .ok()
-        .map(|state| {
-            api_routes
-                .iter()
-                .filter(|route| {
-                    base_url
-                        .host_str()
-                        .is_some_and(|host| state.policy.denied_by(host, route).is_some())
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let discovered: Vec<EndpointObservation> = api_routes
-        .iter()
-        .filter(|route| {
-            route.starts_with('/')
-                && !route.chars().any(char::is_whitespace)
-                && !holmes_kernel::is_static_asset_path(route)
-                && !banned_routes.contains(*route)
-        })
-        .filter_map(|route| {
-            let observation = EndpointObservation {
-                method: EndpointCoverageNode::DISCOVERED_METHOD.into(),
-                origin: origin_str.clone(),
-                path: route.clone(),
-                path_template: endpoint_path_template(route),
-                role: "none".into(),
-                vector: String::new(),
-                status: None,
-                signal: EndpointSignal::Discovered,
-                content_type: None,
-                body_len: 0,
-                actor: ctx.actor,
-                execution_id: None,
-                artifact_hash: None,
-                intent_id: ctx.active_intent_id.clone(),
-                on_wire: false,
-                observed_at_ms: now_ms(),
-            };
-            observation.validate().ok()?;
-            Some(observation)
-        })
-        .collect();
-    if !discovered.is_empty() {
-        let _ = broker.store().append_latest(
-            ctx.actor,
-            &ctx.actor_id,
-            Event::EndpointsObserved {
-                observations: discovered,
-                source: "discovered".into(),
-            },
-        );
+    // Harvest concrete HTTP verb + route + body parameter / enum hints from JS & SourceMap call sites
+    // so write/delete methods (e.g. `DELETE /v1/projects/{id}`, `POST /auth/signup` with `signupMethod: "join"`)
+    // enter the endpoint coverage ledger explicitly rather than collapsing to `"*"`.
+    let api_contracts = extract_frontend_api_contracts(&combined_corpus);
+    for c in &api_contracts {
+        if api_routes.len() < 120 {
+            api_routes.insert(c.path.clone());
+        }
     }
 
     let base_host = base_url.host_str().unwrap_or("");
@@ -6741,6 +6741,104 @@ async fn execute_web_surface_probe(
         }
     }
 
+    // Identify at most 2 other already-in-scope API origins referenced directly by this frontend bundle
+    // (e.g. SPA on `:18080` referencing in-scope API origin `:3333`) so method-aware contracts also
+    // unify with on-wire API requests against that backend origin.
+    let state_snapshot = broker.store().read_arc().ok();
+    let companion_api_origins: Vec<String> = state_snapshot
+        .as_ref()
+        .map(|state| {
+            let mut extra = Vec::new();
+            for orig in &related_origins {
+                if orig == &origin_str {
+                    continue;
+                }
+                let in_scope = state.targets.values().any(|t| match t {
+                    TargetSpec::WebOrigin { origin, .. } => {
+                        origin.trim_end_matches('/').eq_ignore_ascii_case(orig)
+                    }
+                    _ => false,
+                });
+                if in_scope && extra.len() < 2 {
+                    extra.push(orig.clone());
+                }
+            }
+            extra
+        })
+        .unwrap_or_default();
+
+    let is_banned = |target_origin: &str, route: &str| -> bool {
+        let Some(state) = state_snapshot.as_ref() else {
+            return false;
+        };
+        url::Url::parse(target_origin)
+            .ok()
+            .and_then(|u| u.host_str().map(ToOwned::to_owned))
+            .is_some_and(|host| state.policy.denied_by(&host, route).is_some())
+    };
+
+    let mut discovered: Vec<EndpointObservation> = Vec::new();
+    let mut seen_obs: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut push_discovered = |target_origin: &str, method: &str, route: &str| {
+        if discovered.len() >= 320
+            || !route.starts_with('/')
+            || route.chars().any(char::is_whitespace)
+            || holmes_kernel::is_static_asset_path(route)
+            || is_banned(target_origin, route)
+        {
+            return;
+        }
+        let template = endpoint_path_template(route);
+        if !seen_obs.insert((
+            target_origin.to_string(),
+            method.to_string(),
+            template.clone(),
+        )) {
+            return;
+        }
+        let observation = EndpointObservation {
+            method: method.into(),
+            origin: target_origin.into(),
+            path: route.into(),
+            path_template: template,
+            role: "none".into(),
+            vector: String::new(),
+            status: None,
+            signal: EndpointSignal::Discovered,
+            content_type: None,
+            body_len: 0,
+            actor: ctx.actor,
+            execution_id: None,
+            artifact_hash: None,
+            intent_id: ctx.active_intent_id.clone(),
+            on_wire: false,
+            observed_at_ms: now_ms(),
+        };
+        if observation.validate().is_ok() {
+            discovered.push(observation);
+        }
+    };
+
+    for contract in &api_contracts {
+        push_discovered(&origin_str, &contract.method, &contract.path);
+        for api_orig in &companion_api_origins {
+            push_discovered(api_orig, &contract.method, &contract.path);
+        }
+    }
+    for route in &api_routes {
+        push_discovered(&origin_str, EndpointCoverageNode::DISCOVERED_METHOD, route);
+    }
+    if !discovered.is_empty() {
+        let _ = broker.store().append_latest(
+            ctx.actor,
+            &ctx.actor_id,
+            Event::EndpointsObserved {
+                observations: discovered,
+                source: "discovered".into(),
+            },
+        );
+    }
+
     let mut auth_and_signing_hints = BTreeSet::new();
     for cap in signer_re.captures_iter(&combined_corpus) {
         if let Some(m) = cap.get(1) {
@@ -6754,6 +6852,20 @@ async fn execute_web_surface_probe(
             potential_secrets.insert(m.as_str().chars().take(80).collect::<String>());
         }
     }
+
+    let extracted_api_contracts_json: Vec<Value> = api_contracts
+        .iter()
+        .take(40)
+        .map(|c| {
+            json!({
+                "method": c.method,
+                "path": c.path,
+                "path_template": endpoint_path_template(&c.path),
+                "body_keys": c.body_keys,
+                "enum_hints": c.enum_hints,
+            })
+        })
+        .collect();
 
     let report = json!({
         "origin": origin_str,
@@ -6777,6 +6889,7 @@ async fn execute_web_surface_probe(
         "inspected_js_bundles": inspected_scripts,
         "exposed_sourcemaps": exposed_sourcemaps,
         "extracted_api_routes": api_routes,
+        "extracted_api_contracts": extracted_api_contracts_json,
         "related_in_domain_origins": related_origins,
         "auth_and_signing_hints": auth_and_signing_hints,
         "potential_hardcoded_secrets": potential_secrets,
@@ -6799,6 +6912,427 @@ async fn execute_web_surface_probe(
     }
 
     Ok(report)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrontendApiContract {
+    pub method: String,
+    pub path: String,
+    pub body_keys: BTreeSet<String>,
+    pub enum_hints: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineSourceMapExtraction {
+    pub map_count: usize,
+    pub source_names: Vec<String>,
+    pub sources_text: String,
+}
+
+fn load_http_artifact_body(
+    broker: &RuntimeBroker,
+    artifact_hash: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let raw = broker.store().read_artifact(artifact_hash).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    let body = val.pointer("/response/body")?.as_str()?;
+    Some(clip_utf8_bytes(body, max_bytes))
+}
+
+fn decode_base64_bounded(input: &str, max_out_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 4 * 3).min(max_out_bytes));
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if out.len() >= max_out_bytes {
+                break;
+            }
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Detect and bounded-decode inline base64 SourceMaps embedded in JS bundles
+/// (e.g. Next.js / Webpack dev `eval(...//# sourceMappingURL=data:application/json;...base64,...)`).
+pub(crate) fn extract_inline_sourcemap_sources(
+    js_body: &str,
+    remaining_budget: &mut usize,
+) -> InlineSourceMapExtraction {
+    const MARKER: &str = "sourceMappingURL=data:application/json";
+    // Webpack/Next.js dev bundles often embed dozens of `node_modules/` eval modules before
+    // application pages/utils appear; scan up to 256 maps while bounding total decoded text.
+    const MAX_MAPS_SCANNED_PER_BUNDLE: usize = 256;
+    const MAX_SINGLE_MAP_DECODE_BYTES: usize = 192 * 1024;
+
+    let mut result = InlineSourceMapExtraction::default();
+    let mut maps_scanned = 0usize;
+    let mut search_from = 0usize;
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+
+    while maps_scanned < MAX_MAPS_SCANNED_PER_BUNDLE
+        && *remaining_budget > 0
+        && search_from < js_body.len()
+    {
+        let Some(rel) = js_body[search_from..].find(MARKER) else {
+            break;
+        };
+        let marker_end = search_from + rel + MARKER.len();
+        let header_end = (marker_end + 80).min(js_body.len());
+        let mut header_slice_end = header_end;
+        while header_slice_end > marker_end && !js_body.is_char_boundary(header_slice_end) {
+            header_slice_end -= 1;
+        }
+        let Some(b64_rel) = js_body[marker_end..header_slice_end].find("base64,") else {
+            search_from = marker_end;
+            continue;
+        };
+        let b64_start = marker_end + b64_rel + "base64,".len();
+        let b64_len = js_body.as_bytes()[b64_start..]
+            .iter()
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(**b, b'+' | b'/' | b'=' | b'-' | b'_')
+            })
+            .count();
+        search_from = b64_start + b64_len;
+        if b64_len < 16 {
+            continue;
+        }
+        maps_scanned += 1;
+        result.map_count += 1;
+        let b64_str = &js_body[b64_start..b64_start + b64_len];
+        let Some(decoded) = decode_base64_bounded(b64_str, MAX_SINGLE_MAP_DECODE_BYTES) else {
+            continue;
+        };
+        let Ok(map_json) = serde_json::from_slice::<Value>(&decoded) else {
+            continue;
+        };
+        let sources = map_json
+            .get("sources")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let contents = map_json
+            .get("sourcesContent")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for (i, content_val) in contents.iter().enumerate() {
+            if *remaining_budget == 0 {
+                break;
+            }
+            let src_name = sources
+                .get(i)
+                .and_then(Value::as_str)
+                .unwrap_or("inline-source");
+            let lower_name = src_name.to_ascii_lowercase();
+            if lower_name.contains("node_modules/")
+                || lower_name.contains("webpack/")
+                || lower_name.contains("next/dist/")
+            {
+                continue;
+            }
+            if seen_names.insert(src_name.to_string()) && result.source_names.len() < 24 {
+                result.source_names.push(clip_utf8_bytes(src_name, 120));
+            }
+            if let Some(src_text) = content_val.as_str() {
+                let take = clip_utf8_bytes(src_text, (*remaining_budget).min(24 * 1024));
+                if !take.is_empty() {
+                    *remaining_budget = remaining_budget.saturating_sub(take.len());
+                    result.sources_text.push('\n');
+                    result.sources_text.push_str(&take);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn normalize_discovered_route(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return None;
+    }
+    // Strip leading template base URL interpolation `${API_URL}/v1/...` -> `/v1/...`
+    let after_base = if let Some(rest) = trimmed.strip_prefix("${") {
+        let close = rest.find('}')?;
+        &rest[close + 1..]
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        // Handle literal URL paths like `http://127.0.0.1:3333/v1/projects/${id}`
+        let scheme_end = trimmed.find("://")? + 3;
+        let slash = trimmed[scheme_end..].find('/')?;
+        &trimmed[scheme_end + slash..]
+    } else {
+        trimmed
+    };
+    let no_query = after_base
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_base)
+        .trim();
+    if !no_query.starts_with('/') || no_query.starts_with("//") || no_query.len() < 2 {
+        return None;
+    }
+    // Replace `${expr}` interpolations with `{id}` so template routes match on-wire paths.
+    let mut normalized = String::with_capacity(no_query.len());
+    let mut cursor = 0usize;
+    while cursor < no_query.len() {
+        if no_query[cursor..].starts_with("${") {
+            if let Some(end) = no_query[cursor + 2..].find('}') {
+                normalized.push_str("{id}");
+                cursor += 2 + end + 1;
+                continue;
+            }
+            return None;
+        }
+        let ch = no_query[cursor..].chars().next()?;
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '\\') {
+            return None;
+        }
+        normalized.push(ch);
+        cursor += ch.len_utf8();
+    }
+    let clean = if normalized.len() > 1 {
+        normalized.trim_end_matches('/').to_string()
+    } else {
+        normalized
+    };
+    if clean.len() < 2
+        || clean.len() > 200
+        || holmes_kernel::is_static_asset_path(&clean)
+        || clean.ends_with(".map")
+        || clean.starts_with("/_next/")
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+fn harvest_payload_hints(
+    window: &str,
+    body_keys: &mut BTreeSet<String>,
+    enum_hints: &mut BTreeSet<String>,
+) {
+    const SKIP_KEYS: &[&str] = &[
+        "method",
+        "headers",
+        "credentials",
+        "mode",
+        "cache",
+        "signal",
+        "redirect",
+        "referrer",
+        "body",
+        "json",
+        "params",
+        "data",
+        "timeout",
+        "url",
+        "path",
+        "endpoint",
+        "Authorization",
+        "authorization",
+        "Accept",
+        "accept",
+        "return",
+        "const",
+        "let",
+        "var",
+        "true",
+        "false",
+        "null",
+        "undefined",
+        "await",
+        "async",
+        "function",
+        "try",
+        "catch",
+        "if",
+        "else",
+        "new",
+        "typeof",
+        "void",
+        "JSON",
+        "stringify",
+        "console",
+        "error",
+        "window",
+        "localStorage",
+    ];
+    let Some(obj_start) = window.find('{') else {
+        return;
+    };
+    let slice = &window[obj_start..];
+    // Find balanced first object or cap at slice end.
+    let mut depth = 0i32;
+    let mut obj_end = slice.len();
+    for (idx, ch) in slice.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth <= 0 {
+                    obj_end = idx + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let obj = &slice[..obj_end];
+    let enum_re = regex::Regex::new(
+        r#"["']?([a-zA-Z_][a-zA-Z0-9_]{1,32})["']?\s*:\s*["']([a-zA-Z0-9_.\-]{1,32})["']"#,
+    )
+    .unwrap();
+    let key_re =
+        regex::Regex::new(r#"(?:[{,]\s*)["']?([a-zA-Z_][a-zA-Z0-9_]{1,32})["']?\s*(?::|,|\})"#)
+            .unwrap();
+    for cap in enum_re.captures_iter(obj) {
+        if let (Some(k), Some(v)) = (
+            cap.get(1).map(|m| m.as_str()),
+            cap.get(2).map(|m| m.as_str()),
+        ) && !SKIP_KEYS.contains(&k)
+            && !v.starts_with("application/")
+            && !v.starts_with("text/")
+            && !v.eq_ignore_ascii_case("GET")
+            && !v.eq_ignore_ascii_case("POST")
+            && !v.eq_ignore_ascii_case("PUT")
+            && !v.eq_ignore_ascii_case("PATCH")
+            && !v.eq_ignore_ascii_case("DELETE")
+        {
+            if body_keys.len() < 16 {
+                body_keys.insert(k.to_string());
+            }
+            if enum_hints.len() < 12 {
+                enum_hints.insert(format!("{k}=\"{v}\""));
+            }
+        }
+    }
+    for cap in key_re.captures_iter(obj) {
+        if let Some(k) = cap.get(1).map(|m| m.as_str())
+            && !SKIP_KEYS.contains(&k)
+            && body_keys.len() < 16
+        {
+            body_keys.insert(k.to_string());
+        }
+    }
+}
+
+/// Deterministically extract concrete `(HTTP method, normalized route, body_keys, enum_hints)`
+/// API contracts from frontend JS bundles and decoded inline SourceMaps (`#85`).
+pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiContract> {
+    // 1. `.get/.post/.put/.patch/.delete("/route" | `${BASE}/route/${id}`)`
+    let helper_re = regex::Regex::new(
+        r#"(?i)\.(get|post|put|patch|delete)\s*\(\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`]"#,
+    )
+    .unwrap();
+    // 2. `fetch/fetcher/apiFetch/request("/route", { ... method: "POST" ... })`
+    let fetch_re = regex::Regex::new(
+        r#"(?i)\b(?:fetch|fetcher|apiFetch|request)\s*\(\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`]\s*,\s*\{"#,
+    )
+    .unwrap();
+    let method_prop_re =
+        regex::Regex::new(r#"(?i)\bmethod\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]"#).unwrap();
+    // 3. Config object `{ method: "DELETE", url: "/v1/projects/${id}" }` and reversed order
+    let obj_m_u_re = regex::Regex::new(
+        r#"(?i)\bmethod\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`][^}]{0,200}?\b(?:url|path|endpoint)\s*:\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`]"#,
+    )
+    .unwrap();
+    let obj_u_m_re = regex::Regex::new(
+        r#"(?i)\b(?:url|path|endpoint)\s*:\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`][^}]{0,200}?\bmethod\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]"#,
+    )
+    .unwrap();
+
+    let mut merged: BTreeMap<(String, String), FrontendApiContract> = BTreeMap::new();
+    let mut record = |method_raw: &str, route_raw: &str, tail_window: &str| {
+        let method = method_raw.to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            return;
+        }
+        let Some(path) = normalize_discovered_route(route_raw) else {
+            return;
+        };
+        let template = endpoint_path_template(&path);
+        if merged.len() >= 64 && !merged.contains_key(&(method.clone(), template.clone())) {
+            return;
+        }
+        let entry =
+            merged
+                .entry((method.clone(), template))
+                .or_insert_with(|| FrontendApiContract {
+                    method: method.clone(),
+                    path,
+                    body_keys: BTreeSet::new(),
+                    enum_hints: BTreeSet::new(),
+                });
+        if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+            harvest_payload_hints(tail_window, &mut entry.body_keys, &mut entry.enum_hints);
+        }
+    };
+
+    let safe_tail = |start: usize, max_len: usize| -> &str {
+        let end = (start + max_len).min(corpus.len());
+        let mut clamped = end;
+        while clamped > start && !corpus.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        &corpus[start..clamped]
+    };
+
+    for cap in helper_re.captures_iter(corpus) {
+        if let (Some(full), Some(m), Some(r)) = (cap.get(0), cap.get(1), cap.get(2)) {
+            record(m.as_str(), r.as_str(), safe_tail(full.end(), 360));
+        }
+    }
+    for cap in fetch_re.captures_iter(corpus) {
+        if let (Some(full), Some(r)) = (cap.get(0), cap.get(1)) {
+            let opt_window = safe_tail(full.end().saturating_sub(1), 420);
+            if let Some(mcap) = method_prop_re.captures(opt_window)
+                && let Some(m) = mcap.get(1)
+            {
+                record(m.as_str(), r.as_str(), opt_window);
+            }
+        }
+    }
+    for cap in obj_m_u_re.captures_iter(corpus) {
+        if let (Some(full), Some(m), Some(r)) = (cap.get(0), cap.get(1), cap.get(2)) {
+            record(m.as_str(), r.as_str(), safe_tail(full.start(), 360));
+        }
+    }
+    for cap in obj_u_m_re.captures_iter(corpus) {
+        if let (Some(full), Some(r), Some(m)) = (cap.get(0), cap.get(1), cap.get(2)) {
+            record(m.as_str(), r.as_str(), safe_tail(full.start(), 360));
+        }
+    }
+
+    let mut out: Vec<FrontendApiContract> = merged.into_values().collect();
+    out.sort_by(|a, b| {
+        let rank = |m: &str| match m {
+            "DELETE" => 0u8,
+            "PATCH" | "PUT" => 1,
+            "POST" => 2,
+            _ => 3,
+        };
+        rank(&a.method)
+            .cmp(&rank(&b.method))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
 }
 
 /// Veteran 1-call Multi-Role Access Control / IDOR Differential Probe.

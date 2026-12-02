@@ -3384,12 +3384,32 @@ fn build_worker_tactical_playbook_and_context(
         || hay.contains("permission")
         || hay.contains("setting")
         || hay.contains("mass")
+        || hay.contains("idor")
+        || hay.contains("bola")
+        || hay.contains("multitenant")
+        || hay.contains("tenant")
+        || hay.contains("authz")
         || hay.contains("越权")
     {
         blocks.push(
-            "[TACTICAL PLAYBOOK — MASS-ASSIGNMENT & PRIVILEGE ESCALATION]\n\
-             1. Compare GET object schema against PATCH/PUT/POST update handlers: test extra privileged attributes (`role`, `is_admin`, `permissions`, `org_id`, `tenant_id`, `plan`, `verified`) in JSON/form bodies.\n\
-             2. Confirm state persistence by re-reading the profile/session or invoking a previously `403` admin/privileged endpoint (`auth_diff_probe`) and include a negative baseline in `VerificationSpec`."
+            "[TACTICAL PLAYBOOK — MULTI-TENANT IDOR, WRITE-PLANE & PRIVILEGE ESCALATION]\n\
+             1. Method-level completeness: NEVER assume `/resource/{id}` is dead because `GET /resource/{id}` returned `404`! Always check `read_endpoint_coverage(unprobed_methods=true)` and `extracted_api_contracts`, and explicitly test cross-tenant `DELETE`, `PATCH`, and `PUT` on object endpoints (e.g. `DELETE /v1/projects/{victim_id}`) with User B's credentials.\n\
+             2. Mass-assignment & escalation: compare GET object schema against PATCH/PUT/POST update handlers and test extra privileged attributes (`role`, `is_admin`, `permissions`, `org_id`, `tenant_id`, `plan`, `verified`).\n\
+             3. Strict Truth Gate #2 discipline: NEVER file `BrokenAccessControl` on `4xx`/`5xx` shared downstream errors or on endpoints that ignore the path `:id` (verify with a non-existent sentinel ID and prove actual victim data disclosure or post-write state mutation)."
+                .into(),
+        );
+    }
+    if hay.contains("signup")
+        || hay.contains("register")
+        || hay.contains("invite")
+        || hay.contains("join")
+        || hay.contains("reset")
+        || hay.contains("auth")
+    {
+        blocks.push(
+            "[TACTICAL PLAYBOOK — AUTH, SIGNUP & INVITE STATE-MACHINE ASSESSMENT]\n\
+             1. Inspect `extracted_api_contracts` / decoded frontend sources for state-switching payload fields and enum values (e.g. `signupMethod: \"join\"` + `orgId`, `inviteCode`, `orgId`, `role`) and send direct API requests testing unauthorized org join / privilege binding even if a frontend page route returns 500.\n\
+             2. Test identity normalization and duplicate-account boundaries (e.g. email case-sensitivity `User@` vs `user@`, whitespace, password-reset token reuse/account binding, and weak/empty JWT signing secrets)."
                 .into(),
         );
     }
@@ -3521,10 +3541,16 @@ pub(crate) fn build_strategist_compact_digest(
         if !brief.is_empty() {
             digest["endpoint_coverage"] = json!(brief);
         }
+        let auth_roles_count = state
+            .primitives
+            .values()
+            .filter(|p| p.kind.eq_ignore_ascii_case("auth_session"))
+            .count();
         digest["cognition_models"] = json!({
             "product_models": state.product_models.len(),
             "invariants": state.invariants.len(),
             "open_hypotheses": state.hypotheses.values().filter(|h| matches!(h.status, holmes_kernel::HypothesisStatus::Open | holmes_kernel::HypothesisStatus::Active)).count(),
+            "auth_roles_count": auth_roles_count,
         });
     }
     // Ablation baseline: the key is absent when the switch is off.
@@ -3741,10 +3767,13 @@ async fn run_async_strategist(
             .to_string();
         if config.ablation.endpoint_ledger {
             strategist_system.push_str(
-                "\n             (a) Endpoint Coverage Ledger: `endpoint_coverage` in the Digest lists endpoints never \
-                 requested and endpoints only ever tried under one identity. Schedule those first — an untested endpoint \
-                 beats re-probing a known one — and for single-identity endpoints dispatch a cross-role `auth_diff_probe`, \
-                 not another one-identity request.",
+                "\n             (a) Endpoint Coverage Ledger & Write-Plane Priority: `endpoint_coverage` in the Digest lists \
+                 endpoints never requested, concrete `Unprobed discovered methods` (e.g. `DELETE`/`PATCH`/`POST` extracted \
+                 from frontend contracts), and single-identity endpoints. Schedule `Unprobed discovered methods` (especially \
+                 `DELETE`/`PATCH`/`PUT` write planes) and multi-tenant auth state-machine flows (`auth_roles_count >= 2`) \
+                 BEFORE low-severity header/config re-checks — a `GET /:id -> 404` DeadEnd applies ONLY to `GET` and NEVER \
+                 exempts `DELETE`/`PATCH`/`PUT` on that resource template. For single-identity endpoints dispatch a cross-role \
+                 `auth_diff_probe`, not another one-identity request.",
             );
         }
         if config.ablation.lineage_capsule {

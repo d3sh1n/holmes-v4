@@ -9921,3 +9921,285 @@ async fn wave3_round3_chat_ban_lists_trailing_colon_stream_retry_whitelist_and_t
         2
     ));
 }
+
+#[tokio::test]
+async fn issue_85_frontend_contract_inline_sourcemap_extraction_and_bac_precheck() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Build an inline base64 SourceMap containing realistic frontend TypeScript call sites
+    // (DELETE /v1/projects/${projectId} and POST /auth/signup with signupMethod: "join" + orgId).
+    let ts_join = r#"
+export async function joinTeam(email: string, password: string, orgId: string) {
+  return fetch("/auth/signup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password, orgId, signupMethod: "join" }),
+  })
+}
+export async function signupNormal(email: string, password: string) {
+  return fetch("/auth/signup", {
+    method: "POST",
+    body: JSON.stringify({ email, password, signupMethod: "signup" }),
+  })
+}
+export async function removeProject(projectId: string) {
+  return fetcher.delete(`/v1/projects/${projectId}`)
+}
+"#;
+    let map_json = serde_json::json!({
+        "version": 3,
+        "sources": ["webpack://app/pages/join.tsx", "webpack://app/node_modules/pkg/index.js"],
+        "sourcesContent": [ts_join, "export const ignored = 1;"]
+    })
+    .to_string();
+    // Tiny standard base64 encoder for the test fixture.
+    fn b64_encode(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+    let vendor_map = serde_json::json!({
+        "version": 3,
+        "sources": ["webpack://app/node_modules/vendor/lib.js"],
+        "sourcesContent": ["export const vendor = 1;"]
+    })
+    .to_string();
+    let vendor_evals: String = (0..20)
+        .map(|i| {
+            format!(
+                "eval(\"// v{i}\\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,{}\");\n",
+                b64_encode(vendor_map.as_bytes())
+            )
+        })
+        .collect();
+    let bundle_body = format!(
+        "/* padding {} */\n{vendor_evals}eval(\"//# sourceMappingURL=data:application/json;charset=utf-8;base64,{}\");\n",
+        "x".repeat(6000),
+        b64_encode(map_json.as_bytes())
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let bundle_clone = bundle_body.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let js = bundle_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ct, body): (&str, &str, String) = match path {
+                    "/" => (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><head><script src="/app.js"></script></head><body>ok</body></html>"#
+                            .into(),
+                    ),
+                    "/app.js" => ("200 OK", "application/javascript", js),
+                    _ => ("404 Not Found", "application/json", r#"{"error":"not found"}"#.into()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path());
+    store
+        .open_case(
+            "case-85-agent",
+            "frontend contract extraction test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-seed-1".into()),
+    };
+
+    // 1. `web_surface_probe` decodes the inline base64 SourceMap past the 4KB preview boundary
+    //    and harvests concrete write methods + payload keys/enums.
+    let probe_res = exec
+        .execute(
+            &worker_ctx,
+            "web_surface_probe",
+            json!({ "origin": origin }),
+        )
+        .await;
+    assert!(!probe_res.is_error, "probe failed: {}", probe_res.content);
+    let parsed: serde_json::Value = serde_json::from_str(&probe_res.content).unwrap();
+    let maps = parsed["exposed_sourcemaps"].as_array().unwrap();
+    assert!(
+        maps.iter().any(|m| {
+            m["map_url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("#inline-sourcemap"))
+        }),
+        "inline base64 sourcemap must be reported: {parsed}"
+    );
+    let contracts = parsed["extracted_api_contracts"].as_array().unwrap();
+    assert!(
+        contracts
+            .iter()
+            .any(|c| { c["method"] == "DELETE" && c["path_template"] == "/v1/projects/{id}" }),
+        "DELETE /v1/projects/{{id}} must be harvested from inline sourcemap: {contracts:?}"
+    );
+    let signup_contract = contracts
+        .iter()
+        .find(|c| c["method"] == "POST" && c["path_template"] == "/auth/signup")
+        .expect("POST /auth/signup contract must be extracted");
+    let enum_hints: Vec<&str> = signup_contract["enum_hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        enum_hints.contains(&r#"signupMethod="join""#)
+            && enum_hints.contains(&r#"signupMethod="signup""#),
+        "merged signupMethod enum branches must be extracted: {enum_hints:?}"
+    );
+    let body_keys: Vec<&str> = signup_contract["body_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        body_keys.contains(&"orgId"),
+        "orgId payload key must be extracted: {body_keys:?}"
+    );
+
+    // 2. Even after `GET /v1/projects/<uuid>` returns 404, `read_endpoint_coverage(unprobed_methods=true)`
+    //    still surfaces `DELETE` on `/v1/projects/{id}`!
+    let _ = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2")
+            }),
+        )
+        .await;
+    let cov_res = exec
+        .execute(
+            &worker_ctx,
+            "read_endpoint_coverage",
+            json!({ "unprobed_methods": true }),
+        )
+        .await;
+    assert!(!cov_res.is_error, "coverage failed: {}", cov_res.content);
+    let cov_json: serde_json::Value = serde_json::from_str(&cov_res.content).unwrap();
+    let eps = cov_json["endpoints"].as_array().unwrap();
+    let proj_ep = eps
+        .iter()
+        .find(|e| e["endpoint"] == "/v1/projects/{id}")
+        .expect("/v1/projects/{id} must still appear under unprobed_methods after GET 404");
+    assert_eq!(proj_ep["probed"], json!(true));
+    assert_eq!(proj_ep["unprobed_methods"], json!(["DELETE"]));
+
+    // 3. `propose_finding` rejects BrokenAccessControl with error `expect_status >= 400`,
+    //    while still permitting SensitiveDataExposure error-leak findings with `expect_status: 401`.
+    let art = store
+        .store_artifact(ActorRole::Worker, "worker-1", "text/plain", "ev", b"ok")
+        .unwrap();
+    let bad_bac = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-bad-bac-401",
+                "title": "Fake cross-tenant upgrade on 401 error",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": origin,
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "POST",
+                    "url": format!("{origin}/v1/orgs/37ca6f98-90b9-47d9-86c4-4a49c3da1c32/upgrade"),
+                    "expect_status": 401,
+                    "expect_body_contains": "You did not provide an API key"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        bad_bac.is_error && bad_bac.content.contains("Truth Gate #2"),
+        "BrokenAccessControl with expect_status=401 must be rejected upfront: {}",
+        bad_bac.content
+    );
+
+    let ok_sde = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-valid-sde-401",
+                "title": "Downstream SDK key error disclosure",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "low",
+                "target": origin,
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "POST",
+                    "url": format!("{origin}/v1/orgs/37ca6f98-90b9-47d9-86c4-4a49c3da1c32/upgrade"),
+                    "expect_status": 401,
+                    "expect_body_contains": "You did not provide an API key"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !ok_sde.is_error,
+        "SensitiveDataExposure with expect_status=401 must still be allowed: {}",
+        ok_sde.content
+    );
+
+    srv.abort();
+}

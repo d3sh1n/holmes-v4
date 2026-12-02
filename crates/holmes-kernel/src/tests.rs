@@ -3745,3 +3745,177 @@ fn wave1_round3_live_replay_equivalence_mind_palace_cap_and_program_bak() {
     );
     assert!(!temp.path().join("progs").join("ghost-prog").exists());
 }
+
+#[test]
+fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normalization() {
+    // 1. Frontend template placeholders unify onto the same `{id}` path template as concrete UUIDs.
+    assert_eq!(
+        endpoint_path_template("/v1/projects/:projectId"),
+        "/v1/projects/{id}"
+    );
+    assert_eq!(
+        endpoint_path_template("/v1/projects/{projectId}"),
+        "/v1/projects/{id}"
+    );
+    assert_eq!(
+        endpoint_path_template("/v1/projects/${id}"),
+        "/v1/projects/{id}"
+    );
+    assert_eq!(
+        endpoint_path_template("/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2"),
+        "/v1/projects/{id}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path());
+    store
+        .open_case(
+            "case-85-methods",
+            "method coverage test",
+            vec![TargetSpec::WebOrigin {
+                origin: "http://127.0.0.1:3333".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+
+    // 2. Discovered concrete write methods (`DELETE`, `PATCH`) must NOT count as probed or increment request_count.
+    let make_discovered = |method: &str, path: &str| EndpointObservation {
+        method: method.into(),
+        origin: "http://127.0.0.1:3333".into(),
+        path: path.into(),
+        path_template: endpoint_path_template(path),
+        role: "none".into(),
+        vector: String::new(),
+        status: None,
+        signal: EndpointSignal::Discovered,
+        content_type: None,
+        body_len: 0,
+        actor: ActorRole::Worker,
+        execution_id: None,
+        artifact_hash: None,
+        intent_id: Some("int-seed".into()),
+        on_wire: false,
+        observed_at_ms: 100,
+    };
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-1",
+            Event::EndpointsObserved {
+                source: "discovered".into(),
+                observations: vec![
+                    make_discovered("DELETE", "/v1/projects/{id}"),
+                    make_discovered("PATCH", "/v1/projects/:projectId"),
+                ],
+            },
+        )
+        .unwrap();
+
+    let key = "http://127.0.0.1:3333/v1/projects/{id}";
+    let st = store.read_arc().unwrap();
+    let node = &st.endpoints[key];
+    assert!(!node.probed(), "discovered concrete methods are not probed");
+    assert!(node.unprobed());
+    assert_eq!(node.methods["DELETE"].request_count, 0);
+    assert_eq!(node.unprobed_methods(), vec!["DELETE", "PATCH"]);
+
+    // 3. Probing `GET /v1/projects/<uuid>` -> 404 marks `GET` probed, but NEVER hides unprobed `DELETE`/`PATCH`.
+    let get_404 = EndpointObservation {
+        method: "GET".into(),
+        origin: "http://127.0.0.1:3333".into(),
+        path: "/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2".into(),
+        path_template: endpoint_path_template("/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2"),
+        role: "user_a".into(),
+        vector: String::new(),
+        status: Some(404),
+        signal: EndpointSignal::NotFound,
+        content_type: Some("application/json".into()),
+        body_len: 23,
+        actor: ActorRole::Worker,
+        execution_id: Some("exec-get-404".into()),
+        artifact_hash: None,
+        intent_id: Some("int-idor".into()),
+        on_wire: true,
+        observed_at_ms: 200,
+    };
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![get_404],
+            },
+        )
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+    let node = &st.endpoints[key];
+    assert!(node.probed());
+    assert!(node.method_probed("GET"));
+    assert!(!node.method_probed("DELETE"));
+    assert!(!node.method_probed("PATCH"));
+    assert_eq!(node.unprobed_methods(), vec!["DELETE", "PATCH"]);
+
+    let brief = st.endpoint_coverage_brief(None);
+    assert!(
+        brief.contains("Unprobed discovered methods") && brief.contains("DELETE /v1/projects/{id}"),
+        "brief must expose unprobed DELETE after GET 404: {brief}"
+    );
+    let view = st.endpoint_coverage_view(&EndpointCoverageFilter {
+        unprobed_methods_only: true,
+        ..EndpointCoverageFilter::default()
+    });
+    assert_eq!(view.unprobed_methods, 1);
+    assert_eq!(view.endpoints.len(), 1);
+
+    // 4. Executing real `DELETE` clears `DELETE` from `unprobed_methods()`, and a later duplicate
+    //    `Discovered` observation must never clobber the real 200 outcome.
+    let del_200 = EndpointObservation {
+        method: "DELETE".into(),
+        origin: "http://127.0.0.1:3333".into(),
+        path: "/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2".into(),
+        path_template: "/v1/projects/{id}".into(),
+        role: "user_b".into(),
+        vector: String::new(),
+        status: Some(200),
+        signal: EndpointSignal::Allowed,
+        content_type: Some("application/json".into()),
+        body_len: 12,
+        actor: ActorRole::Worker,
+        execution_id: Some("exec-del-200".into()),
+        artifact_hash: None,
+        intent_id: Some("int-idor".into()),
+        on_wire: true,
+        observed_at_ms: 300,
+    };
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![del_200],
+            },
+        )
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-2",
+            Event::EndpointsObserved {
+                source: "discovered".into(),
+                observations: vec![make_discovered("DELETE", "/v1/projects/{id}")],
+            },
+        )
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+    let node = &st.endpoints[key];
+    assert!(node.method_probed("DELETE"));
+    assert_eq!(node.methods["DELETE"].request_count, 1);
+    assert_eq!(node.methods["DELETE"].last_status, Some(200));
+    assert_eq!(node.unprobed_methods(), vec!["PATCH"]);
+}

@@ -77,6 +77,7 @@
 | 2026-11-27 | `P4-LINEAGE-CAPSULE` + `P4-STALLGUARD` | 切片 3：意图谱系字段、内容寻址胶囊与下一次尝试的注入、`parent_intent_id`（含交接文本自动链接）；意图内熔断与案例级零收益停摆。控制台意图行显示父意图 / 胶囊 / StallGuard 标记。测试中修掉一个真实缺陷：胶囊落盘后用过期版本号写回，冲突被静默丢弃 | 82/82 工作区测试全绿；自检 11/11；`tsc && vite build` |
 | 2026-11-26 | `UI-DEEP-LINK-1` | 修复跨案「漏洞库」与资产页点击单条漏洞未跳转详情页问题：打通 `#/case/<id>/findings/<fid>` 深链路由、新增独立漏洞详情视图（含修复建议展示与上下条翻阅）及 `← 漏洞库` 原路返回 | `tsc && vite build` + 内嵌二进制热更新验证通过 |
 | 2026-11-30 | `GH-ISSUES-1-55` | 全量收口 GitHub Issues `#1`–`#55`：`url 2.5.9` 安全升级与 MIT `LICENSE`；`EgressProxy` DNS/私网 IP 防重绑与编码禁令防绕过；`AssetProgram` 跨根域防撞库与 Scope 收窄同步权威；凭证库/侦察板原子合并；导出报告与 `Mind Palace` 默认脱敏及同资产 ACL；`chrome-hook` `WebCrypto subtle` 明文捕获与 `browser_replay` 预检；LLM 流式错误/超时/预算加固；前端竞态、大产物查看与策略模式管理修复 | `cargo audit` 0 告警；93/93 工作区测试全绿；自检 11/11；`tsc && vite build` 零错误 |
+| 2026-12-02 | `GH-ISSUE-85` | 黑盒深水区防漏报与防误报加固（`#85`）：① 方法级端点覆盖账本（`EndpointCoverageNode::method_probed` / `unprobed_methods`，`fold_endpoint_observation` 区分 `Discovered`，模板路径 `:param`/`{param}`/`${param}` 统一归一至 `{id}`，终结 `GET 404` 掩盖 `DELETE`/`PATCH`/`PUT`）；② `web_surface_probe` 前端调用契约（具名动词 + 请求体键/枚举提示）与内联 base64 SourceMap 受控提取（跨 4KB 预览与 `node_modules/` eval 块）；③ Truth Gate #2 反误报双门禁（禁止 `BrokenAccessControl`/`PrivilegeEscalation` 用 `>= 400` 报错态通过，对已认证幂等读 `BrokenAccessControl` 增加哨兵不存在 ID 对照拦截路径 ID 忽略型假阳性）；④ `read_endpoint_coverage(unprobed_methods)`、Strategist 写面优先调度与 IDOR/认证状态机战法协同 | 104/104 工作区测试全绿；`cargo fmt --check` 零差异；`eval-ablation --self-check` 11/11 全过 |
 
 ---
 

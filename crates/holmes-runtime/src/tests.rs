@@ -3600,3 +3600,205 @@ async fn wave2_round3_plaintext_connect_smuggle_sms_unicode_xss_marker_and_opena
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn issue_85_verifier_blocks_bac_error_status_and_ignored_path_id_while_verifying_real_idor() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let victim_org = "37ca6f98-90b9-47d9-86c4-4a49c3da1c32";
+    let victim_proj = "3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2";
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let authed = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer "));
+
+                let (status_line, body) = if !authed {
+                    ("401 Unauthorized", r#"{"error":"Unauthorized"}"#)
+                } else if method == "POST"
+                    && path.starts_with("/v1/orgs/")
+                    && path.ends_with("/upgrade")
+                {
+                    // Simulates Lunary `orgs.post("/upgrade")` ignoring `:orgId` and failing in Stripe SDK.
+                    (
+                        "401 Unauthorized",
+                        r#"{"message":"You did not provide an API key"}"#,
+                    )
+                } else if method == "GET" && path.starts_with("/v1/orgs/") {
+                    // Simulates handler mounted at `/v1/orgs/:orgId` that ignores `:orgId` and returns caller's own org.
+                    (
+                        "200 OK",
+                        r#"{"id":"caller-own-org","name":"Caller Own Org","plan":"free"}"#,
+                    )
+                } else if method == "GET" && path == format!("/v1/projects/{victim_proj}") {
+                    // Real IDOR: returns victim's project only for the victim UUID; sentinel UUID returns 404.
+                    (
+                        "200 OK",
+                        r#"{"id":"3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2","name":"Victim Alpha","secret":"alpha-key"}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"Not Found"}"#)
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.risk_rules.insert(
+        RiskActionClass::ExploitDelivery,
+        holmes_kernel::RiskTier::Auto,
+    );
+    let store = CaseStore::new(dir.path());
+    store
+        .open_case(
+            "case-85-verifier",
+            "Truth Gate #2 BAC anti-FP test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "text/plain",
+            "seed-evidence",
+            b"captured",
+        )
+        .unwrap();
+
+    let mut auth_headers = BTreeMap::new();
+    auth_headers.insert("Authorization".into(), "Bearer user-b-token".into());
+
+    let propose = |id: &str, method: &str, path: &str, status: u16, needle: &str| {
+        store
+            .propose_finding(
+                ActorRole::Worker,
+                "w1",
+                Finding {
+                    id: id.into(),
+                    title: format!("BAC {id}"),
+                    class: FindingClass::BrokenAccessControl,
+                    severity_candidate: SeverityCandidate::High,
+                    cwe: Some("CWE-639".into()),
+                    target: origin.clone(),
+                    summary: "s".into(),
+                    impact: "i".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verification: VerificationSpec::HttpReplay {
+                        method: method.into(),
+                        url: format!("{origin}{path}"),
+                        headers: auth_headers.clone(),
+                        body: (method == "POST")
+                            .then(|| r#"{"plan":"pro","period":"monthly"}"#.to_string()),
+                        expect_status: Some(status),
+                        expect_body_contains: Some(needle.into()),
+                        negative_control_url: None,
+                        negative_control_method: None,
+                        negative_control_headers: BTreeMap::new(),
+                        negative_control_body: None,
+                        negative_control_must_not_contain: None,
+                    },
+                    status: FindingStatus::Candidate,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                },
+            )
+            .unwrap();
+    };
+
+    propose(
+        "f-bac-error-status",
+        "POST",
+        &format!("/v1/orgs/{victim_org}/upgrade"),
+        401,
+        "You did not provide an API key",
+    );
+    propose(
+        "f-bac-ignored-id",
+        "GET",
+        &format!("/v1/orgs/{victim_org}"),
+        200,
+        "Caller Own Org",
+    );
+    propose(
+        "f-bac-real-idor",
+        "GET",
+        &format!("/v1/projects/{victim_proj}"),
+        200,
+        "Victim Alpha",
+    );
+
+    let r_err = broker
+        .run_verification("verifier-1", None, "f-bac-error-status")
+        .await
+        .unwrap();
+    assert_eq!(
+        r_err.outcome,
+        VerificationOutcome::Falsified,
+        "401 shared downstream error must be Falsified for BrokenAccessControl: {}",
+        r_err.summary
+    );
+    assert!(r_err.summary.contains("returned error status 401"));
+
+    let r_ignored = broker
+        .run_verification("verifier-1", None, "f-bac-ignored-id")
+        .await
+        .unwrap();
+    assert_eq!(
+        r_ignored.outcome,
+        VerificationOutcome::Falsified,
+        "ignored path `:orgId` returning caller own org must be Falsified via sentinel ID: {}",
+        r_ignored.summary
+    );
+    assert!(
+        r_ignored
+            .summary
+            .contains("handler ignored path object identifier")
+    );
+
+    let r_real = broker
+        .run_verification("verifier-1", None, "f-bac-real-idor")
+        .await
+        .unwrap();
+    assert_eq!(
+        r_real.outcome,
+        VerificationOutcome::Verified,
+        "real IDOR returning victim data (sentinel=404) must still Verify cleanly: {}",
+        r_real.summary
+    );
+
+    srv.abort();
+}

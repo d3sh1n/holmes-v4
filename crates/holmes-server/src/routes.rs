@@ -1292,6 +1292,7 @@ async fn get_case_events(
 struct EndpointsParams {
     origin: Option<String>,
     unprobed: Option<String>,
+    unprobed_methods: Option<String>,
     single_role: Option<String>,
     self_reported: Option<String>,
     limit: Option<usize>,
@@ -1322,6 +1323,7 @@ async fn get_case_endpoints(
         .endpoint_coverage_view(&EndpointCoverageFilter {
             origin: q.origin.filter(|s| !s.trim().is_empty()),
             unprobed_only: flag_on(&q.unprobed),
+            unprobed_methods_only: flag_on(&q.unprobed_methods),
             single_role_only: flag_on(&q.single_role),
             self_reported_only: flag_on(&q.self_reported),
             limit: q.limit.unwrap_or(100),

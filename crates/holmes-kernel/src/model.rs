@@ -1617,6 +1617,10 @@ impl EndpointObservation {
             "the '*' method is reserved for discovered-but-unrequested routes",
         )?;
         ensure(
+            self.signal != EndpointSignal::Discovered || (self.status.is_none() && !self.on_wire),
+            "discovered endpoint observations must not carry HTTP status or on_wire=true",
+        )?;
+        ensure(
             self.path.starts_with('/') && self.path.len() <= 512,
             "endpoint observation path must be absolute and <= 512 bytes",
         )?;
@@ -1714,18 +1718,55 @@ impl EndpointCoverageNode {
     /// Method `"*"` marks a route that is known but was never requested.
     pub const DISCOVERED_METHOD: &'static str = "*";
 
-    /// True once any request actually left for this endpoint. A refusal is not a
-    /// request: an endpoint that was only ever denied (or only discovered) is unprobed.
-    pub fn probed(&self) -> bool {
-        self.methods.iter().any(|(method, coverage)| {
-            method != Self::DISCOVERED_METHOD
-                && coverage.vectors.values().any(|vector| {
-                    vector
-                        .roles
-                        .values()
-                        .any(|outcome| outcome.signal != EndpointSignal::Denied)
+    /// True once any real (non-denied, non-discovered) request left for `method`.
+    pub fn method_probed(&self, method: &str) -> bool {
+        if method == Self::DISCOVERED_METHOD {
+            return false;
+        }
+        self.methods.get(method).is_some_and(|coverage| {
+            coverage.vectors.values().any(|vector| {
+                vector.roles.values().any(|outcome| {
+                    !matches!(
+                        outcome.signal,
+                        EndpointSignal::Denied | EndpointSignal::Discovered
+                    )
                 })
+            })
         })
+    }
+
+    /// Concrete HTTP methods known from frontend bundles / contracts that have never
+    /// been requested yet (and were not denied by operator policy/bans).
+    /// A `GET 404` on the same path template never hides an unprobed `DELETE`/`PATCH`/`PUT`.
+    pub fn unprobed_methods(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (method, coverage) in &self.methods {
+            if method == Self::DISCOVERED_METHOD || self.method_probed(method) {
+                continue;
+            }
+            let has_discovered = coverage.vectors.values().any(|vector| {
+                vector
+                    .roles
+                    .values()
+                    .any(|outcome| outcome.signal == EndpointSignal::Discovered)
+            });
+            let any_denied = coverage.vectors.values().any(|vector| {
+                vector
+                    .roles
+                    .values()
+                    .any(|outcome| outcome.signal == EndpointSignal::Denied)
+            });
+            if has_discovered && !any_denied {
+                out.push(method.clone());
+            }
+        }
+        out
+    }
+
+    /// True once any request actually left for this endpoint. A refusal or static
+    /// discovery is not a request: an endpoint that was only ever denied or discovered is unprobed.
+    pub fn probed(&self) -> bool {
+        self.methods.keys().any(|method| self.method_probed(method))
     }
 
     /// Known, never requested, and not under an operator ban: exactly the endpoints a
@@ -1743,7 +1784,12 @@ impl EndpointCoverageNode {
             }
             for vector in coverage.vectors.values() {
                 for role in vector.roles.values() {
-                    if role.request_count > 0 {
+                    if role.request_count > 0
+                        && !matches!(
+                            role.signal,
+                            EndpointSignal::Denied | EndpointSignal::Discovered
+                        )
+                    {
                         saw_any = true;
                         if role.on_wire {
                             return false;
@@ -1779,7 +1825,9 @@ impl EndpointCoverageNode {
                         !is_synthetic_role(role)
                             && !matches!(
                                 outcome.signal,
-                                EndpointSignal::Denied | EndpointSignal::TransportError
+                                EndpointSignal::Denied
+                                    | EndpointSignal::TransportError
+                                    | EndpointSignal::Discovered
                             )
                     })
                     .count();
@@ -1874,6 +1922,18 @@ pub fn endpoint_path_template(path: &str) -> String {
 fn segment_is_identifier(segment: &str) -> bool {
     if segment.is_empty() {
         return false;
+    }
+    // Route template parameter syntax from frontend bundles or OpenAPI specs
+    // (e.g. `:projectId`, `{id}`, `${projectId}`) unifies onto `{id}`.
+    if (segment.starts_with(':')
+        && segment.len() > 1
+        && segment[1..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        || (segment.starts_with('{') && segment.ends_with('}') && segment.len() > 2)
+        || (segment.starts_with("${") && segment.ends_with('}') && segment.len() > 3)
+    {
+        return true;
     }
     let bytes = segment.as_bytes();
     if bytes.iter().all(|b| b.is_ascii_digit()) {
