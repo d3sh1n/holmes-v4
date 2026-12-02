@@ -357,13 +357,14 @@ impl ToolExecutor {
             defs.extend([
                 ToolDefinition {
                     name: "web_surface_probe".into(),
-                    description: "Veteran 1-call Web/SPA Triage: probes `/` plus random canary paths to establish a deterministic Soft-404 / SPA catch-all baseline, fingerprints WAF/CDN/SSO, checks `.js.map` SourceMap exposure, and extracts hidden `/api/...` routes, backend hosts, auth/signing headers, and leaked secrets from frontend JS bundles.".into(),
+                    description: "Veteran 1-call Web/SPA Triage: probes `/` plus random canary paths to establish a deterministic Soft-404 / SPA catch-all baseline, fingerprints WAF/CDN/SSO, checks `.js.map` & inline base64 SourceMap exposure, performs 2-hop dynamic chunk discovery (Next.js `_devPagesManifest.json`/`_buildManifest.js`, Webpack chunk maps, Vite ESM imports), and extracts concrete HTTP methods, API base prefixes, payload keys/enums, backend hosts, auth/signing headers, and leaked secrets.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "origin": { "type": "string", "description": "Target web origin or URL (e.g. 'https://portal.example.com')" },
                             "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json" },
-                            "max_scripts": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Max same-origin JS bundles to inspect (default 5)" }
+                            "max_scripts": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max entry JS bundles from root HTML to inspect (default 6)" },
+                            "max_dynamic_chunks": { "type": "integer", "minimum": 0, "maximum": 24, "description": "Max 2nd-hop lazy-loaded SPA page/feature chunks to dynamically resolve and inspect (default 12)" }
                         },
                         "required": ["origin"]
                     }),
@@ -6473,8 +6474,13 @@ async fn execute_web_surface_probe(
     let max_scripts = args
         .get("max_scripts")
         .and_then(Value::as_u64)
-        .unwrap_or(5)
-        .clamp(1, 8) as usize;
+        .unwrap_or(6)
+        .clamp(1, 12) as usize;
+    let max_dynamic_chunks = args
+        .get("max_dynamic_chunks")
+        .and_then(Value::as_u64)
+        .unwrap_or(12)
+        .clamp(0, 24) as usize;
 
     // 1. Fetch `/` (follow in-scope redirects to catch SSO portals).
     let root_res = broker
@@ -6583,36 +6589,70 @@ async fn execute_web_surface_probe(
     )
     .unwrap();
 
-    const MAX_BUNDLE_SCAN_BYTES: usize = 512 * 1024;
-    const MAX_INLINE_SOURCEMAP_BUDGET: usize = 256 * 1024;
+    const MAX_BUNDLE_SCAN_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_INLINE_SOURCEMAP_BUDGET: usize = 512 * 1024;
 
     let mut combined_corpus =
         load_http_artifact_body(broker, &root_res.artifact_hash, MAX_BUNDLE_SCAN_BYTES)
             .unwrap_or_else(|| root_res.body_preview.clone());
-    let mut script_urls = Vec::new();
+    let mut manifest_script_urls = Vec::new();
+    let mut app_script_urls = Vec::new();
+    let mut skipped_runtime_shells = Vec::new();
     let effective_base = root_res
         .final_url
         .as_deref()
         .and_then(|u| url::Url::parse(u).ok())
         .unwrap_or_else(|| base_url.clone());
 
+    let mut has_next_dev_assets = combined_corpus.contains("/_next/static/development/");
     for cap in script_re.captures_iter(&combined_corpus) {
         if let Some(src) = cap.get(1).map(|m| m.as_str())
             && let Ok(joined) = effective_base.join(src)
         {
             let u = joined.to_string();
-            if !script_urls.contains(&u) {
-                script_urls.push(u);
+            if u.contains("/_next/static/development/") {
+                has_next_dev_assets = true;
+            }
+            if is_runtime_shell_script(&u) {
+                if !skipped_runtime_shells.contains(&u) {
+                    skipped_runtime_shells.push(u);
+                }
+                continue;
+            }
+            if is_manifest_script(&u) {
+                if !manifest_script_urls.contains(&u) {
+                    manifest_script_urls.push(u);
+                }
+            } else if !app_script_urls.contains(&u) {
+                app_script_urls.push(u);
             }
         }
     }
 
+    // Prioritize manifest/runtime scripts first (for 2nd-hop chunk discovery) without letting
+    // them starve entry app bundles.
+    let mut hop1_urls: Vec<String> = Vec::new();
+    for u in manifest_script_urls.into_iter().take(4) {
+        hop1_urls.push(u);
+    }
+    for u in app_script_urls.into_iter().take(max_scripts) {
+        if !hop1_urls.contains(&u) {
+            hop1_urls.push(u);
+        }
+    }
+
     let mut inspected_scripts = Vec::new();
+    let mut hop1_bodies: Vec<(String, String)> = Vec::new();
     let mut exposed_sourcemaps = Vec::new();
     let mut artifact_hashes = vec![root_res.artifact_hash.clone()];
     let mut inline_sourcemap_budget = MAX_INLINE_SOURCEMAP_BUDGET;
+    let mut waf_halted = root_res.waf_warning.is_some() || root_res.status == 429;
+    let mut external_map_probes = 0usize;
 
-    for (idx, js_url) in script_urls.into_iter().take(max_scripts).enumerate() {
+    for js_url in &hop1_urls {
+        if waf_halted {
+            break;
+        }
         if let Ok(js_res) = broker
             .http_request(
                 ctx.actor,
@@ -6622,7 +6662,7 @@ async fn execute_web_surface_probe(
                     url: js_url.clone(),
                     headers: base_headers.clone(),
                     body: None,
-                    timeout_secs: Some(12),
+                    timeout_secs: Some(15),
                     intent_id: ctx.active_intent_id.clone(),
                     session_slot: None,
                     follow_redirects: false,
@@ -6630,67 +6670,171 @@ async fn execute_web_surface_probe(
                 },
             )
             .await
-            && js_res.status == 200
-            && js_res.soft_404_hint.is_none()
         {
-            inspected_scripts.push(js_url.clone());
-            artifact_hashes.push(js_res.artifact_hash.clone());
-            let js_body =
-                load_http_artifact_body(broker, &js_res.artifact_hash, MAX_BUNDLE_SCAN_BYTES)
-                    .unwrap_or_else(|| js_res.body_preview.clone());
-            combined_corpus.push('\n');
-            combined_corpus.push_str(&js_body);
+            if js_res.waf_warning.is_some() || js_res.status == 429 {
+                waf_halted = true;
+                break;
+            }
+            if js_res.status == 200 && js_res.soft_404_hint.is_none() {
+                inspected_scripts.push(js_url.clone());
+                artifact_hashes.push(js_res.artifact_hash.clone());
+                let js_body =
+                    load_http_artifact_body(broker, &js_res.artifact_hash, MAX_BUNDLE_SCAN_BYTES)
+                        .unwrap_or_else(|| js_res.body_preview.clone());
+                combined_corpus.push('\n');
+                combined_corpus.push_str(&js_body);
 
-            // Detect & bounded-decode inline base64 SourceMaps (`sourceMappingURL=data:application/json;...base64,...`)
-            // so original `.ts/.tsx` API calls & payload enum branches are harvested without external `.map` files.
-            if inline_sourcemap_budget > 0 {
-                let inline_maps =
-                    extract_inline_sourcemap_sources(&js_body, &mut inline_sourcemap_budget);
-                if !inline_maps.sources_text.is_empty() {
-                    combined_corpus.push('\n');
-                    combined_corpus.push_str(&inline_maps.sources_text);
+                if inline_sourcemap_budget > 0 {
+                    let inline_maps =
+                        extract_inline_sourcemap_sources(&js_body, &mut inline_sourcemap_budget);
+                    if !inline_maps.sources_text.is_empty() {
+                        combined_corpus.push('\n');
+                        combined_corpus.push_str(&inline_maps.sources_text);
+                    }
+                    if inline_maps.map_count > 0 && exposed_sourcemaps.len() < 12 {
+                        exposed_sourcemaps.push(json!({
+                            "map_url": format!("{js_url}#inline-sourcemap"),
+                            "inline_maps": inline_maps.map_count,
+                            "extracted_source_files": inline_maps.source_names,
+                            "artifact_hash": js_res.artifact_hash,
+                        }));
+                    }
                 }
-                if inline_maps.map_count > 0 && exposed_sourcemaps.len() < 8 {
-                    exposed_sourcemaps.push(json!({
-                        "map_url": format!("{js_url}#inline-sourcemap"),
-                        "inline_maps": inline_maps.map_count,
-                        "extracted_source_files": inline_maps.source_names,
-                        "artifact_hash": js_res.artifact_hash,
-                    }));
+                hop1_bodies.push((js_url.clone(), js_body));
+
+                // Check `.map` SourceMap exposure on up to 2 primary non-manifest app bundles.
+                if !is_manifest_script(js_url) && external_map_probes < 2 {
+                    external_map_probes += 1;
+                    let clean_js = js_url.split('?').next().unwrap_or(js_url);
+                    let map_url = format!("{clean_js}.map");
+                    if let Ok(map_res) = broker
+                        .http_request(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            HttpProbeRequest {
+                                method: "GET".into(),
+                                url: map_url.clone(),
+                                headers: base_headers.clone(),
+                                body: None,
+                                timeout_secs: Some(10),
+                                intent_id: ctx.active_intent_id.clone(),
+                                session_slot: None,
+                                follow_redirects: false,
+                                auth_role: probe_role.clone(),
+                            },
+                        )
+                        .await
+                        && map_res.status == 200
+                        && map_res.soft_404_hint.is_none()
+                        && map_res.body_preview.trim_start().starts_with('{')
+                        && map_res.body_preview.contains("\"sources\"")
+                    {
+                        exposed_sourcemaps.push(json!({
+                            "map_url": map_url,
+                            "bytes": map_res.body_len,
+                            "artifact_hash": map_res.artifact_hash,
+                        }));
+                    }
                 }
             }
+        }
+    }
 
-            // Check `.map` SourceMap exposure on primary bundles (verify genuine JSON source map, NOT SPA HTML!).
-            if idx < 2 {
-                let clean_js = js_url.split('?').next().unwrap_or(&js_url);
-                let map_url = format!("{clean_js}.map");
-                if let Ok(map_res) = broker
-                    .http_request(
-                        ctx.actor,
-                        &ctx.actor_id,
-                        HttpProbeRequest {
-                            method: "GET".into(),
-                            url: map_url.clone(),
-                            headers: base_headers.clone(),
-                            body: None,
-                            timeout_secs: Some(10),
-                            intent_id: ctx.active_intent_id.clone(),
-                            session_slot: None,
-                            follow_redirects: false,
-                            auth_role: probe_role.clone(),
-                        },
-                    )
-                    .await
-                    && map_res.status == 200
-                    && map_res.soft_404_hint.is_none()
-                    && map_res.body_preview.trim_start().starts_with('{')
-                    && map_res.body_preview.contains("\"sources\"")
-                {
-                    exposed_sourcemaps.push(json!({
-                        "map_url": map_url,
-                        "bytes": map_res.body_len,
-                        "artifact_hash": map_res.artifact_hash,
-                    }));
+    // 2nd-hop dynamic chunk discovery & bounded fetch (#86):
+    // Dynamically reads Next.js `_devPagesManifest.json` / `_buildManifest.js`, Webpack chunk
+    // hash tables, and Vite ESM imports, joins same-origin URLs, and fetches highest-value
+    // business chunks through RuntimeBroker (respecting Scope, deny_rules, rate limit, and WAF).
+    let mut dev_pages_manifest_body: Option<String> = None;
+    if has_next_dev_assets && !waf_halted && max_dynamic_chunks > 0 {
+        let dev_manifest_url =
+            format!("{origin_str}/_next/static/development/_devPagesManifest.json");
+        if let Ok(m_res) = broker
+            .http_request(
+                ctx.actor,
+                &ctx.actor_id,
+                HttpProbeRequest {
+                    method: "GET".into(),
+                    url: dev_manifest_url,
+                    headers: base_headers.clone(),
+                    body: None,
+                    timeout_secs: Some(10),
+                    intent_id: ctx.active_intent_id.clone(),
+                    session_slot: None,
+                    follow_redirects: false,
+                    auth_role: probe_role.clone(),
+                },
+            )
+            .await
+        {
+            if m_res.waf_warning.is_some() || m_res.status == 429 {
+                waf_halted = true;
+            } else if m_res.status == 200 && m_res.soft_404_hint.is_none() {
+                artifact_hashes.push(m_res.artifact_hash.clone());
+                let body = load_http_artifact_body(broker, &m_res.artifact_hash, 128 * 1024)
+                    .unwrap_or_else(|| m_res.body_preview.clone());
+                dev_pages_manifest_body = Some(body);
+            }
+        }
+    }
+
+    let already_fetched: BTreeSet<String> = inspected_scripts.iter().cloned().collect();
+    let discovered_dynamic_chunks = discover_dynamic_frontend_chunks(
+        &effective_base,
+        &origin_str,
+        &hop1_bodies,
+        dev_pages_manifest_body.as_deref(),
+        &already_fetched,
+    );
+    let mut inspected_dynamic_chunks = Vec::new();
+    for chunk_url in discovered_dynamic_chunks.iter().take(max_dynamic_chunks) {
+        if waf_halted {
+            break;
+        }
+        if let Ok(ch_res) = broker
+            .http_request(
+                ctx.actor,
+                &ctx.actor_id,
+                HttpProbeRequest {
+                    method: "GET".into(),
+                    url: chunk_url.clone(),
+                    headers: base_headers.clone(),
+                    body: None,
+                    timeout_secs: Some(15),
+                    intent_id: ctx.active_intent_id.clone(),
+                    session_slot: None,
+                    follow_redirects: false,
+                    auth_role: probe_role.clone(),
+                },
+            )
+            .await
+        {
+            if ch_res.waf_warning.is_some() || ch_res.status == 429 {
+                waf_halted = true;
+                break;
+            }
+            if ch_res.status == 200 && ch_res.soft_404_hint.is_none() {
+                inspected_dynamic_chunks.push(chunk_url.clone());
+                artifact_hashes.push(ch_res.artifact_hash.clone());
+                let ch_body =
+                    load_http_artifact_body(broker, &ch_res.artifact_hash, MAX_BUNDLE_SCAN_BYTES)
+                        .unwrap_or_else(|| ch_res.body_preview.clone());
+                combined_corpus.push('\n');
+                combined_corpus.push_str(&ch_body);
+                if inline_sourcemap_budget > 0 {
+                    let inline_maps =
+                        extract_inline_sourcemap_sources(&ch_body, &mut inline_sourcemap_budget);
+                    if !inline_maps.sources_text.is_empty() {
+                        combined_corpus.push('\n');
+                        combined_corpus.push_str(&inline_maps.sources_text);
+                    }
+                    if inline_maps.map_count > 0 && exposed_sourcemaps.len() < 12 {
+                        exposed_sourcemaps.push(json!({
+                            "map_url": format!("{chunk_url}#inline-sourcemap"),
+                            "inline_maps": inline_maps.map_count,
+                            "extracted_source_files": inline_maps.source_names,
+                            "artifact_hash": ch_res.artifact_hash,
+                        }));
+                    }
                 }
             }
         }
@@ -6700,24 +6844,28 @@ async fn execute_web_surface_probe(
     for cap in route_re.captures_iter(&combined_corpus) {
         if let Some(raw) = cap.get(1).map(|m| m.as_str())
             && let Some(norm) = normalize_discovered_route(raw)
-            && api_routes.len() < 120
+            && api_routes.len() < 160
         {
             api_routes.insert(norm);
         }
     }
 
-    // Harvest concrete HTTP verb + route + body parameter / enum hints from JS & SourceMap call sites
-    // so write/delete methods (e.g. `DELETE /v1/projects/{id}`, `POST /auth/signup` with `signupMethod: "join"`)
-    // enter the endpoint coverage ledger explicitly rather than collapsing to `"*"`.
-    let api_contracts = extract_frontend_api_contracts(&combined_corpus);
+    // Harvest concrete HTTP verb + route + body parameter / enum hints from JS & SourceMap call sites,
+    // and join detected frontend API base prefixes (e.g. `${BASE_URL}/v1${path}` -> `/v1/projects/{id}`).
+    let detected_api_prefixes = extract_api_base_prefixes(&combined_corpus);
+    let raw_contracts = extract_frontend_api_contracts(&combined_corpus);
+    let api_contracts = expand_contracts_with_api_prefixes(raw_contracts, &detected_api_prefixes);
     for c in &api_contracts {
-        if api_routes.len() < 120 {
+        if api_routes.len() < 160 {
             api_routes.insert(c.path.clone());
         }
     }
 
     let base_host = base_url.host_str().unwrap_or("");
-    let root_domain: String = {
+    let is_ip_host = base_host.parse::<std::net::IpAddr>().is_ok();
+    let root_domain: String = if is_ip_host {
+        base_host.to_string()
+    } else {
         let parts: Vec<&str> = base_host.split('.').collect();
         if parts.len() >= 2 {
             parts[parts.len() - 2..].join(".")
@@ -6725,12 +6873,17 @@ async fn execute_web_surface_probe(
             base_host.to_string()
         }
     };
+    let dot_root_domain = format!(".{root_domain}");
     let mut related_origins = BTreeSet::new();
     for m in url_re.find_iter(&combined_corpus) {
         if let Ok(u) = url::Url::parse(m.as_str())
             && let Some(h) = u.host_str()
             && !root_domain.is_empty()
-            && h.ends_with(&root_domain)
+            && (if is_ip_host {
+                h == root_domain
+            } else {
+                h == root_domain || h.ends_with(&dot_root_domain)
+            })
             && related_origins.len() < 30
         {
             let orig = match u.port() {
@@ -6855,7 +7008,7 @@ async fn execute_web_surface_probe(
 
     let extracted_api_contracts_json: Vec<Value> = api_contracts
         .iter()
-        .take(40)
+        .take(64)
         .map(|c| {
             json!({
                 "method": c.method,
@@ -6873,6 +7026,7 @@ async fn execute_web_surface_probe(
         "final_url": root_res.final_url,
         "redirect_location": root_res.redirect_location,
         "waf_warning": root_res.waf_warning,
+        "waf_halted": waf_halted,
         "spa_catch_all_200": spa_catch_all_200,
         "soft_404_baseline": {
             "web_canary_status": canary_web.as_ref().map(|c| c.status),
@@ -6887,6 +7041,10 @@ async fn execute_web_surface_probe(
         },
         "tech_stack": tech_stack,
         "inspected_js_bundles": inspected_scripts,
+        "skipped_runtime_shells": skipped_runtime_shells,
+        "discovered_dynamic_chunks": discovered_dynamic_chunks,
+        "inspected_dynamic_chunks": inspected_dynamic_chunks,
+        "detected_api_prefixes": detected_api_prefixes,
         "exposed_sourcemaps": exposed_sourcemaps,
         "extracted_api_routes": api_routes,
         "extracted_api_contracts": extracted_api_contracts_json,
@@ -7236,9 +7394,9 @@ fn harvest_payload_hints(
 /// Deterministically extract concrete `(HTTP method, normalized route, body_keys, enum_hints)`
 /// API contracts from frontend JS bundles and decoded inline SourceMaps (`#85`).
 pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiContract> {
-    // 1. `.get/.post/.put/.patch/.delete("/route" | `${BASE}/route/${id}`)`
+    // 1. `.get/.post/.put/.patch/.delete("/route" | `/route/${id}` | "/route/".concat(id))`
     let helper_re = regex::Regex::new(
-        r#"(?i)\.(get|post|put|patch|delete)\s*\(\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`]"#,
+        r#"(?i)\.(get|post|put|patch|delete)\s*\(\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`](\s*\.concat\s*\([^)]{1,80}\))?"#,
     )
     .unwrap();
     // 2. `fetch/fetcher/apiFetch/request("/route", { ... method: "POST" ... })`
@@ -7257,6 +7415,13 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
         r#"(?i)\b(?:url|path|endpoint)\s*:\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`][^}]{0,200}?\bmethod\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]"#,
     )
     .unwrap();
+    // 4. Callback/hook style (React SWR `useSWRMutation` / `useProjectMutation` / React-Query),
+    //    supporting both template literals and SWC/Babel transpiled `"/projects/".concat(id)`:
+    //    `useMutation(`/projects/${projectId}`, fetcher.delete)` or `("/projects/".concat(id), fetcher.delete)`
+    let callback_re = regex::Regex::new(
+        r#"(?i)["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`](\s*\.concat\s*\([^)]{1,80}\))?\s*,\s*[a-zA-Z0-9_$.]{1,40}\.(get|post|put|patch|delete)\b"#,
+    )
+    .unwrap();
 
     let mut merged: BTreeMap<(String, String), FrontendApiContract> = BTreeMap::new();
     let mut record = |method_raw: &str, route_raw: &str, tail_window: &str| {
@@ -7268,7 +7433,7 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
             return;
         };
         let template = endpoint_path_template(&path);
-        if merged.len() >= 64 && !merged.contains_key(&(method.clone(), template.clone())) {
+        if merged.len() >= 128 && !merged.contains_key(&(method.clone(), template.clone())) {
             return;
         }
         let entry =
@@ -7296,7 +7461,12 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
 
     for cap in helper_re.captures_iter(corpus) {
         if let (Some(full), Some(m), Some(r)) = (cap.get(0), cap.get(1), cap.get(2)) {
-            record(m.as_str(), r.as_str(), safe_tail(full.end(), 360));
+            let route = if cap.get(3).is_some() && r.as_str().ends_with('/') {
+                format!("{}{{id}}", r.as_str())
+            } else {
+                r.as_str().to_string()
+            };
+            record(m.as_str(), &route, safe_tail(full.end(), 360));
         }
     }
     for cap in fetch_re.captures_iter(corpus) {
@@ -7319,7 +7489,458 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
             record(m.as_str(), r.as_str(), safe_tail(full.start(), 360));
         }
     }
+    for cap in callback_re.captures_iter(corpus) {
+        if let (Some(full), Some(r), Some(m)) = (cap.get(0), cap.get(1), cap.get(3)) {
+            let route = if cap.get(2).is_some() && r.as_str().ends_with('/') {
+                format!("{}{{id}}", r.as_str())
+            } else {
+                r.as_str().to_string()
+            };
+            record(m.as_str(), &route, safe_tail(full.end(), 240));
+        }
+    }
 
+    let mut out: Vec<FrontendApiContract> = merged.into_values().collect();
+    out.sort_by(|a, b| {
+        let rank = |m: &str| match m {
+            "DELETE" => 0u8,
+            "PATCH" | "PUT" => 1,
+            "POST" => 2,
+            _ => 3,
+        };
+        rank(&a.method)
+            .cmp(&rank(&b.method))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
+}
+
+/// Pure runtime/vendor JS shells that carry no business API routes and should not
+/// consume `web_surface_probe` script budgets (`#86`).
+pub(crate) fn is_runtime_shell_script(url: &str) -> bool {
+    let base = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    base.starts_with("polyfills")
+        || base.starts_with("react-refresh")
+        || base.starts_with("framework")
+        || base.starts_with("chunk-vendors")
+        || base.starts_with("vendors~")
+        || base.starts_with("vendor.")
+        || base.starts_with("vendor-")
+        || base.starts_with("dll.")
+        || base.starts_with("runtime-dom")
+}
+
+/// Manifest / loader scripts fetched first in Hop 1 solely to unlock 2nd-hop chunk discovery.
+/// Intentionally specific so business chunks like `shipping-manifest.js` or `runtime-config.js`
+/// are never filtered out.
+fn is_manifest_script(url: &str) -> bool {
+    let base = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    base.contains("_buildmanifest")
+        || base.contains("_ssgmanifest")
+        || base.contains("_devpagesmanifest")
+        || base.contains("_devmiddlewaremanifest")
+        || base.contains("asset-manifest")
+        || base.starts_with("webpack")
+        || base == "runtime.js"
+        || base.starts_with("runtime.")
+        || base.starts_with("runtime~")
+        || base.starts_with("runtime-main")
+        || base == "manifest.js"
+        || base.starts_with("manifest.")
+        || base.starts_with("manifest-")
+}
+
+fn chunk_security_priority_score(url: &str) -> i32 {
+    let lc = url.to_ascii_lowercase();
+    let mut score = 0i32;
+    for kw in [
+        "auth", "login", "signup", "register", "join", "invite", "reset", "password", "sso",
+        "oauth",
+    ] {
+        if lc.contains(kw) {
+            score += 50;
+        }
+    }
+    for kw in [
+        "setting",
+        "project",
+        "org",
+        "team",
+        "user",
+        "admin",
+        "role",
+        "permission",
+        "billing",
+        "payment",
+        "upgrade",
+        "key",
+        "token",
+    ] {
+        if lc.contains(kw) {
+            score += 40;
+        }
+    }
+    for kw in [
+        "dataset",
+        "order",
+        "account",
+        "template",
+        "prompt",
+        "radar",
+        "evaluation",
+        "checklist",
+        "export",
+        "import",
+        "upload",
+        "webhook",
+        "file",
+    ] {
+        if lc.contains(kw) {
+            score += 30;
+        }
+    }
+    for low in [
+        "thank-you",
+        "maintenance",
+        "not-found",
+        "404",
+        "500",
+        "error",
+        "privacy",
+        "terms",
+        "about",
+    ] {
+        if lc.contains(low) {
+            score -= 20;
+        }
+    }
+    score
+}
+
+fn same_origin_str(u: &url::Url) -> String {
+    match u.port() {
+        Some(p) => format!("{}://{}:{}", u.scheme(), u.host_str().unwrap_or(""), p),
+        None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")),
+    }
+}
+
+fn parse_js_object_kv(body: &str) -> BTreeMap<String, String> {
+    let kv_re = regex::Regex::new(
+        r#"["']?([a-zA-Z0-9_\-]{1,48})["']?\s*:\s*["']([a-zA-Z0-9_.\-/]{1,80})["']"#,
+    )
+    .unwrap();
+    let mut out = BTreeMap::new();
+    for cap in kv_re.captures_iter(body) {
+        if let (Some(k), Some(v)) = (cap.get(1), cap.get(2)) {
+            out.insert(k.as_str().to_string(), v.as_str().to_string());
+        }
+        if out.len() >= 256 {
+            break;
+        }
+    }
+    out
+}
+
+/// 2nd-hop dynamic chunk URL discovery & assembly across Next.js (dev/prod), Webpack 4/5,
+/// and Vite/Rollup ESM bundles (`#86`). Strictly same-origin and filtered against runtime shells.
+pub(crate) fn discover_dynamic_frontend_chunks(
+    base_url: &url::Url,
+    origin_str: &str,
+    hop1_bodies: &[(String, String)],
+    dev_pages_manifest_json: Option<&str>,
+    already_fetched: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    let mut push_candidate = |candidate_url: url::Url| {
+        if same_origin_str(&candidate_url) != origin_str {
+            return;
+        }
+        let s = candidate_url.to_string();
+        if already_fetched.contains(&s) || is_runtime_shell_script(&s) || is_manifest_script(&s) {
+            return;
+        }
+        if !s.split(['?', '#']).next().unwrap_or("").ends_with(".js") {
+            return;
+        }
+        candidates.insert(s);
+    };
+
+    // 1. Next.js dev mode: `/_next/static/development/_devPagesManifest.json` -> page chunks
+    if let Some(manifest_raw) = dev_pages_manifest_json
+        && let Ok(val) = serde_json::from_str::<Value>(manifest_raw)
+        && let Some(pages) = val.get("pages").and_then(Value::as_array)
+    {
+        for p in pages {
+            let Some(route) = p.as_str() else {
+                continue;
+            };
+            if route == "/"
+                || route.starts_with("/_")
+                || route.starts_with("/api/")
+                || route == "/api"
+            {
+                continue;
+            }
+            let encoded = route.replace('[', "%5B").replace(']', "%5D");
+            let chunk_path = format!("/_next/static/chunks/pages{encoded}.js");
+            if let Ok(u) = base_url.join(&chunk_path) {
+                push_candidate(u);
+            }
+        }
+    }
+
+    let next_chunk_re = regex::Regex::new(
+        r#"["'`](/?(?:_next/)?static/chunks/(?:pages/)?[a-zA-Z0-9_./\-%\[\]]+\.js)["'`]"#,
+    )
+    .unwrap();
+    let wp_public_path_re =
+        regex::Regex::new(r#"\.p\s*=\s*["']((?:/|https?://[^"'\s]+/)[^"'\s]{0,100})["']"#).unwrap();
+    // Use `[^{}]+` instead of `{1,6000}` so the NFA compiles in ~1 KB (avoiding `CompiledTooBig`),
+    // and bound matched map sizes to <=16 KiB in Rust below.
+    let wp_dual_map_re = regex::Regex::new(
+        r#"(?:["']([a-zA-Z0-9_./\-]{0,40})["']\s*\+\s*)?\(?\{([^{}]+)\}\s*\[[a-zA-Z_$][a-zA-Z0-9_$]*\](?:\s*\|\|\s*[a-zA-Z_$][a-zA-Z0-9_$]*)?\)?\s*\+\s*["']([.\-_][^"']{0,12})["']\s*\+\s*\{([^{}]+)\}\s*\[[a-zA-Z_$][a-zA-Z0-9_$]*\]\s*\+\s*["']([^"']{0,24}\.js)["']"#,
+    )
+    .unwrap();
+    let wp_id_hash_map_re = regex::Regex::new(
+        r#"["']([a-zA-Z0-9_./\-]{0,40})["']\s*\+\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*\+\s*["']([.\-_][^"']{0,12})["']\s*\+\s*\{([^{}]+)\}\s*\[[a-zA-Z_$][a-zA-Z0-9_$]*\]\s*\+\s*["']([^"']{0,24}\.js)["']"#,
+    )
+    .unwrap();
+    let wp_single_map_re = regex::Regex::new(
+        r#"["']([a-zA-Z0-9_./\-]{0,40})["']\s*\+\s*\{([^{}]+)\}\s*\[[a-zA-Z_$][a-zA-Z0-9_$]*\]\s*\+\s*["']([^"']{0,24}\.js)["']"#,
+    )
+    .unwrap();
+    let wp_explicit_chunk_re =
+        regex::Regex::new(r#"["']((?:/|\./)?(?:static/js|js)/[a-zA-Z0-9_.\-/]+\.js)["']"#).unwrap();
+    let vite_import_re =
+        regex::Regex::new(r#"\bimport\s*\(\s*["'](\.{1,2}/[^"'\s?#]{1,180}\.js)["']\s*\)"#)
+            .unwrap();
+    let vite_asset_re =
+        regex::Regex::new(r#"["']((?:\.{1,2}/|/)?assets/[a-zA-Z0-9_.\-/]+\.js)["']"#).unwrap();
+
+    for (script_url_str, raw_body) in hop1_bodies {
+        let script_url = url::Url::parse(script_url_str).unwrap_or_else(|_| base_url.clone());
+        // Unescape Next.js `_buildManifest.js` `\u002F` / `\/` slashes so paths parse directly.
+        let unescaped = raw_body
+            .replace("\\u002F", "/")
+            .replace("\\u002f", "/")
+            .replace("\\/", "/");
+
+        // 2. Next.js prod `_buildManifest.js` & inline `/_next/static/chunks/...` refs
+        for cap in next_chunk_re.captures_iter(&unescaped) {
+            if let Some(rel) = cap.get(1).map(|m| m.as_str()) {
+                let trimmed = rel
+                    .trim_start_matches('/')
+                    .replace('[', "%5B")
+                    .replace(']', "%5D");
+                let full_path = if trimmed.starts_with("_next/") {
+                    format!("/{trimmed}")
+                } else {
+                    format!("/_next/{trimmed}")
+                };
+                if let Ok(u) = base_url.join(&full_path) {
+                    push_candidate(u);
+                }
+            }
+        }
+
+        // 3. Webpack 4/5 `publicPath` + chunk maps
+        let public_base = wp_public_path_re
+            .captures(&unescaped)
+            .and_then(|c| c.get(1))
+            .and_then(|m| base_url.join(m.as_str()).ok())
+            .unwrap_or_else(|| base_url.clone());
+        for cap in wp_dual_map_re.captures_iter(&unescaped) {
+            if let (Some(m1), Some(sep), Some(m2), Some(suffix)) =
+                (cap.get(2), cap.get(3), cap.get(4), cap.get(5))
+                && m1.as_str().len() <= 16_384
+                && m2.as_str().len() <= 16_384
+            {
+                let prefix = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                let names = parse_js_object_kv(m1.as_str());
+                let hashes = parse_js_object_kv(m2.as_str());
+                for (id, hash) in &hashes {
+                    let name = names.get(id).map(String::as_str).unwrap_or(id.as_str());
+                    let rel = format!("{prefix}{name}{}{hash}{}", sep.as_str(), suffix.as_str());
+                    if let Ok(u) = public_base.join(&rel) {
+                        push_candidate(u);
+                    }
+                }
+            }
+        }
+        for cap in wp_id_hash_map_re.captures_iter(&unescaped) {
+            if let (Some(prefix), Some(sep), Some(m1), Some(suffix)) =
+                (cap.get(1), cap.get(2), cap.get(3), cap.get(4))
+                && m1.as_str().len() <= 16_384
+            {
+                for (id, hash) in parse_js_object_kv(m1.as_str()) {
+                    let rel = format!(
+                        "{}{id}{}{hash}{}",
+                        prefix.as_str(),
+                        sep.as_str(),
+                        suffix.as_str()
+                    );
+                    if let Ok(u) = public_base.join(&rel) {
+                        push_candidate(u);
+                    }
+                }
+            }
+        }
+        for cap in wp_single_map_re.captures_iter(&unescaped) {
+            if let (Some(prefix), Some(m1), Some(suffix)) = (cap.get(1), cap.get(2), cap.get(3))
+                && m1.as_str().len() <= 16_384
+            {
+                let p = prefix.as_str();
+                // Skip separator fragments from dual/id-hash expressions like `"." + {0:"aa11"}[e] + ".chunk.js"`.
+                if p == "." || p == "-" || p == "_" || (p.starts_with('.') && !p.starts_with("./"))
+                {
+                    continue;
+                }
+                for val in parse_js_object_kv(m1.as_str()).values() {
+                    let rel = format!("{p}{val}{}", suffix.as_str());
+                    if let Ok(u) = public_base.join(&rel) {
+                        push_candidate(u);
+                    }
+                }
+            }
+        }
+        for cap in wp_explicit_chunk_re.captures_iter(&unescaped) {
+            if let Some(rel) = cap.get(1).map(|m| m.as_str())
+                && let Ok(u) = public_base.join(rel)
+            {
+                push_candidate(u);
+            }
+        }
+
+        // 4. Vite / Rollup ESM `import("./chunks/...")` & `assets/*.js`
+        for cap in vite_import_re.captures_iter(&unescaped) {
+            if let Some(rel) = cap.get(1).map(|m| m.as_str())
+                && let Ok(u) = script_url.join(rel)
+            {
+                push_candidate(u);
+            }
+        }
+        for cap in vite_asset_re.captures_iter(&unescaped) {
+            if let Some(rel) = cap.get(1).map(|m| m.as_str())
+                && let Ok(u) = script_url.join(rel)
+            {
+                push_candidate(u);
+            }
+        }
+    }
+
+    let mut ranked: Vec<(i32, String)> = candidates
+        .into_iter()
+        .map(|u| (chunk_security_priority_score(&u), u))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().take(64).map(|(_, u)| u).collect()
+}
+
+/// Detect versioned/API base prefixes configured in frontend HTTP wrappers (`#86`),
+/// e.g. `` `${BASE_URL}/v1${path}` ``, `BASE_URL + "/api/v1"`, or `baseURL: "/api/v1"`.
+pub(crate) fn extract_api_base_prefixes(corpus: &str) -> Vec<String> {
+    let tpl_re = regex::Regex::new(
+        r#"(?i)\$\{[a-zA-Z0-9_.]*(?:BASE|API|HOST|ORIGIN|BACKEND|SERVER)[a-zA-Z0-9_.]*\}(/(?:api(?:/v\d+)?|v\d+))\$\{"#,
+    )
+    .unwrap();
+    let prop_re = regex::Regex::new(
+        r#"(?i)\b(?:base_?url|api_?(?:base|url|prefix|root))\s*(?:[:=]|\+)\s*["'`](?:https?://[^/"'`\s]+)?(/(?:api(?:/v\d+)?|v\d+))/?["'`]"#,
+    )
+    .unwrap();
+    let concat_re = regex::Regex::new(
+        r#"(?i)\b(?:BASE_URL|API_URL|API_BASE)\s*\+\s*["'`](/(?:api(?:/v\d+)?|v\d+))/?["'`]"#,
+    )
+    .unwrap();
+    let concat_call_re = regex::Regex::new(
+        r#"(?i)\.concat\s*\(\s*[a-zA-Z0-9_.]*(?:BASE|API|HOST|ORIGIN|BACKEND|SERVER)[a-zA-Z0-9_.]*\s*,\s*["'`](/(?:api(?:/v\d+)?|v\d+))/?["'`]"#,
+    )
+    .unwrap();
+
+    let mut prefixes = BTreeSet::new();
+    for re in [&tpl_re, &prop_re, &concat_re, &concat_call_re] {
+        for cap in re.captures_iter(corpus) {
+            if let Some(p) = cap.get(1).map(|m| m.as_str().trim_end_matches('/'))
+                && !p.is_empty()
+                && prefixes.len() < 3
+            {
+                prefixes.insert(p.to_string());
+            }
+        }
+    }
+    prefixes.into_iter().collect()
+}
+
+/// Expand prefix-less frontend business contracts (e.g. `DELETE /projects/{id}`) with detected
+/// frontend API base prefixes (e.g. `/v1` -> `DELETE /v1/projects/{id}`), preserving root-mounted
+/// auth/webhook paths untouched (`#86`).
+pub(crate) fn expand_contracts_with_api_prefixes(
+    contracts: Vec<FrontendApiContract>,
+    prefixes: &[String],
+) -> Vec<FrontendApiContract> {
+    if prefixes.is_empty() {
+        return contracts;
+    }
+    let mut merged: BTreeMap<(String, String), FrontendApiContract> = BTreeMap::new();
+    for c in &contracts {
+        let key = (c.method.clone(), endpoint_path_template(&c.path));
+        merged.insert(key, c.clone());
+    }
+    for c in &contracts {
+        let lower = c.path.to_ascii_lowercase();
+        let already_prefixed = lower.starts_with("/api/")
+            || lower == "/api"
+            || lower.starts_with("/v1/")
+            || lower == "/v1"
+            || lower.starts_with("/v2/")
+            || lower == "/v2"
+            || lower.starts_with("/v3/")
+            || lower == "/v3"
+            || lower.starts_with("/auth/")
+            || lower == "/auth"
+            || lower.starts_with("/oauth/")
+            || lower.starts_with("/sso/")
+            || lower.starts_with("/webhooks/")
+            || lower.starts_with("/_next/");
+        if already_prefixed {
+            continue;
+        }
+        for prefix in prefixes {
+            let joined = format!("{prefix}{}", c.path);
+            let tmpl = endpoint_path_template(&joined);
+            if merged.len() >= 160 && !merged.contains_key(&(c.method.clone(), tmpl.clone())) {
+                continue;
+            }
+            let entry =
+                merged
+                    .entry((c.method.clone(), tmpl))
+                    .or_insert_with(|| FrontendApiContract {
+                        method: c.method.clone(),
+                        path: joined,
+                        body_keys: BTreeSet::new(),
+                        enum_hints: BTreeSet::new(),
+                    });
+            for k in &c.body_keys {
+                entry.body_keys.insert(k.clone());
+            }
+            for h in &c.enum_hints {
+                entry.enum_hints.insert(h.clone());
+            }
+        }
+    }
     let mut out: Vec<FrontendApiContract> = merged.into_values().collect();
     out.sort_by(|a, b| {
         let rank = |m: &str| match m {

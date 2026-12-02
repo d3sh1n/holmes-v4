@@ -38,6 +38,10 @@ use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_READ_BYTES: usize = 512 * 1024;
 const MAX_HTTP_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+/// Bounded streaming capture allowance for `GET *.js`/`*.mjs` frontend bundles so modern
+/// Webpack/Next.js dev bundles (where `node_modules/` precedes app modules) are not truncated
+/// right before `./pages/` and `./utils/` (`#86`), while all other HTTP responses stay at 2 MiB.
+const MAX_JS_BUNDLE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_SEARCH_HITS_PER_LINE: usize = 6;
@@ -1556,8 +1560,22 @@ impl RuntimeBroker {
                 }
             }
 
+            let is_js_bundle = current_method == "GET"
+                && {
+                    let path_lc = current_url.path().to_ascii_lowercase();
+                    path_lc.ends_with(".js") || path_lc.ends_with(".mjs")
+                }
+                && resp_headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("content-type")
+                        && v.to_ascii_lowercase().contains("javascript")
+                });
+            let capture_limit = if is_js_bundle {
+                MAX_JS_BUNDLE_CAPTURE_BYTES
+            } else {
+                MAX_HTTP_CAPTURE_BYTES
+            };
             let (resp_bytes, total_body_len, _truncated) =
-                match read_bounded_response_body(resp, MAX_HTTP_CAPTURE_BYTES).await {
+                match read_bounded_response_body(resp, capture_limit).await {
                     Ok(res) => res,
                     Err(e) => {
                         let endpoint = transport_error_observation(
@@ -1622,8 +1640,10 @@ impl RuntimeBroker {
                     .unwrap_or("unknown")
             )
         } else {
-            String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(MAX_HTTP_CAPTURE_BYTES)])
-                .into_owned()
+            String::from_utf8_lossy(
+                &resp_bytes[..resp_bytes.len().min(MAX_JS_BUNDLE_CAPTURE_BYTES)],
+            )
+            .into_owned()
         };
 
         let capture = serde_json::json!({

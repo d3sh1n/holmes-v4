@@ -10203,3 +10203,616 @@ export async function removeProject(projectId: string) {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn issue_86_web_surface_probe_two_hop_dynamic_chunks_and_api_prefix_assembly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn b64_encode(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    let api_companion_origin = "http://127.0.0.1:39999".to_string();
+    // Build a >2.1 MiB `_app.js` payload (mimicking real Next.js dev bundles where `node_modules/`
+    // precedes app hooks/fetchers) to verify the 4 MiB JS-only bounded capture does not truncate
+    // `./utils/fetcher.ts` and `./utils/dataHooks.ts`.
+    let fetcher_ts = format!(
+        "const BASE_URL = \"{api_companion_origin}\";\n\
+         export function buildUrl(path: string) {{\n\
+           if (path.includes(\"/auth\")) return `${{BASE_URL}}${{path}}`;\n\
+           return `${{BASE_URL}}/v1${{path}}`;\n\
+         }}\n"
+    );
+    let hooks_ts = "export function useProject() {\n\
+        const { trigger: drop } = useProjectMutation(`/projects/${projectId}`, fetcher.delete);\n\
+        return { drop };\n\
+    }\n";
+    let sourcemap_json = json!({
+        "version": 3,
+        "sources": [
+            "webpack://_N_E/./node_modules/react/index.js",
+            "webpack://_N_E/./utils/fetcher.ts",
+            "webpack://_N_E/./utils/dataHooks.ts"
+        ],
+        "sourcesContent": [
+            "/* vendor react */",
+            fetcher_ts,
+            hooks_ts
+        ],
+        "mappings": ""
+    });
+    let encoded_map = b64_encode(&serde_json::to_vec(&sourcemap_json).unwrap());
+    let padding = "/* vendor_module_padding_0123456789abcdef */\n".repeat(49_000); // ~2.2 MiB
+    let app_js = format!(
+        "{padding}\n\
+         useProjectMutation(\"/projects/\".concat(projectId), _fetcher.fetcher.patch);\n\
+         eval(\"console.log('app');\\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,{encoded_map}\\n\");\n"
+    );
+    assert!(
+        app_js.len() > 2 * 1024 * 1024,
+        "fixture _app.js must exceed 2 MiB to test JS bundle capture allowance"
+    );
+
+    let settings_js = r#"
+        export function SettingsPage(orgId) {
+            fetcher.patch(`/orgs/${orgId}/roles`, { role: "admin", inviteOnly: true });
+            return fetcher.delete("/orgs/".concat(orgId));
+        }
+    "#
+    .to_string();
+    let join_js = r#"
+        export function JoinPage(email, password, orgId) {
+            return fetcher.post("/auth/signup", {
+                email,
+                password,
+                orgId,
+                signupMethod: "join"
+            });
+        }
+    "#
+    .to_string();
+    let dev_pages_manifest = json!({
+        "pages": ["/", "/_app", "/_error", "/api/health", "/settings", "/join", "/thank-you"]
+    })
+    .to_string();
+
+    let polyfills_hits = Arc::new(AtomicUsize::new(0));
+    let polyfills_hits_srv = Arc::clone(&polyfills_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let app_js = app_js.clone();
+            let settings_js = settings_js.clone();
+            let join_js = join_js.clone();
+            let dev_pages_manifest = dev_pages_manifest.clone();
+            let polyfills_hits_srv = Arc::clone(&polyfills_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ct, body) = match path {
+                    "/" => (
+                        "200 OK",
+                        "text/html",
+                        r#"<!doctype html><html><head>
+                            <script src="/_next/static/chunks/polyfills.js"></script>
+                            <script src="/_next/static/chunks/react-refresh.js"></script>
+                            <script src="/_next/static/chunks/webpack.js"></script>
+                            <script src="/_next/static/development/_buildManifest.js"></script>
+                            <script src="/_next/static/chunks/pages/_app.js"></script>
+                        </head><body>ok</body></html>"#
+                            .into(),
+                    ),
+                    "/_next/static/chunks/polyfills.js"
+                    | "/_next/static/chunks/react-refresh.js" => {
+                        polyfills_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", "application/javascript", "/* runtime */".into())
+                    }
+                    "/_next/static/chunks/webpack.js" => (
+                        "200 OK",
+                        "application/javascript",
+                        "__webpack_require__.p = \"/_next/\";".into(),
+                    ),
+                    "/_next/static/development/_buildManifest.js" => (
+                        "200 OK",
+                        "application/javascript",
+                        "self.__BUILD_MANIFEST={sortedPages:[\"/\",\"/settings\",\"/join\"]};"
+                            .into(),
+                    ),
+                    "/_next/static/development/_devPagesManifest.json" => {
+                        ("200 OK", "application/json", dev_pages_manifest)
+                    }
+                    "/_next/static/chunks/pages/_app.js" => {
+                        ("200 OK", "application/javascript", app_js)
+                    }
+                    "/_next/static/chunks/pages/settings.js" => {
+                        ("200 OK", "application/javascript", settings_js)
+                    }
+                    "/_next/static/chunks/pages/join.js" => {
+                        ("200 OK", "application/javascript", join_js)
+                    }
+                    "/_next/static/chunks/pages/thank-you.js" => (
+                        "200 OK",
+                        "application/javascript",
+                        "export default function Thanks(){ return null; }".into(),
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"not found"}"#.into(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path());
+    store
+        .open_case(
+            "case-86-agent",
+            "two-hop dynamic chunk discovery and API prefix assembly test",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: origin.clone(),
+                    notes: Some("frontend".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: api_companion_origin.clone(),
+                    notes: Some("backend api".into()),
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-seed-86".into()),
+    };
+
+    let probe_res = exec
+        .execute(
+            &worker_ctx,
+            "web_surface_probe",
+            json!({ "origin": origin }),
+        )
+        .await;
+    assert!(!probe_res.is_error, "probe failed: {}", probe_res.content);
+    let parsed: serde_json::Value = serde_json::from_str(&probe_res.content).unwrap();
+
+    // 1. Runtime shells skipped without wasting HTTP requests.
+    assert_eq!(
+        polyfills_hits.load(Ordering::SeqCst),
+        0,
+        "polyfills.js / react-refresh.js must never be fetched"
+    );
+    let skipped: Vec<&str> = parsed["skipped_runtime_shells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        skipped.iter().any(|u| u.ends_with("/polyfills.js"))
+            && skipped.iter().any(|u| u.ends_with("/react-refresh.js")),
+        "skipped_runtime_shells must list polyfills & react-refresh: {skipped:?}"
+    );
+
+    // 2. 2nd-hop lazy chunks discovered & inspected via `_devPagesManifest.json`.
+    let inspected_dyn: Vec<&str> = parsed["inspected_dynamic_chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        inspected_dyn
+            .iter()
+            .any(|u| u.ends_with("/pages/settings.js"))
+            && inspected_dyn.iter().any(|u| u.ends_with("/pages/join.js")),
+        "settings.js and join.js must be dynamically discovered and inspected: {inspected_dyn:?}"
+    );
+    assert!(
+        !inspected_dyn.iter().any(|u| u.contains("/api/health")),
+        "Next.js /api/* routes must not be fetched as page JS chunks: {inspected_dyn:?}"
+    );
+
+    // 3. API base prefix detected and joined with prefix-less contracts, keeping `/auth/signup` untouched.
+    assert_eq!(parsed["detected_api_prefixes"], json!(["/v1"]));
+    let contracts = parsed["extracted_api_contracts"].as_array().unwrap();
+    assert!(
+        contracts
+            .iter()
+            .any(|c| c["method"] == "DELETE" && c["path_template"] == "/v1/projects/{id}"),
+        "DELETE /v1/projects/{{id}} must be joined from _app.js sourcemap + /v1 prefix: {contracts:?}"
+    );
+    assert!(
+        contracts
+            .iter()
+            .any(|c| c["method"] == "PATCH" && c["path_template"] == "/v1/projects/{id}"),
+        "PATCH /v1/projects/{{id}} must be joined from SWC .concat() + /v1 prefix: {contracts:?}"
+    );
+    assert!(
+        contracts
+            .iter()
+            .any(|c| c["method"] == "DELETE" && c["path_template"] == "/v1/orgs/{id}"),
+        "DELETE /v1/orgs/{{id}} must be extracted from 2nd-hop settings.js + /v1 prefix: {contracts:?}"
+    );
+    let roles_contract = contracts
+        .iter()
+        .find(|c| c["method"] == "PATCH" && c["path_template"] == "/v1/orgs/{id}/roles")
+        .expect("PATCH /v1/orgs/{id}/roles must be extracted from 2nd-hop settings.js");
+    assert!(
+        roles_contract["enum_hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == r#"role="admin""#),
+        "role=admin enum hint must survive prefix expansion: {roles_contract}"
+    );
+    let signup_contract = contracts
+        .iter()
+        .find(|c| c["method"] == "POST" && c["path_template"] == "/auth/signup")
+        .expect("POST /auth/signup must be extracted from 2nd-hop join.js");
+    assert!(
+        signup_contract["enum_hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == r#"signupMethod="join""#),
+        "signupMethod=join must be extracted from 2nd-hop join.js: {signup_contract}"
+    );
+    assert!(
+        !contracts
+            .iter()
+            .any(|c| c["path_template"] == "/v1/auth/signup"),
+        "/auth/signup must not be blindly prefixed into /v1/auth/signup: {contracts:?}"
+    );
+
+    // 4. Companion API origin receives the method-aware contracts in `read_endpoint_coverage`.
+    let cov_res = exec
+        .execute(
+            &worker_ctx,
+            "read_endpoint_coverage",
+            json!({ "unprobed_methods": true }),
+        )
+        .await;
+    assert!(!cov_res.is_error, "coverage failed: {}", cov_res.content);
+    let cov_json: serde_json::Value = serde_json::from_str(&cov_res.content).unwrap();
+    let eps = cov_json["endpoints"].as_array().unwrap();
+    let api_proj = eps
+        .iter()
+        .find(|e| e["origin"] == api_companion_origin && e["endpoint"] == "/v1/projects/{id}")
+        .expect("companion API origin must receive /v1/projects/{id} contracts");
+    let unprobed: Vec<&str> = api_proj["unprobed_methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        unprobed.contains(&"DELETE") && unprobed.contains(&"PATCH"),
+        "companion API origin must expose DELETE & PATCH as unprobed_methods: {unprobed:?}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_86_dynamic_chunk_parsers_and_waf_budget_guardrails() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Unit-test bundler chunk parsers (Next.js prod `\u002F`, Webpack 4/5 dual/id/single maps,
+    //    Vite ESM imports) + same-origin isolation + non-manifest chunk preservation + ranking.
+    let base_url = url::Url::parse("https://app.example.test/").unwrap();
+    let origin_str = "https://app.example.test";
+    let next_prod_manifest = r#"
+        self.__BUILD_MANIFEST = {
+            "/settings": ["static\u002Fchunks\u002Fpages\u002Fsettings-ab12.js"],
+            "/projects/[id]": ["static\u002Fchunks\u002Fpages\u002Fprojects\u002F[id]-cd34.js"],
+            "/thank-you": ["static\u002Fchunks\u002Fpages\u002Fthank-you-ef56.js"],
+            "/vendor": ["static\u002Fchunks\u002Fframework-1111.js"],
+            "/external": ["https://cdn.evil.test/static/chunks/pages/admin.js"]
+        };
+    "#;
+    let webpack_runtime = r#"
+        __webpack_require__.p = "/static/";
+        __webpack_require__.u = function(e) {
+            return "js/" + ({0: "admin-users", 1: "shipping-manifest"}[e] || e) + "." + {0: "aa11", 1: "bb22"}[e] + ".chunk.js";
+        };
+        var f = function(id) {
+            return "chunks/" + id + "." + {42: "cc33"}[id] + ".js";
+        };
+        var g = function(k) {
+            return "extra/" + {7: "runtime-config"}[k] + ".js";
+        };
+    "#;
+    let vite_entry = r#"
+        const auth = () => import("./chunks/auth-invite-999.js");
+        const vendor = () => import("./chunks/chunk-vendors-123.js");
+        const billing = "/assets/billing-upgrade-888.js";
+    "#;
+    let hop1 = vec![
+        (
+            "https://app.example.test/_next/static/build123/_buildManifest.js".to_string(),
+            next_prod_manifest.to_string(),
+        ),
+        (
+            "https://app.example.test/static/js/webpack-runtime.js".to_string(),
+            webpack_runtime.to_string(),
+        ),
+        (
+            "https://app.example.test/assets/index.js".to_string(),
+            vite_entry.to_string(),
+        ),
+    ];
+    let discovered = crate::tools::discover_dynamic_frontend_chunks(
+        &base_url,
+        origin_str,
+        &hop1,
+        None,
+        &BTreeSet::new(),
+    );
+    assert!(
+        discovered.contains(
+            &"https://app.example.test/_next/static/chunks/pages/settings-ab12.js".to_string()
+        ),
+        "Next.js \\u002F prod chunk must be discovered: {discovered:?}"
+    );
+    assert!(
+        discovered.contains(
+            &"https://app.example.test/_next/static/chunks/pages/projects/%5Bid%5D-cd34.js"
+                .to_string()
+        ),
+        "Next.js dynamic [id] chunk must be percent-encoded: {discovered:?}"
+    );
+    assert!(
+        discovered
+            .contains(&"https://app.example.test/static/js/admin-users.aa11.chunk.js".to_string()),
+        "Webpack dual map chunk must be assembled with publicPath: {discovered:?}"
+    );
+    assert!(
+        discovered.contains(
+            &"https://app.example.test/static/js/shipping-manifest.bb22.chunk.js".to_string()
+        ),
+        "business chunk named shipping-manifest.js must NOT be filtered as a bundler manifest: {discovered:?}"
+    );
+    assert!(
+        discovered.contains(&"https://app.example.test/static/chunks/42.cc33.js".to_string()),
+        "Webpack 5 id+hash chunk must be assembled: {discovered:?}"
+    );
+    assert!(
+        discovered.contains(&"https://app.example.test/static/extra/runtime-config.js".to_string()),
+        "business chunk named runtime-config.js must NOT be filtered as a runtime shell: {discovered:?}"
+    );
+    assert!(
+        discovered
+            .contains(&"https://app.example.test/assets/chunks/auth-invite-999.js".to_string()),
+        "Vite relative ESM import must resolve against script URL: {discovered:?}"
+    );
+    assert!(
+        discovered.contains(&"https://app.example.test/assets/billing-upgrade-888.js".to_string()),
+        "Vite /assets/*.js reference must be discovered: {discovered:?}"
+    );
+    assert!(
+        !discovered.iter().any(|u| u.contains("cdn.evil.test")),
+        "cross-origin chunk URL must never be accepted: {discovered:?}"
+    );
+    assert!(
+        !discovered
+            .iter()
+            .any(|u| u.contains("/.aa11.") || u.contains("/.bb22.") || u.contains("/.cc33.")),
+        "separator fragments from dual/id-hash maps must never emit bogus /.hash.js URLs: {discovered:?}"
+    );
+    assert!(
+        !discovered
+            .iter()
+            .any(|u| u.contains("framework-") || u.contains("chunk-vendors")),
+        "runtime/vendor shells must be filtered: {discovered:?}"
+    );
+    let auth_pos = discovered
+        .iter()
+        .position(|u| u.contains("auth-invite"))
+        .unwrap();
+    let thanks_pos = discovered
+        .iter()
+        .position(|u| u.contains("thank-you"))
+        .unwrap();
+    assert!(
+        auth_pos < thanks_pos,
+        "high-value auth chunk must rank before thank-you page: {discovered:?}"
+    );
+
+    // 2. Unit-test API base prefix detection across template literal, SWC .concat, and axios baseURL.
+    let prefixes = crate::tools::extract_api_base_prefixes(
+        r#"
+        const u1 = `${API_BASE}/v1${path}`;
+        const u2 = "".concat(BASE_URL, "/api/v2").concat(p);
+        const client = axios.create({ baseURL: "https://api.example.test/api/v1" });
+    "#,
+    );
+    assert_eq!(prefixes, vec!["/api/v1", "/api/v2", "/v1"]);
+
+    // 3. Loopback guardrail tests: `max_dynamic_chunks=1` budget cap AND 429 WAF circuit breaker.
+    let chunk_hits = Arc::new(AtomicUsize::new(0));
+    let return_429 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chunk_hits_srv = Arc::clone(&chunk_hits);
+    let return_429_srv = Arc::clone(&return_429);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let chunk_hits_srv = Arc::clone(&chunk_hits_srv);
+            let return_429_srv = Arc::clone(&return_429_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ct, body): (&str, &str, String) = match path {
+                    "/" => (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><head><script src="/assets/index.js"></script></head><body>ok</body></html>"#
+                            .into(),
+                    ),
+                    "/assets/index.js" => (
+                        "200 OK",
+                        "application/javascript",
+                        r#"
+                            const a = () => import("./auth-a.js");
+                            const b = () => import("./settings-b.js");
+                            const c = () => import("./billing-c.js");
+                            const d = () => import("./users-d.js");
+                        "#
+                        .into(),
+                    ),
+                    p if p.starts_with("/assets/") && p.ends_with(".js") => {
+                        chunk_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        if return_429_srv.load(Ordering::SeqCst) {
+                            ("429 Too Many Requests", "application/json", r#"{"error":"rate limited"}"#.into())
+                        } else {
+                            ("200 OK", "application/javascript", "/* dyn chunk */".into())
+                        }
+                    }
+                    _ => ("404 Not Found", "application/json", r#"{"error":"not found"}"#.into()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path());
+    store
+        .open_case(
+            "case-86-guardrails",
+            "dynamic chunk budget and 429 halt guardrails",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-guard-86".into()),
+    };
+
+    // 3a. `max_dynamic_chunks: 1` caps Hop 2 fetches to strictly 1 chunk.
+    let res_cap = exec
+        .execute(
+            &worker_ctx,
+            "web_surface_probe",
+            json!({ "origin": origin, "max_dynamic_chunks": 1 }),
+        )
+        .await;
+    assert!(!res_cap.is_error, "probe failed: {}", res_cap.content);
+    let cap_json: Value = serde_json::from_str(&res_cap.content).unwrap();
+    assert_eq!(
+        cap_json["discovered_dynamic_chunks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        cap_json["inspected_dynamic_chunks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(chunk_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(cap_json["waf_halted"], json!(false));
+
+    // 3b. 429 on 1st Hop 2 chunk immediately halts remaining 3 chunks (`waf_halted == true`).
+    chunk_hits.store(0, Ordering::SeqCst);
+    return_429.store(true, Ordering::SeqCst);
+    let res_waf = exec
+        .execute(
+            &worker_ctx,
+            "web_surface_probe",
+            json!({ "origin": origin, "max_dynamic_chunks": 4 }),
+        )
+        .await;
+    assert!(!res_waf.is_error, "probe failed: {}", res_waf.content);
+    let waf_json: Value = serde_json::from_str(&res_waf.content).unwrap();
+    assert_eq!(waf_json["waf_halted"], json!(true));
+    assert_eq!(
+        chunk_hits.load(Ordering::SeqCst),
+        1,
+        "429 circuit breaker must halt Hop 2 after first throttled chunk"
+    );
+    assert_eq!(
+        waf_json["inspected_dynamic_chunks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    srv.abort();
+}
