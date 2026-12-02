@@ -460,6 +460,8 @@ pub struct AblationSwitches {
     pub lineage_capsule: bool,
     /// 0-Token stall circuit breaker (script-error streak, zero-yield queue parking).
     pub stall_guard: bool,
+    /// Managed background `Curator` pass when the active worker queue drains (`#84` Step 4).
+    pub auto_curator: bool,
 }
 
 impl AblationSwitches {
@@ -470,6 +472,7 @@ impl AblationSwitches {
             http_batch: true,
             lineage_capsule: true,
             stall_guard: true,
+            auto_curator: true,
         }
     }
 
@@ -862,9 +865,11 @@ impl MissionEngine {
         }
 
         // Tier 0 deterministic pre-pass (0 LLM tokens): seed initial Explore intents if empty,
-        // normalize legacy Credential Vault schema, prune stale census/banned Open intents, and
-        // boost Operator-pinned Goal intents to P0 priority!
+        // ensure newly added WebOrigins always have a high-priority baseline intent ahead of deep
+        // dives (`#84` Step 3), normalize legacy Credential Vault schema, prune stale census/banned
+        // Open intents, and boost Operator-pinned Goal intents to P0 priority!
         run_tier0_seed(&broker)?;
+        ensure_origin_baseline_intents(&broker);
         crate::tools::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
 
         let executor = ToolExecutor::new(broker.clone(), mcp.clone())
@@ -975,6 +980,26 @@ impl MissionEngine {
                     s_usage,
                     s_lead_inflight,
                     s_inflight,
+                )
+                .await;
+            }));
+        }
+
+        // 4. Spawn Managed Auto-Curator on queue-drain settlement (`#84` Step 4):
+        //    strictly idle while Paused/Stopped, aborts immediately on Stop, and holds
+        //    `CuratorJobStatus.running == true` (`is_any_actor_busy()`) until finished.
+        if config.ablation.auto_curator {
+            let c_broker = broker.clone();
+            let c_cfg = config.clone();
+            let c_cancel = cancel_rx.clone();
+            let c_usage = Arc::clone(&usage);
+            let c_lead = Arc::clone(&lead_inflight);
+            let c_strat = Arc::clone(&strategist_inflight);
+            let c_worker = Arc::clone(&worker_inflight);
+            let c_ver = Arc::clone(&verifier_inflight);
+            spawned_tasks.push(tokio::spawn(async move {
+                run_managed_auto_curator(
+                    c_broker, c_cfg, c_cancel, c_usage, c_lead, c_strat, c_worker, c_ver,
                 )
                 .await;
             }));
@@ -1142,7 +1167,7 @@ fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
             TargetSpec::WebOrigin { origin, .. } => (
                 format!("Full-spectrum Web & API surface audit for {origin}"),
                 format!(
-                    "Run `web_surface_probe` on {origin} first to establish Soft-404 baseline, fingerprint WAF/stack, check `.js.map` SourceMap exposure, and extract frontend JS API routes & hardcoded keys/crypto. Audit ALL vulnerability classes & severities (unauthenticated config/info leaks, hardcoded JS secrets/ciphers, no-CAPTCHA login & username/tenant enumeration, session-in-URL, CORS/open-redirect, injection/XSS/SSRF, and `auth_profiles.json` access control). IMMEDIATELY call `propose_finding` for every reproducible High/Medium/Low/Info security defect discovered — do NOT hold back pre-auth or medium/low findings if authenticated routes require credentials (`outcome=\"parked\"` only after logging all confirmed pre-auth findings!)."
+                    "Run `web_surface_probe` on {origin} first to establish Soft-404 baseline, fingerprint WAF/stack, check `.js.map` SourceMap exposure, and extract frontend JS API routes & hardcoded keys/crypto. Audit ALL vulnerability classes & severities (unauthenticated config/info leaks, hardcoded JS secrets/ciphers, no-CAPTCHA login & username/tenant enumeration, session-in-URL, CORS/open-redirect, injection/XSS/SSRF, and `auth_profiles.json` access control). For origin-wide config/middleware/build defects (e.g. credentialed CORS reflection or dev-mode bundle/manifest leaks), set `granularity=\"origin_config\"` and `root_cause_key=\"origin://{origin}#<slug>\"` so sibling routes consolidate cleanly. IMMEDIATELY call `propose_finding` for every reproducible High/Medium/Low/Info security defect discovered — do NOT hold back pre-auth or medium/low findings if authenticated routes require credentials (`outcome=\"parked\"` only after logging all confirmed pre-auth findings!)."
                 ),
             ),
             TargetSpec::Cidr { cidr, .. } => (
@@ -1180,6 +1205,7 @@ fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
         };
         let seed_priority = match &target {
             TargetSpec::Organization { .. } => 85,
+            TargetSpec::WebOrigin { .. } => 82,
             TargetSpec::DomainWildcard { .. } => 75,
             _ => 60,
         };
@@ -1209,6 +1235,87 @@ fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
         next_idx += 1;
     }
     Ok(())
+}
+
+/// Deterministic front-loaded `WebOrigin` baseline scheduler (`#84` Step 3):
+/// Whenever a `TargetSpec::WebOrigin` is present in Scope (including newly approved / added
+/// origins when the blackboard already holds deep-dive intents on other targets) and has ZERO
+/// covering intents yet, seeds a high-priority (`priority: 88`) baseline `Explore` intent so
+/// origin-level characterization runs ahead of deep-dive queues.
+pub fn ensure_origin_baseline_intents(broker: &RuntimeBroker) -> usize {
+    let Ok(state) = broker.store().read_arc() else {
+        return 0;
+    };
+    if state.operational_state == CaseOperationalState::Stopped {
+        return 0;
+    }
+    let focus_set: BTreeSet<&str> = state.focus_targets.iter().map(String::as_str).collect();
+    let has_focus_filter =
+        !focus_set.is_empty() && state.targets.keys().any(|k| focus_set.contains(k.as_str()));
+
+    let mut seeded = 0usize;
+    for (key, target) in &state.targets {
+        if has_focus_filter && !focus_set.contains(key.as_str()) {
+            continue;
+        }
+        let TargetSpec::WebOrigin { origin, .. } = target else {
+            continue;
+        };
+        let Some(norm_orig) = holmes_kernel::normalize_web_origin_url(origin) else {
+            continue;
+        };
+        let covered = state.intents.values().any(|i| {
+            i.target.as_deref() == Some(key.as_str())
+                || i.target.as_deref().is_some_and(|t| {
+                    holmes_kernel::extract_target_web_origins(t).contains(&norm_orig)
+                })
+        });
+        if covered {
+            continue;
+        }
+        let slug: String = norm_orig
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .chars()
+            .take(48)
+            .collect();
+        let intent_id = format!("int-origin-baseline-{slug}");
+        if state.intents.contains_key(&intent_id) {
+            continue;
+        }
+        if broker
+            .store()
+            .upsert_intent(
+                ActorRole::Runtime,
+                "origin-baseline-seeder",
+                Intent {
+                    id: intent_id,
+                    title: format!("Origin baseline & environment characterization for {norm_orig}"),
+                    description: format!(
+                        "Run `web_surface_probe(origin=\"{norm_orig}\", check_cors=true)` first to establish Soft-404 baseline, CORS credentialed-reflection policy, and bundle/SourceMap inventory before deep endpoint testing. Register any origin-wide configuration or development-mode exposure once with `granularity=\"origin_config\"` and `root_cause_key=\"origin://{norm_orig}#<slug>\"`."
+                    ),
+                    kind: IntentKind::Explore,
+                    affinity: IntentAffinity::Stateless,
+                    target: Some(key.clone()),
+                    priority: 88,
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            )
+            .is_ok()
+        {
+            seeded += 1;
+        }
+    }
+    seeded
 }
 
 struct InFlightGuard(Arc<AtomicUsize>);
@@ -2128,6 +2235,7 @@ async fn run_swarm_worker(
             break;
         }
         let claim = {
+            ensure_origin_baseline_intents(&broker);
             let Ok(state) = broker.store().read_arc() else {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
@@ -2381,9 +2489,15 @@ async fn run_swarm_worker(
         } else {
             String::new()
         };
+        let origin_findings_block = broker
+            .store()
+            .read_arc()
+            .ok()
+            .map(|st| build_worker_origin_findings_index(&st, &intent))
+            .unwrap_or_default();
         let mut messages = vec![LlmMessage::User {
             content: format!(
-                "Execute intent `{}`: {}\nDetails: {}\nIsolated scratch dir: `{intent_ws_rel}/`\nSource primitives: {:?}\nFills gaps: {:?}{sticky_note}",
+                "Execute intent `{}`: {}\nDetails: {}\nIsolated scratch dir: `{intent_ws_rel}/`\nSource primitives: {:?}\nFills gaps: {:?}{sticky_note}{origin_findings_block}",
                 intent.id,
                 intent.title,
                 intent.description,
@@ -3317,6 +3431,81 @@ pub(crate) fn strategist_cognitive_signature(state: &holmes_kernel::CaseState) -
     h.finish()
 }
 
+/// Compact per-Origin active findings index injected into each Worker's initial User message
+/// (`#84` Step 1): keeps the static Worker System Prompt 100% cache-stable, emits empty string
+/// when no active findings exist on the target Origin (byte-identical baseline), and caps at
+/// 16 lines (`id | status | granularity | root_cause_key | title`).
+pub(crate) fn build_worker_origin_findings_index(
+    state: &holmes_kernel::CaseState,
+    intent: &Intent,
+) -> String {
+    if state.findings.is_empty() {
+        return String::new();
+    }
+    let mut target_origins = BTreeSet::new();
+    if let Some(ref tgt_key) = intent.target {
+        target_origins.extend(holmes_kernel::extract_target_web_origins(tgt_key));
+        if let Some(TargetSpec::WebOrigin { origin, .. }) = state.targets.get(tgt_key)
+            && let Some(norm) = holmes_kernel::normalize_web_origin_url(origin)
+        {
+            target_origins.insert(norm);
+        }
+    }
+    if target_origins.is_empty() {
+        return String::new();
+    }
+
+    let mut matching: Vec<&holmes_kernel::Finding> = state
+        .findings
+        .values()
+        .filter(|f| {
+            f.status != holmes_kernel::FindingStatus::Rejected
+                && holmes_kernel::extract_finding_origins(f)
+                    .iter()
+                    .any(|o| target_origins.contains(o))
+        })
+        .collect();
+    if matching.is_empty() {
+        return String::new();
+    }
+    matching.sort_by(|a, b| {
+        b.proposed_at_revision
+            .cmp(&a.proposed_at_revision)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let lines: Vec<String> = matching
+        .into_iter()
+        .take(16)
+        .map(|f| {
+            let status_s = match f.status {
+                holmes_kernel::FindingStatus::Signed => "signed",
+                holmes_kernel::FindingStatus::Verified => "verified",
+                holmes_kernel::FindingStatus::Candidate => "candidate",
+                holmes_kernel::FindingStatus::Rejected => "rejected",
+            };
+            let gran_s = match f.granularity {
+                holmes_kernel::FindingGranularity::OriginConfig => "origin_config",
+                holmes_kernel::FindingGranularity::NamespacePolicy => "namespace_policy",
+                holmes_kernel::FindingGranularity::SharedAsset => "shared_asset",
+                holmes_kernel::FindingGranularity::EndpointLogic => "endpoint_logic",
+            };
+            let rck = f.root_cause_key.as_deref().unwrap_or("-");
+            format!(
+                "- `{}` | {} | {} | {} | {}",
+                f.id,
+                status_s,
+                gran_s,
+                rck,
+                preview_chars(&f.title, 90)
+            )
+        })
+        .collect();
+    format!(
+        "\n\n[ACTIVE FINDINGS ON TARGET ORIGIN — Single-Fix Principle: do NOT file separate findings for the same origin/namespace root cause; pass the matching `granularity` + `root_cause_key` so new routes append as instances]\n{}",
+        lines.join("\n")
+    )
+}
+
 fn build_worker_tactical_playbook_and_context(
     state: &holmes_kernel::CaseState,
     intent: &Intent,
@@ -4039,10 +4228,197 @@ fn spawn_independent_verifier(
     tokio::spawn(async move {
         let _guard = inflight.as_ref().map(InFlightGuard::acquire);
         let verifier_id = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
-        let _ = broker
-            .run_verification(&verifier_id, verifier_model, &finding_id)
-            .await;
+        if let Some((fid, iid)) = finding_id.split_once('#') {
+            let _ = broker
+                .run_instance_verification(&verifier_id, verifier_model, fid, iid)
+                .await;
+        } else {
+            let _ = broker
+                .run_verification(&verifier_id, verifier_model, &finding_id)
+                .await;
+        }
     });
+}
+
+const MAX_AUTO_CURATOR_RUNS_PER_MISSION: usize = 6;
+
+fn should_trigger_auto_curator(
+    state: &holmes_kernel::CaseState,
+    last_curated_finding_rev: u64,
+) -> Option<u64> {
+    if state.operational_state != CaseOperationalState::Active {
+        return None;
+    }
+    let any_ready_or_claimed_intent = state.intents.values().any(|i| {
+        i.status == IntentStatus::Claimed
+            || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
+    });
+    if any_ready_or_claimed_intent {
+        return None;
+    }
+    let max_proposal_rev = state
+        .findings
+        .values()
+        .filter(|f| f.status != holmes_kernel::FindingStatus::Rejected)
+        .map(|f| {
+            let max_inst_rev = f
+                .instances
+                .iter()
+                .map(|inst| inst.proposed_at_revision)
+                .max()
+                .unwrap_or(0);
+            f.proposed_at_revision.max(max_inst_rev)
+        })
+        .max()
+        .unwrap_or(0);
+    if max_proposal_rev == 0 || max_proposal_rev <= last_curated_finding_rev {
+        return None;
+    }
+
+    // Trigger only when actionable consolidation/repair work exists:
+    // (a) >= 2 non-Signed active findings share a normalized Web Origin, OR
+    // (b) >= 1 Candidate finding failed verification (`Falsified`) and needs spec triage.
+    let mut origin_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut has_falsified_candidate = false;
+    for f in state.findings.values() {
+        if f.status == holmes_kernel::FindingStatus::Rejected
+            || f.status == holmes_kernel::FindingStatus::Signed
+        {
+            continue;
+        }
+        if f.status == holmes_kernel::FindingStatus::Candidate
+            && f.verifications
+                .last()
+                .is_some_and(|r| r.outcome == holmes_kernel::VerificationOutcome::Falsified)
+        {
+            has_falsified_candidate = true;
+        }
+        if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
+            *origin_counts.entry(orig).or_insert(0) += 1;
+        }
+    }
+    let has_multi_on_same_origin = origin_counts.values().any(|&cnt| cnt >= 2);
+    (has_multi_on_same_origin || has_falsified_candidate).then_some(max_proposal_rev)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_managed_auto_curator(
+    broker: RuntimeBroker,
+    config: MissionConfig,
+    mut cancel_rx: watch::Receiver<bool>,
+    usage: Arc<UsageTracker>,
+    lead_inflight: Arc<AtomicUsize>,
+    strategist_inflight: Arc<AtomicUsize>,
+    worker_inflight: Arc<AtomicUsize>,
+    verifier_inflight: Arc<AtomicUsize>,
+) {
+    let mut last_curated_finding_rev = broker
+        .store()
+        .read_arc()
+        .ok()
+        .and_then(|s| s.findings.values().map(|f| f.proposed_at_revision).max())
+        .unwrap_or(0);
+    let mut runs_done = 0usize;
+
+    loop {
+        if *cancel_rx.borrow() || runs_done >= MAX_AUTO_CURATOR_RUNS_PER_MISSION {
+            break;
+        }
+        tokio::select! {
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+        }
+        if *cancel_rx.borrow() {
+            break;
+        }
+        if lead_inflight.load(Ordering::SeqCst) > 0
+            || strategist_inflight.load(Ordering::SeqCst) > 0
+            || worker_inflight.load(Ordering::SeqCst) > 0
+            || verifier_inflight.load(Ordering::SeqCst) > 0
+        {
+            continue;
+        }
+        let Ok(state) = broker.store().read_arc() else {
+            continue;
+        };
+        let Some(trigger_rev) = should_trigger_auto_curator(&state, last_curated_finding_rev)
+        else {
+            continue;
+        };
+        if !try_claim_curator_job(
+            &state.case_id,
+            "自动编审官 Curator 已激活（队列排空自动合并同根因漏洞与修复规约）…",
+        ) {
+            continue;
+        }
+        // Re-check operational_state & cancel immediately after claiming so a concurrent Pause/Stop
+        // never launches an LLM call!
+        let still_active = !*cancel_rx.borrow()
+            && broker
+                .store()
+                .read_arc()
+                .ok()
+                .is_some_and(|s| s.operational_state == CaseOperationalState::Active);
+        if !still_active {
+            let slot = curator_status_slot(&state.case_id);
+            let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+            g.running = false;
+            g.phase = "案件已暂停或停止，跳过自动编审".into();
+            g.updated_at_ms = now_ms();
+            continue;
+        }
+
+        let fast_fb = Some((
+            Arc::clone(&config.models.fast_provider),
+            config.models.fast_model.clone(),
+        ));
+        let pass_fut = run_curator_pass_internal(
+            broker.clone(),
+            Arc::clone(&config.models.strong_provider),
+            config.models.strong_model.clone(),
+            fast_fb,
+            config.models.verifier_model_label.clone(),
+            Some(
+                "依据「一处修复准则」归并同 Origin 下同根因症状拆单（如全域 CORS 或同一开发模式构建问题，优先保留 verified 条目；严禁直接改动 signed 条目，若命中 signed 则转为 appends_to），并修补 falsified 候选复现规约。"
+                    .into(),
+            ),
+            Some(Arc::clone(&usage)),
+            true,
+            Some(state.case_id.clone()),
+        );
+
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            _ = pass_fut => {
+                runs_done += 1;
+                let post_max_rev = broker
+                    .store()
+                    .read_arc()
+                    .ok()
+                    .and_then(|s| {
+                        s.findings
+                            .values()
+                            .filter(|f| f.status != holmes_kernel::FindingStatus::Rejected)
+                            .map(|f| {
+                                let max_inst = f.instances.iter().map(|i| i.proposed_at_revision).max().unwrap_or(0);
+                                f.proposed_at_revision.max(max_inst)
+                            })
+                            .max()
+                    })
+                    .unwrap_or(trigger_rev);
+                last_curated_finding_rev = last_curated_finding_rev.max(trigger_rev).max(post_max_rev);
+            }
+        }
+    }
 }
 
 /// Build a **cache-stable** system prompt for Lead Investigator.
@@ -4476,10 +4852,10 @@ async fn run_curator_pass_internal(
         .map(|r| clip_head_tail(r.trim(), 3_500))
         .unwrap_or_default();
 
-    let curator_system = "你是 Holmes v4 首席漏洞编审官（`ActorRole::Curator`），负责按批次对当前案件漏洞账本执行同源去重归并、复现规约（`verification`）诊断修复与 SRC 级中文报告精修。\n\
+    let curator_system = "你是 Holmes v4 首席漏洞编审官（`ActorRole::Curator`），负责按批次对当前案件漏洞账本执行「一处修复准则」同根因归并、复现规约（`verification`）诊断修复与 SRC 级中文报告精修。\n\
         核心职责与铁律：\n\
-        1. 同源去重与证据归并（`merged_into`）：对比 `current_batch_findings` 与全局索引 `all_active_index`，若发现同一根因、同一接口或同一主机单例问题（如重复的验证码未校验、手机号枚举、租户枚举、硬编码密钥、内网地址泄露等），立即设置 `merged_into` 合并到唯一主漏洞（**优先选择 `verified` 状态的条目作为 `merged_into` 目标**），系统会自动无损合并全部 `artifact_hashes`。\n\
-        2. 报告内容升级（SRC 交付标准）：使用专业中文精修本批保留漏洞的 `title`、`summary`（写明漏洞成因、请求路径与关键参数、响应特征及证据产物）、`impact`（真实业务危害，客观定级 `severity_candidate` 与 `cwe`，严禁夸大纯字段/公开信息）及具体可落地的 `remediation` 修复建议。\n\
+        1. 一处修复准则与同根因归并（`merged_into` / `root_cause_key`）：对比 `current_batch_findings` 与全局索引 `all_active_index`，凡修改同一处配置、同一中间件规则或同一次构建模式即可一并消除的多条症状（例如同一 Origin 端口的多路由 CORS 凭据反射、同一前端 `next dev`/调试模式引发的 manifest/sourcemap/堆栈泄露、同一路由前缀漏配认证过滤器），立即合并到唯一 `Candidate`/`Verified` 主漏洞（**优先选择 `verified` 条目作为 `merged_into` 目标；严禁将已 `verified` 条目并入 `candidate`；若目标已为 `signed`，改设 `appends_to` 供操作员确认，绝不改动 `signed` 条目**），并为保留的根因主漏洞补齐规范 `granularity` 与 `root_cause_key`。\n\
+        2. 报告内容升级（SRC 交付标准）：使用专业中文精修本批保留漏洞的 `title`、`summary`（写明底层根因、请求路径与关键参数、响应特征及证据产物）、`impact`（真实业务危害，客观定级，严禁对已 `verified` 漏洞凭未验证实例抬高定级）及具体可落地的 `remediation` 修复建议。\n\
         3. 修复失败的候选复现规约（`verification`）：对 `status == \"candidate\"` 且 `last_verification_outcome == \"falsified\"` 的条目（必要时最多调用 1~2 次 `fs_read(\"artifact:<hash>\")` 核对真实报文），修正写错的 `url`、`method`、`expect_body_contains` 或 `command_poc` 参数后通过 `curate_findings` 提交。\n\
         4. 极速直出纪律：内部思考不超过 300 字，**第 1 轮必须直接调用 `curate_findings` 一次性提交本批补丁**（单次 <= 10 条），严禁伪造不存在的 `artifact_hashes`！"
         .to_string();

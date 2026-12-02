@@ -255,6 +255,10 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         proposed_at_revision: 0,
         verifications: Vec::new(),
         signoff: None,
+        granularity: crate::model::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        instances: Vec::new(),
     };
     assert!(
         store
@@ -293,6 +297,10 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         proposed_at_revision: 0,
         verifications: Vec::new(),
         signoff: None,
+        granularity: crate::model::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        instances: Vec::new(),
     };
     let state = store
         .propose_finding(ActorRole::Lead, "lead-1", finding)
@@ -407,6 +415,10 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         proposed_at_revision: 0,
         verifications: Vec::new(),
         signoff: None,
+        granularity: crate::model::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        instances: Vec::new(),
     };
     let state = store
         .propose_finding(ActorRole::Worker, "worker-re", crash_finding)
@@ -2568,6 +2580,10 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
         proposed_at_revision: 0,
         verifications: Vec::new(),
         signoff: None,
+        granularity: crate::model::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        instances: Vec::new(),
     };
     store
         .propose_finding(ActorRole::Worker, "worker-1", make_finding("f-verified"))
@@ -2915,6 +2931,10 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 verifications: Vec::new(),
                 signoff: None,
                 proposed_at_revision: 0,
+                granularity: crate::model::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -2937,6 +2957,9 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 add_primitive_ids: BTreeSet::new(),
                 archive_reason: None,
                 merged_into: None,
+                granularity: None,
+                root_cause_key: None,
+                appends_to: None,
             },
         )
         .unwrap();
@@ -3918,4 +3941,469 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
     assert_eq!(node.methods["DELETE"].request_count, 1);
     assert_eq!(node.methods["DELETE"].last_status, Some(200));
     assert_eq!(node.unprobed_methods(), vec!["PATCH"]);
+}
+
+#[test]
+fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_replay() {
+    use crate::model::{
+        FindingCurationPatch, FindingGranularity, FindingInstance, InstanceVerificationStatus,
+        MAX_FINDING_INSTANCES, can_auto_append_to_primary, extract_single_finding_origin,
+        matches_same_root_cause, normalize_web_origin_url, validate_root_cause_key,
+    };
+
+    // 1. Exact Web Origin normalization: port preservation (:3333 vs :18080), default ports,
+    //    IPv6 brackets, punycode IDN, and rejection of `*` / bare paths / org: / cidr: / "a.com,b.com".
+    assert_eq!(
+        normalize_web_origin_url("HTTP://Example.COM:80/auth/login?x=1").as_deref(),
+        Some("http://example.com")
+    );
+    assert_eq!(
+        normalize_web_origin_url("https://[::1]:443/v1").as_deref(),
+        Some("https://[::1]")
+    );
+    assert_eq!(
+        normalize_web_origin_url("http://[::1]:3333/v1").as_deref(),
+        Some("http://[::1]:3333")
+    );
+    assert_eq!(
+        normalize_web_origin_url("https://例え.テスト:443/api").as_deref(),
+        Some("https://xn--r8jz45g.xn--zckzah")
+    );
+    assert!(normalize_web_origin_url("a.com,b.com").is_none());
+    assert!(normalize_web_origin_url("https://*.acme.com").is_none());
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_default_case(&temp.path().join("case-84"));
+    let art1 = store
+        .store_artifact(ActorRole::Worker, "w1", "application/json", "ev1", b"{}")
+        .unwrap();
+    let art2 = store
+        .store_artifact(ActorRole::Worker, "w2", "application/json", "ev2", b"{}")
+        .unwrap();
+    let ver_art = store
+        .store_artifact(ActorRole::Verifier, "ver-1", "text/plain", "ver", b"ok")
+        .unwrap();
+
+    let mk_spec = |url: &str| VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: url.into(),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("ok".into()),
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+    };
+    let mk_finding = |id: &str,
+                      target: &str,
+                      url: &str,
+                      class: FindingClass,
+                      gran: FindingGranularity,
+                      rck: Option<&str>| Finding {
+        id: id.into(),
+        title: format!("Title {id}"),
+        class,
+        severity_candidate: SeverityCandidate::Medium,
+        cwe: None,
+        target: target.into(),
+        summary: "summary".into(),
+        impact: "impact".into(),
+        remediation: None,
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: [art1.hash.clone()].into(),
+        verification: mk_spec(url),
+        status: FindingStatus::Verified,
+        proposed_by: "worker-1".into(),
+        proposed_at_revision: 1,
+        verifications: Vec::new(),
+        signoff: None,
+        granularity: gran,
+        root_cause_key: rck.map(ToOwned::to_owned),
+        appends_to: None,
+        instances: Vec::new(),
+    };
+
+    let f_3333_a = mk_finding(
+        "f-cors-a",
+        "http://127.0.0.1:3333/auth/login",
+        "http://127.0.0.1:3333/auth/login",
+        FindingClass::WebApi,
+        FindingGranularity::OriginConfig,
+        Some("origin://http://127.0.0.1:3333#cors-credentialed-reflection"),
+    );
+    let f_3333_b = mk_finding(
+        "f-cors-b",
+        "http://127.0.0.1:3333/v1/projects",
+        "http://127.0.0.1:3333/v1/projects",
+        FindingClass::CloudInfraMisconfig,
+        FindingGranularity::OriginConfig,
+        Some("origin://http://127.0.0.1:3333#cors-credentialed-reflection"),
+    );
+    assert!(can_auto_append_to_primary(&f_3333_a, &f_3333_b));
+
+    // Distinct port `:18080`, `EndpointLogic`, incompatible `FindingClass`, `"a.com,b.com"`,
+    // `*`, `/bare`, `org:`, `cidr:` MUST NEVER match or auto-append!
+    let f_18080 = mk_finding(
+        "f-18080",
+        "http://127.0.0.1:18080/v1/projects",
+        "http://127.0.0.1:18080/v1/projects",
+        FindingClass::WebApi,
+        FindingGranularity::OriginConfig,
+        Some("origin://http://127.0.0.1:18080#cors-credentialed-reflection"),
+    );
+    assert!(!matches_same_root_cause(&f_3333_a, &f_18080));
+
+    let f_endpoint_logic = mk_finding(
+        "f-ep",
+        "http://127.0.0.1:3333/v1/projects",
+        "http://127.0.0.1:3333/v1/projects",
+        FindingClass::WebApi,
+        FindingGranularity::EndpointLogic,
+        Some("origin://http://127.0.0.1:3333#cors-credentialed-reflection"),
+    );
+    assert!(!matches_same_root_cause(&f_3333_a, &f_endpoint_logic));
+
+    let f_incompatible_class = mk_finding(
+        "f-sqli",
+        "http://127.0.0.1:3333/v1/projects",
+        "http://127.0.0.1:3333/v1/projects",
+        FindingClass::Injection,
+        FindingGranularity::OriginConfig,
+        Some("origin://http://127.0.0.1:3333#cors-credentialed-reflection"),
+    );
+    assert!(!matches_same_root_cause(&f_3333_a, &f_incompatible_class));
+
+    for bad_target in [
+        "a.com,b.com",
+        "https://a.com,https://b.com",
+        "*",
+        "*.acme.com",
+        "/api/v1/projects",
+        "org:acme",
+        "cidr:10.0.0.0/8",
+        "repo:backend",
+        "binary:daemon",
+    ] {
+        let probe = mk_finding(
+            "f-bad-tgt",
+            bad_target,
+            "http://127.0.0.1:3333/v1/projects",
+            FindingClass::WebApi,
+            FindingGranularity::OriginConfig,
+            None,
+        );
+        assert!(
+            extract_single_finding_origin(&probe).is_none(),
+            "non-concrete or multi-host target '{bad_target}' must yield None origin"
+        );
+    }
+    assert!(validate_root_cause_key("bad://http://127.0.0.1:3333#cors", None, None).is_err());
+    assert!(
+        validate_root_cause_key(
+            "origin://http://127.0.0.1:3333/extra/path#cors",
+            Some(FindingGranularity::OriginConfig),
+            Some("http://127.0.0.1:3333")
+        )
+        .is_err()
+    );
+
+    // 2. Propose & verify primary finding (`Medium`), append `Unverified` child instance (`High`),
+    //    prove Truth Gate #2 blocks severity escalation before instance verification, then allow
+    //    monotonic escalation after independent Verifier receipt!
+    store
+        .propose_finding(ActorRole::Worker, "worker-1", f_3333_a.clone())
+        .unwrap();
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "verifier-1",
+            VerificationReceipt {
+                id: "ver-root".into(),
+                finding_id: "f-cors-a".into(),
+                verifier_id: "verifier-1".into(),
+                verifier_model: None,
+                verification_hash: Some(f_3333_a.verification.canonical_hash()),
+                outcome: VerificationOutcome::Verified,
+                summary: "root verified".into(),
+                artifact_hashes: [ver_art.hash.clone()].into(),
+                verified_at_ms: 10,
+            },
+        )
+        .unwrap();
+
+    let inst_spec = mk_spec("http://127.0.0.1:3333/auth/refresh");
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "worker-2",
+            "f-cors-a",
+            FindingInstance {
+                id: "inst-refresh".into(),
+                location: "http://127.0.0.1:3333/auth/refresh".into(),
+                symptom: "Refresh token leaked over CORS".into(),
+                artifact_hashes: [art2.hash.clone()].into(),
+                verification: Some(inst_spec.clone()),
+                status: InstanceVerificationStatus::Verified, // must be forced to Unverified!
+                severity_candidate: Some(SeverityCandidate::High),
+                proposed_by: "worker-2".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+    let st_after_append = store.read_arc().unwrap();
+    assert_eq!(
+        st_after_append.findings["f-cors-a"].instances[0].status,
+        InstanceVerificationStatus::Unverified,
+        "appended instance must enter strictly as Unverified even on a Verified parent"
+    );
+    assert!(
+        store
+            .escalate_finding_severity(
+                ActorRole::Verifier,
+                "verifier-2",
+                "f-cors-a",
+                "inst-refresh",
+                SeverityCandidate::Medium,
+                SeverityCandidate::High,
+                "premature escalation before instance verification",
+            )
+            .is_err(),
+        "Unverified instance must never escalate parent severity"
+    );
+
+    // Self-verification by `worker-2` is rejected; independent `verifier-2` succeeds -> escalate!
+    assert!(
+        store
+            .verify_finding_instance(
+                ActorRole::Verifier,
+                "worker-2",
+                "f-cors-a",
+                "inst-refresh",
+                VerificationReceipt {
+                    id: "ver-self-inst".into(),
+                    finding_id: "f-cors-a".into(),
+                    verifier_id: "worker-2".into(),
+                    verifier_model: None,
+                    verification_hash: Some(inst_spec.canonical_hash()),
+                    outcome: VerificationOutcome::Verified,
+                    summary: "self".into(),
+                    artifact_hashes: [ver_art.hash.clone()].into(),
+                    verified_at_ms: 11,
+                },
+            )
+            .is_err()
+    );
+    store
+        .verify_finding_instance(
+            ActorRole::Verifier,
+            "verifier-2",
+            "f-cors-a",
+            "inst-refresh",
+            VerificationReceipt {
+                id: "ver-inst-ok".into(),
+                finding_id: "f-cors-a".into(),
+                verifier_id: "verifier-2".into(),
+                verifier_model: None,
+                verification_hash: Some(inst_spec.canonical_hash()),
+                outcome: VerificationOutcome::Verified,
+                summary: "instance verified".into(),
+                artifact_hashes: [ver_art.hash.clone()].into(),
+                verified_at_ms: 12,
+            },
+        )
+        .unwrap();
+    store
+        .escalate_finding_severity(
+            ActorRole::Verifier,
+            "verifier-2",
+            "f-cors-a",
+            "inst-refresh",
+            SeverityCandidate::Medium,
+            SeverityCandidate::High,
+            "Verified refresh-token exposure instance",
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-cors-a"].severity_candidate,
+        SeverityCandidate::High
+    );
+    // Severity downgrade (`High -> Low`) is strictly rejected!
+    assert!(
+        store
+            .escalate_finding_severity(
+                ActorRole::Verifier,
+                "verifier-2",
+                "f-cors-a",
+                "inst-refresh",
+                SeverityCandidate::High,
+                SeverityCandidate::Low,
+                "attempt downgrade",
+            )
+            .is_err()
+    );
+
+    // 3. Enforce hard 64-instance cap (`MAX_FINDING_INSTANCES`) and lossless `detach_finding_instance`!
+    for idx in 2..=MAX_FINDING_INSTANCES {
+        store
+            .append_finding_instance(
+                ActorRole::Worker,
+                "worker-bulk",
+                "f-cors-a",
+                FindingInstance {
+                    id: format!("inst-{idx}"),
+                    location: format!("http://127.0.0.1:3333/r/{idx}"),
+                    symptom: format!("route {idx}"),
+                    artifact_hashes: [art1.hash.clone()].into(),
+                    verification: None,
+                    status: InstanceVerificationStatus::Unverified,
+                    severity_candidate: None,
+                    proposed_by: "worker-bulk".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-cors-a"]
+            .instances
+            .len(),
+        64
+    );
+    assert!(
+        store
+            .append_finding_instance(
+                ActorRole::Worker,
+                "worker-bulk",
+                "f-cors-a",
+                FindingInstance {
+                    id: "inst-65-overflow".into(),
+                    location: "http://127.0.0.1:3333/r/65".into(),
+                    symptom: "overflow".into(),
+                    artifact_hashes: [art1.hash.clone()].into(),
+                    verification: None,
+                    status: InstanceVerificationStatus::Unverified,
+                    severity_candidate: None,
+                    proposed_by: "worker-bulk".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                },
+            )
+            .is_err(),
+        "65th instance must be rejected by strict apply"
+    );
+
+    let after_detach = store
+        .detach_finding_instance(
+            None,
+            ActorRole::Operator,
+            "operator",
+            "f-cors-a",
+            "inst-2",
+            "f-detached-2",
+            "split out route 2",
+        )
+        .unwrap();
+    assert_eq!(after_detach.findings["f-cors-a"].instances.len(), 63);
+    assert_eq!(
+        after_detach.findings["f-detached-2"].granularity,
+        FindingGranularity::EndpointLogic
+    );
+    assert!(
+        after_detach.findings["f-detached-2"]
+            .root_cause_key
+            .is_none()
+    );
+
+    // 4. `Signed` immutability: Curator/Worker CANNOT merge into or append onto a `Signed` finding,
+    //    and `curate_finding_cas` converts concurrent `Signed` target merges into `appends_to`!
+    let pre_sign_rev = after_detach.revision;
+    store
+        .propose_finding(ActorRole::Worker, "worker-3", f_3333_b.clone())
+        .unwrap();
+    let rev_before_op_sign = store.read_arc().unwrap().revision;
+    store
+        .sign_finding_latest("f-cors-a", true, "Operator signed root cause")
+        .unwrap();
+    let signed_snapshot = store.read_arc().unwrap().findings["f-cors-a"].clone();
+    assert!(
+        store
+            .curate_finding(
+                ActorRole::Curator,
+                "curator-1",
+                FindingCurationPatch {
+                    finding_id: "f-cors-b".into(),
+                    merged_into: Some("f-cors-a".into()),
+                    archive_reason: Some("try mutating signed".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "direct Curator merged_into onto Signed finding must be denied"
+    );
+    assert!(
+        store
+            .append_finding_instance(
+                ActorRole::Worker,
+                "worker-3",
+                "f-cors-a",
+                FindingInstance {
+                    id: "inst-after-sign".into(),
+                    location: "http://127.0.0.1:3333/after-sign".into(),
+                    symptom: "after sign".into(),
+                    artifact_hashes: [art2.hash.clone()].into(),
+                    verification: None,
+                    status: InstanceVerificationStatus::Unverified,
+                    severity_candidate: None,
+                    proposed_by: "worker-3".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                },
+            )
+            .is_err(),
+        "Worker cannot append directly onto Signed finding"
+    );
+    // Simulate stale Curator snapshot (`rev_before_op_sign`) racing with Operator signoff:
+    let cas_st = store
+        .curate_finding_cas(
+            rev_before_op_sign,
+            ActorRole::Curator,
+            "curator-1",
+            FindingCurationPatch {
+                finding_id: "f-cors-b".into(),
+                merged_into: Some("f-cors-a".into()),
+                archive_reason: Some("stale merge".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let _ = pre_sign_rev;
+    assert_eq!(
+        cas_st.findings["f-cors-a"], signed_snapshot,
+        "Signed finding must remain 100% untouched after concurrent Curator CAS!"
+    );
+    assert_eq!(
+        cas_st.findings["f-cors-b"].appends_to.as_deref(),
+        Some("f-cors-a"),
+        "Concurrent merge onto Signed finding must degrade to `appends_to`"
+    );
+
+    // 5. Full fresh replay equivalence (`*replayed == *live_state`) & legacy pre-#84 JSON compat!
+    let copy_dir = temp.path().join("case-84-replayed");
+    std::fs::create_dir_all(&copy_dir).unwrap();
+    std::fs::copy(
+        store.directory().join("events.jsonl"),
+        copy_dir.join("events.jsonl"),
+    )
+    .unwrap();
+    let replayed = CaseStore::new(&copy_dir).read_arc().unwrap();
+    assert_eq!(
+        *replayed, *cas_st,
+        "full replay of all #84 finding/instance events must match live state byte-for-byte"
+    );
 }

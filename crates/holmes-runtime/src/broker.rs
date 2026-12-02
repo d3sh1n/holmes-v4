@@ -2646,15 +2646,60 @@ impl RuntimeBroker {
         verifier_model: Option<String>,
         finding_id: &str,
     ) -> Result<VerificationReceipt> {
+        self.run_verification_target(verifier_id, verifier_model, finding_id, None)
+            .await
+    }
+
+    /// Independently replay and verify a child `FindingInstance` (`#84` Truth Gate #2),
+    /// escalating parent `severity_candidate` monotonically ONLY if the instance passes
+    /// verification and the parent finding is not Operator-Signed.
+    pub async fn run_instance_verification(
+        &self,
+        verifier_id: &str,
+        verifier_model: Option<String>,
+        finding_id: &str,
+        instance_id: &str,
+    ) -> Result<VerificationReceipt> {
+        self.run_verification_target(verifier_id, verifier_model, finding_id, Some(instance_id))
+            .await
+    }
+
+    async fn run_verification_target(
+        &self,
+        verifier_id: &str,
+        verifier_model: Option<String>,
+        raw_finding_id: &str,
+        instance_id: Option<&str>,
+    ) -> Result<VerificationReceipt> {
         let state = self.store.read_arc()?;
         let finding = state
             .findings
-            .get(finding_id)
-            .ok_or_else(|| RuntimeError::Denied(format!("unknown finding '{finding_id}'")))?
+            .get(raw_finding_id)
+            .ok_or_else(|| RuntimeError::Denied(format!("unknown finding '{raw_finding_id}'")))?
             .clone();
-        let spec_hash = finding.verification.canonical_hash();
+        let target_spec: VerificationSpec = match instance_id {
+            Some(iid) => {
+                let inst = finding
+                    .instances
+                    .iter()
+                    .find(|i| i.id == iid)
+                    .ok_or_else(|| {
+                        RuntimeError::Denied(format!(
+                            "unknown instance '{iid}' on finding '{raw_finding_id}'"
+                        ))
+                    })?;
+                inst.verification.clone().ok_or_else(|| {
+                    RuntimeError::Denied(format!(
+                        "instance '{iid}' on finding '{raw_finding_id}' has no VerificationSpec"
+                    ))
+                })?
+            }
+            None => finding.verification.clone(),
+        };
+        let spec_hash = target_spec.canonical_hash();
+        let finding_id: (&str, Option<&str>) = (raw_finding_id, instance_id);
 
-        let (mut outcome, mut summary, raw_report) = match &finding.verification {
+        let (mut outcome, mut summary, raw_report) = match &target_spec {
             VerificationSpec::HttpReplay {
                 method,
                 url,
@@ -3537,21 +3582,36 @@ impl RuntimeBroker {
             },
         };
 
-        // Re-read current finding spec before committing receipt (#47.1 race guard).
+        // Re-read current finding/instance spec before committing receipt (#47.1 race guard).
+        let (finding_id, instance_id) = finding_id;
         if outcome != VerificationOutcome::Inconclusive
             && let Ok(latest) = self.store.read_arc()
             && let Some(cur_finding) = latest.findings.get(finding_id)
-            && cur_finding.verification.canonical_hash() != spec_hash
         {
-            outcome = VerificationOutcome::Inconclusive;
-            summary.push_str(" [inconclusive: finding verification spec changed concurrently]");
+            let latest_hash_matches = match instance_id {
+                Some(iid) => cur_finding
+                    .instances
+                    .iter()
+                    .find(|i| i.id == iid)
+                    .and_then(|i| i.verification.as_ref())
+                    .is_some_and(|s| s.canonical_hash() == spec_hash),
+                None => cur_finding.verification.canonical_hash() == spec_hash,
+            };
+            if !latest_hash_matches {
+                outcome = VerificationOutcome::Inconclusive;
+                summary.push_str(" [inconclusive: verification spec changed concurrently]");
+            }
         }
 
+        let artifact_src = match instance_id {
+            Some(iid) => format!("verify:{finding_id}:{iid}"),
+            None => format!("verify:{finding_id}"),
+        };
         let report_meta = self.store.store_artifact(
             ActorRole::Verifier,
             verifier_id,
             "application/json",
-            format!("verify:{finding_id}"),
+            artifact_src,
             &serde_json::to_vec_pretty(&raw_report)?,
         )?;
         let receipt = VerificationReceipt {
@@ -3565,9 +3625,46 @@ impl RuntimeBroker {
             artifact_hashes: [report_meta.hash].into(),
             verified_at_ms: now_ms(),
         };
-        let updated =
-            self.store
-                .verify_finding(ActorRole::Verifier, verifier_id, receipt.clone())?;
+        let updated = match instance_id {
+            Some(iid) => {
+                let mut st = self.store.verify_finding_instance(
+                    ActorRole::Verifier,
+                    verifier_id,
+                    finding_id,
+                    iid,
+                    receipt.clone(),
+                )?;
+                if receipt.outcome == VerificationOutcome::Verified
+                    && let Some(cur_f) = st.findings.get(finding_id)
+                    && cur_f.status != FindingStatus::Signed
+                    && let Some(cur_inst) = cur_f.instances.iter().find(|i| i.id == iid)
+                    && cur_inst.status == holmes_kernel::InstanceVerificationStatus::Verified
+                    && let Some(inst_sev) = cur_inst.severity_candidate
+                    && inst_sev.severity_rank() > cur_f.severity_candidate.severity_rank()
+                {
+                    let from_sev = cur_f.severity_candidate;
+                    let esc_reason = format!(
+                        "Escalated monotonically by independently verified instance '{iid}' at {}",
+                        cur_inst.location
+                    );
+                    if let Ok(esc_st) = self.store.escalate_finding_severity(
+                        ActorRole::Verifier,
+                        verifier_id,
+                        finding_id,
+                        iid,
+                        from_sev,
+                        inst_sev,
+                        esc_reason,
+                    ) {
+                        st = esc_st;
+                    }
+                }
+                st
+            }
+            None => self
+                .store
+                .verify_finding(ActorRole::Verifier, verifier_id, receipt.clone())?,
+        };
         let new_status = updated
             .findings
             .get(finding_id)
@@ -3597,16 +3694,20 @@ impl RuntimeBroker {
         &self,
         verifier_id: &str,
         verifier_model: Option<String>,
-        finding_id: &str,
+        (finding_id, instance_id): (&str, Option<&str>),
         verification_hash: Option<String>,
         summary: String,
         report_json: serde_json::Value,
     ) -> Result<VerificationReceipt> {
+        let artifact_src = match instance_id {
+            Some(iid) => format!("verify:{finding_id}:{iid}"),
+            None => format!("verify:{finding_id}"),
+        };
         let report_meta = self.store.store_artifact(
             ActorRole::Verifier,
             verifier_id,
             "application/json",
-            format!("verify:{finding_id}"),
+            artifact_src,
             &serde_json::to_vec_pretty(&report_json)?,
         )?;
         let receipt = VerificationReceipt {
@@ -3620,9 +3721,18 @@ impl RuntimeBroker {
             artifact_hashes: [report_meta.hash].into(),
             verified_at_ms: now_ms(),
         };
-        let updated =
-            self.store
-                .verify_finding(ActorRole::Verifier, verifier_id, receipt.clone())?;
+        let updated = match instance_id {
+            Some(iid) => self.store.verify_finding_instance(
+                ActorRole::Verifier,
+                verifier_id,
+                finding_id,
+                iid,
+                receipt.clone(),
+            )?,
+            None => self
+                .store
+                .verify_finding(ActorRole::Verifier, verifier_id, receipt.clone())?,
+        };
         let _ = self.events.send(RuntimeEvent::CaseUpdated {
             case_id: updated.case_id.clone(),
             revision: updated.revision,

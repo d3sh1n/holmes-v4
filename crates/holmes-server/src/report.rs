@@ -2,7 +2,8 @@
 //! consolidated AssetProgram reports, JSON, and SARIF 2.1.0.
 
 use holmes_kernel::{
-    AssetProgram, CaseState, CaseStore, Finding, FindingStatus, SeverityCandidate, VerificationSpec,
+    AssetProgram, CaseState, CaseStore, Finding, FindingGranularity, FindingStatus,
+    InstanceVerificationStatus, SeverityCandidate, VerificationSpec,
 };
 use serde_json::{Value, json};
 
@@ -565,6 +566,22 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
     val
 }
 
+fn collect_all_finding_artifact_hashes(f: &Finding) -> std::collections::BTreeSet<String> {
+    let mut all = f.artifact_hashes.clone();
+    for inst in &f.instances {
+        all.extend(inst.artifact_hashes.iter().cloned());
+    }
+    all
+}
+
+fn instance_status_label(s: InstanceVerificationStatus) -> &'static str {
+    match s {
+        InstanceVerificationStatus::Verified => "VERIFIED",
+        InstanceVerificationStatus::Unverified => "UNVERIFIED",
+        InstanceVerificationStatus::Falsified => "FALSIFIED",
+    }
+}
+
 pub fn finding_for_json_export(f: &Finding, include_secrets: bool) -> Value {
     finding_for_json_export_with_store(f, None, include_secrets)
 }
@@ -576,7 +593,8 @@ pub fn finding_for_json_export_with_store(
 ) -> Value {
     let mut val = serde_json::to_value(f).unwrap_or(Value::Null);
     if !include_secrets && let Some(obj) = val.as_object_mut() {
-        let harvested = harvest_artifact_secret_literals(store, &f.artifact_hashes);
+        let all_hashes = collect_all_finding_artifact_hashes(f);
+        let harvested = harvest_artifact_secret_literals(store, &all_hashes);
         for str_field in ["title", "target", "summary", "impact", "remediation"] {
             if let Some(raw_s) = obj
                 .get(str_field)
@@ -617,6 +635,50 @@ pub fn finding_for_json_export_with_store(
         let mut spec_val = serialize_verification_for_export(&f.verification, false);
         scrub_harvested_literals_in_value(&mut spec_val, &harvested);
         obj.insert("verification".into(), spec_val);
+
+        if let Some(inst_arr) = obj.get_mut("instances").and_then(Value::as_array_mut) {
+            for (idx, inst_val) in inst_arr.iter_mut().enumerate() {
+                let Some(iobj) = inst_val.as_object_mut() else {
+                    continue;
+                };
+                for inst_field in ["location", "symptom"] {
+                    if let Some(raw_s) = iobj
+                        .get(inst_field)
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                    {
+                        let redacted = scrub_harvested_literals(
+                            redact_inline_credentials_in_text(&raw_s),
+                            &harvested,
+                        );
+                        iobj.insert(inst_field.into(), Value::String(redacted));
+                    }
+                }
+                if let Some(iverifs) = iobj.get_mut("verifications").and_then(Value::as_array_mut) {
+                    for iv in iverifs.iter_mut() {
+                        if let Some(ivobj) = iv.as_object_mut()
+                            && let Some(sum) = ivobj
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        {
+                            let redacted = scrub_harvested_literals(
+                                redact_inline_credentials_in_text(&sum),
+                                &harvested,
+                            );
+                            ivobj.insert("summary".into(), Value::String(redacted));
+                        }
+                    }
+                }
+                if let Some(orig_inst) = f.instances.get(idx)
+                    && let Some(ref ispec) = orig_inst.verification
+                {
+                    let mut ispec_val = serialize_verification_for_export(ispec, false);
+                    scrub_harvested_literals_in_value(&mut ispec_val, &harvested);
+                    iobj.insert("verification".into(), ispec_val);
+                }
+            }
+        }
     }
     val
 }
@@ -778,10 +840,11 @@ fn render_finding_markdown(
     store: Option<&CaseStore>,
     opts: ReportExportOptions,
 ) {
+    let all_hashes = collect_all_finding_artifact_hashes(f);
     let harvested = if opts.include_secrets {
         Vec::new()
     } else {
-        harvest_artifact_secret_literals(store, &f.artifact_hashes)
+        harvest_artifact_secret_literals(store, &all_hashes)
     };
     let maybe_redact = |s: &str| -> String {
         if opts.include_secrets {
@@ -799,6 +862,21 @@ fn render_finding_markdown(
     ));
     out.push_str(&format!("- **ID**: `{}`\n", f.id));
     out.push_str(&format!("- **Target**: `{}`\n", maybe_redact(&f.target)));
+    if f.granularity != FindingGranularity::EndpointLogic || f.root_cause_key.is_some() {
+        out.push_str(&format!(
+            "- **Root-Cause Granularity**: `{:?}`{}\n",
+            f.granularity,
+            f.root_cause_key
+                .as_deref()
+                .map(|k| format!(" (`{}`)", maybe_redact(k)))
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(ref parent_id) = f.appends_to {
+        out.push_str(&format!(
+            "- **Pending Append To Signed Finding**: `{parent_id}` (awaiting Operator confirmation)\n"
+        ));
+    }
     if let Some(cwe) = &f.cwe {
         out.push_str(&format!("- **CWE**: `{cwe}`\n"));
     }
@@ -815,6 +893,28 @@ fn render_finding_markdown(
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    if !f.instances.is_empty() {
+        out.push_str(&format!(
+            "\n#### Affected Instances ({})\n\n",
+            f.instances.len()
+        ));
+        for inst in &f.instances {
+            let inst_arts = inst
+                .artifact_hashes
+                .iter()
+                .map(|h| format!("`{}`", &h[..12.min(h.len())]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "- **[{}]** `{}` — `{}`: {} (artifacts: {})\n",
+                instance_status_label(inst.status),
+                inst.id,
+                maybe_redact(&inst.location),
+                maybe_redact(&inst.symptom),
+                inst_arts
+            ));
+        }
+    }
 
     // Inline raw HTTP Request / Response or Shell PoC packets (redacted by default unless `include_secrets=true`).
     if let Some(st) = store {
@@ -1064,10 +1164,11 @@ pub fn sarif_report_with_store_and_options(
         .values()
         .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
         .map(|f| {
+            let all_hashes = collect_all_finding_artifact_hashes(f);
             let harvested = if opts.include_secrets {
                 Vec::new()
             } else {
-                harvest_artifact_secret_literals(store, &f.artifact_hashes)
+                harvest_artifact_secret_literals(store, &all_hashes)
             };
             let redact_if_needed = |s: &str| -> String {
                 if opts.include_secrets {
@@ -1081,6 +1182,36 @@ pub fn sarif_report_with_store_and_options(
                 SeverityCandidate::Medium => "warning",
                 SeverityCandidate::Low | SeverityCandidate::Info => "note",
             };
+            let mut locations = vec![json!({
+                "physicalLocation": {
+                    "artifactLocation": { "uri": redact_if_needed(&f.target) }
+                }
+            })];
+            let mut exported_instances = Vec::with_capacity(f.instances.len());
+            for inst in &f.instances {
+                let red_loc = redact_if_needed(&inst.location);
+                let red_sym = redact_if_needed(&inst.symptom);
+                locations.push(json!({
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": red_loc }
+                    },
+                    "message": {
+                        "text": format!(
+                            "[{}] {}: {}",
+                            instance_status_label(inst.status),
+                            inst.id,
+                            red_sym
+                        )
+                    }
+                }));
+                exported_instances.push(json!({
+                    "id": inst.id,
+                    "status": inst.status,
+                    "location": redact_if_needed(&inst.location),
+                    "symptom": red_sym,
+                    "artifact_hashes": inst.artifact_hashes,
+                }));
+            }
             json!({
                 "ruleId": format!("holmes/{:?}", f.class).to_ascii_lowercase(),
                 "level": level,
@@ -1092,18 +1223,18 @@ pub fn sarif_report_with_store_and_options(
                         redact_if_needed(&f.summary)
                     )
                 },
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": { "uri": redact_if_needed(&f.target) }
-                    }
-                }],
+                "locations": locations,
                 "properties": {
                     "finding_id": f.id,
                     "status": f.status,
+                    "granularity": f.granularity,
+                    "root_cause_key": f.root_cause_key.as_deref().map(redact_if_needed),
+                    "appends_to": f.appends_to,
                     "severity_candidate": f.severity_candidate,
                     "cwe": f.cwe,
                     "impact": redact_if_needed(&f.impact),
                     "artifact_hashes": f.artifact_hashes,
+                    "instances": exported_instances,
                     "verification_receipts": f.verifications.len(),
                 }
             })

@@ -228,6 +228,28 @@ pub enum Event {
         approved: bool,
         reason: String,
     },
+    FindingInstanceAppended {
+        finding_id: String,
+        instance: crate::model::FindingInstance,
+    },
+    FindingInstanceVerified {
+        finding_id: String,
+        instance_id: String,
+        receipt: VerificationReceipt,
+    },
+    FindingSeverityEscalated {
+        finding_id: String,
+        instance_id: String,
+        from: crate::model::SeverityCandidate,
+        to: crate::model::SeverityCandidate,
+        reason: String,
+    },
+    FindingInstanceDetached {
+        finding_id: String,
+        instance_id: String,
+        new_finding_id: String,
+        reason: String,
+    },
 
     // --- Cross-Case Prior Memory ---
     MindPalaceLinked {
@@ -273,6 +295,10 @@ impl Event {
             Self::FindingCurated { .. } => "finding_curated",
             Self::FindingVerified { .. } => "finding_verified",
             Self::FindingSigned { .. } => "finding_signed",
+            Self::FindingInstanceAppended { .. } => "finding_instance_appended",
+            Self::FindingInstanceVerified { .. } => "finding_instance_verified",
+            Self::FindingSeverityEscalated { .. } => "finding_severity_escalated",
+            Self::FindingInstanceDetached { .. } => "finding_instance_detached",
             Self::MindPalaceLinked { .. } => "mind_palace_linked",
             Self::EpisodicCardImported { .. } => "episodic_card_imported",
         }

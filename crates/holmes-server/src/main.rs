@@ -661,6 +661,7 @@ async fn run_eval_ablation_cli(flags: Vec<String>) -> Result<(), Box<dyn std::er
         // (a second attempt) only exists when the first one runs out of turns.
         max_turns_per_intent: if cli.scripted { 12 } else { 30 },
         enable_strategist: cli.enable_strategist && !cli.scripted,
+        enable_auto_curator: cli.enable_auto_curator && !cli.scripted,
         enable_proxy: cli.enable_proxy,
         work_dir: out_root.clone(),
         llm,

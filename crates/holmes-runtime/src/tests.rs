@@ -400,6 +400,10 @@ async fn multi_domain_verification_runner_promotes_verified_and_falsifies_fake_f
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -448,6 +452,10 @@ async fn multi_domain_verification_runner_promotes_verified_and_falsifies_fake_f
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -1267,6 +1275,10 @@ async fn verifier_replays_state_changing_requests_only_with_approval() {
                     proposed_at_revision: 0,
                     verifications: Vec::new(),
                     signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
                 },
             )
             .unwrap();
@@ -2204,6 +2216,10 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                     proposed_at_revision: 0,
                     verifications: Vec::new(),
                     signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
                 },
             )
             .unwrap();
@@ -2289,6 +2305,10 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -2333,6 +2353,10 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -2758,6 +2782,10 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -2804,6 +2832,10 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -2850,6 +2882,10 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -3153,6 +3189,10 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
                     proposed_at_revision: 0,
                     verifications: Vec::new(),
                     signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
                 },
             )
             .unwrap();
@@ -3232,6 +3272,10 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -3572,6 +3616,10 @@ async fn wave2_round3_plaintext_connect_smuggle_sms_unicode_xss_marker_and_opena
                     proposed_at_revision: 0,
                     verifications: Vec::new(),
                     signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
                 },
             )
             .unwrap();
@@ -3734,6 +3782,10 @@ async fn issue_85_verifier_blocks_bac_error_status_and_ignored_path_id_while_ver
                     proposed_at_revision: 0,
                     verifications: Vec::new(),
                     signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
                 },
             )
             .unwrap();

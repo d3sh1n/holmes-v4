@@ -1553,6 +1553,10 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -1609,6 +1613,10 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -2693,6 +2701,10 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -2736,6 +2748,10 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -3326,6 +3342,10 @@ async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_gua
                 proposed_at_revision: 0,
                 verifications: Vec::new(),
                 signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
             },
         )
         .unwrap();
@@ -3679,5 +3699,357 @@ async fn wave4_round3_multi_case_recon_delete_sync_report_precision_cidr_scrub_a
         "MCP env secret leaked in GET /api/settings/mcp: {mcp_get}"
     );
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes() {
+    use holmes_kernel::{
+        ActorRole, BoundaryPolicy, CaseStore, Finding, FindingClass, FindingGranularity,
+        FindingInstance, FindingStatus, InstanceVerificationStatus, SeverityCandidate, TargetSpec,
+        VerificationOutcome, VerificationReceipt, VerificationSpec,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let mp_index_path = state.mind_palace_dir().join("index.json");
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let create_resp: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-report-84",
+            "objective": "Verify #84 reports, redaction, Mind Palace & detach API",
+            "targets": [{ "kind": "web_origin", "origin": "https://api.internal-corp.test:3333" }],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(create_resp["case_id"], "case-report-84");
+
+    let case_dir = temp.path().join("case-report-84");
+    let store = CaseStore::new(&case_dir);
+    let secret_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "http_capture",
+            br#"{"request":{"method":"GET","url":"https://api.internal-corp.test:3333/v1/keys"},"response":{"status":200,"body":"{\"api_secret\":\"inst-harvested-secret-556677\"}"}}"#,
+        )
+        .unwrap();
+    let ver_art = store
+        .store_artifact(ActorRole::Verifier, "ver-1", "text/plain", "ver", b"ok")
+        .unwrap();
+
+    let spec_root = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: "https://api.internal-corp.test:3333/auth/login".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("ok".into()),
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+    };
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w1",
+            Finding {
+                id: "f-root-cors".into(),
+                title: "Origin-wide credentialed CORS reflection".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: Some("CWE-942".into()),
+                target: "https://api.internal-corp.test:3333/auth/login".into(),
+                summary: "Global CORS middleware reflects arbitrary Origin".into(),
+                impact: "Cross-origin credentialed read".into(),
+                remediation: Some("Restrict Access-Control-Allow-Origin allowlist".into()),
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [ver_art.hash.clone()].into(),
+                verification: spec_root.clone(),
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some(
+                    "origin://https://api.internal-corp.test:3333#cors-reflection".into(),
+                ),
+                appends_to: None,
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "verifier-1",
+            VerificationReceipt {
+                id: "ver-root-84".into(),
+                finding_id: "f-root-cors".into(),
+                verifier_id: "verifier-1".into(),
+                verifier_model: None,
+                verification_hash: Some(spec_root.canonical_hash()),
+                outcome: VerificationOutcome::Verified,
+                summary: "Verified root".into(),
+                artifact_hashes: [ver_art.hash.clone()].into(),
+                verified_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+    // Append 1 Verified instance + 1 Unverified instance containing inline + artifact-harvested secrets!
+    let inst1_spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: "https://api.internal-corp.test:3333/v1/projects/9988".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("ok".into()),
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+    };
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "w2",
+            "f-root-cors",
+            FindingInstance {
+                id: "inst-verified-1".into(),
+                location: "https://api.internal-corp.test:3333/v1/projects/9988".into(),
+                symptom: "Projects endpoint reflects Origin".into(),
+                artifact_hashes: [ver_art.hash.clone()].into(),
+                verification: Some(inst1_spec.clone()),
+                status: InstanceVerificationStatus::Unverified,
+                severity_candidate: None,
+                proposed_by: "w2".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+    store
+        .verify_finding_instance(
+            ActorRole::Verifier,
+            "verifier-2",
+            "f-root-cors",
+            "inst-verified-1",
+            VerificationReceipt {
+                id: "ver-inst-1".into(),
+                finding_id: "f-root-cors".into(),
+                verifier_id: "verifier-2".into(),
+                verifier_model: None,
+                verification_hash: Some(inst1_spec.canonical_hash()),
+                outcome: VerificationOutcome::Verified,
+                summary: "Instance verified".into(),
+                artifact_hashes: [ver_art.hash.clone()].into(),
+                verified_at_ms: 2,
+            },
+        )
+        .unwrap();
+
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "w3",
+            "f-root-cors",
+            FindingInstance {
+                id: "inst-unverified-2".into(),
+                location: "https://api.internal-corp.test:3333/v1/keys?access_token=tok_secret_inline_999111"
+                    .into(),
+                symptom: "Returned Authorization: Bearer sk_live_secret_token_123456 and inst-harvested-secret-556677"
+                    .into(),
+                artifact_hashes: [secret_art.hash.clone()].into(),
+                verification: None,
+                status: InstanceVerificationStatus::Unverified,
+                severity_candidate: Some(SeverityCandidate::Critical),
+                proposed_by: "w3".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    // 1. Export MD, JSON, and SARIF: verify explicit `[VERIFIED]` vs `[UNVERIFIED]` labels AND
+    //    complete redaction of inline + artifact-harvested secrets across `instances[]`!
+    for fmt in ["md", "json", "sarif"] {
+        let txt = client
+            .get(format!(
+                "{base}/api/cases/case-report-84/report?format={fmt}"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !txt.contains("tok_secret_inline_999111")
+                && !txt.contains("sk_live_secret_token_123456")
+                && !txt.contains("inst-harvested-secret-556677"),
+            "instance secret leaked in {fmt} export: {txt}"
+        );
+        if fmt == "md" {
+            assert!(txt.contains("**[VERIFIED]** `inst-verified-1`"), "{txt}");
+            assert!(
+                txt.contains("**[UNVERIFIED]** `inst-unverified-2`"),
+                "{txt}"
+            );
+        } else if fmt == "json" {
+            let j: Value = serde_json::from_str(&txt).unwrap();
+            let insts = j["findings"][0]["instances"].as_array().unwrap();
+            assert_eq!(insts[0]["status"], "verified");
+            assert_eq!(insts[1]["status"], "unverified");
+        } else {
+            let s: Value = serde_json::from_str(&txt).unwrap();
+            let insts = s["runs"][0]["results"][0]["properties"]["instances"]
+                .as_array()
+                .unwrap();
+            assert_eq!(insts[0]["status"], "verified");
+            assert_eq!(insts[1]["status"], "unverified");
+        }
+    }
+
+    // 2. Detach `inst-unverified-2` via HTTP endpoint -> splits cleanly into standalone Finding!
+    let detach_resp: Value = client
+        .post(format!(
+            "{base}/api/cases/case-report-84/findings/f-root-cors/instances/inst-unverified-2/detach"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "new_finding_id": "f-detached-keys",
+            "reason": "Separate endpoint issue"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detach_resp["new_finding_id"], "f-detached-keys");
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-root-cors"]
+            .instances
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .findings
+            .contains_key("f-detached-keys")
+    );
+
+    // 3. Sign `f-root-cors` -> Mind Palace distills anonymized path templates without raw hostnames!
+    let rev_now = store.read_arc().unwrap().revision;
+    let sign_resp: Value = client
+        .post(format!(
+            "{base}/api/cases/case-report-84/findings/f-root-cors/sign"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": rev_now,
+            "approved": true,
+            "reason": "Confirmed root cause"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sign_resp["mind_palace_published"], json!(true));
+    let mp_txt = std::fs::read_to_string(&mp_index_path).unwrap();
+    assert!(
+        !mp_txt.contains("internal-corp.test"),
+        "raw target hostname leaked into Mind Palace: {mp_txt}"
+    );
+
+    // 4. Propose a pending `appends_to` candidate and confirm append via Operator endpoint!
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w4",
+            Finding {
+                id: "f-pending-append".into(),
+                title: "CORS on /v1/teams".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: None,
+                target: "https://api.internal-corp.test:3333/v1/teams".into(),
+                summary: "Teams route also reflects Origin".into(),
+                impact: "Team list read".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [ver_art.hash].into(),
+                verification: spec_root,
+                status: FindingStatus::Candidate,
+                proposed_by: "w4".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some(
+                    "origin://https://api.internal-corp.test:3333#cors-reflection".into(),
+                ),
+                appends_to: Some("f-root-cors".into()),
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+    let confirm_resp: Value = client
+        .post(format!(
+            "{base}/api/cases/case-report-84/findings/f-pending-append/confirm-append"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(confirm_resp["merged_into"], "f-root-cors");
+    let final_st = store.read_arc().unwrap();
+    assert_eq!(final_st.findings["f-root-cors"].instances.len(), 2);
+    assert_eq!(
+        final_st.findings["f-pending-append"].status,
+        FindingStatus::Rejected
+    );
+
+    let _ = BoundaryPolicy::default();
+    let _ = TargetSpec::WebOrigin {
+        origin: "https://example.com".into(),
+        notes: None,
+    };
     server.abort();
 }

@@ -450,6 +450,31 @@ export const api = {
       }
     ),
 
+  detachFindingInstance: (
+    caseId: string,
+    findingId: string,
+    instanceId: string,
+    expected_revision?: number
+  ) =>
+    request<{
+      revision: number;
+      finding_id: string;
+      detached_instance_id: string;
+      new_finding_id: string;
+    }>(
+      `/api/cases/${encodeURIComponent(caseId)}/findings/${encodeURIComponent(findingId)}/instances/${encodeURIComponent(instanceId)}/detach`,
+      {
+        method: "POST",
+        body: JSON.stringify({ expected_revision }),
+      }
+    ),
+
+  confirmFindingAppend: (caseId: string, findingId: string) =>
+    request<{ revision: number; merged_into: string }>(
+      `/api/cases/${encodeURIComponent(caseId)}/findings/${encodeURIComponent(findingId)}/confirm-append`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+
   exportReport: (
     caseId: string,
     format: "md" | "json" | "sarif",

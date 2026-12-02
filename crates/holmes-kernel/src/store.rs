@@ -1011,6 +1011,183 @@ impl CaseStore {
         self.append_latest(actor, actor_id, Event::FindingCurated { patch })
     }
 
+    /// Snapshot-aware CAS curation (`#84` Step 4): commits `patch` at `expected_revision`,
+    /// or on concurrent ledger advancement re-reads the live `CaseState` to re-verify state
+    /// invariants (never touching `Signed` findings, never merging a newly `Verified` finding
+    /// into an unverified `Candidate`, and never clobbering a concurrently `Verified` spec).
+    pub fn curate_finding_cas(
+        &self,
+        expected_revision: u64,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        mut patch: crate::model::FindingCurationPatch,
+    ) -> Result<Arc<CaseState>> {
+        let actor_id_str = actor_id.into();
+        let mut target_rev = expected_revision;
+        for attempt in 0..8usize {
+            if attempt > 0 {
+                let live = self.read_arc()?;
+                let Some(existing) = live.findings.get(&patch.finding_id) else {
+                    return Err(Error::Denied(format!(
+                        "unknown finding '{}'",
+                        patch.finding_id
+                    )));
+                };
+                if existing.status == crate::model::FindingStatus::Rejected {
+                    return Err(Error::Denied(format!(
+                        "finding '{}' was already Rejected/consolidated concurrently",
+                        patch.finding_id
+                    )));
+                }
+                if actor != ActorRole::Operator
+                    && existing.status == crate::model::FindingStatus::Signed
+                {
+                    return Err(Error::Denied(format!(
+                        "finding '{}' became Operator-Signed concurrently; skipping agent edit",
+                        patch.finding_id
+                    )));
+                }
+                if let Some(ref primary_id) = patch.merged_into.clone() {
+                    let Some(primary) = live.findings.get(primary_id) else {
+                        return Err(Error::Denied(format!(
+                            "merge target finding '{primary_id}' does not exist"
+                        )));
+                    };
+                    if primary.status == crate::model::FindingStatus::Rejected {
+                        return Err(Error::Denied(format!(
+                            "merge target finding '{primary_id}' became Rejected concurrently"
+                        )));
+                    }
+                    if actor != ActorRole::Operator {
+                        if matches!(
+                            existing.status,
+                            crate::model::FindingStatus::Verified
+                                | crate::model::FindingStatus::Signed
+                        ) && primary.status == crate::model::FindingStatus::Candidate
+                        {
+                            return Err(Error::Denied(format!(
+                                "finding '{}' became Verified concurrently; refusing merge into Candidate '{primary_id}'",
+                                patch.finding_id
+                            )));
+                        }
+                        if primary.status == crate::model::FindingStatus::Signed {
+                            // Gracefully convert concurrent `Signed` target merge into `appends_to`!
+                            patch.merged_into = None;
+                            patch.archive_reason = None;
+                            patch.appends_to = Some(primary_id.clone());
+                        }
+                    }
+                } else if actor != ActorRole::Operator
+                    && existing.status == crate::model::FindingStatus::Verified
+                {
+                    // If Verifier concurrently promoted this finding while Curator was drafting a
+                    // spec/severity repair, strip spec/severity overrides so we never demote it!
+                    patch.verification = None;
+                    patch.severity_candidate = None;
+                }
+                target_rev = live.revision;
+            }
+            match self.append_event(
+                target_rev,
+                actor,
+                &actor_id_str,
+                Event::FindingCurated {
+                    patch: patch.clone(),
+                },
+            ) {
+                Ok(updated) => return Ok(updated),
+                Err(Error::Conflict { .. }) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Denied(format!(
+            "curate_finding_cas exhausted CAS retries on '{}'",
+            patch.finding_id
+        )))
+    }
+
+    pub fn append_finding_instance(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        finding_id: impl Into<String>,
+        instance: crate::model::FindingInstance,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::FindingInstanceAppended {
+                finding_id: finding_id.into(),
+                instance,
+            },
+        )
+    }
+
+    pub fn verify_finding_instance(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        finding_id: impl Into<String>,
+        instance_id: impl Into<String>,
+        receipt: VerificationReceipt,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::FindingInstanceVerified {
+                finding_id: finding_id.into(),
+                instance_id: instance_id.into(),
+                receipt,
+            },
+        )
+    }
+
+    pub fn escalate_finding_severity(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        finding_id: impl Into<String>,
+        instance_id: impl Into<String>,
+        from: crate::model::SeverityCandidate,
+        to: crate::model::SeverityCandidate,
+        reason: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::FindingSeverityEscalated {
+                finding_id: finding_id.into(),
+                instance_id: instance_id.into(),
+                from,
+                to,
+                reason: reason.into(),
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn detach_finding_instance(
+        &self,
+        expected_revision: Option<u64>,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        finding_id: impl Into<String>,
+        instance_id: impl Into<String>,
+        new_finding_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        let ev = Event::FindingInstanceDetached {
+            finding_id: finding_id.into(),
+            instance_id: instance_id.into(),
+            new_finding_id: new_finding_id.into(),
+            reason: reason.into(),
+        };
+        match expected_revision {
+            Some(rev) => self.append_event(rev, actor, actor_id, ev),
+            None => self.append_latest(actor, actor_id, ev),
+        }
+    }
+
     pub fn verify_finding(
         &self,
         actor: ActorRole,

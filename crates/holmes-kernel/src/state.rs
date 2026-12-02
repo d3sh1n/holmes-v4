@@ -25,9 +25,11 @@ use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, AssetConfidence,
     AssetPromotionStatus, BoundaryPolicy, CaseOperationalState, ChatMessage, CrystallizedTool,
     DiscoveredAsset, EndpointCoverageNode, EndpointObservation, EndpointSignal, ExecutionRecord,
-    Finding, FindingSignoff, FindingStatus, MAX_ENDPOINT_NODES,
-    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, TargetSpec, VerificationOutcome, is_static_asset_path,
-    is_valid_http_approval_pattern,
+    Finding, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
+    InstanceVerificationStatus, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
+    MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS, TargetSpec, VerificationOutcome,
+    extract_single_finding_origin, is_static_asset_path, is_valid_http_approval_pattern,
+    validate_root_cause_key,
 };
 use crate::{
     Error, MAX_CASE_FINDINGS, MAX_CASE_TARGETS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure,
@@ -196,6 +198,8 @@ impl CaseState {
                         | Event::AssetDecisionRecorded { .. }
                         | Event::PolicyUpdated { .. }
                         | Event::FindingSigned { .. }
+                        | Event::FindingCurated { .. }
+                        | Event::FindingInstanceDetached { .. }
                 );
             if self.operational_state == CaseOperationalState::Stopped
                 && !operator_admin_on_stopped
@@ -1100,7 +1104,22 @@ impl CaseState {
 
             // --- Hard Truth Gate #2 ---
             Event::FindingProposed { finding } => {
-                finding.validate_proposal()?;
+                if !is_replay {
+                    finding.validate_proposal()?;
+                    if let Some(ref parent_id) = finding.appends_to {
+                        ensure(
+                            self.findings.contains_key(parent_id),
+                            format!("finding appends_to references unknown finding '{parent_id}'"),
+                        )?;
+                    }
+                } else {
+                    ensure(valid_id(&finding.id), "finding id is invalid")?;
+                    ensure(
+                        !finding.artifact_hashes.is_empty()
+                            && finding.artifact_hashes.len() <= crate::MAX_ARTIFACT_REFS,
+                        "finding must cite between 1 and 64 captured artifact hashes",
+                    )?;
+                }
                 ensure(
                     self.findings.len() < MAX_CASE_FINDINGS,
                     "Case finding limit reached",
@@ -1115,12 +1134,27 @@ impl CaseState {
                         format!("finding cites unregistered artifact '{h}'"),
                     )?;
                 }
+                for inst in &finding.instances {
+                    for h in &inst.artifact_hashes {
+                        ensure(
+                            self.artifacts.contains_key(h),
+                            format!("finding instance cites unregistered artifact '{h}'"),
+                        )?;
+                    }
+                }
                 let mut stored = finding.clone();
                 // Proposals always enter as unverified Candidates regardless of input fields.
                 stored.status = FindingStatus::Candidate;
                 stored.proposed_at_revision = entry.revision;
                 stored.verifications.clear();
                 stored.signoff = None;
+                for inst in &mut stored.instances {
+                    inst.status = InstanceVerificationStatus::Unverified;
+                    inst.verifications.clear();
+                    if inst.proposed_at_revision == 0 {
+                        inst.proposed_at_revision = entry.revision;
+                    }
+                }
                 self.findings.insert(stored.id.clone(), stored);
             }
 
@@ -1143,17 +1177,25 @@ impl CaseState {
                 if let Some(ref spec) = patch.verification {
                     spec.validate()?;
                 }
-                let existing = self.findings.get(&patch.finding_id).ok_or_else(|| {
-                    Error::Denied(format!("unknown finding '{}'", patch.finding_id))
-                })?;
-                if existing.status == FindingStatus::Signed && entry.actor != ActorRole::Operator {
+                let existing = self
+                    .findings
+                    .get(&patch.finding_id)
+                    .ok_or_else(|| {
+                        Error::Denied(format!("unknown finding '{}'", patch.finding_id))
+                    })?
+                    .clone();
+                if !is_replay
+                    && existing.status == FindingStatus::Signed
+                    && entry.actor != ActorRole::Operator
+                {
                     return Err(Error::Denied(
                         "Operator-Signed findings cannot be modified by an agent".into(),
                     ));
                 }
 
                 // 1. Duplicate consolidation (`merged_into = Some(primary_id)`): transfer evidence
-                //    hashes & primitive links onto the primary finding and archive the duplicate!
+                //    hashes & primitive links onto the primary finding, preserve the merged item
+                //    as a child `FindingInstance` (keeping its own verification state), and archive!
                 if let Some(ref primary_id) = patch.merged_into {
                     ensure(
                         primary_id != &patch.finding_id,
@@ -1172,7 +1214,16 @@ impl CaseState {
                         primary_status != FindingStatus::Rejected,
                         format!("merge target finding '{primary_id}' is already Rejected"),
                     )?;
-                    if entry.actor != ActorRole::Operator
+                    if !is_replay
+                        && primary_status == FindingStatus::Signed
+                        && entry.actor != ActorRole::Operator
+                    {
+                        return Err(Error::Denied(format!(
+                            "cannot merge into Operator-Signed finding '{primary_id}' without Operator confirmation; use `appends_to` instead"
+                        )));
+                    }
+                    if !is_replay
+                        && entry.actor != ActorRole::Operator
                         && matches!(
                             existing.status,
                             FindingStatus::Verified | FindingStatus::Signed
@@ -1186,6 +1237,35 @@ impl CaseState {
                     }
                     let dup_hashes = existing.artifact_hashes.clone();
                     let dup_prims = existing.primitive_ids.clone();
+                    let inst_hashes: BTreeSet<String> = existing
+                        .artifact_hashes
+                        .iter()
+                        .chain(patch.add_artifact_hashes.iter())
+                        .take(MAX_INSTANCE_ARTIFACTS)
+                        .cloned()
+                        .collect();
+                    let merged_inst = (!inst_hashes.is_empty()).then(|| FindingInstance {
+                        id: existing.id.clone(),
+                        location: clip_utf8_state(&existing.target, 256),
+                        symptom: clip_utf8_state(
+                            &format!("{}: {}", existing.title, existing.summary),
+                            MAX_SUMMARY_BYTES,
+                        ),
+                        artifact_hashes: inst_hashes,
+                        verification: Some(existing.verification.clone()),
+                        status: if matches!(
+                            existing.status,
+                            FindingStatus::Verified | FindingStatus::Signed
+                        ) {
+                            InstanceVerificationStatus::Verified
+                        } else {
+                            InstanceVerificationStatus::Unverified
+                        },
+                        severity_candidate: Some(existing.severity_candidate),
+                        proposed_by: existing.proposed_by.clone(),
+                        proposed_at_revision: existing.proposed_at_revision,
+                        verifications: existing.verifications.clone(),
+                    });
                     if let Some(primary) = self.findings.get_mut(primary_id) {
                         for h in dup_hashes
                             .into_iter()
@@ -1199,6 +1279,12 @@ impl CaseState {
                         primary
                             .primitive_ids
                             .extend(patch.add_primitive_ids.iter().cloned());
+                        if let Some(inst) = merged_inst
+                            && primary.instances.len() < MAX_FINDING_INSTANCES
+                            && !primary.instances.iter().any(|i| i.id == inst.id)
+                        {
+                            primary.instances.push(inst);
+                        }
                     }
                     let reason = patch
                         .archive_reason
@@ -1211,6 +1297,7 @@ impl CaseState {
                     )?;
                     if let Some(dup) = self.findings.get_mut(&patch.finding_id) {
                         dup.status = FindingStatus::Rejected;
+                        dup.appends_to = None;
                         dup.signoff = Some(FindingSignoff {
                             approved: false,
                             reason,
@@ -1262,6 +1349,42 @@ impl CaseState {
                             "finding remediation is invalid",
                         )?;
                     }
+                    if !is_replay && let Some(ref parent_id) = patch.appends_to {
+                        ensure(
+                            valid_id(parent_id)
+                                && parent_id != &patch.finding_id
+                                && self.findings.contains_key(parent_id),
+                            format!("appends_to target '{parent_id}' is invalid or does not exist"),
+                        )?;
+                    }
+                    if !is_replay && let Some(ref key) = patch.root_cause_key {
+                        let next_gran = patch.granularity.unwrap_or(existing.granularity);
+                        let mut probe_f = existing.clone();
+                        if let Some(ref tgt) = patch.target {
+                            probe_f.target = tgt.clone();
+                        }
+                        if let Some(ref ver) = patch.verification {
+                            probe_f.verification = ver.clone();
+                        }
+                        let single_orig = extract_single_finding_origin(&probe_f);
+                        if next_gran != FindingGranularity::EndpointLogic {
+                            ensure(
+                                single_orig.is_some(),
+                                "root_cause_key requires a single concrete Web Origin target",
+                            )?;
+                        }
+                        validate_root_cause_key(key, Some(next_gran), single_orig.as_deref())?;
+                    }
+                    if !is_replay
+                        && entry.actor != ActorRole::Operator
+                        && existing.status == FindingStatus::Verified
+                        && let Some(new_sev) = patch.severity_candidate
+                    {
+                        ensure(
+                            new_sev == existing.severity_candidate,
+                            "cannot directly alter severity_candidate of an independently Verified finding via FindingCurated; escalate via FindingSeverityEscalated from a Verified instance or Operator review",
+                        )?;
+                    }
                     if let Some(f) = self.findings.get_mut(&patch.finding_id) {
                         if let Some(ref t) = patch.title {
                             f.title = t.clone();
@@ -1286,6 +1409,15 @@ impl CaseState {
                         }
                         if let Some(ref rem) = patch.remediation {
                             f.remediation = Some(rem.clone());
+                        }
+                        if let Some(gran) = patch.granularity {
+                            f.granularity = gran;
+                        }
+                        if let Some(ref rck) = patch.root_cause_key {
+                            f.root_cause_key = Some(rck.clone());
+                        }
+                        if let Some(ref app) = patch.appends_to {
+                            f.appends_to = Some(app.clone());
                         }
                         for h in &patch.add_artifact_hashes {
                             if f.artifact_hashes.len() < crate::MAX_ARTIFACT_REFS {
@@ -1392,6 +1524,286 @@ impl CaseState {
                     signed_at_ms: entry.timestamp_ms,
                     merged_into: None,
                 });
+            }
+
+            Event::FindingInstanceAppended {
+                finding_id,
+                instance,
+            } => {
+                ensure(
+                    !matches!(entry.actor, ActorRole::Verifier),
+                    "Verifier cannot append finding instances",
+                )?;
+                if !is_replay {
+                    instance.validate()?;
+                } else {
+                    ensure(valid_id(&instance.id), "finding instance id is invalid")?;
+                }
+                for h in &instance.artifact_hashes {
+                    ensure(
+                        self.artifacts.contains_key(h),
+                        format!("finding instance cites unregistered artifact '{h}'"),
+                    )?;
+                }
+                let finding = self
+                    .findings
+                    .get_mut(finding_id)
+                    .ok_or_else(|| Error::Denied(format!("unknown finding '{finding_id}'")))?;
+                ensure(
+                    finding.status != FindingStatus::Rejected,
+                    format!("cannot append instance onto Rejected finding '{finding_id}'"),
+                )?;
+                if !is_replay
+                    && finding.status == FindingStatus::Signed
+                    && entry.actor != ActorRole::Operator
+                {
+                    return Err(Error::Denied(
+                        "Operator-Signed findings cannot be modified by an agent; propose with `appends_to` instead"
+                            .into(),
+                    ));
+                }
+                if !is_replay {
+                    ensure(
+                        finding.instances.len() < MAX_FINDING_INSTANCES,
+                        "finding instances exceed maximum limit of 64",
+                    )?;
+                }
+                ensure(
+                    !finding.instances.iter().any(|i| i.id == instance.id),
+                    format!(
+                        "instance '{}' already exists on finding '{finding_id}'",
+                        instance.id
+                    ),
+                )?;
+                let mut stored = instance.clone();
+                if entry.actor != ActorRole::Operator {
+                    stored.status = InstanceVerificationStatus::Unverified;
+                    stored.verifications.clear();
+                }
+                stored.proposed_at_revision = entry.revision;
+                finding.instances.push(stored);
+            }
+
+            Event::FindingInstanceVerified {
+                finding_id,
+                instance_id,
+                receipt,
+            } => {
+                ensure(
+                    matches!(entry.actor, ActorRole::Verifier | ActorRole::Operator),
+                    "only an independent Verifier or Operator may record FindingInstanceVerified",
+                )?;
+                ensure(valid_id(&receipt.id), "verification receipt id is invalid")?;
+                ensure(
+                    valid_text(&receipt.summary, MAX_TEXT_BYTES),
+                    "verification summary is invalid",
+                )?;
+                ensure(
+                    !receipt.artifact_hashes.is_empty(),
+                    "verification receipt must cite at least one fresh verification artifact",
+                )?;
+                for h in &receipt.artifact_hashes {
+                    ensure(valid_hash(h), "verification artifact hash is malformed")?;
+                    ensure(
+                        self.artifacts.contains_key(h),
+                        format!("verification receipt cites unregistered artifact '{h}'"),
+                    )?;
+                }
+                let finding = self
+                    .findings
+                    .get_mut(finding_id)
+                    .ok_or_else(|| Error::Denied(format!("unknown finding '{finding_id}'")))?;
+                if !is_replay
+                    && finding.status == FindingStatus::Signed
+                    && entry.actor != ActorRole::Operator
+                {
+                    return Err(Error::Denied(
+                        "Operator-Signed findings cannot be modified by an agent".into(),
+                    ));
+                }
+                let inst = finding
+                    .instances
+                    .iter_mut()
+                    .find(|i| &i.id == instance_id)
+                    .ok_or_else(|| {
+                        Error::Denied(format!(
+                            "unknown instance '{instance_id}' on finding '{finding_id}'"
+                        ))
+                    })?;
+                if entry.actor == ActorRole::Verifier {
+                    ensure(
+                        receipt.verifier_id != inst.proposed_by,
+                        "Verifier identity must be distinct from the instance proposer",
+                    )?;
+                }
+                let contract_matches = match (&receipt.verification_hash, &inst.verification) {
+                    (Some(vh), Some(spec)) => vh == &spec.canonical_hash(),
+                    (None, Some(_)) => true,
+                    (_, None) => entry.actor == ActorRole::Operator,
+                };
+                inst.verifications.push(receipt.clone());
+                if contract_matches {
+                    match receipt.outcome {
+                        VerificationOutcome::Verified => {
+                            inst.status = InstanceVerificationStatus::Verified;
+                        }
+                        VerificationOutcome::Falsified => {
+                            inst.status = InstanceVerificationStatus::Falsified;
+                        }
+                        VerificationOutcome::Inconclusive => {}
+                    }
+                }
+            }
+
+            Event::FindingSeverityEscalated {
+                finding_id,
+                instance_id,
+                from,
+                to,
+                reason,
+            } => {
+                ensure(
+                    matches!(entry.actor, ActorRole::Verifier | ActorRole::Operator),
+                    "only an independent Verifier or Operator may escalate finding severity",
+                )?;
+                ensure(
+                    valid_text(reason, MAX_SUMMARY_BYTES),
+                    "severity escalation reason is invalid",
+                )?;
+                let finding = self
+                    .findings
+                    .get_mut(finding_id)
+                    .ok_or_else(|| Error::Denied(format!("unknown finding '{finding_id}'")))?;
+                if !is_replay
+                    && finding.status == FindingStatus::Signed
+                    && entry.actor != ActorRole::Operator
+                {
+                    return Err(Error::Denied(
+                        "Operator-Signed findings require Operator confirmation to escalate severity"
+                            .into(),
+                    ));
+                }
+                if !is_replay {
+                    ensure(
+                        finding.severity_candidate == *from,
+                        format!(
+                            "severity escalation base mismatch: expected {:?}, got {:?}",
+                            finding.severity_candidate, from
+                        ),
+                    )?;
+                    ensure(
+                        to.severity_rank() > finding.severity_candidate.severity_rank(),
+                        "severity_candidate escalation must be strictly monotonic (only increase severity)",
+                    )?;
+                    let inst = finding
+                        .instances
+                        .iter()
+                        .find(|i| &i.id == instance_id)
+                        .ok_or_else(|| {
+                            Error::Denied(format!(
+                                "unknown instance '{instance_id}' on finding '{finding_id}'"
+                            ))
+                        })?;
+                    ensure(
+                        inst.status == InstanceVerificationStatus::Verified,
+                        "only an independently Verified instance may escalate parent finding severity",
+                    )?;
+                }
+                finding.severity_candidate = *to;
+            }
+
+            Event::FindingInstanceDetached {
+                finding_id,
+                instance_id,
+                new_finding_id,
+                reason,
+            } => {
+                ensure(
+                    matches!(
+                        entry.actor,
+                        ActorRole::Operator | ActorRole::Curator | ActorRole::Lead
+                    ),
+                    "only Operator, Curator, or Lead may detach a finding instance",
+                )?;
+                ensure(valid_id(new_finding_id), "new_finding_id is invalid")?;
+                ensure(
+                    valid_text(reason, MAX_SUMMARY_BYTES),
+                    "detach reason is invalid",
+                )?;
+                ensure(
+                    !self.findings.contains_key(new_finding_id),
+                    format!("finding '{new_finding_id}' already exists"),
+                )?;
+                ensure(
+                    self.findings.len() < MAX_CASE_FINDINGS,
+                    "Case finding limit reached",
+                )?;
+                let parent_snapshot = self
+                    .findings
+                    .get(finding_id)
+                    .ok_or_else(|| Error::Denied(format!("unknown finding '{finding_id}'")))?
+                    .clone();
+                if !is_replay
+                    && parent_snapshot.status == FindingStatus::Signed
+                    && entry.actor != ActorRole::Operator
+                {
+                    return Err(Error::Denied(
+                        "Operator-Signed findings cannot be modified by an agent".into(),
+                    ));
+                }
+                let inst = {
+                    let parent = self
+                        .findings
+                        .get_mut(finding_id)
+                        .ok_or_else(|| Error::Denied(format!("unknown finding '{finding_id}'")))?;
+                    let idx = parent
+                        .instances
+                        .iter()
+                        .position(|i| &i.id == instance_id)
+                        .ok_or_else(|| {
+                            Error::Denied(format!(
+                                "unknown instance '{instance_id}' on finding '{finding_id}'"
+                            ))
+                        })?;
+                    parent.instances.remove(idx)
+                };
+                let detached_status = if inst.status == InstanceVerificationStatus::Verified
+                    && !inst.verifications.is_empty()
+                {
+                    FindingStatus::Verified
+                } else {
+                    FindingStatus::Candidate
+                };
+                let detached = Finding {
+                    id: new_finding_id.clone(),
+                    title: clip_utf8_state(
+                        &format!("{} ({})", parent_snapshot.title, inst.location),
+                        256,
+                    ),
+                    class: parent_snapshot.class,
+                    severity_candidate: inst
+                        .severity_candidate
+                        .unwrap_or(parent_snapshot.severity_candidate),
+                    cwe: parent_snapshot.cwe.clone(),
+                    target: inst.location,
+                    summary: inst.symptom,
+                    impact: parent_snapshot.impact,
+                    remediation: parent_snapshot.remediation,
+                    hypothesis_id: parent_snapshot.hypothesis_id,
+                    primitive_ids: parent_snapshot.primitive_ids,
+                    artifact_hashes: inst.artifact_hashes,
+                    verification: inst.verification.unwrap_or(parent_snapshot.verification),
+                    status: detached_status,
+                    proposed_by: inst.proposed_by,
+                    proposed_at_revision: entry.revision,
+                    verifications: inst.verifications,
+                    signoff: None,
+                    granularity: FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
+                };
+                self.findings.insert(detached.id.clone(), detached);
             }
 
             Event::MindPalaceLinked { directory } => {
@@ -1863,4 +2275,16 @@ impl CaseState {
             .map(|d| d.fingerprint.clone())
             .collect()
     }
+}
+
+fn clip_utf8_state(s: &str, max_bytes: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
 }

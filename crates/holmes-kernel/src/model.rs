@@ -2456,6 +2456,102 @@ pub enum SeverityCandidate {
     Info,
 }
 
+impl SeverityCandidate {
+    /// Monotonic severity rank (`Info = 1` .. `Critical = 5`) so escalation checks
+    /// (`next.severity_rank() > current.severity_rank()`) never confuse enum variant order.
+    pub fn severity_rank(self) -> u8 {
+        match self {
+            Self::Info => 1,
+            Self::Low => 2,
+            Self::Medium => 3,
+            Self::High => 4,
+            Self::Critical => 5,
+        }
+    }
+}
+
+/// Root-cause remediation granularity under the Single-Fix Principle (`#84`).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingGranularity {
+    OriginConfig,
+    NamespacePolicy,
+    SharedAsset,
+    #[default]
+    EndpointLogic,
+}
+
+/// Maximum number of child instances attached to a single root-cause `Finding` (`#84`).
+pub const MAX_FINDING_INSTANCES: usize = MAX_ARTIFACT_REFS;
+/// Maximum number of artifact hashes per `FindingInstance`.
+pub const MAX_INSTANCE_ARTIFACTS: usize = 16;
+/// Maximum UTF-8 byte length of `root_cause_key`.
+pub const MAX_ROOT_CAUSE_KEY_BYTES: usize = 256;
+
+/// Independent Truth Gate #2 verification state per child `FindingInstance` (`#84`).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceVerificationStatus {
+    #[default]
+    Unverified,
+    Verified,
+    Falsified,
+}
+
+/// Affected symptom/route instance consolidated under a root-cause `Finding` (`#84`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FindingInstance {
+    pub id: String,
+    pub location: String,
+    pub symptom: String,
+    pub artifact_hashes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationSpec>,
+    #[serde(default)]
+    pub status: InstanceVerificationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_candidate: Option<SeverityCandidate>,
+    pub proposed_by: String,
+    #[serde(default)]
+    pub proposed_at_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifications: Vec<VerificationReceipt>,
+}
+
+impl FindingInstance {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "finding instance id is invalid")?;
+        ensure(
+            valid_text(&self.location, 256),
+            "finding instance location is invalid",
+        )?;
+        ensure(
+            valid_text(&self.symptom, MAX_SUMMARY_BYTES),
+            "finding instance symptom is invalid",
+        )?;
+        ensure(
+            !self.artifact_hashes.is_empty()
+                && self.artifact_hashes.len() <= MAX_INSTANCE_ARTIFACTS,
+            "finding instance must cite between 1 and 16 captured artifact hashes",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "finding instance artifact hash is malformed")?;
+        }
+        if let Some(ref spec) = self.verification {
+            spec.validate()?;
+        }
+        ensure(
+            valid_text(&self.proposed_by, crate::MAX_ID_BYTES),
+            "finding instance proposed_by is invalid",
+        )?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingStatus {
@@ -2506,6 +2602,12 @@ pub struct FindingCurationPatch {
     pub merged_into: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granularity: Option<FindingGranularity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appends_to: Option<String>,
 }
 
 /// Evidence-bound security finding passing through `Candidate -> Verified -> Signed`.
@@ -2535,6 +2637,14 @@ pub struct Finding {
     pub verifications: Vec<VerificationReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signoff: Option<FindingSignoff>,
+    #[serde(default)]
+    pub granularity: FindingGranularity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appends_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<FindingInstance>,
 }
 
 impl Finding {
@@ -2558,6 +2668,378 @@ impl Finding {
             ensure(valid_hash(h), "finding artifact hash is malformed")?;
         }
         self.verification.validate()?;
+        if let Some(ref key) = self.root_cause_key {
+            let single_origin = extract_single_finding_origin(self);
+            if self.granularity != FindingGranularity::EndpointLogic {
+                ensure(
+                    single_origin.is_some(),
+                    "root_cause_key requires a single concrete Web Origin target",
+                )?;
+            }
+            validate_root_cause_key(key, Some(self.granularity), single_origin.as_deref())?;
+        }
+        if let Some(ref parent_id) = self.appends_to {
+            ensure(
+                valid_id(parent_id) && parent_id != &self.id,
+                "finding appends_to is invalid",
+            )?;
+        }
+        ensure(
+            self.instances.len() <= MAX_FINDING_INSTANCES,
+            "finding instances exceed maximum limit of 64",
+        )?;
+        let mut seen_inst_ids = BTreeSet::new();
+        for inst in &self.instances {
+            inst.validate()?;
+            ensure(
+                seen_inst_ids.insert(inst.id.as_str()),
+                "finding contains duplicate instance id",
+            )?;
+        }
         Ok(())
     }
+}
+
+/// True when `raw_target` is a wildcard, bare path, or non-Web target prefix (`org:`, `cidr:`,
+/// `repo:`, `binary:`, `lab:`, `container:`) that must NEVER participate in cross-path auto-merge.
+pub fn is_non_concrete_origin_target(raw_target: &str) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.starts_with("*.")
+        || trimmed.starts_with('/')
+        || trimmed.contains('*')
+    {
+        return true;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "org:",
+        "cidr:",
+        "repo:",
+        "binary:",
+        "lab:",
+        "container:",
+        "host:",
+    ] {
+        if lc.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse a single `http://` or `https://` URL and normalize its Web Origin as
+/// `scheme://host[:non_default_port]` (lowercased scheme/ASCII host, punycode IDN,
+/// bracketed IPv6, omitting default ports `http:80` and `https:443`).
+pub fn normalize_web_origin_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('*')
+        || trimmed.contains(',')
+        || trimmed.contains(';')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() || host.contains('*') {
+        return None;
+    }
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    })
+}
+
+fn split_target_tokens(raw_target: &str) -> Vec<&str> {
+    raw_target
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Extract all normalized `scheme://host[:non_default_port]` Web Origins referenced by a `Finding`.
+/// Returns an empty set when `target` is `*`, a bare path, `org:`/`cidr:`/`repo:`/`binary:`, or an
+/// ambiguous unschemed multi-target list such as `"a.com,b.com"`.
+pub fn extract_finding_origins(f: &Finding) -> BTreeSet<String> {
+    if is_non_concrete_origin_target(&f.target) {
+        return BTreeSet::new();
+    }
+    let tokens = split_target_tokens(&f.target);
+    if tokens.is_empty() {
+        return BTreeSet::new();
+    }
+    if tokens.len() > 1 {
+        let mut origins = BTreeSet::new();
+        for tok in tokens {
+            if is_non_concrete_origin_target(tok) {
+                return BTreeSet::new();
+            }
+            let Some(orig) = normalize_web_origin_url(tok) else {
+                // Multi-target without explicit `http(s)://` per token (e.g. `"a.com,b.com"`):
+                // never fall back to `f.verification`'s single URL!
+                return BTreeSet::new();
+            };
+            origins.insert(orig);
+        }
+        return origins;
+    }
+
+    let tok = tokens[0];
+    if let Some(orig) = normalize_web_origin_url(tok) {
+        return BTreeSet::from([orig]);
+    }
+
+    // Single bare `host` or `host:port` token: resolve scheme/origin from `f.verification` ONLY if
+    // the verification URL's host and port match `tok` unambiguously.
+    let ver_url = match &f.verification {
+        VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
+        VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
+        _ => None,
+    };
+    let Some(u_str) = ver_url else {
+        return BTreeSet::new();
+    };
+    let Some(ver_origin) = normalize_web_origin_url(u_str) else {
+        return BTreeSet::new();
+    };
+    let Ok(parsed_ver) = Url::parse(u_str) else {
+        return BTreeSet::new();
+    };
+    let Ok(probe_tok) = Url::parse(&format!("http://{tok}")) else {
+        return BTreeSet::new();
+    };
+    if !probe_tok.path().trim_matches('/').is_empty()
+        || probe_tok.query().is_some()
+        || probe_tok.fragment().is_some()
+    {
+        return BTreeSet::new();
+    }
+    if probe_tok.host_str() != parsed_ver.host_str() {
+        return BTreeSet::new();
+    }
+    // Check explicit `:port` in `tok` (account for `http://host:80` where `probe_tok.port()` is None).
+    let tok_has_explicit_port = if tok.starts_with('[') {
+        tok.contains("]:")
+    } else {
+        tok.contains(':')
+    };
+    if tok_has_explicit_port {
+        let tok_port = probe_tok.port_or_known_default();
+        if tok_port != parsed_ver.port_or_known_default() {
+            return BTreeSet::new();
+        }
+    } else if parsed_ver.port().is_some() {
+        // Bare hostname without port must not match a non-default port like `:3333` vs `:18080`.
+        return BTreeSet::new();
+    }
+    BTreeSet::from([ver_origin])
+}
+
+/// Extract a single unambiguous normalized Web Origin (`scheme://host[:non_default_port]`) for `f`,
+/// returning `None` on multi-origin targets (`"https://a.com,https://b.com"`, `"a.com,b.com"`) or
+/// non-concrete targets (`*`, bare paths, `org:`, `cidr:`, `repo:`, `binary:`).
+pub fn extract_single_finding_origin(f: &Finding) -> Option<String> {
+    let origins = extract_finding_origins(f);
+    (origins.len() == 1)
+        .then(|| origins.into_iter().next())
+        .flatten()
+}
+
+/// Extract normalized Web Origins from an arbitrary target string (e.g. `Intent.target` or `TargetSpec` key).
+pub fn extract_target_web_origins(raw_target: &str) -> BTreeSet<String> {
+    if is_non_concrete_origin_target(raw_target) {
+        return BTreeSet::new();
+    }
+    let mut out = BTreeSet::new();
+    for tok in split_target_tokens(raw_target) {
+        if let Some(orig) = normalize_web_origin_url(tok) {
+            out.insert(orig);
+        }
+    }
+    out
+}
+
+/// Validate canonical `root_cause_key` syntax:
+/// `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` (`<= 256B`).
+pub fn validate_root_cause_key(
+    key: &str,
+    granularity: Option<FindingGranularity>,
+    expected_origin: Option<&str>,
+) -> Result<()> {
+    ensure(
+        !key.is_empty() && key.len() <= MAX_ROOT_CAUSE_KEY_BYTES,
+        "root_cause_key must be 1..=256 bytes",
+    )?;
+    let (expected_granularity, rest) = if let Some(r) = key.strip_prefix("origin://") {
+        (FindingGranularity::OriginConfig, r)
+    } else if let Some(r) = key.strip_prefix("ns://") {
+        (FindingGranularity::NamespacePolicy, r)
+    } else if let Some(r) = key.strip_prefix("asset://") {
+        (FindingGranularity::SharedAsset, r)
+    } else {
+        return Err(crate::Error::Denied(
+            "root_cause_key must start with origin://, ns://, or asset://".into(),
+        ));
+    };
+
+    if let Some(g) = granularity
+        && g != FindingGranularity::EndpointLogic
+    {
+        ensure(
+            g == expected_granularity,
+            "root_cause_key prefix does not match finding granularity",
+        )?;
+    }
+
+    let Some((url_part, slug)) = rest.split_once('#') else {
+        return Err(crate::Error::Denied(
+            "root_cause_key must contain `#<slug>`".into(),
+        ));
+    };
+    ensure(
+        !slug.is_empty()
+            && slug.len() <= 96
+            && !slug.contains('#')
+            && !slug.starts_with('-')
+            && !slug.ends_with('-')
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')),
+        "root_cause_key slug must be 1..=96 lowercase ASCII [a-z0-9_-] chars",
+    )?;
+    ensure(
+        !url_part.contains('?')
+            && !url_part.contains('#')
+            && !url_part.contains('*')
+            && !url_part.chars().any(char::is_whitespace),
+        "root_cause_key origin/path contains forbidden characters",
+    )?;
+    let parsed = Url::parse(url_part).map_err(|_| {
+        crate::Error::Denied("root_cause_key must embed a valid http(s) origin".into())
+    })?;
+    ensure(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "root_cause_key origin must be a clean http(s) URL",
+    )?;
+    let Some(norm_origin) = normalize_web_origin_url(url_part) else {
+        return Err(crate::Error::Denied(
+            "root_cause_key origin failed normalization".into(),
+        ));
+    };
+    if let Some(exp) = expected_origin {
+        ensure(
+            norm_origin == exp,
+            format!("root_cause_key origin '{norm_origin}' does not match target origin '{exp}'"),
+        )?;
+    }
+    match expected_granularity {
+        FindingGranularity::OriginConfig => {
+            ensure(
+                url_part == norm_origin,
+                "origin:// root_cause_key must contain only the normalized origin without path or default port",
+            )?;
+        }
+        FindingGranularity::NamespacePolicy | FindingGranularity::SharedAsset => {
+            let path = parsed.path();
+            ensure(
+                path.starts_with('/')
+                    && path.len() > 1
+                    && !path.ends_with('/')
+                    && !path.contains("..")
+                    && !path.contains("//"),
+                "ns:// and asset:// root_cause_key must include a normalized non-empty path prefix",
+            )?;
+            let expected_url_part = format!("{norm_origin}{path}");
+            ensure(
+                url_part == expected_url_part,
+                "ns:// or asset:// root_cause_key URL part is not in canonical form",
+            )?;
+        }
+        FindingGranularity::EndpointLogic => {}
+    }
+    Ok(())
+}
+
+/// Compatibility matrix preventing accidental consolidation across heterogeneous vulnerability
+/// classes even if two workers choose the same `root_cause_key` (`#84`).
+pub fn finding_classes_compatible_for_consolidation(a: FindingClass, b: FindingClass) -> bool {
+    if a == b {
+        return true;
+    }
+    let is_config_or_exposure = |c: FindingClass| {
+        matches!(
+            c,
+            FindingClass::WebApi
+                | FindingClass::CloudInfraMisconfig
+                | FindingClass::SensitiveDataExposure
+                | FindingClass::CryptoProtocol
+                | FindingClass::Custom
+        )
+    };
+    if is_config_or_exposure(a) && is_config_or_exposure(b) {
+        return true;
+    }
+    let is_auth_boundary = |c: FindingClass| {
+        matches!(
+            c,
+            FindingClass::BrokenAccessControl
+                | FindingClass::AuthenticationBypass
+                | FindingClass::PrivilegeEscalation
+        )
+    };
+    is_auth_boundary(a) && is_auth_boundary(b)
+}
+
+/// True iff `primary` and `candidate` share an identical, valid non-`EndpointLogic` root cause
+/// on the exact same single Web Origin with compatible `FindingClass`es (`#84`).
+pub fn matches_same_root_cause(primary: &Finding, candidate: &Finding) -> bool {
+    if primary.status == FindingStatus::Rejected || primary.appends_to.is_some() {
+        return false;
+    }
+    if primary.granularity == FindingGranularity::EndpointLogic
+        || candidate.granularity == FindingGranularity::EndpointLogic
+        || primary.granularity != candidate.granularity
+    {
+        return false;
+    }
+    let (Some(k_prim), Some(k_cand)) = (&primary.root_cause_key, &candidate.root_cause_key) else {
+        return false;
+    };
+    if k_prim != k_cand {
+        return false;
+    }
+    let (Some(orig_prim), Some(orig_cand)) = (
+        extract_single_finding_origin(primary),
+        extract_single_finding_origin(candidate),
+    ) else {
+        return false;
+    };
+    if orig_prim != orig_cand {
+        return false;
+    }
+    finding_classes_compatible_for_consolidation(primary.class, candidate.class)
+}
+
+/// True iff `candidate` may be automatically appended into `primary.instances` without violating
+/// `Signed` immutability, `EndpointLogic` isolation, or the 64-instance cap (`#84`).
+pub fn can_auto_append_to_primary(primary: &Finding, candidate: &Finding) -> bool {
+    matches!(
+        primary.status,
+        FindingStatus::Candidate | FindingStatus::Verified
+    ) && primary.instances.len() < MAX_FINDING_INSTANCES
+        && matches_same_root_cause(primary, candidate)
 }

@@ -29,9 +29,10 @@ mod tests;
 
 pub use engine::{
     AblationSwitches, CuratorJobStatus, CuratorRunSummary, MissionConfig, MissionEngine,
-    MissionHandle, TieredModels, UsageSnapshot, compact_history_sliding, estimate_history_chars,
-    fold_tool_output, get_curator_status, load_shared_workspace_snapshot, run_curator_pass,
-    run_curator_pass_tracked, try_claim_curator_job,
+    MissionHandle, TieredModels, UsageSnapshot, compact_history_sliding,
+    ensure_origin_baseline_intents, estimate_history_chars, fold_tool_output, get_curator_status,
+    load_shared_workspace_snapshot, run_curator_pass, run_curator_pass_tracked,
+    try_claim_curator_job,
 };
 pub use mcp::{McpClient, McpRegistry, McpServerConfig, McpToolInfo};
 pub use provider::{

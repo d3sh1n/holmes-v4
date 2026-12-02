@@ -90,6 +90,18 @@ pub fn router(state: AppState) -> Router {
         .route("/cases/{id}/findings/curate", post(curate_case_findings))
         .route("/cases/{id}/findings/{fid}/verify", post(verify_finding))
         .route("/cases/{id}/findings/{fid}/sign", post(sign_finding))
+        .route(
+            "/cases/{id}/findings/{fid}/confirm-append",
+            post(confirm_finding_append),
+        )
+        .route(
+            "/cases/{id}/findings/{fid}/instances/{inst_id}/verify",
+            post(verify_finding_instance),
+        )
+        .route(
+            "/cases/{id}/findings/{fid}/instances/{inst_id}/detach",
+            post(detach_finding_instance),
+        )
         .route("/cases/{id}/report", get(export_report))
         .route("/cases/{id}/stream", get(case_stream))
         .route("/findings", get(all_findings))
@@ -3391,6 +3403,13 @@ async fn sign_finding(
             3800,
         );
         let safe_signal = anonymize_url_path_template(&finding.target);
+        let mut signals = vec![safe_signal];
+        for inst in finding.instances.iter().take(7) {
+            let tmpl = anonymize_url_path_template(&inst.location);
+            if !tmpl.is_empty() && !signals.contains(&tmpl) {
+                signals.push(tmpl);
+            }
+        }
 
         let mut allowed_cases = BTreeSet::new();
         allowed_cases.insert(pre_state.case_id.clone());
@@ -3417,7 +3436,7 @@ async fn sign_finding(
                 class: finding.class,
                 mechanism: safe_mech,
                 invariant_pattern: safe_inv,
-                signals: vec![safe_signal],
+                signals,
                 verification_hint: safe_ver_hint,
                 tags,
                 source_case_id: pre_state.case_id.clone(),
@@ -3456,6 +3475,146 @@ async fn sign_finding(
         "revision": updated.revision,
         "mind_palace_published": mp_published,
         "mind_palace_warning": mp_warning,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct DetachFindingInstanceReq {
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    new_finding_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn detach_finding_instance(
+    State(state): State<AppState>,
+    Path((id, fid, inst_id)): Path<(String, String, String)>,
+    body: Option<Json<DetachFindingInstanceReq>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let clean_fid: String = fid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    let default_new_id = format!(
+        "{}-detached-{}",
+        if clean_fid.is_empty() {
+            "finding"
+        } else {
+            &clean_fid
+        },
+        &Uuid::new_v4().simple().to_string()[..6]
+    );
+    let new_finding_id = req
+        .new_finding_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_new_id);
+    let reason = req
+        .reason
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Detached instance `{inst_id}` from `{fid}` by Operator"));
+
+    let updated = broker
+        .store()
+        .detach_finding_instance(
+            req.expected_revision,
+            ActorRole::Operator,
+            "operator",
+            &fid,
+            &inst_id,
+            &new_finding_id,
+            reason,
+        )
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: updated.revision,
+    });
+    Ok(Json(json!({
+        "revision": updated.revision,
+        "finding_id": fid,
+        "detached_instance_id": inst_id,
+        "new_finding_id": new_finding_id,
+    })))
+}
+
+async fn verify_finding_instance(
+    State(state): State<AppState>,
+    Path((id, fid, inst_id)): Path<(String, String, String)>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let verifier_id = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let receipt = broker
+        .run_instance_verification(&verifier_id, None, &fid, &inst_id)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::to_value(receipt).unwrap_or(Value::Null)))
+}
+
+#[derive(Deserialize, Default)]
+struct ConfirmFindingAppendReq {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn confirm_finding_append(
+    State(state): State<AppState>,
+    Path((id, fid)): Path<(String, String)>,
+    body: Option<Json<ConfirmFindingAppendReq>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let cur = broker
+        .store()
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cand = cur
+        .findings
+        .get(&fid)
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "finding not found"))?;
+    let Some(ref target_signed_id) = cand.appends_to else {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "finding does not have a pending `appends_to` target",
+        ));
+    };
+    let reason = req
+        .reason
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            format!("Operator confirmed append into Signed root-cause finding `{target_signed_id}`")
+        });
+    let patch = holmes_kernel::FindingCurationPatch {
+        finding_id: fid.clone(),
+        merged_into: Some(target_signed_id.clone()),
+        archive_reason: Some(reason),
+        ..holmes_kernel::FindingCurationPatch::default()
+    };
+    let updated = broker
+        .store()
+        .curate_finding_cas(cur.revision, ActorRole::Operator, "operator", patch)
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: updated.revision,
+    });
+    Ok(Json(json!({
+        "revision": updated.revision,
+        "merged_into": target_signed_id,
     })))
 }
 

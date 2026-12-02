@@ -3474,7 +3474,100 @@ export function CaseWorkbench({
                             <span className="mono" style={{ color: "var(--cyan)" }}>
                               {focusedFinding.target}
                             </span>
+                            {focusedFinding.root_cause_key && (
+                              <span className="badge b-muted mono" style={{ marginLeft: 8 }}>
+                                {focusedFinding.root_cause_key}
+                              </span>
+                            )}
+                            {focusedFinding.appends_to && (
+                              <span style={{ marginLeft: 8 }}>
+                                <span className="badge b-amber">
+                                  {lang === "zh"
+                                    ? `待并入已签发主项 → ${focusedFinding.appends_to}`
+                                    : `Pending append → ${focusedFinding.appends_to}`}
+                                </span>{" "}
+                                <button
+                                  className="btn btn-sm btn-ok"
+                                  onClick={async () => {
+                                    try {
+                                      await api.confirmFindingAppend(caseId, focusedFinding.id);
+                                      await refresh();
+                                    } catch (e) {
+                                      setError((e as Error).message);
+                                    }
+                                  }}
+                                >
+                                  {lang === "zh" ? "确认并入" : "Confirm Append"}
+                                </button>
+                              </span>
+                            )}
                           </div>
+
+                          {focusedFinding.instances && focusedFinding.instances.length > 0 && (
+                            <div style={{ margin: "12px 0" }}>
+                              <strong style={{ display: "block", marginBottom: 6 }}>
+                                {lang === "zh"
+                                  ? `受影响子实例簇 (${focusedFinding.instances.length})`
+                                  : `Affected Instances (${focusedFinding.instances.length})`}
+                              </strong>
+                              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                {focusedFinding.instances.map((inst) => (
+                                  <div
+                                    key={inst.id}
+                                    style={{
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      alignItems: "center",
+                                      gap: 8,
+                                      padding: "6px 10px",
+                                      borderRadius: 6,
+                                      border: "1px solid var(--border)",
+                                      background: "rgba(255,255,255,0.02)",
+                                    }}
+                                  >
+                                    <div>
+                                      <span
+                                        className={`badge ${
+                                          inst.status === "verified"
+                                            ? "b-cyan"
+                                            : inst.status === "falsified"
+                                              ? "b-red"
+                                              : "b-amber"
+                                        }`}
+                                      >
+                                        {inst.status.toUpperCase()}
+                                      </span>{" "}
+                                      <span className="mono" style={{ color: "var(--cyan)" }}>
+                                        {inst.location}
+                                      </span>
+                                      <span style={{ color: "var(--text-dim)", marginLeft: 8 }}>
+                                        {inst.symptom}
+                                      </span>
+                                    </div>
+                                    <button
+                                      className="btn btn-sm"
+                                      onClick={async () => {
+                                        try {
+                                          const res = await api.detachFindingInstance(
+                                            caseId,
+                                            focusedFinding.id,
+                                            inst.id,
+                                            snap.overview.revision
+                                          );
+                                          await refresh();
+                                          selectFinding(res.new_finding_id);
+                                        } catch (e) {
+                                          setError((e as Error).message);
+                                        }
+                                      }}
+                                    >
+                                      {lang === "zh" ? "拆回独立项" : "Detach"}
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
 
                           <div style={{ margin: "12px 0" }}>
                             <strong style={{ display: "block", marginBottom: 4 }}>

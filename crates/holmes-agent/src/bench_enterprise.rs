@@ -1984,6 +1984,7 @@ impl AblationArm {
                 http_batch: true,
                 lineage_capsule: false,
                 stall_guard: false,
+                auto_curator: false,
             },
             AblationArm::C => AblationSwitches::all_on(),
         }
@@ -2536,6 +2537,7 @@ pub struct EvalConfig {
     /// one attempt, so the lineage path (a second attempt) is exercised.
     pub max_turns_per_intent: usize,
     pub enable_strategist: bool,
+    pub enable_auto_curator: bool,
     pub enable_proxy: bool,
     pub work_dir: PathBuf,
     pub llm: EvalLlm,
@@ -2668,6 +2670,10 @@ pub async fn run_one(
     )?;
     crate::tools::sync_operator_ban_rules(&broker);
 
+    let mut switches = arm.switches();
+    if !cfg.enable_auto_curator {
+        switches.auto_curator = false;
+    }
     let mission_cfg = MissionConfig {
         models: models.clone(),
         enable_swarm: true,
@@ -2680,7 +2686,7 @@ pub async fn run_one(
         initial_prompt: Some(kickoff_prompt(&target.facts.origin)),
         system_prompt_appendix: Some(appendix(&target.facts.origin)),
         extra_tools: Vec::new(),
-        ablation: arm.switches(),
+        ablation: switches,
     };
 
     let started = Instant::now();
@@ -2799,15 +2805,19 @@ pub fn plan_lines(cfg: &EvalConfig, model_label: &str) -> String {
     let mut out =
         format!("holmes eval-ablation plan — ruler {RULER_VERSION} — model {model_label}\n");
     for arm in &cfg.arms {
-        let s = arm.switches();
+        let mut s = arm.switches();
+        if !cfg.enable_auto_curator {
+            s.auto_curator = false;
+        }
         out.push_str(&format!(
-            "  {} x {} run(s): switches endpoint_ledger={} http_batch={} lineage_capsule={} stall_guard={}\n",
+            "  {} x {} run(s): switches endpoint_ledger={} http_batch={} lineage_capsule={} stall_guard={} auto_curator={}\n",
             arm.label(),
             cfg.runs,
             s.endpoint_ledger,
             s.http_batch,
             s.lineage_capsule,
             s.stall_guard,
+            s.auto_curator,
         ));
     }
     out.push_str(&format!(
@@ -2919,6 +2929,7 @@ pub(crate) async fn scripted_run(work_dir: &Path, arm: AblationArm) -> Result<Ru
         max_turns_per_intent: 12,
         workers: 1,
         enable_strategist: false,
+        enable_auto_curator: false,
         enable_proxy: true,
         work_dir: work_dir.to_path_buf(),
         llm: EvalLlm::Scripted {
@@ -3241,6 +3252,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         max_turns_per_intent: 12,
         workers: 1,
         enable_strategist: false,
+        enable_auto_curator: false,
         enable_proxy: true,
         work_dir: work.clone(),
         llm: EvalLlm::Real {
@@ -3295,6 +3307,7 @@ pub struct EvalCliConfig {
     pub idle_stop_secs: Option<u64>,
     pub workers: u32,
     pub enable_strategist: bool,
+    pub enable_auto_curator: bool,
     pub enable_proxy: bool,
     pub out_dir: Option<PathBuf>,
     pub plan_only: bool,
@@ -3314,6 +3327,7 @@ impl Default for EvalCliConfig {
             idle_stop_secs: None,
             workers: 2,
             enable_strategist: true,
+            enable_auto_curator: true,
             enable_proxy: true,
             out_dir: None,
             plan_only: false,
@@ -3324,7 +3338,7 @@ impl Default for EvalCliConfig {
 }
 
 pub const EVAL_USAGE: &str = "Usage: holmes eval-ablation [--arms A,B,C] [--runs N] [--timeout SECS] \
-     [--idle-stop SECS] [--workers N] [--out DIR] [--no-strategist] [--no-proxy] [--plan] \
+     [--idle-stop SECS] [--workers N] [--out DIR] [--no-strategist] [--no-auto-curator] [--no-proxy] [--plan] \
      [--self-check] [--scripted]";
 
 pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
@@ -3390,6 +3404,7 @@ pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
                 idx += 1;
             }
             "--no-strategist" => cfg.enable_strategist = false,
+            "--no-auto-curator" => cfg.enable_auto_curator = false,
             "--no-proxy" => cfg.enable_proxy = false,
             "--plan" => cfg.plan_only = true,
             "--self-check" => cfg.self_check = true,

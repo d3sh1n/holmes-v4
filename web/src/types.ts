@@ -248,6 +248,18 @@ export interface ChatMessage {
   timestamp_ms: number;
 }
 
+export interface FindingInstance {
+  id: string;
+  location: string;
+  symptom: string;
+  artifact_hashes: string[];
+  verification?: Record<string, unknown>;
+  status: "unverified" | "verified" | "falsified";
+  severity_candidate?: "critical" | "high" | "medium" | "low" | "info";
+  proposed_by: string;
+  proposed_at_revision: number;
+}
+
 export interface Finding {
   id: string;
   title: string;
@@ -258,6 +270,10 @@ export interface Finding {
   summary: string;
   impact: string;
   remediation?: string;
+  granularity?: "origin_config" | "namespace_policy" | "shared_asset" | "endpoint_logic";
+  root_cause_key?: string;
+  appends_to?: string;
+  instances?: FindingInstance[];
   artifact_hashes: string[];
   verification: Record<string, unknown>;
   status: "candidate" | "verified" | "signed" | "rejected";

@@ -5123,6 +5123,8 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
                 "title": "Hardcoded AES key in main.js",
                 "class": "sensitive_data_exposure",
                 "severity_candidate": "medium",
+                "granularity": "shared_asset",
+                "root_cause_key": format!("asset://{origin}/static/main.js#hardcoded-aes-key"),
                 "target": origin.clone(),
                 "summary": "Hardcoded AES key past 512KB offset",
                 "impact": "Offline decryption",
@@ -5154,7 +5156,7 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
         rec_js.summary
     );
 
-    // --- Fix #5: Cross-class & host-singleton deduplication ---
+    // --- Fix #5 (#84 v2): Cross-class SharedAsset consolidation via `root_cause_key` ---
     let dup_aes = exec
         .execute(
             &ctx,
@@ -5164,16 +5166,22 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
                 "title": "前端硬编码 AES 密钥",
                 "class": "crypto_protocol",
                 "severity_candidate": "medium",
+                "granularity": "shared_asset",
+                "root_cause_key": format!("asset://{origin}/static/main.js#hardcoded-aes-key"),
                 "target": origin.clone(),
                 "summary": "Duplicate hardcoded AES key under crypto_protocol class",
                 "impact": "Same key",
-                "artifact_hashes": [seed_art.hash.clone()]
+                "artifact_hashes": [seed_art.hash.clone()],
+                "verification": {
+                    "url": format!("{origin}/api/login"),
+                    "expect_status": 200
+                }
             }),
         )
         .await;
     assert!(
-        !dup_aes.is_error && dup_aes.content.contains(r#""deduplicated": true"#),
-        "Host-singleton AES key finding across different FindingClass must deduplicate! Got: {}",
+        !dup_aes.is_error && dup_aes.content.contains(r#""consolidated": true"#),
+        "SharedAsset AES key finding across compatible FindingClass must consolidate via root_cause_key! Got: {}",
         dup_aes.content
     );
 
@@ -5944,6 +5952,10 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
         proposed_at_revision: 0,
         verifications: Vec::new(),
         signoff: None,
+        granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        instances: Vec::new(),
     };
 
     // Candidate dup A pushed BEFORE Verified primary so we prove sorting picks Verified as primary!
@@ -7284,6 +7296,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
                 http_batch: true,
                 lineage_capsule: true,
                 stall_guard: true,
+                auto_curator: true,
             }
     );
 
@@ -10815,4 +10828,518 @@ async fn issue_86_dynamic_chunk_parsers_and_waf_budget_guardrails() {
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_curator() {
+    use holmes_kernel::{Finding, FindingClass, SeverityCandidate, VerificationSpec};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Spin up two distinct loopback HTTP servers (:port_a for backend API with CORS reflection,
+    // :port_b for frontend) to verify port-accurate origin isolation and live instance verification!
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let origin_a = format!("http://127.0.0.1:{port_a}");
+    let cors_hits = Arc::new(AtomicUsize::new(0));
+    let cors_hits_srv = Arc::clone(&cors_hits);
+    let srv_a = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener_a.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&cors_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut reflected_origin = None;
+                for line in req.lines() {
+                    if let Some(rest) = line
+                        .strip_prefix("Origin:")
+                        .or_else(|| line.strip_prefix("origin:"))
+                    {
+                        reflected_origin = Some(rest.trim().to_string());
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let body = if req.contains("/auth/refresh") {
+                    r#"{"refresh_token":"REFRESH_TOKEN_EXPOSED_777"}"#
+                } else {
+                    r#"{"cors_ok":"CORS_REFLECT_OK_111"}"#
+                };
+                let extra_hdrs = match reflected_origin {
+                    Some(o) => format!(
+                        "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Credentials: true\r\n"
+                    ),
+                    None => String::new(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = holmes_kernel::CaseStore::new(temp.path().join("case-agent-84"));
+    store
+        .open_case(
+            "case-agent-84",
+            "Verify #84 consolidation & auto-curator",
+            vec![TargetSpec::WebOrigin {
+                origin: origin_a.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let w1 = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: None,
+    };
+    let w2 = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-2".into(),
+        active_intent_id: None,
+    };
+
+    // 1. Step 3: `web_surface_probe(..., check_cors: true)` sends its Origin probe strictly via
+    //    `RuntimeBroker` and outputs `cors_baseline` + recommended `root_cause_key`!
+    let probe_out = exec
+        .execute(
+            &w1,
+            "web_surface_probe",
+            json!({ "origin": origin_a.clone(), "check_cors": true }),
+        )
+        .await;
+    assert!(!probe_out.is_error, "{}", probe_out.content);
+    let probe_json: Value = serde_json::from_str(&probe_out.content).unwrap();
+    assert_eq!(
+        probe_json["cors_baseline"]["credentialed_origin_reflection"],
+        json!(true)
+    );
+    let rck = format!("origin://{origin_a}#cors-credentialed-reflection");
+    assert_eq!(
+        probe_json["cors_baseline"]["recommended_root_cause_key"],
+        json!(rck.clone())
+    );
+    assert!(cors_hits.load(Ordering::SeqCst) >= 1);
+
+    // Step 1: When `findings` is empty, `build_worker_origin_findings_index` emits 0 bytes!
+    let probe_intent = Intent {
+        id: "int-1".into(),
+        target: Some(origin_a.clone()),
+        ..Intent::default()
+    };
+    assert_eq!(
+        crate::engine::build_worker_origin_findings_index(
+            &store.read_arc().unwrap(),
+            &probe_intent
+        ),
+        ""
+    );
+
+    // 2. Propose 2 sibling CORS routes on `:port_a` with the same `root_cause_key`:
+    //    1st creates primary `finding-cors-login` (`Medium`), 2nd appends child instance (`High`)!
+    let art_a = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/json",
+            "a",
+            b"{}",
+        )
+        .unwrap();
+    let art_b = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-2",
+            "application/json",
+            "b",
+            b"{}",
+        )
+        .unwrap();
+
+    let out1 = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-cors-login",
+                "title": "CORS credentialed origin reflection on /auth/login",
+                "class": "web_api",
+                "severity_candidate": "medium",
+                "granularity": "origin_config",
+                "root_cause_key": rck.clone(),
+                "target": format!("{origin_a}/auth/login"),
+                "summary": "Reflects arbitrary Origin with credentials",
+                "impact": "Cross-origin read",
+                "artifact_hashes": [art_a.hash.clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin_a}/auth/login"),
+                    "headers": { "Origin": "https://evil.example" },
+                    "expect_status": 200,
+                    "expect_body_contains": "CORS_REFLECT_OK_111"
+                }
+            }),
+        )
+        .await;
+    assert!(!out1.is_error, "{}", out1.content);
+    broker
+        .run_verification("verifier-a", None, "finding-cors-login")
+        .await
+        .unwrap();
+
+    // Origin index now shows `finding-cors-login` on `origin_a`, but stays empty on `:18080`!
+    let idx_a = crate::engine::build_worker_origin_findings_index(
+        &store.read_arc().unwrap(),
+        &probe_intent,
+    );
+    assert!(idx_a.contains("finding-cors-login") && idx_a.contains(&rck));
+    let other_intent = Intent {
+        id: "int-other".into(),
+        target: Some("http://127.0.0.1:18080".into()),
+        ..Intent::default()
+    };
+    assert_eq!(
+        crate::engine::build_worker_origin_findings_index(
+            &store.read_arc().unwrap(),
+            &other_intent
+        ),
+        ""
+    );
+
+    let out2 = exec
+        .execute(
+            &w2,
+            "propose_finding",
+            json!({
+                "id": "finding-cors-refresh",
+                "title": "CORS leaks refresh_token on /auth/refresh",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "high",
+                "granularity": "origin_config",
+                "root_cause_key": rck.clone(),
+                "target": format!("{origin_a}/auth/refresh"),
+                "summary": "Refresh endpoint reflects Origin and returns refresh_token",
+                "impact": "Account takeover",
+                "artifact_hashes": [art_b.hash.clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin_a}/auth/refresh"),
+                    "headers": { "Origin": "https://evil.example" },
+                    "expect_status": 200,
+                    "expect_body_contains": "REFRESH_TOKEN_EXPOSED_777"
+                }
+            }),
+        )
+        .await;
+    assert!(!out2.is_error, "{}", out2.content);
+    let out2_val: Value = serde_json::from_str(&out2.content).unwrap();
+    assert_eq!(out2_val["consolidated"], json!(true));
+    let inst_id = out2_val["instance_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        out2.proposed_finding_id.as_deref(),
+        Some(format!("finding-cors-login#{inst_id}").as_str())
+    );
+
+    // Before independent instance verification: parent stays Medium and instance is Unverified!
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.findings.len(), 1);
+        let f = &st.findings["finding-cors-login"];
+        assert_eq!(f.severity_candidate, SeverityCandidate::Medium);
+        assert_eq!(
+            f.instances[0].status,
+            holmes_kernel::InstanceVerificationStatus::Unverified
+        );
+    }
+
+    // Independent `run_instance_verification` promotes instance -> Verified AND escalates parent -> High!
+    let inst_rec = broker
+        .run_instance_verification("verifier-b", None, "finding-cors-login", &inst_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        inst_rec.outcome,
+        holmes_kernel::VerificationOutcome::Verified
+    );
+    {
+        let st = store.read_arc().unwrap();
+        let f = &st.findings["finding-cors-login"];
+        assert_eq!(
+            f.instances[0].status,
+            holmes_kernel::InstanceVerificationStatus::Verified
+        );
+        assert_eq!(f.severity_candidate, SeverityCandidate::High);
+    }
+
+    // Sign `finding-cors-login` -> subsequent Worker proposal with same `root_cause_key` enters as
+    // standalone `appends_to = Some("finding-cors-login")` without mutating `Signed`!
+    store
+        .sign_finding_latest("finding-cors-login", true, "Operator signed")
+        .unwrap();
+    let signed_before = store.read_arc().unwrap().findings["finding-cors-login"].clone();
+    let out3 = exec
+        .execute(
+            &w2,
+            "propose_finding",
+            json!({
+                "id": "finding-cors-projects",
+                "title": "CORS reflection on /v1/projects",
+                "class": "web_api",
+                "severity_candidate": "medium",
+                "granularity": "origin_config",
+                "root_cause_key": rck,
+                "target": format!("{origin_a}/v1/projects"),
+                "summary": "Projects endpoint also reflects Origin",
+                "impact": "Project list exposure",
+                "artifact_hashes": [art_b.hash.clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin_a}/v1/projects"),
+                    "headers": { "Origin": "https://evil.example" },
+                    "expect_status": 200,
+                    "expect_body_contains": "CORS_REFLECT_OK_111"
+                }
+            }),
+        )
+        .await;
+    assert!(!out3.is_error, "{}", out3.content);
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.findings["finding-cors-login"], signed_before);
+        assert_eq!(
+            st.findings["finding-cors-projects"].appends_to.as_deref(),
+            Some("finding-cors-login")
+        );
+    }
+
+    // 3. Step 3: Newly added `WebOrigin` while deep-dive intents already exist gets a high-priority
+    //    (`priority = 88`) baseline `Explore` intent ahead of `priority = 60` deep dives!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead",
+            Intent {
+                id: "int-deep-existing".into(),
+                title: "Existing deep dive".into(),
+                description: "deep".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin_a.clone()),
+                priority: 60,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .update_targets(
+            store.read_arc().unwrap().revision,
+            vec![TargetSpec::WebOrigin {
+                origin: "http://127.0.0.1:18080".into(),
+                notes: None,
+            }],
+            Vec::new(),
+            "add frontend origin",
+        )
+        .unwrap();
+    let seeded_cnt = crate::engine::ensure_origin_baseline_intents(&broker);
+    assert_eq!(seeded_cnt, 1);
+    let st_seeded = store.read_arc().unwrap();
+    let top_claimable = st_seeded.next_claimable_intents("worker-1", 0, 2);
+    assert!(
+        top_claimable[0].id.starts_with("int-origin-baseline-"),
+        "front-loaded baseline intent (priority 88) must rank ahead of deep-dive queue: got {}",
+        top_claimable[0].id
+    );
+
+    // 4. Step 4: Managed Auto-Curator skips while `Paused`, triggers once on active queue drain,
+    //    and aborts cleanly on `stop_and_wait`!
+    let temp2 = tempfile::tempdir().unwrap();
+    let store2 = holmes_kernel::CaseStore::new(temp2.path().join("case-auto-cur"));
+    store2
+        .open_case(
+            "case-auto-cur",
+            "Auto curator lifecycle",
+            vec![TargetSpec::WebOrigin {
+                origin: origin_a.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let ev_art = store2
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "e", b"ok")
+        .unwrap();
+    // Pause Case BEFORE starting MissionEngine so neither workers nor Auto-Curator run while Paused!
+    store2
+        .append_latest(
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::Event::CasePaused {
+                reason: "hold".into(),
+            },
+        )
+        .unwrap();
+
+    let cur_calls = Arc::new(AtomicUsize::new(0));
+    let cur_calls_inner = Arc::clone(&cur_calls);
+    struct CountingCuratorProvider(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl LlmProvider for CountingCuratorProvider {
+        fn provider_name(&self) -> &str {
+            "counting-curator"
+        }
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            if req.system.contains("ActorRole::Curator") {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_auto_1".into(),
+                        name: "curate_findings".into(),
+                        arguments: json!({
+                            "patches": [{
+                                "finding_id": "f-nextjs-2",
+                                "merged_into": "f-nextjs-1",
+                                "archive_reason": "均为 next dev 开发模式暴露同根因症状"
+                            }]
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                });
+            }
+            Ok(LlmResponse {
+                text: "done".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    let prov: Arc<dyn LlmProvider> = Arc::new(CountingCuratorProvider(cur_calls_inner));
+    let mut mcfg = crate::MissionConfig::with_single_provider(prov, "mock");
+    mcfg.enable_swarm = false;
+    mcfg.enable_strategist = false;
+    let (ev_tx2, _) = broadcast::channel(64);
+    let broker2 = RuntimeBroker::new(store2.clone(), ApprovalHub::new(), ev_tx2).unwrap();
+    let handle = crate::MissionEngine::start(broker2, McpRegistry::new(), mcfg)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        cur_calls.load(Ordering::SeqCst),
+        0,
+        "Auto-Curator must never fire while Case is Paused"
+    );
+
+    store2
+        .append_latest(
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::Event::CaseResumed {
+                reason: "resume".into(),
+            },
+        )
+        .unwrap();
+    // Complete `int-seed-1` so active queue drains, then propose 2 Next.js symptoms on `origin_a`!
+    if let Some(mut seed) = store2
+        .read_arc()
+        .unwrap()
+        .intents
+        .get("int-seed-1")
+        .cloned()
+    {
+        seed.status = IntentStatus::Completed;
+        store2.upsert_intent(ActorRole::Worker, "w1", seed).unwrap();
+    }
+    for (fid, path) in [
+        (
+            "f-nextjs-1",
+            "/_next/static/development/_devPagesManifest.json",
+        ),
+        ("f-nextjs-2", "/_next/static/chunks/main.js"),
+    ] {
+        store2
+            .propose_finding(
+                ActorRole::Worker,
+                "w1",
+                Finding {
+                    id: fid.into(),
+                    title: format!("Next.js dev symptom {fid}"),
+                    class: FindingClass::CloudInfraMisconfig,
+                    severity_candidate: SeverityCandidate::Low,
+                    cwe: None,
+                    target: format!("{origin_a}{path}"),
+                    summary: "next dev mode active".into(),
+                    impact: "route exposure".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [ev_art.hash.clone()].into(),
+                    verification: VerificationSpec::HttpReplay {
+                        method: "GET".into(),
+                        url: format!("{origin_a}{path}"),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        expect_status: Some(200),
+                        expect_body_contains: Some("ok".into()),
+                        negative_control_url: None,
+                        negative_control_method: None,
+                        negative_control_headers: BTreeMap::new(),
+                        negative_control_body: None,
+                        negative_control_must_not_contain: None,
+                    },
+                    status: FindingStatus::Candidate,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = store2.read_arc().unwrap();
+        if st.findings["f-nextjs-2"].status == FindingStatus::Rejected {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Managed Auto-Curator did not consolidate `f-nextjs-2` after queue drain!"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let calls_after_first = cur_calls.load(Ordering::SeqCst);
+    assert_eq!(calls_after_first, 1);
+    // Watermark prevents re-trigger loop when no new findings arrive:
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        cur_calls.load(Ordering::SeqCst),
+        1,
+        "Watermark `last_curated_finding_rev` must prevent redundant Auto-Curator loops"
+    );
+
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+    srv_a.abort();
 }

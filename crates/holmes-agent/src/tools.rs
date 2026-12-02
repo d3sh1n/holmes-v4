@@ -364,7 +364,8 @@ impl ToolExecutor {
                             "origin": { "type": "string", "description": "Target web origin or URL (e.g. 'https://portal.example.com')" },
                             "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json" },
                             "max_scripts": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max entry JS bundles from root HTML to inspect (default 6)" },
-                            "max_dynamic_chunks": { "type": "integer", "minimum": 0, "maximum": 24, "description": "Max 2nd-hop lazy-loaded SPA page/feature chunks to dynamically resolve and inspect (default 12)" }
+                            "max_dynamic_chunks": { "type": "integer", "minimum": 0, "maximum": 24, "description": "Max 2nd-hop lazy-loaded SPA page/feature chunks to dynamically resolve and inspect (default 12)" },
+                            "check_cors": { "type": "boolean", "description": "Optional: send a gated Origin reflection probe via RuntimeBroker to characterize origin-wide CORS policy once upfront" }
                         },
                         "required": ["origin"]
                     }),
@@ -830,6 +831,33 @@ impl ToolExecutor {
         }
 
         if allow_propose {
+            let verification_schema = json!({
+                "type": "object",
+                "description": "Required deterministic verification contract (`kind`: 'http_replay', 'command_poc', 'static_code_proof', 'crash_trace', or 'browser_check'). `http_replay` must target the same host/origin as `target` and include a non-empty `expect_body_contains` indicator.",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["http_replay", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
+                    "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (e.g. 'browser_a')" },
+                    "method": { "type": "string" },
+                    "url": { "type": "string" },
+                    "headers": { "type": "object" },
+                    "body": { "type": "string" },
+                    "expect_status": { "type": "integer" },
+                    "expect_body_contains": { "type": "string" },
+                    "negative_control_url": { "type": "string" },
+                    "negative_control_method": { "type": "string" },
+                    "negative_control_headers": { "type": "object" },
+                    "negative_control_body": { "type": "string" },
+                    "negative_control_must_not_contain": { "type": "string" },
+                    "command": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "cwd": { "type": "string" },
+                    "expect_exit_code": { "type": "integer" },
+                    "expect_stdout_contains": { "type": "string" },
+                    "expect_stderr_contains": { "type": "string" },
+                    "timeout_secs": { "type": "integer" }
+                },
+                "required": ["kind"]
+            });
             defs.push(ToolDefinition {
                 name: "propose_finding".into(),
                 description: "Immediately register ANY confirmed, reproducible security defect across ALL severity tiers (`critical`, `high`, `medium`, `low`, `info`) — including unauthenticated config/version/metadata leaks, hardcoded JS keys/ciphers, missing-CAPTCHA username/tenant enumeration, session-in-URL, CORS/open-redirect, injection/XSS/SSRF, IDOR, and business logic. NEVER withhold confirmed Medium/Low/Pre-Auth issues while waiting on credentials! NEVER submit SPA Soft-404 HTML shells (`soft_404_hint`) or WAF block pages; cite registered `artifact_hashes` and a deterministic `VerificationSpec`.".into(),
@@ -855,35 +883,18 @@ impl ToolExecutor {
                         "impact": { "type": "string" },
                         "remediation": { "type": "string" },
                         "hypothesis_id": { "type": "string" },
+                        "granularity": {
+                            "type": "string",
+                            "enum": ["origin_config", "namespace_policy", "shared_asset", "endpoint_logic"],
+                            "description": "Single-Fix remediation scope: `origin_config` (global middleware/CORS/dev-mode build), `namespace_policy` (missing route-prefix filter), `shared_asset` (shared JS/config exposure), or `endpoint_logic` (default, single endpoint)."
+                        },
+                        "root_cause_key": {
+                            "type": "string",
+                            "description": "Canonical root-cause anchor `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` (e.g. `origin://http://127.0.0.1:3333#cors-credentialed-reflection`) when `granularity != endpoint_logic`."
+                        },
                         "primitive_ids": { "type": "array", "items": { "type": "string" } },
                         "artifact_hashes": { "type": "array", "items": { "type": "string" } },
-                        "verification": {
-                            "type": "object",
-                            "description": "Required deterministic verification contract (`kind`: 'http_replay', 'command_poc', 'static_code_proof', 'crash_trace', or 'browser_check'). `http_replay` must target the same host/origin as `target` and include a non-empty `expect_body_contains` indicator.",
-                            "properties": {
-                                "kind": { "type": "string", "enum": ["http_replay", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
-                                "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (e.g. 'browser_a')" },
-                                "method": { "type": "string" },
-                                "url": { "type": "string" },
-                                "headers": { "type": "object" },
-                                "body": { "type": "string" },
-                                "expect_status": { "type": "integer" },
-                                "expect_body_contains": { "type": "string" },
-                                "negative_control_url": { "type": "string" },
-                                "negative_control_method": { "type": "string" },
-                                "negative_control_headers": { "type": "object" },
-                                "negative_control_body": { "type": "string" },
-                                "negative_control_must_not_contain": { "type": "string" },
-                                "command": { "type": "string" },
-                                "args": { "type": "array", "items": { "type": "string" } },
-                                "cwd": { "type": "string" },
-                                "expect_exit_code": { "type": "integer" },
-                                "expect_stdout_contains": { "type": "string" },
-                                "expect_stderr_contains": { "type": "string" },
-                                "timeout_secs": { "type": "integer" }
-                            },
-                            "required": ["kind"]
-                        }
+                        "verification": verification_schema
                     },
                     "required": ["id", "title", "class", "severity_candidate", "target", "summary", "impact", "artifact_hashes"]
                 }),
@@ -3580,7 +3591,30 @@ impl ToolExecutor {
                 }
                 let verification =
                     derived_verification.unwrap_or_else(|| dedup_only_probe(&target_raw));
-                let finding = Finding {
+                let explicit_granularity: Option<holmes_kernel::FindingGranularity> =
+                    match args.get("granularity").cloned() {
+                        Some(v) if !v.is_null() => Some(
+                            serde_json::from_value::<holmes_kernel::FindingGranularity>(v)
+                                .map_err(|e| format!("invalid granularity: {e}"))?,
+                        ),
+                        _ => None,
+                    };
+                let raw_root_cause_key = opt_str(&args, "root_cause_key");
+                let inferred_granularity =
+                    match (explicit_granularity, raw_root_cause_key.as_deref()) {
+                        (Some(g), _) => g,
+                        (None, Some(k)) if k.starts_with("origin://") => {
+                            holmes_kernel::FindingGranularity::OriginConfig
+                        }
+                        (None, Some(k)) if k.starts_with("ns://") => {
+                            holmes_kernel::FindingGranularity::NamespacePolicy
+                        }
+                        (None, Some(k)) if k.starts_with("asset://") => {
+                            holmes_kernel::FindingGranularity::SharedAsset
+                        }
+                        (None, _) => holmes_kernel::FindingGranularity::EndpointLogic,
+                    };
+                let mut finding = Finding {
                     id: finding_id.clone(),
                     title: finding_title,
                     class,
@@ -3599,7 +3633,158 @@ impl ToolExecutor {
                     proposed_at_revision: 0,
                     verifications: Vec::new(),
                     signoff: None,
+                    granularity: inferred_granularity,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
                 };
+                if let Some(ref raw_k) = raw_root_cause_key {
+                    let single_orig = holmes_kernel::extract_single_finding_origin(&finding);
+                    if finding.granularity != holmes_kernel::FindingGranularity::EndpointLogic
+                        && single_orig.is_none()
+                    {
+                        return Err(
+                            "root_cause_key requires a single concrete Web Origin target (`target` cannot be `*`, a bare path, `org:`, `cidr:`, `repo:`, `binary:`, or a multi-host list)."
+                                .into(),
+                        );
+                    }
+                    let canonical_key = normalize_agent_root_cause_key(
+                        raw_k,
+                        finding.granularity,
+                        single_orig.as_deref(),
+                    )?;
+                    finding.root_cause_key = Some(canonical_key);
+                }
+
+                // 1. Root-Cause Consolidation (`#84` Single-Fix Principle):
+                //    - Never auto-consolidate `EndpointLogic`, non-concrete targets, or incompatible `FindingClass`es.
+                //    - If the matching primary is `Signed`, NEVER mutate it; record as standalone `Candidate`
+                //      with `appends_to = Some(signed_id)` for Operator review.
+                //    - If the matching primary is `Candidate` or `Verified`, append an `Unverified` child
+                //      `FindingInstance` (enforcing `instances.len() < 64`) and queue independent instance verification!
+                if let Some(primary) = find_matching_root_cause_primary(&cur_state, &finding) {
+                    if primary.status == FindingStatus::Signed {
+                        if !has_replayable_spec {
+                            return Err(
+                                "verification is required when proposing an `appends_to` candidate for an Operator-Signed finding."
+                                    .to_string(),
+                            );
+                        }
+                        finding.appends_to = Some(primary.id.clone());
+                        let state = store
+                            .propose_finding(ctx.actor, &ctx.actor_id, finding)
+                            .map_err(|e| e.to_string())?;
+                        return Ok((
+                            json!({
+                                "finding_id": finding_id,
+                                "status": "candidate",
+                                "appends_to": primary.id,
+                                "revision": state.revision,
+                                "note": format!(
+                                    "Matched Operator-Signed root cause '{}'; preserved Signed finding untouched and registered pending `appends_to` candidate for Operator confirmation.",
+                                    primary.id
+                                )
+                            }),
+                            Some(finding_id),
+                        ));
+                    }
+                    if !has_replayable_spec {
+                        return Err(
+                            "verification is required: pass an explicit `verification` spec so this consolidated child instance can be independently verified under Truth Gate #2."
+                                .to_string(),
+                        );
+                    }
+                    let inst_location = instance_location_for_finding(&finding);
+                    let spec_hash = finding.verification.canonical_hash();
+                    let already_covered = (primary.verification.canonical_hash() == spec_hash
+                        && primary.target == inst_location)
+                        || primary.instances.iter().any(|inst| {
+                            inst.location == inst_location
+                                && inst
+                                    .verification
+                                    .as_ref()
+                                    .is_some_and(|s| s.canonical_hash() == spec_hash)
+                        });
+                    if already_covered {
+                        let reverify_id = (primary.status == FindingStatus::Candidate)
+                            .then(|| primary.id.clone());
+                        return Ok((
+                            json!({
+                                "finding_id": primary.id,
+                                "deduplicated": true,
+                                "status": primary.status,
+                                "revision": cur_state.revision,
+                                "note": format!(
+                                    "Exact same instance location & verification spec already recorded under root-cause finding '{}'.",
+                                    primary.id
+                                )
+                            }),
+                            reverify_id,
+                        ));
+                    }
+                    let inst_hashes: BTreeSet<String> = finding
+                        .artifact_hashes
+                        .iter()
+                        .take(holmes_kernel::MAX_INSTANCE_ARTIFACTS)
+                        .cloned()
+                        .collect();
+                    if inst_hashes.is_empty() {
+                        return Err(
+                            "finding must cite at least one registered artifact hash".into()
+                        );
+                    }
+                    let slug_tail: String = sanitize_slug_id(&finding.id, "inst")
+                        .chars()
+                        .take(48)
+                        .collect();
+                    let mut inst_id = format!("inst-{}-{slug_tail}", primary.instances.len() + 1);
+                    if primary.instances.iter().any(|i| i.id == inst_id) {
+                        inst_id = format!(
+                            "inst-{}-{}",
+                            primary.instances.len() + 1,
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        );
+                    }
+                    let instance = holmes_kernel::FindingInstance {
+                        id: inst_id.clone(),
+                        location: inst_location,
+                        symptom: clip_utf8_bytes(
+                            &format!("{}: {}", finding.title, finding.summary),
+                            500,
+                        ),
+                        artifact_hashes: inst_hashes,
+                        verification: Some(finding.verification.clone()),
+                        status: holmes_kernel::InstanceVerificationStatus::Unverified,
+                        severity_candidate: Some(finding.severity_candidate),
+                        proposed_by: ctx.actor_id.clone(),
+                        proposed_at_revision: 0,
+                        verifications: Vec::new(),
+                    };
+                    let state = store
+                        .append_finding_instance(ctx.actor, &ctx.actor_id, &primary.id, instance)
+                        .map_err(|e| e.to_string())?;
+                    let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
+                        case_id: state.case_id.clone(),
+                        revision: state.revision,
+                    });
+                    let verify_token = format!("{}#{}", primary.id, inst_id);
+                    return Ok((
+                        json!({
+                            "finding_id": primary.id,
+                            "instance_id": inst_id,
+                            "consolidated": true,
+                            "parent_status": primary.status,
+                            "instance_status": "unverified",
+                            "revision": state.revision,
+                            "note": format!(
+                                "Appended as Unverified child instance '{}' onto root-cause finding '{}'; queued independent instance verification.",
+                                inst_id, primary.id
+                            ),
+                        }),
+                        Some(verify_token),
+                    ));
+                }
+
                 if let Some(existing) = find_equivalent_existing_finding(&cur_state, &finding) {
                     let reverify_id =
                         (existing.status == FindingStatus::Candidate).then(|| existing.id.clone());
@@ -3713,24 +3898,124 @@ fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
     format!("{}...", &trimmed[..end])
 }
 
-fn extract_finding_host(f: &Finding) -> Option<String> {
-    let raw = match &f.verification {
+fn instance_location_for_finding(f: &Finding) -> String {
+    let ver_url = match &f.verification {
         VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
         VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
         _ => None,
-    }
-    .or_else(|| {
-        (f.target.starts_with("http://") || f.target.starts_with("https://"))
-            .then_some(f.target.as_str())
-    });
-    if let Some(u) = raw
+    };
+    if let Some(u) = ver_url
         && let Ok(parsed) = reqwest::Url::parse(u)
-        && let Some(h) = parsed.host_str()
+        && parsed.path().trim_matches('/') != ""
     {
-        return Some(h.to_ascii_lowercase());
+        return clip_utf8_bytes(u, 250);
     }
-    let trimmed = f.target.trim().trim_start_matches("*.");
-    (!trimmed.is_empty() && !trimmed.contains(' ')).then(|| trimmed.to_ascii_lowercase())
+    clip_utf8_bytes(&f.target, 250)
+}
+
+fn normalize_agent_root_cause_key(
+    raw: &str,
+    granularity: holmes_kernel::FindingGranularity,
+    single_origin: Option<&str>,
+) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    let (prefix, rest) = if let Some(r) = trimmed.strip_prefix("origin://") {
+        ("origin://", r)
+    } else if let Some(r) = trimmed.strip_prefix("ns://") {
+        ("ns://", r)
+    } else if let Some(r) = trimmed.strip_prefix("asset://") {
+        ("asset://", r)
+    } else {
+        return Err(
+            "root_cause_key must start with `origin://`, `ns://`, or `asset://` followed by `<normalized_origin>[/path_prefix]#<slug>`"
+                .into(),
+        );
+    };
+    let Some((raw_url_part, raw_slug)) = rest.split_once('#') else {
+        return Err("root_cause_key must end with `#<slug>`".into());
+    };
+    let slug: String = raw_slug
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(96)
+        .collect();
+    if slug.is_empty() {
+        return Err("root_cause_key `#<slug>` cannot be empty".into());
+    }
+
+    // Canonicalize the URL/origin portion (supporting explicit `http(s)://...` or expanding bare
+    // matching `host[:port][/path]` against `single_origin`).
+    let url_candidate = if raw_url_part.starts_with("http://")
+        || raw_url_part.starts_with("https://")
+        || raw_url_part.to_ascii_lowercase().starts_with("http://")
+        || raw_url_part.to_ascii_lowercase().starts_with("https://")
+    {
+        raw_url_part.to_string()
+    } else if let Some(exp_orig) = single_origin {
+        let exp_parsed =
+            reqwest::Url::parse(exp_orig).map_err(|e| format!("invalid origin: {e}"))?;
+        format!("{}://{}", exp_parsed.scheme(), raw_url_part)
+    } else {
+        raw_url_part.to_string()
+    };
+
+    let parsed = reqwest::Url::parse(&url_candidate)
+        .map_err(|_| "root_cause_key must contain a valid http(s) origin before `#`".to_string())?;
+    let Some(norm_orig) = holmes_kernel::normalize_web_origin_url(&url_candidate) else {
+        return Err("root_cause_key origin failed canonical Web Origin normalization".into());
+    };
+    let canonical_url_part = if prefix == "origin://" {
+        let p = parsed.path().trim_matches('/');
+        if !p.is_empty() {
+            return Err("`origin://` root_cause_key must not include a sub-path (use `ns://` or `asset://` for path-scoped keys)".into());
+        }
+        norm_orig
+    } else {
+        let clean_path = parsed.path().trim_end_matches('/');
+        if clean_path.is_empty() {
+            return Err(format!(
+                "`{prefix}` root_cause_key requires a non-empty `/path_prefix` before `#`"
+            ));
+        }
+        format!("{norm_orig}{clean_path}")
+    };
+
+    let candidate_key = format!("{prefix}{canonical_url_part}#{slug}");
+    holmes_kernel::validate_root_cause_key(&candidate_key, Some(granularity), single_origin)
+        .map_err(|e| e.to_string())?;
+    Ok(candidate_key)
+}
+
+fn find_matching_root_cause_primary<'a>(
+    state: &'a holmes_kernel::CaseState,
+    cand: &Finding,
+) -> Option<&'a Finding> {
+    if cand.granularity == holmes_kernel::FindingGranularity::EndpointLogic
+        || cand.root_cause_key.is_none()
+    {
+        return None;
+    }
+    let mut matches: Vec<&'a Finding> = state
+        .findings
+        .values()
+        .filter(|ex| holmes_kernel::matches_same_root_cause(ex, cand))
+        .collect();
+    matches.sort_by(|a, b| {
+        finding_primary_rank(b)
+            .cmp(&finding_primary_rank(a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    matches.into_iter().next()
 }
 
 fn extract_route_from_text(text: &str) -> Option<String> {
@@ -3777,7 +4062,7 @@ fn extract_route_from_text(text: &str) -> Option<String> {
 }
 
 fn extract_specific_finding_endpoint(f: &Finding) -> Option<(String, String)> {
-    let host = extract_finding_host(f)?;
+    let origin = holmes_kernel::extract_single_finding_origin(f)?;
     let raw_url = match &f.verification {
         VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
         VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
@@ -3792,13 +4077,13 @@ fn extract_specific_finding_endpoint(f: &Finding) -> Option<(String, String)> {
     {
         let path = parsed.path().trim_end_matches('/').to_string();
         if !path.is_empty() {
-            return Some((host, path));
+            return Some((origin, path));
         }
     }
     if let Some(route) =
         extract_route_from_text(&f.title).or_else(|| extract_route_from_text(&f.summary))
     {
-        return Some((host, route));
+        return Some((origin, route));
     }
     None
 }
@@ -3833,57 +4118,6 @@ fn shares_vuln_concept(a: &Finding, b: &Finding) -> bool {
     shares_concept_keyword_group(a, b)
 }
 
-fn shares_host_singleton_defect(a: &Finding, b: &Finding) -> bool {
-    let Some(ha) = extract_finding_host(a) else {
-        return false;
-    };
-    let Some(hb) = extract_finding_host(b) else {
-        return false;
-    };
-    if ha != hb {
-        return false;
-    }
-    let ta = format!("{} {}", a.id, a.title).to_ascii_lowercase();
-    let tb = format!("{} {}", b.id, b.title).to_ascii_lowercase();
-    let is_aes_a = (ta.contains("aes") || ta.contains("httpencrypt"))
-        && (ta.contains("hardcoded")
-            || ta.contains("硬编码")
-            || ta.contains("key")
-            || ta.contains("密钥"));
-    let is_aes_b = (tb.contains("aes") || tb.contains("httpencrypt"))
-        && (tb.contains("hardcoded")
-            || tb.contains("硬编码")
-            || tb.contains("key")
-            || tb.contains("密钥"));
-    if is_aes_a && is_aes_b {
-        return true;
-    }
-    let is_cap_a = (ta.contains("captcha") || ta.contains("验证码"))
-        && (ta.contains("not-enforced")
-            || ta.contains("not enforced")
-            || ta.contains("未强制")
-            || ta.contains("跳过"));
-    let is_cap_b = (tb.contains("captcha") || tb.contains("验证码"))
-        && (tb.contains("not-enforced")
-            || tb.contains("not enforced")
-            || tb.contains("未强制")
-            || tb.contains("跳过"));
-    if is_cap_a && is_cap_b {
-        return true;
-    }
-    let is_int_a = (ta.contains("internal") || ta.contains("内网") || ta.contains("confluence"))
-        && (ta.contains("bundle")
-            || ta.contains("js")
-            || ta.contains("host")
-            || ta.contains("地址"));
-    let is_int_b = (tb.contains("internal") || tb.contains("内网") || tb.contains("confluence"))
-        && (tb.contains("bundle")
-            || tb.contains("js")
-            || tb.contains("host")
-            || tb.contains("地址"));
-    is_int_a && is_int_b
-}
-
 fn find_equivalent_existing_finding<'a>(
     state: &'a holmes_kernel::CaseState,
     cand: &Finding,
@@ -3902,7 +4136,7 @@ fn find_equivalent_existing_finding<'a>(
         {
             return true;
         }
-        shares_host_singleton_defect(ex, cand)
+        false
     })
 }
 
@@ -4390,7 +4624,19 @@ fn curate_findings_tool_def() -> ToolDefinition {
                                 "type": "object",
                                 "description": "Optional repaired VerificationSpec (`http_replay` / `command_poc` / `browser_check`); supports `auth_profile`."
                             },
-                            "merged_into": { "type": "string", "description": "Primary `finding_id` to consolidate this duplicate finding into (transfers artifacts & archives duplicate)" },
+                            "granularity": {
+                                "type": "string",
+                                "enum": ["origin_config", "namespace_policy", "shared_asset", "endpoint_logic"]
+                            },
+                            "root_cause_key": {
+                                "type": "string",
+                                "description": "Optional canonical root-cause key `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>`"
+                            },
+                            "appends_to": {
+                                "type": "string",
+                                "description": "Pending link to an Operator-Signed root-cause finding ID when automatic merge is deferred for Operator confirmation"
+                            },
+                            "merged_into": { "type": "string", "description": "Primary `Candidate`/`Verified` `finding_id` to consolidate this duplicate finding into (if target is `Signed`, automatically converts to `appends_to` without modifying the `Signed` finding)" },
                             "archive_reason": { "type": "string", "description": "Reason when merging duplicate or archiving an unverified false-positive Candidate" }
                         },
                         "required": ["finding_id"]
@@ -4448,6 +4694,11 @@ pub(crate) fn build_findings_detail_json(
             "verifications_count": f.verifications.len(),
             "last_verification_outcome": last_rec.map(|r| r.outcome),
             "last_verification_summary": last_rec.map(|r| clip_utf8_bytes(&r.summary, 280)),
+            "granularity": f.granularity,
+            "root_cause_key": f.root_cause_key,
+            "appends_to": f.appends_to,
+            "instances_count": f.instances.len(),
+            "instances": f.instances,
             "merged_into": f.signoff.as_ref().and_then(|s| s.merged_into.clone()),
         }));
     }
@@ -4477,6 +4728,10 @@ pub(crate) fn build_compact_findings_batch_json(
             "id": f.id,
             "status": f.status,
             "sev": f.severity_candidate,
+            "granularity": f.granularity,
+            "root_cause_key": f.root_cause_key,
+            "appends_to": f.appends_to,
+            "instances_count": f.instances.len(),
             "target": clip_utf8_bytes(&f.target, 96),
             "title": clip_utf8_bytes(&f.title, 110),
         }));
@@ -4489,6 +4744,10 @@ pub(crate) fn build_compact_findings_batch_json(
                 "severity_candidate": f.severity_candidate,
                 "class": f.class,
                 "cwe": f.cwe,
+                "granularity": f.granularity,
+                "root_cause_key": f.root_cause_key,
+                "appends_to": f.appends_to,
+                "instances_count": f.instances.len(),
                 "target": f.target,
                 "title": f.title,
                 "summary": clip_utf8_bytes(&f.summary, 600),
@@ -4540,7 +4799,7 @@ fn finding_primary_rank(f: &Finding) -> (u8, u8, u8, usize, usize) {
 }
 
 fn is_deterministic_duplicate_finding(primary: &Finding, cand: &Finding) -> bool {
-    if shares_host_singleton_defect(primary, cand) {
+    if holmes_kernel::matches_same_root_cause(primary, cand) {
         return true;
     }
     let Some(ep_a) = extract_specific_finding_endpoint(primary) else {
@@ -4555,7 +4814,7 @@ fn is_deterministic_duplicate_finding(primary: &Finding, cand: &Finding) -> bool
     if shares_concept_keyword_group(primary, cand) {
         return true;
     }
-    // Specific vulnerability classes on the exact same `(host, route)` are safe to deduplicate,
+    // Specific vulnerability classes on the exact same `(origin, route)` are safe to deduplicate,
     // whereas catch-all classes (`WebApi`, `Custom`, `BusinessLogicFlaw`, `SensitiveDataExposure`)
     // require shared concept keywords or let Phase-2 LLM Curator inspect semantically.
     primary.class == cand.class
@@ -4569,8 +4828,8 @@ fn is_deterministic_duplicate_finding(primary: &Finding, cand: &Finding) -> bool
 }
 
 /// Phase-1 deterministic pre-deduplication (`< 20ms`, 0 LLM tokens): consolidates obvious
-/// same-endpoint / host-singleton duplicate findings immediately on the ledger, always keeping
-/// `Signed > Verified > Candidate` as the canonical primary and losslessly merging artifacts.
+/// same-root-cause / same-endpoint duplicate findings onto `Candidate` or `Verified` primaries
+/// via snapshot-aware CAS, while preserving `Signed` immutability (`appends_to` instead of merge).
 pub(crate) fn auto_merge_duplicate_findings_in_ledger(broker: &RuntimeBroker) -> usize {
     let Ok(state0) = broker.store().read_arc() else {
         return 0;
@@ -4594,24 +4853,61 @@ pub(crate) fn auto_merge_duplicate_findings_in_ledger(broker: &RuntimeBroker) ->
     let mut merged = 0usize;
 
     for cand in active {
+        if cand.status == FindingStatus::Signed || cand.appends_to.is_some() {
+            primaries.push(cand);
+            continue;
+        }
         if let Some(prim) = primaries
             .iter()
             .find(|p| is_deterministic_duplicate_finding(p, &cand))
         {
+            if matches!(cand.status, FindingStatus::Verified | FindingStatus::Signed)
+                && prim.status == FindingStatus::Candidate
+            {
+                primaries.push(cand);
+                continue;
+            }
+            let expected_rev = broker
+                .store()
+                .read_arc()
+                .map(|s| s.revision)
+                .unwrap_or(state0.revision);
+            if prim.status == FindingStatus::Signed {
+                // Never mutate an Operator-Signed primary: link via `appends_to` for Operator review.
+                let patch = FindingCurationPatch {
+                    finding_id: cand.id.clone(),
+                    appends_to: Some(prim.id.clone()),
+                    ..FindingCurationPatch::default()
+                };
+                if let Ok(new_st) = broker.store().curate_finding_cas(
+                    expected_rev,
+                    ActorRole::Curator,
+                    "curator-1",
+                    patch,
+                ) {
+                    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                        case_id: new_st.case_id.clone(),
+                        revision: new_st.revision,
+                    });
+                }
+                primaries.push(cand);
+                continue;
+            }
             let patch = FindingCurationPatch {
                 finding_id: cand.id.clone(),
                 merged_into: Some(prim.id.clone()),
                 archive_reason: Some(format!(
-                    "Curator 规则预去重：同源重复项已自动归并至主漏洞 `{}`（证据产物已无损合并）",
+                    "Curator 规则预去重：同源/同根因重复项已自动归并至主漏洞 `{}`（子实例与证据已无损保留）",
                     prim.id
                 )),
                 ..FindingCurationPatch::default()
             };
-            if let Ok(new_st) =
-                broker
-                    .store()
-                    .curate_finding(ActorRole::Curator, "curator-1", patch)
-            {
+            if let Ok(new_st) = broker.store().curate_finding_cas(
+                expected_rev,
+                ActorRole::Curator,
+                "curator-1",
+                patch,
+            ) {
                 let _ = broker.events().send(RuntimeEvent::CaseUpdated {
                     case_id: new_st.case_id.clone(),
                     revision: new_st.revision,
@@ -4654,6 +4950,7 @@ impl ToolExecutor {
 
         let mut updated_ids = Vec::new();
         let mut merged_pairs = Vec::new();
+        let mut pending_appends = Vec::new();
         let mut archived_ids = Vec::new();
         let mut reverify_ids = BTreeSet::new();
         let mut errors = Vec::new();
@@ -4693,13 +4990,18 @@ impl ToolExecutor {
                 .get("severity_candidate")
                 .cloned()
                 .and_then(|v| serde_json::from_value::<SeverityCandidate>(v).ok());
+            let parsed_granularity = item
+                .get("granularity")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<holmes_kernel::FindingGranularity>(v).ok());
             let raw_add_hashes = opt_str_set(&item, "add_artifact_hashes");
             let add_hashes: BTreeSet<String> = resolve_artifact_hashes(&cur_state, raw_add_hashes)
                 .into_iter()
                 .filter(|h| cur_state.artifacts.contains_key(h))
                 .collect();
 
-            let merged_into = opt_str(&item, "merged_into").map(|s| s.trim().to_string());
+            let mut merged_into = opt_str(&item, "merged_into").map(|s| s.trim().to_string());
+            let mut appends_to = opt_str(&item, "appends_to").map(|s| s.trim().to_string());
             if existing.status == FindingStatus::Rejected
                 && merged_into.is_some()
                 && existing
@@ -4710,7 +5012,56 @@ impl ToolExecutor {
             {
                 continue;
             }
-            let archive_reason = opt_str(&item, "archive_reason").map(|r| clip_utf8_bytes(&r, 480));
+            let mut archive_reason =
+                opt_str(&item, "archive_reason").map(|r| clip_utf8_bytes(&r, 480));
+
+            // Enforce `Signed` immutability: if an agent (`ctx.actor != Operator`) tries to merge
+            // a finding into an Operator-Signed primary, convert `merged_into` into `appends_to`
+            // without touching the Signed finding!
+            let mut converted_to_append: Option<String> = None;
+            if ctx.actor != ActorRole::Operator
+                && let Some(ref into_id) = merged_into.clone()
+                && cur_state
+                    .findings
+                    .get(into_id)
+                    .is_some_and(|p| p.status == FindingStatus::Signed)
+            {
+                converted_to_append = Some(into_id.clone());
+                appends_to = Some(into_id.clone());
+                merged_into = None;
+                archive_reason = None;
+            }
+
+            let parsed_root_cause_key = match opt_str(&item, "root_cause_key") {
+                Some(raw_k) => {
+                    let eff_gran = parsed_granularity.unwrap_or(existing.granularity);
+                    let mut probe_f = existing.clone();
+                    if let Some(t) = opt_str(&item, "target") {
+                        probe_f.target = clip_utf8_bytes(&t, 250);
+                    }
+                    if let Some(ref pv) = parsed_ver {
+                        probe_f.verification = pv.clone();
+                    }
+                    let single_orig = holmes_kernel::extract_single_finding_origin(&probe_f);
+                    match normalize_agent_root_cause_key(&raw_k, eff_gran, single_orig.as_deref()) {
+                        Ok(k) => Some(k),
+                        Err(e) => {
+                            errors.push(format!("{fid}: {e}"));
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            // Guard: prevent non-Operator Curator from escalating a Verified finding's severity directly!
+            let effective_sev =
+                if ctx.actor != ActorRole::Operator && existing.status == FindingStatus::Verified {
+                    None
+                } else {
+                    parsed_sev
+                };
+
             let ver_changed = parsed_ver
                 .as_ref()
                 .is_some_and(|nv| nv != &existing.verification);
@@ -4719,7 +5070,7 @@ impl ToolExecutor {
                 finding_id: fid.clone(),
                 title: opt_str(&item, "title").map(|t| clip_utf8_bytes(&t, 240)),
                 class: parsed_class,
-                severity_candidate: parsed_sev,
+                severity_candidate: effective_sev,
                 cwe: opt_str(&item, "cwe").map(|c| clip_utf8_bytes(&c, 64)),
                 target: opt_str(&item, "target").map(|t| clip_utf8_bytes(&t, 250)),
                 summary: opt_str(&item, "summary").map(|s| clip_utf8_bytes(&s, 4000)),
@@ -4730,22 +5081,38 @@ impl ToolExecutor {
                 verification: parsed_ver,
                 merged_into: merged_into.clone(),
                 archive_reason: archive_reason.clone(),
+                granularity: parsed_granularity,
+                root_cause_key: parsed_root_cause_key,
+                appends_to: appends_to.clone(),
             };
 
-            match store.curate_finding(ctx.actor, &ctx.actor_id, patch) {
+            match store.curate_finding_cas(cur_state.revision, ctx.actor, &ctx.actor_id, patch) {
                 Ok(new_state) => {
                     let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
                         case_id: new_state.case_id.clone(),
                         revision: new_state.revision,
                     });
-                    if let Some(into) = merged_into {
+                    let committed = new_state.findings.get(&fid);
+                    if let Some(into) = merged_into.filter(|_| {
+                        committed.is_some_and(|cf| cf.status == FindingStatus::Rejected)
+                    }) {
                         merged_pairs.push(json!({ "duplicate": fid, "merged_into": into }));
+                    } else if let Some(signed_id) = converted_to_append.or_else(|| {
+                        committed.and_then(|cf| cf.appends_to.clone()).filter(|_| {
+                            item.get("merged_into").is_some() || item.get("appends_to").is_some()
+                        })
+                    }) {
+                        pending_appends.push(json!({
+                            "finding_id": fid,
+                            "appends_to": signed_id,
+                        }));
                     } else if archive_reason.is_some() {
                         archived_ids.push(fid);
                     } else {
-                        if ver_changed
+                        if (ver_changed
                             || (existing.status == FindingStatus::Candidate
-                                && item.get("verification").is_some())
+                                && item.get("verification").is_some()))
+                            && committed.is_some_and(|cf| cf.status == FindingStatus::Candidate)
                         {
                             reverify_ids.insert(fid.clone());
                         }
@@ -4780,6 +5147,7 @@ impl ToolExecutor {
             "revision": final_rev,
             "updated": updated_ids,
             "merged": merged_pairs,
+            "pending_appends": pending_appends,
             "archived": archived_ids,
             "reverify_queued": reverify_ids,
             "errors": errors,
@@ -7020,7 +7388,73 @@ async fn execute_web_surface_probe(
         })
         .collect();
 
-    let report = json!({
+    // Optional gated CORS origin-reflection baseline probe via `RuntimeBroker` (`#84` Step 3):
+    // strictly traverses Risk Gate #1 (Scope, deny_rules, rate_limit_ms, and EgressProxy/upstream_proxy).
+    let cors_baseline = if args
+        .get("check_cors")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let canary_origin = "https://cors-canary.holmes.invalid";
+        let mut cors_headers = base_headers.clone();
+        cors_headers.insert("Origin".into(), canary_origin.into());
+        match broker
+            .http_request(
+                ctx.actor,
+                &ctx.actor_id,
+                HttpProbeRequest {
+                    method: "GET".into(),
+                    url: format!("{origin_str}/"),
+                    headers: cors_headers,
+                    body: None,
+                    timeout_secs: Some(10),
+                    intent_id: ctx.active_intent_id.clone(),
+                    session_slot: None,
+                    follow_redirects: false,
+                    auth_role: probe_role.clone(),
+                },
+            )
+            .await
+        {
+            Ok(cors_res) => {
+                artifact_hashes.push(cors_res.artifact_hash.clone());
+                let acao = cors_res
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
+                    .map(|(_, v)| v.trim().to_string());
+                let acac = cors_res
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-credentials"))
+                    .map(|(_, v)| v.trim().to_string());
+                let credentialed_reflection = acao
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(canary_origin))
+                    && acac
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                Some(json!({
+                    "probed_origin_header": canary_origin,
+                    "access_control_allow_origin": acao,
+                    "access_control_allow_credentials": acac,
+                    "credentialed_origin_reflection": credentialed_reflection,
+                    "recommended_granularity": if credentialed_reflection { Some("origin_config") } else { None },
+                    "recommended_root_cause_key": if credentialed_reflection {
+                        Some(format!("origin://{origin_str}#cors-credentialed-reflection"))
+                    } else {
+                        None
+                    },
+                    "artifact_hash": cors_res.artifact_hash,
+                }))
+            }
+            Err(err) => Some(json!({ "error": err.to_string() })),
+        }
+    } else {
+        None
+    };
+
+    let mut report = json!({
         "origin": origin_str,
         "root_status": root_res.status,
         "final_url": root_res.final_url,
@@ -7054,6 +7488,11 @@ async fn execute_web_surface_probe(
         "available_auth_profiles": list_auth_profile_names(broker),
         "evidence_artifact_hashes": artifact_hashes,
     });
+    if let Some(cb) = cors_baseline
+        && let Value::Object(ref mut map) = report
+    {
+        map.insert("cors_baseline".into(), cb);
+    }
 
     if let Ok(bytes) = serde_json::to_vec_pretty(&report)
         && let Ok(meta) = broker.store().store_artifact(

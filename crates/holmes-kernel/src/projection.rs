@@ -467,6 +467,56 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
                 if *approved { "signed" } else { "rejected" }
             ),
         ),
+        Event::FindingInstanceAppended {
+            finding_id,
+            instance,
+        } => {
+            artifacts.extend(instance.artifact_hashes.iter().cloned());
+            (
+                finding_id.clone(),
+                Some(instance.location.clone()),
+                format!("instance `{}` appended ({})", instance.id, instance.symptom),
+            )
+        }
+        Event::FindingInstanceVerified {
+            finding_id,
+            instance_id,
+            receipt,
+        } => {
+            artifacts.extend(receipt.artifact_hashes.iter().cloned());
+            (
+                finding_id.clone(),
+                None,
+                format!(
+                    "instance `{instance_id}` [{:?}] {}",
+                    receipt.outcome, receipt.summary
+                ),
+            )
+        }
+        Event::FindingSeverityEscalated {
+            finding_id,
+            instance_id,
+            from,
+            to,
+            reason,
+        } => (
+            finding_id.clone(),
+            None,
+            format!(
+                "severity {:?} -> {:?} via `{instance_id}`: {reason}",
+                from, to
+            ),
+        ),
+        Event::FindingInstanceDetached {
+            finding_id,
+            instance_id,
+            new_finding_id,
+            reason,
+        } => (
+            finding_id.clone(),
+            None,
+            format!("detached instance `{instance_id}` -> `{new_finding_id}`: {reason}"),
+        ),
         Event::MindPalaceLinked { directory } => (String::new(), None, directory.clone()),
         Event::EpisodicCardImported { card } => (
             card.id.clone(),
