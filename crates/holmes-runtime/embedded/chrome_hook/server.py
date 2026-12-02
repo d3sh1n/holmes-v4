@@ -1798,7 +1798,7 @@ def _load_annotations(sess: Session) -> list[dict]:
     out: list[dict] = []
     if p and p.exists():
         try:
-            for line in p.read_text(encoding="utf-8").splitlines():
+            for line in p.read_text(encoding="utf-8").split("\n"):
                 line = line.strip()
                 if line:
                     try:
@@ -2643,6 +2643,22 @@ def browser_open_real(
     def _pid_is_alive(pid_val: int) -> bool:
         if pid_val <= 1:
             return False
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                handle = k32.OpenProcess(0x1000, False, int(pid_val))
+                if not handle:
+                    return False
+                try:
+                    code = ctypes.c_ulong(0)
+                    if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                        return code.value == 259  # STILL_ACTIVE
+                    return False
+                finally:
+                    k32.CloseHandle(handle)
+            except Exception:
+                return False
         try:
             os.kill(pid_val, 0)
             return True
@@ -2950,16 +2966,17 @@ def browser_close(
     persist: bool = True,
     close_real: bool = False,
 ) -> str:
-    """Close one slot (default active) or all slots. Auto-saves auth by default.
+    """Close one slot (default active) or all slots in the active project. Auto-saves auth by default.
 
     Args:
-        slot: Slot to close; empty = active slot (accepts 'slot' or 'project::slot').
-        all_slots: If True, close every launched browser across all projects/slots.
+        slot: Slot to close; empty = active slot (scoped to the active project).
+        all_slots: If True, close every launched browser slot in the active project.
         persist: Save storage_state before close (default True if auto_save).
         close_real: Also terminate any detached browser_open_real process for the slot(s).
     """
+    active_proj = REG.normalize_project(REG.active_project)
     if all_slots:
-        proj = REG.normalize_project(REG.active_project)
+        proj = active_proj
         proj_prefix = f"{proj}::"
         results = []
         for skey in list(REG.sessions.keys()):
@@ -2981,9 +2998,16 @@ def browser_close(
     raw_slot = (slot or "").strip()
     if "::" in raw_slot:
         proj_part, slot_part = raw_slot.split("::", 1)
-        skey = REG.session_key(proj_part, slot_part)
+        if REG.normalize_project(proj_part) != active_proj:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"cross-project browser_close denied: active project is '{active_proj}'",
+                }
+            )
+        skey = REG.session_key(active_proj, slot_part)
     else:
-        skey = REG.session_key(REG.active_project, raw_slot if raw_slot else None)
+        skey = REG.session_key(active_proj, raw_slot if raw_slot else None)
     sess = REG.sessions.get(skey)
     if sess is None:
         killed_pid = _terminate_real_browser(skey) if close_real else None
@@ -3329,12 +3353,20 @@ def browser_eval(
     sess = REG.get(slot if slot else None)
     page = _ensure_page(sess)
     cap_ms = max(500, min(int(timeout_ms), 25000))
+    js_trimmed = (js or "").strip()
+    invoke_fn_syntax = bool(
+        re.match(
+            r"^(?:\(\s*)*(?:async\s+(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)|function\b|(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)",
+            js_trimmed,
+        )
+    )
     wrapped_js = (
         f"(() => {{ "
         f"const __tm = (typeof window !== 'undefined' && window.__holmesOrigSetTimeout) || setTimeout; "
+        f"const __inv = { 'true' if invoke_fn_syntax else 'false' }; "
         f"const __run = async () => {{ "
         f"const __r = (0, eval)({json.dumps(js)}); "
-        f"return typeof __r === 'function' ? await __r() : await __r; "
+        f"return (__inv && typeof __r === 'function') ? await __r() : await __r; "
         f"}}; "
         f"return Promise.race(["
         f"__run(), "
@@ -4243,13 +4275,13 @@ def browser_request_dual(
                 h = dict(headers)
                 if "content-type" not in {k.lower() for k in h}:
                     h.setdefault("Content-Type", "application/json")
-                r = page.request.post(url, data=body or "{}", headers=h)
+                r = page.request.post(url, data=body or "{}", headers=h, max_redirects=0)
             elif method_u == "PUT":
-                r = page.request.put(url, data=body or "{}", headers=headers)
+                r = page.request.put(url, data=body or "{}", headers=headers, max_redirects=0)
             elif method_u == "DELETE":
-                r = page.request.delete(url, headers=headers)
+                r = page.request.delete(url, headers=headers, max_redirects=0)
             else:
-                r = page.request.get(url, headers=headers)
+                r = page.request.get(url, headers=headers, max_redirects=0)
         except Exception as e:
             out[tag] = {"ok": False, "error": str(e), **_slot_meta(sess)}
             continue
@@ -4309,13 +4341,13 @@ def browser_request(
     if method == "POST":
         if "content-type" not in {k.lower() for k in headers}:
             headers["Content-Type"] = "application/json"
-        resp = page.request.post(url, data=body or "{}", headers=headers)
+        resp = page.request.post(url, data=body or "{}", headers=headers, max_redirects=0)
     elif method == "PUT":
-        resp = page.request.put(url, data=body or "{}", headers=headers)
+        resp = page.request.put(url, data=body or "{}", headers=headers, max_redirects=0)
     elif method == "DELETE":
-        resp = page.request.delete(url, headers=headers)
+        resp = page.request.delete(url, headers=headers, max_redirects=0)
     else:
-        resp = page.request.get(url, headers=headers)
+        resp = page.request.get(url, headers=headers, max_redirects=0)
     text = ""
     try:
         text = resp.text()[:8000]

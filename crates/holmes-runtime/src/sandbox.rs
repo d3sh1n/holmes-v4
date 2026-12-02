@@ -474,14 +474,229 @@ pub(crate) fn open_nofollow_read(path: &Path) -> Result<fs::File> {
             path.display()
         )));
     }
+    if !meta.is_file() {
+        return Err(RuntimeError::Denied(format!(
+            "refusing to read non-regular file '{}'",
+            path.display()
+        )));
+    }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    Ok(opts.open(path)?)
+    let f = opts.open(path)?;
+    let post_meta = f.metadata()?;
+    if !post_meta.is_file() {
+        return Err(RuntimeError::Denied(format!(
+            "refusing non-regular file '{}' after open",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+    }
+    Ok(f)
+}
+
+/// Race-free directory-fd pinned file writer (`#78.2`): walks intermediate directories from
+/// `workspace_root` using `openat(..., O_DIRECTORY | O_NOFOLLOW)` + `fchmod(dir_fd, 0o700)` and
+/// opens the final file via `openat(..., O_NOFOLLOW)` + `fchmod(file_fd, mode)`, eliminating
+/// check-then-use symlink swap races between directory verification and file write/chmod.
+pub fn write_jailed_file_at(
+    workspace_root: &Path,
+    rel_path: &str,
+    content: &[u8],
+    mode: u32,
+    reject_hardlinks: bool,
+) -> Result<PathBuf> {
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err(RuntimeError::Denied("empty relative workspace path".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        if !workspace_root.exists() {
+            fs::create_dir_all(workspace_root)?;
+        }
+        let ws_c = CString::new(workspace_root.as_os_str().as_bytes())
+            .map_err(|_| RuntimeError::Denied("workspace path contains NUL".into()))?;
+        let root_raw = unsafe {
+            libc::open(
+                ws_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                return Err(RuntimeError::Denied(format!(
+                    "workspace root '{}' is a symlink or not a directory",
+                    workspace_root.display()
+                )));
+            }
+            return Err(RuntimeError::Io(err));
+        }
+        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        unsafe {
+            let _ = libc::fchmod(cur_fd.as_raw_fd(), 0o700 as libc::mode_t);
+        }
+
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(p) => parts.push(p),
+                _ => {
+                    return Err(RuntimeError::Denied(format!(
+                        "invalid jailed relative path '{rel_path}'"
+                    )));
+                }
+            }
+        }
+        let Some((leaf, dirs)) = parts.split_last() else {
+            return Err(RuntimeError::Denied("empty jailed leaf name".into()));
+        };
+
+        let mut resolved = fs::canonicalize(workspace_root)?;
+        for d in dirs {
+            let d_c = CString::new(d.as_bytes())
+                .map_err(|_| RuntimeError::Denied("directory name contains NUL".into()))?;
+            let mk =
+                unsafe { libc::mkdirat(cur_fd.as_raw_fd(), d_c.as_ptr(), 0o700 as libc::mode_t) };
+            if mk < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(RuntimeError::Io(err));
+                }
+            }
+            let next_raw = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    d_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(RuntimeError::Denied(format!(
+                    "refusing symlink or non-directory '{}' inside workspace: {err}",
+                    Path::new(d).display()
+                )));
+            }
+            let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+            unsafe {
+                if libc::fchmod(next_fd.as_raw_fd(), 0o700 as libc::mode_t) < 0 {
+                    return Err(RuntimeError::Io(std::io::Error::last_os_error()));
+                }
+            }
+            cur_fd = next_fd;
+            resolved.push(d);
+        }
+
+        let leaf_c = CString::new(leaf.as_bytes())
+            .map_err(|_| RuntimeError::Denied("file name contains NUL".into()))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            libc::fstatat(
+                cur_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
+                return Err(RuntimeError::Denied(format!(
+                    "refusing to overwrite symlink '{rel_path}'"
+                )));
+            }
+            if ftype != libc::S_IFREG {
+                return Err(RuntimeError::Denied(format!(
+                    "refusing to overwrite non-regular entry '{rel_path}'"
+                )));
+            }
+            if reject_hardlinks && st.st_nlink > 1 {
+                return Err(RuntimeError::Denied(format!(
+                    "refusing to overwrite hardlinked file '{rel_path}' (nlink={})",
+                    st.st_nlink
+                )));
+            }
+        }
+
+        let open_flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut file_raw = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                open_flags,
+                mode as libc::c_uint,
+            )
+        };
+        if file_raw < 0 && !reject_hardlinks {
+            let first_err = std::io::Error::last_os_error();
+            if first_err.kind() == std::io::ErrorKind::PermissionDenied {
+                // Recover from read-only/container-owned seed file inside our owned directory (`#78.4`).
+                unsafe {
+                    let _ = libc::unlinkat(cur_fd.as_raw_fd(), leaf_c.as_ptr(), 0);
+                }
+                file_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        leaf_c.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        mode as libc::c_uint,
+                    )
+                };
+            }
+        }
+        if file_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(RuntimeError::Denied(format!(
+                    "refusing to overwrite symlink '{rel_path}'"
+                )));
+            }
+            return Err(RuntimeError::Io(err));
+        }
+        let mut file = unsafe { fs::File::from_raw_fd(file_raw) };
+        unsafe {
+            let _ = libc::fchmod(file.as_raw_fd(), mode as libc::mode_t);
+        }
+        std::io::Write::write_all(&mut file, content)?;
+        resolved.push(leaf);
+        return Ok(resolved);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (mode, reject_hardlinks);
+        let dest = resolve_jailed_path_within(workspace_root, workspace_root, trimmed, false)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_nofollow_file(&dest, content)?;
+        Ok(dest)
+    }
 }
 
 pub(crate) fn write_nofollow_file(path: &Path, content: &[u8]) -> Result<()> {
@@ -539,14 +754,13 @@ impl LocalWorkspaceSandbox {
             })
             .unwrap_or(true);
         if needs_enum_seed {
-            write_nofollow_file(&builtin_enum, BUILTIN_HOLMES_AUTO_ENUM_PY.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if fs::symlink_metadata(&builtin_enum).is_ok_and(|m| !m.file_type().is_symlink()) {
-                    let _ = fs::set_permissions(&builtin_enum, fs::Permissions::from_mode(0o700));
-                }
-            }
+            write_jailed_file_at(
+                &self.workspace_dir,
+                "tools/holmes_auto_enum.py",
+                BUILTIN_HOLMES_AUTO_ENUM_PY.as_bytes(),
+                0o700,
+                false,
+            )?;
         }
         let builtin_http = resolve_jailed_path_within(
             &self.workspace_dir,
@@ -562,14 +776,13 @@ impl LocalWorkspaceSandbox {
             })
             .unwrap_or(true);
         if needs_http_seed {
-            write_nofollow_file(&builtin_http, HOLMES_HTTP_PY.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if fs::symlink_metadata(&builtin_http).is_ok_and(|m| !m.file_type().is_symlink()) {
-                    let _ = fs::set_permissions(&builtin_http, fs::Permissions::from_mode(0o700));
-                }
-            }
+            write_jailed_file_at(
+                &self.workspace_dir,
+                "tools/holmes_http.py",
+                HOLMES_HTTP_PY.as_bytes(),
+                0o700,
+                false,
+            )?;
         }
         crate::browser_bundle::seed_workspace_browser_tools(&self.workspace_dir)?;
         // Self-linking `workspace/workspace -> .` guard: prevents LLM shell/python scripts that
@@ -645,14 +858,23 @@ impl LocalWorkspaceSandbox {
         // our managed `.curlrc` immediately once unset or superseded by a CA bundle.
         let curlrc = self.workspace_dir.join(".curlrc");
         if effective_up.is_some() && ca_bundle.is_none() && upstream_tls_insecure {
-            if !curlrc.exists() {
-                let _ = fs::write(&curlrc, b"# holmes-managed-insecure\ninsecure\n");
+            if fs::symlink_metadata(&curlrc).is_err() {
+                let _ = write_jailed_file_at(
+                    &self.workspace_dir,
+                    ".curlrc",
+                    b"# holmes-managed-insecure\ninsecure\n",
+                    0o600,
+                    false,
+                );
             }
-        } else if let Ok(existing_rc) = fs::read_to_string(&curlrc)
-            && (existing_rc.starts_with("# holmes-managed-insecure")
-                || existing_rc.trim() == "insecure")
-        {
-            let _ = fs::remove_file(&curlrc);
+        } else if let Ok(mut f) = open_nofollow_read(&curlrc) {
+            let mut existing_rc = String::new();
+            if std::io::Read::read_to_string(&mut f, &mut existing_rc).is_ok()
+                && (existing_rc.starts_with("# holmes-managed-insecure")
+                    || existing_rc.trim() == "insecure")
+            {
+                let _ = fs::remove_file(&curlrc);
+            }
         }
 
         let browser_env = crate::browser_bundle::resolve_sandbox_browser_env(&self.workspace_dir);
@@ -952,6 +1174,10 @@ impl DockerSandbox {
             "--name".into(),
             container_name.clone(),
             "--label".into(),
+            "holmes.managed=1".into(),
+            "--label".into(),
+            format!("holmes.pid={}", std::process::id()),
+            "--label".into(),
             format!("holmes.case={}", self.case_id),
             "--label".into(),
             format!("holmes.exec={exec_id}"),
@@ -1012,25 +1238,42 @@ impl DockerSandbox {
             });
         let container_ca = if let Some(ref ca_src) = host_ca {
             let staged = self.workspace_dir.join(".holmes-ca-bundle.pem");
-            if Path::new(ca_src) != staged {
-                let _ = fs::copy(ca_src, &staged);
+            if Path::new(ca_src) != staged
+                && let Ok(ca_bytes) = fs::read(ca_src)
+            {
+                let _ = write_jailed_file_at(
+                    &self.workspace_dir,
+                    ".holmes-ca-bundle.pem",
+                    &ca_bytes,
+                    0o600,
+                    false,
+                );
             }
-            staged
-                .is_file()
+            fs::symlink_metadata(&staged)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
                 .then(|| "/workspace/.holmes-ca-bundle.pem".to_string())
         } else {
             None
         };
         let curlrc = self.workspace_dir.join(".curlrc");
         if effective_up.is_some() && container_ca.is_none() && upstream_tls_insecure {
-            if !curlrc.exists() {
-                let _ = fs::write(&curlrc, b"# holmes-managed-insecure\ninsecure\n");
+            if fs::symlink_metadata(&curlrc).is_err() {
+                let _ = write_jailed_file_at(
+                    &self.workspace_dir,
+                    ".curlrc",
+                    b"# holmes-managed-insecure\ninsecure\n",
+                    0o600,
+                    false,
+                );
             }
-        } else if let Ok(existing_rc) = fs::read_to_string(&curlrc)
-            && (existing_rc.starts_with("# holmes-managed-insecure")
-                || existing_rc.trim() == "insecure")
-        {
-            let _ = fs::remove_file(&curlrc);
+        } else if let Ok(mut f) = open_nofollow_read(&curlrc) {
+            let mut existing_rc = String::new();
+            if std::io::Read::read_to_string(&mut f, &mut existing_rc).is_ok()
+                && (existing_rc.starts_with("# holmes-managed-insecure")
+                    || existing_rc.trim() == "insecure")
+            {
+                let _ = fs::remove_file(&curlrc);
+            }
         }
 
         for kv in [
@@ -1265,15 +1508,23 @@ impl DockerSandbox {
         Ok(ids.len())
     }
 
-    /// Best-effort startup sweep removing any leftover `holmes-sbx-*` containers from an earlier
-    /// forcefully killed server process (`#53.16` / `#70.4`).
+    /// Best-effort startup sweep removing leftover managed Docker sandbox containers whose owning
+    /// `holmes` PID is no longer alive (`#53.16`, `#70.4`, `#78.3`), without ever terminating
+    /// containers belonging to another live `holmes` instance on the same machine.
     pub async fn cleanup_all_orphan_containers() -> usize {
         let docker_bin =
             std::env::var("HOLMES_DOCKER_BIN").unwrap_or_else(|_| "docker".to_string());
         let Ok(Ok(list)) = tokio::time::timeout(
             Duration::from_secs(4),
             Command::new(&docker_bin)
-                .args(["ps", "-aq", "--filter", "name=holmes-sbx-"])
+                .args([
+                    "ps",
+                    "-a",
+                    "--filter",
+                    "label=holmes.managed=1",
+                    "--format",
+                    "{{.ID}}\t{{.Label \"holmes.pid\"}}",
+                ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .output(),
@@ -1282,11 +1533,36 @@ impl DockerSandbox {
         else {
             return 0;
         };
+        let self_pid = std::process::id();
         let ids: Vec<String> = String::from_utf8_lossy(&list.stdout)
             .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+            .filter_map(|line| {
+                let mut parts = line.split('\t');
+                let cid = parts.next()?.trim();
+                if cid.is_empty() {
+                    return None;
+                }
+                let pid_str = parts.next().unwrap_or("").trim();
+                let is_orphan = match pid_str.parse::<u32>() {
+                    Err(_) => true,
+                    Ok(owner_pid) if owner_pid == self_pid => true,
+                    Ok(owner_pid) => {
+                        #[cfg(unix)]
+                        {
+                            let rc = unsafe { libc::kill(owner_pid as libc::pid_t, 0) };
+                            rc < 0
+                                && std::io::Error::last_os_error().raw_os_error()
+                                    == Some(libc::ESRCH)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = owner_pid;
+                            false
+                        }
+                    }
+                };
+                is_orphan.then(|| cid.to_string())
+            })
             .collect();
         if ids.is_empty() {
             return 0;

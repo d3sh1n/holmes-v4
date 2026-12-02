@@ -230,7 +230,7 @@ impl ToolExecutor {
         if name == "fs_read"
             && let Some(p) = args.get("path").and_then(Value::as_str)
         {
-            let lc = p.trim().to_ascii_lowercase();
+            let lc = holmes_runtime::normalize_workspace_rel_path(p).to_ascii_lowercase();
             if lc.ends_with(".js")
                 || lc.ends_with(".map")
                 || lc.ends_with(".wasm")
@@ -1137,8 +1137,8 @@ impl ToolExecutor {
                 if props.contains("project") {
                     obj.insert("project".into(), json!(state.case_id));
                 }
-                // Enforce strict per-Worker slot ownership (`worker-N` / `worker-N-b`) so
-                // `slot="a"` + omitted `slot` never mismatch AND workers cannot hijack each other's tabs!
+                // Enforce strict per-Worker slot ownership (`worker-N` / `worker-N-b`) and block
+                // cross-project `slot="other_case::..."` syntax for ALL roles (`#81.7`).
                 if ctx.actor == ActorRole::Worker {
                     if props.contains("slot") {
                         let raw_slot = obj.get("slot").and_then(Value::as_str).unwrap_or("");
@@ -1158,6 +1158,24 @@ impl ToolExecutor {
                             "slot_b".into(),
                             json!(scoped_worker_browser_slot(&ctx.actor_id, raw_b)),
                         );
+                    }
+                } else {
+                    for slot_key in ["slot", "slot_a", "slot_b"] {
+                        if let Some(raw_s) = obj.get(slot_key).and_then(Value::as_str)
+                            && let Some((proj_part, slot_part)) = raw_s.trim().split_once("::")
+                        {
+                            if !proj_part.trim().eq_ignore_ascii_case(&state.case_id) {
+                                return ToolExecutionOutput {
+                                    content: json!({
+                                        "error": format!("chrome-hook `{remote_tool}` `{slot_key}` cannot target another Case project ('{proj_part}')")
+                                    })
+                                    .to_string(),
+                                    is_error: true,
+                                    proposed_finding_id: None,
+                                };
+                            }
+                            obj.insert(slot_key.into(), json!(slot_part.trim()));
+                        }
                     }
                 }
                 if remote_tool == "browser_network_dump" && obj.remove("dump_hooks").is_some() {
@@ -3987,6 +4005,12 @@ fn normalize_verification_spec_json(
     let Some(obj) = v.as_object_mut() else {
         return serde_json::from_value(v).map_err(|e| format!("invalid verification spec: {e}"));
     };
+    if obj.is_empty() {
+        return Err(
+            "verification spec cannot be an empty `{}` object; supply `kind` plus concrete replay/assertion fields (`url` + `expect_body_contains`, `command` + `expect_stdout_contains`, etc.)"
+                .into(),
+        );
+    }
     let inferred_kind = match obj.get("kind").and_then(Value::as_str).map(str::trim) {
         Some(k) if !k.is_empty() => k.to_string(),
         _ if obj.contains_key("command") => "command_poc".to_string(),
@@ -4094,7 +4118,15 @@ fn validate_verification_target_binding(
         .trim_end_matches(']')
         .to_ascii_lowercase();
     let spec_port = parsed_spec.port_or_known_default();
-    if !state.targets.is_empty() && !state.is_network_in_scope(&spec_host, spec_port) {
+    let has_cidr_scope = state
+        .targets
+        .values()
+        .any(|t| matches!(t, holmes_kernel::TargetSpec::Cidr { .. }));
+    let host_is_ip = spec_host.parse::<std::net::IpAddr>().is_ok();
+    if !state.targets.is_empty()
+        && !state.is_network_in_scope(&spec_host, spec_port)
+        && !(has_cidr_scope && !host_is_ip)
+    {
         return Err(format!(
             "verification URL '{raw_u}' is outside authorized Case Scope"
         ));
@@ -4105,8 +4137,15 @@ fn validate_verification_target_binding(
         || ft.starts_with("org:")
         || ft.starts_with("cidr:")
         || ft.starts_with("lab:")
+        || ft.starts_with("repo:")
+        || ft.starts_with("binary:")
     {
         return Ok(());
+    }
+    if ft.contains(char::is_whitespace) || ft.contains(',') {
+        return Err(format!(
+            "finding target '{ft}' must be a single canonical origin, hostname, or target key without spaces or commas"
+        ));
     }
     if ft.starts_with("*.") {
         if !holmes_kernel::model::host_matches_domain_rule(&spec_host, ft) {
@@ -5098,6 +5137,10 @@ pub(crate) fn operator_ban_reason_for_intent(
 
 const BAN_CUES: &[&str] = &[
     "不要",
+    "请勿",
+    "切勿",
+    "不得",
+    "勿碰",
     "别再",
     "别测",
     "别碰",
@@ -5105,6 +5148,8 @@ const BAN_CUES: &[&str] = &[
     "别去",
     "别调",
     "别发",
+    "别动",
+    "别访问",
     "禁止",
     "停止",
     "停掉",
@@ -5118,7 +5163,16 @@ const BAN_CUES: &[&str] = &[
     "stop ",
     "no longer",
     "must not",
+    "mustn't",
+    "should not test",
+    "shouldn't test",
+    "should not touch",
+    "shouldn't touch",
+    "no requests to",
+    "avoid ",
     "never ",
+    "is banned",
+    "are banned",
     "forbidden",
     "prohibited",
     "off-limits",
@@ -5132,6 +5186,7 @@ const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
     "不要漏",
     "不要跳",
     "不要停",
+    "不要暂停",
     "不要放过",
     "不要忽略",
     "不要落",
@@ -5151,6 +5206,8 @@ const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
     "不是禁止",
     "没有说不要",
     "没说不要",
+    "没有说禁止",
+    "没说禁止",
     "没有说别",
     "没说别",
     "没有禁止",
@@ -5175,6 +5232,9 @@ const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
     "do not miss",
     "don't miss",
     "dont miss",
+    "do not hesitate",
+    "don't hesitate",
+    "dont hesitate",
     "not forbidden",
     "isn't forbidden",
     "is not forbidden",
@@ -5182,16 +5242,116 @@ const NON_BAN_NEGATION_PATTERNS: &[&str] = &[
     "not prohibited",
     "isn't prohibited",
     "is not prohibited",
-    "did not say do not",
-    "didn't say don't",
-    "never said do not",
-    "never said don't",
+    "not banned",
+    "isn't banned",
+    "is not banned",
+    "did not say",
+    "didn't say",
+    "dont say",
+    "did not tell",
+    "didn't tell",
+    "never said",
+    "nobody said",
+    "no one said",
+    "never tested",
+    "haven't tested",
+    "have not tested",
     "do not flood",
     "don't flood",
 ];
 
+fn normalize_chat_ban_input(raw: &str) -> String {
+    let mut s = raw
+        .replace(['’', '‘'], "'")
+        .replace(['“', '”'], "\"")
+        .replace('：', ": ");
+    for scheme in ["https://", "http://"] {
+        let mut idx = 0usize;
+        while let Some(rel) = s[idx..].find(scheme) {
+            let abs = idx + rel;
+            if abs > 0 {
+                let prev = s[..abs].chars().next_back().unwrap_or(' ');
+                if !prev.is_whitespace() && !matches!(prev, '\'' | '"' | '`' | '(') {
+                    s.insert(abs, ' ');
+                    idx = abs + 1 + scheme.len();
+                    continue;
+                }
+            }
+            idx = abs + scheme.len();
+        }
+    }
+    s
+}
+
+fn strip_trailing_tag_question(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    const TAG_QUESTIONS: &[&str] = &[
+        "，明白吗？",
+        "，明白吗?",
+        "，懂吗？",
+        "，懂吗?",
+        "，好吗？",
+        "，好吗?",
+        "，收到吗？",
+        "，收到吗?",
+        "，可以吗？",
+        "，可以吗?",
+        "，清楚吗？",
+        "，清楚吗?",
+        ", okay?",
+        ", ok?",
+        ", right?",
+        ", got it?",
+        ", clear?",
+        ", understood?",
+    ];
+    let lc = trimmed.to_ascii_lowercase();
+    for tq in TAG_QUESTIONS {
+        if lc.ends_with(tq) && trimmed.len() > tq.len() {
+            let cut = trimmed.len() - tq.len();
+            if trimmed.is_char_boundary(cut) {
+                return trimmed[..cut].trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn mask_urls_and_paths_for_prose_check(clause: &str) -> String {
+    let mut out = String::with_capacity(clause.len());
+    for tok in clause.split_whitespace() {
+        let clean = tok.trim_matches(['\'', '"', '`', '(', ')', ',', '.', ';', ':']);
+        if clean.starts_with("http://")
+            || clean.starts_with("https://")
+            || clean.starts_with('/')
+            || (clean.contains('/') && clean.contains(':'))
+        {
+            out.push(' ');
+        } else {
+            out.push_str(tok);
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn prose_has_rate_limit_cue(prose_lc: &str) -> bool {
+    if prose_lc.contains("并发")
+        || prose_lc.contains("多线程")
+        || prose_lc.contains("concurrent")
+        || prose_lc.contains("multithread")
+        || prose_lc.contains("req/s")
+        || prose_lc.contains("requests/s")
+    {
+        return true;
+    }
+    prose_lc
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "rps" | "qps"))
+}
+
 fn is_genuine_ban_clause(raw_clause: &str) -> bool {
-    let trimmed = raw_clause.trim();
+    let trimmed = strip_trailing_tag_question(raw_clause);
     if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with('？') {
         return false;
     }
@@ -5199,22 +5359,43 @@ fn is_genuine_ban_clause(raw_clause: &str) -> bool {
     if NON_BAN_NEGATION_PATTERNS.iter().any(|p| lc.contains(p)) {
         return false;
     }
-    if lc.contains("并发")
-        || lc.contains("多线程")
-        || lc.contains("concurrent")
-        || lc.contains("multithread")
-        || lc.contains("req/s")
-        || lc.contains("rps")
-        || lc.contains("qps")
-    {
+    let prose_lc = mask_urls_and_paths_for_prose_check(trimmed).to_ascii_lowercase();
+    if prose_has_rate_limit_cue(&prose_lc) {
         return false;
     }
-    BAN_CUES.iter().any(|cue| lc.contains(cue))
+    BAN_CUES.iter().any(|cue| prose_lc.contains(cue))
+}
+
+fn is_coordinate_target_continuation(fragment: &str) -> bool {
+    let mut rest = fragment.trim();
+    for prefix in ["or ", "and ", "以及", "或者", "和", "与", "、"] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            rest = after.trim();
+            break;
+        }
+        let lc = rest.to_ascii_lowercase();
+        if lc.starts_with(prefix) && rest.is_char_boundary(prefix.len()) {
+            rest = rest[prefix.len()..].trim();
+            break;
+        }
+    }
+    if rest.is_empty() {
+        return false;
+    }
+    !extract_ban_targets(rest).is_empty()
+        && mask_urls_and_paths_for_prose_check(rest)
+            .split_whitespace()
+            .all(|w| {
+                matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "and" | "or" | "和" | "与" | "以及" | "、"
+                )
+            })
 }
 
 /// Split an operator message into independent subclauses (splitting compound conjunctions like
-/// `也不要` / `但不要` while preserving each subclause's imperative cue) and keep only genuine ban
-/// directives (#28, #63).
+/// `也不要` / `但不要` / `所以` while preserving coordinate path lists like `Do not test /a, /b or /c`)
+/// and keep only genuine ban directives (#28, #63, #77).
 fn ban_clauses(message: &str) -> Vec<String> {
     const CONJUNCTION_SPLITS: &[(&str, &str)] = &[
         ("也不要", "\x1F不要"),
@@ -5223,35 +5404,59 @@ fn ban_clauses(message: &str) -> Vec<String> {
         ("但别", "\x1F别"),
         ("而且不要", "\x1F不要"),
         ("并且不要", "\x1F不要"),
+        ("所以", "\x1F"),
+        ("因此", "\x1F"),
         (" and do not ", "\x1Fdo not "),
         (" and don't ", "\x1Fdon't "),
         (" and dont ", "\x1Fdont "),
+        (" and never ", "\x1Fnever "),
+        (" and remember ", "\x1Fremember "),
+        (" and make sure ", "\x1Fmake sure "),
         (" but do not ", "\x1Fdo not "),
         (" but don't ", "\x1Fdon't "),
+        (" so ", "\x1F"),
+        (" therefore ", "\x1F"),
         ("但是", "\x1F"),
-        ("但", "\x1F"),
         ("不过", "\x1F"),
         ("同时", "\x1F"),
         (". ", "\x1F"),
+        ("? ", "?\x1F"),
+        ("？", "？\x1F"),
         (" but ", "\x1F"),
         (" except ", "\x1F"),
         (" however ", "\x1F"),
-        (" and ", "\x1F"),
     ];
-    let mut unified = message.to_string();
+    let mut unified = normalize_chat_ban_input(message);
     for (pat, rep) in CONJUNCTION_SPLITS {
         unified = unified.replace(pat, rep);
     }
     let mut out = Vec::new();
     for sentence in unified.split(['。', ';', '；', '\n', '！', '!']) {
-        let st = sentence.trim();
-        if st.is_empty() || st.ends_with('?') || st.ends_with('？') {
+        let st = strip_trailing_tag_question(sentence);
+        if st.is_empty() {
             continue;
         }
-        for sub in st.split(['\x1F', '，', ',']) {
-            let trimmed = sub.trim();
-            if is_genuine_ban_clause(trimmed) {
-                out.push(trimmed.to_string());
+        let mut prev_was_ban = false;
+        for sub in st.split('\x1F') {
+            let sub_trimmed = strip_trailing_tag_question(sub);
+            if sub_trimmed.is_empty() || sub_trimmed.ends_with('?') || sub_trimmed.ends_with('？')
+            {
+                prev_was_ban = false;
+                continue;
+            }
+            for comma_part in sub_trimmed.split(['，', ',']) {
+                let part = strip_trailing_tag_question(comma_part);
+                if part.is_empty() {
+                    continue;
+                }
+                if is_genuine_ban_clause(part) {
+                    out.push(part.to_string());
+                    prev_was_ban = true;
+                } else if prev_was_ban && is_coordinate_target_continuation(part) {
+                    out.push(part.to_string());
+                } else {
+                    prev_was_ban = false;
+                }
             }
         }
     }
@@ -5259,8 +5464,8 @@ fn ban_clauses(message: &str) -> Vec<String> {
 }
 
 /// Extract `(optional_host, path)` ban targets from anywhere in a genuine ban subclause (both
-/// `不要碰 /sso/sendSms` and `/sso/sendSms 停止测试`), preserving IPv6 `[::1]:8080` and schemeless
-/// `host.tld:8443/path` host bounds (#28, #63).
+/// `不要碰 /sso/sendSms` and `/sso/sendSms 停止测试`), preserving IPv6 `[::1]:8080`, single-label
+/// `localhost:8080/path`, pure host `https://evil.example.com`, and trailing `:` punctuation (#28, #63, #77).
 fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)> {
     let mut targets: Vec<(Option<String>, String)> = Vec::new();
     let mut scrubbed = clause.to_string();
@@ -5268,13 +5473,9 @@ fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)> {
     // 1. Parse full `http(s)://` URLs (including IPv6 `http://[::1]:8080/...`) and schemeless
     //    `host[:port]/path` tokens BEFORE scanning bare `/path` tokens.
     for raw_tok in clause.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\'' | '"' | '`' | '(' | ')' | '<' | '>' | '，' | '。' | '；'
-            )
+        c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | ')' | '，' | '。' | '；')
     }) {
-        let tok = raw_tok.trim_end_matches(['.', ',', ';', '!', '?']);
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', '!', '?', '：']);
         if tok.starts_with("http://") || tok.starts_with("https://") {
             if let Ok(parsed) = url::Url::parse(tok)
                 && let Some(host) = parsed.host_str()
@@ -5283,24 +5484,32 @@ fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)> {
                     .trim_start_matches('[')
                     .trim_end_matches(']')
                     .to_ascii_lowercase();
-                let clean_path = parsed.path().trim_end_matches('/');
+                let raw_path = parsed.path();
+                if raw_path.contains('<') || raw_path.contains('>') {
+                    scrubbed = scrubbed.replacen(raw_tok, " ", 1);
+                    continue;
+                }
+                let clean_path = raw_path.trim_end_matches('/');
                 let norm_path = if clean_path.is_empty() {
-                    "/".to_string()
+                    "/*".to_string()
                 } else {
                     clean_path.to_string()
                 };
                 targets.push((Some(clean_host), norm_path));
-                scrubbed = scrubbed.replacen(tok, " ", 1);
+                scrubbed = scrubbed.replacen(raw_tok, " ", 1);
             }
             continue;
         }
-        // Schemeless `host.tld[:port]/path` or `[::1]:8080/path`
+        // Schemeless `host.tld[:port]/path`, `localhost:8080/path`, or `[::1]:8080/path`
         if !tok.starts_with('/')
             && let Some(slash_idx) = tok.find('/')
         {
             let authority = &tok[..slash_idx];
+            let has_explicit_port = authority
+                .rsplit_once(':')
+                .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
             let looks_like_host = (authority.starts_with('[') && authority.contains(']'))
-                || (authority.contains('.')
+                || ((authority.contains('.') || has_explicit_port)
                     && authority
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')));
@@ -5312,14 +5521,19 @@ fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)> {
                     .trim_start_matches('[')
                     .trim_end_matches(']')
                     .to_ascii_lowercase();
-                let clean_path = parsed.path().trim_end_matches('/');
+                let raw_path = parsed.path();
+                if raw_path.contains('<') || raw_path.contains('>') {
+                    scrubbed = scrubbed.replacen(raw_tok, " ", 1);
+                    continue;
+                }
+                let clean_path = raw_path.trim_end_matches('/');
                 let norm_path = if clean_path.is_empty() {
-                    "/".to_string()
+                    "/*".to_string()
                 } else {
                     clean_path.to_string()
                 };
                 targets.push((Some(clean_host), norm_path));
-                scrubbed = scrubbed.replacen(tok, " ", 1);
+                scrubbed = scrubbed.replacen(raw_tok, " ", 1);
             }
         }
     }
@@ -5345,6 +5559,11 @@ fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)> {
                 || (bytes[j] == b'/' && j + 1 < bytes.len() && starts_segment(bytes[j + 1])))
         {
             j += 1;
+        }
+        // Skip templated `/api/v2/<id>/refund` tokens rather than truncating to `/api/v2` (#77.2)!
+        if bytes.get(j..j + 2) == Some(b"/<") || bytes.get(j) == Some(&b'<') {
+            i = j + 1;
+            continue;
         }
         let mut end = j;
         while end > start + 1 && matches!(bytes[end - 1], b'.' | b'/') {

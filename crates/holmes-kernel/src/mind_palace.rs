@@ -241,12 +241,37 @@ impl MindPalaceStore {
         )?;
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         file.read_to_end(&mut bytes)?;
-        let doc: IndexDocument = serde_json::from_slice(&bytes)?;
+        let mut doc: IndexDocument = serde_json::from_slice(&bytes)?;
+        ensure(
+            doc.schema_version == 1 && doc.digest == digest_entries(&doc.entries)?,
+            "Mind Palace index is corrupt or exceeds bounds",
+        )?;
+        if doc.entries.len() > MAX_ENTRIES {
+            let now = unix_millis();
+            doc.entries.retain(|_, e| e.expires_at_ms > now);
+            if doc.entries.len() > MAX_ENTRIES {
+                let excess = doc.entries.len() - MAX_ENTRIES;
+                let mut revoked_ids: Vec<(u64, String)> = doc
+                    .entries
+                    .values()
+                    .filter(|e| e.revoked)
+                    .map(|e| (e.published_at_ms, e.id.clone()))
+                    .collect();
+                revoked_ids.sort();
+                for (_, rid) in revoked_ids.into_iter().take(excess) {
+                    doc.entries.remove(&rid);
+                }
+            }
+        }
         doc.validate()?;
         Ok(doc)
     }
 
     fn save_unlocked(&self, doc: &mut IndexDocument) -> Result<()> {
+        ensure(
+            doc.entries.len() <= MAX_ENTRIES,
+            "Mind Palace entry limit reached",
+        )?;
         doc.digest = digest_entries(&doc.entries)?;
         let bytes = serde_json::to_vec_pretty(doc)?;
         ensure(
@@ -309,8 +334,12 @@ impl MindPalaceStore {
         // so revoking an entry ID and publishing another card never allows that revoked ID to
         // be silently resurrected before its TTL expires.
         doc.entries.retain(|_, e| e.expires_at_ms > now);
-        let revoked_count = doc.entries.values().filter(|e| e.revoked).count();
-        if revoked_count > MAX_ENTRIES {
+        let is_existing_active = doc
+            .entries
+            .get(&card.id)
+            .is_some_and(|existing| !existing.revoked);
+        if !is_existing_active && doc.entries.len() >= MAX_ENTRIES {
+            let need_evict = (doc.entries.len() + 1).saturating_sub(MAX_ENTRIES);
             let mut revoked_ids: Vec<(u64, String)> = doc
                 .entries
                 .values()
@@ -318,16 +347,12 @@ impl MindPalaceStore {
                 .map(|e| (e.published_at_ms, e.id.clone()))
                 .collect();
             revoked_ids.sort();
-            for (_, rid) in revoked_ids.into_iter().take(revoked_count - MAX_ENTRIES) {
+            for (_, rid) in revoked_ids.into_iter().take(need_evict) {
                 doc.entries.remove(&rid);
             }
         }
-        let active_count = doc.entries.values().filter(|e| !e.revoked).count();
         ensure(
-            doc.entries
-                .get(&card.id)
-                .is_some_and(|existing| !existing.revoked)
-                || active_count < MAX_ENTRIES,
+            is_existing_active || doc.entries.len() < MAX_ENTRIES,
             "Mind Palace entry limit reached",
         )?;
         let expires_at_ms = now.saturating_add(ttl_days.saturating_mul(DAY_MS));

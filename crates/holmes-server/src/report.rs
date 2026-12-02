@@ -18,7 +18,7 @@ pub struct ReportExportOptions {
 
 pub fn is_sensitive_header_name(name: &str) -> bool {
     let lc = name.trim().to_ascii_lowercase();
-    matches!(
+    if matches!(
         lc.as_str(),
         "authorization"
             | "proxy-authorization"
@@ -31,17 +31,123 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
             | "x-access-token"
             | "x-csrf-token"
             | "x-xsrf-token"
-    ) || lc.contains("key")
-        || lc.contains("token")
-        || lc.contains("secret")
-        || lc.contains("session")
-        || lc.contains("cookie")
-        || lc.contains("auth")
-        || lc.contains("jwt")
-        || lc.contains("credential")
-        || lc.contains("password")
-        || lc.contains("passwd")
-        || lc.contains("sig")
+            | "signature"
+            | "x-signature"
+            | "x-sig"
+    ) {
+        return true;
+    }
+    lc.split(['-', '_']).any(|seg| {
+        matches!(
+            seg,
+            "key"
+                | "apikey"
+                | "token"
+                | "secret"
+                | "session"
+                | "cookie"
+                | "auth"
+                | "jwt"
+                | "credential"
+                | "credentials"
+                | "password"
+                | "passwd"
+                | "sig"
+                | "signature"
+        )
+    })
+}
+
+fn is_sensitive_json_key_name(key: &str) -> bool {
+    let lc = key.trim().to_ascii_lowercase();
+    for meta_suffix in [
+        "_type",
+        "-type",
+        "_url",
+        "-url",
+        "_uri",
+        "-uri",
+        "_endpoint",
+        "-endpoint",
+        "_policy",
+        "-policy",
+        "_alg",
+        "-alg",
+        "_algorithm",
+        "-algorithm",
+        "_ttl",
+        "-ttl",
+        "_count",
+        "-count",
+        "_expired",
+        "-expired",
+    ] {
+        if lc.ends_with(meta_suffix) {
+            return false;
+        }
+    }
+    if matches!(
+        lc.as_str(),
+        "author" | "authors" | "authority" | "tokenizer" | "tokens"
+    ) {
+        return false;
+    }
+    lc.split(['_', '-', '.']).any(|seg| {
+        matches!(
+            seg,
+            "token"
+                | "accesstoken"
+                | "refreshtoken"
+                | "idtoken"
+                | "secret"
+                | "clientsecret"
+                | "password"
+                | "passwd"
+                | "pwd"
+                | "session"
+                | "sessionid"
+                | "ssosessionid"
+                | "sid"
+                | "cookie"
+                | "auth"
+                | "authorization"
+                | "credential"
+                | "credentials"
+                | "apikey"
+                | "privatekey"
+                | "accesskey"
+                | "appkey"
+                | "key"
+                | "sig"
+                | "signature"
+                | "jwt"
+        )
+    })
+}
+
+fn looks_like_inline_auth_token(tok: &str) -> bool {
+    let lc = tok.to_ascii_lowercase();
+    if matches!(
+        lc.as_str(),
+        "auth"
+            | "authentication"
+            | "authorization"
+            | "token"
+            | "tokens"
+            | "scheme"
+            | "header"
+            | "headers"
+            | "credential"
+            | "credentials"
+            | "access"
+            | "mode"
+    ) {
+        return false;
+    }
+    tok.len() >= 10
+        || tok
+            .bytes()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'='))
 }
 
 pub fn mask_header_value(header_name: &str, raw: &str) -> String {
@@ -108,7 +214,7 @@ fn json_secret_kv_regex() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)("([a-z0-9_-]*(?:token|secret|password|passwd|session|cookie|auth|credential|api[_-]?key|private[_-]?key|access[_-]?key|app[_-]?key|subscription[_-]?key)[a-z0-9_-]*)"\s*:\s*")([^"\r\n]{1,4096})(")"#,
+            r#"(?i)("([a-z0-9_.-]{2,80})"\s*:\s*)("([^"\r\n]{1,4096})"|([0-9]{4,64}))"#,
         )
         .expect("valid json_secret_kv_regex")
     })
@@ -118,7 +224,7 @@ fn query_or_form_secret_regex() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)([?&;\s]|^)((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|sso[_-]?token|ssosessionid|token|secret|password|passwd|session[_-]?id|session|sid|cookie|api[_-]?key|apikey|app[_-]?key|access[_-]?key|key|sig|signature))=([^&\s"'#<>]{2,1024})"#,
+            r#"(?i)([?&;#\s]|^)((?:[a-z0-9_-]*(?:token|secret|password|passwd|session[_-]?id|ssosessionid|jsessionid|phpsessid|cookie|api[_-]?key|apikey|app[_-]?key|access[_-]?key|signature)|sid|key|sig))=([^&\s"'#<>]{2,1024})"#,
         )
         .expect("valid query_or_form_secret_regex")
     })
@@ -133,7 +239,8 @@ fn jwt_token_regex() -> &'static regex::Regex {
 }
 
 pub fn redact_inline_credentials_in_text(raw: &str) -> String {
-    // 1. Redact `Bearer <tok>` / `Basic <tok>` and inline header lines.
+    // 1. Redact `Bearer <tok>` / `Basic <tok>` (skipping ordinary English prose like `Basic auth`)
+    //    and inline header lines.
     let mut out = raw.to_string();
     for scheme in ["Bearer ", "bearer ", "Basic ", "basic "] {
         let mut cursor = 0usize;
@@ -147,12 +254,12 @@ pub fn redact_inline_credentials_in_text(raw: &str) -> String {
                         || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
                 })
                 .count();
-            if tok_len >= 4 {
+            if tok_len >= 4 && looks_like_inline_auth_token(&out[start..start + tok_len]) {
                 let masked = mask_token_atom(&out[start..start + tok_len]);
                 out.replace_range(start..start + tok_len, &masked);
                 cursor = start + masked.len();
             } else {
-                cursor = start;
+                cursor = start + tok_len.max(1);
             }
         }
     }
@@ -166,6 +273,14 @@ pub fn redact_inline_credentials_in_text(raw: &str) -> String {
         "Proxy-Authorization:",
         "X-Api-Key:",
         "x-api-key:",
+        "X-App-Key:",
+        "x-app-key:",
+        "X-Key:",
+        "x-key:",
+        "X-Auth-Token:",
+        "x-auth-token:",
+        "Signature:",
+        "signature:",
         "X-Goog-Api-Key:",
         "x-goog-api-key:",
         "Ocp-Apim-Subscription-Key:",
@@ -184,17 +299,26 @@ pub fn redact_inline_credentials_in_text(raw: &str) -> String {
             cursor = val_start + replaced.len();
         }
     }
-    // 2. Redact JSON object fields carrying credentials/tokens/passwords/cookies (#71).
+    // 2. Redact JSON object fields carrying credentials/tokens/passwords/cookies (#71, #80.4).
     out = json_secret_kv_regex()
         .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let full = &caps[0];
             let prefix = &caps[1];
             let key_name = &caps[2];
-            let val = &caps[3];
-            let suffix = &caps[4];
-            if val.contains("<redacted>") {
-                format!("{prefix}{val}{suffix}")
+            if !is_sensitive_json_key_name(key_name) {
+                return full.to_string();
+            }
+            if let Some(str_val) = caps.get(4) {
+                let val = str_val.as_str();
+                if val.contains("<redacted>") {
+                    full.to_string()
+                } else {
+                    format!("{prefix}\"{}\"", mask_header_value(key_name, val))
+                }
+            } else if let Some(num_val) = caps.get(5) {
+                format!("{prefix}\"{}\"", mask_token_atom(num_val.as_str()))
             } else {
-                format!("{prefix}{}{suffix}", mask_header_value(key_name, val))
+                full.to_string()
             }
         })
         .into_owned();
@@ -254,6 +378,7 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
             "command",
             "harness_command",
             "runner_command",
+            "dataflow_summary",
         ] {
             if let Some(raw_s) = obj
                 .get(txt_field)
@@ -485,13 +610,6 @@ fn render_finding_markdown(
     store: Option<&CaseStore>,
     opts: ReportExportOptions,
 ) {
-    out.push_str(&format!(
-        "### [{}] {} (`{:?}` / `{:?}`)\n\n",
-        status_label(f.status),
-        f.title,
-        f.severity_candidate,
-        f.class
-    ));
     let maybe_redact = |s: &str| -> String {
         if opts.include_secrets {
             s.to_string()
@@ -499,6 +617,13 @@ fn render_finding_markdown(
             redact_inline_credentials_in_text(s)
         }
     };
+    out.push_str(&format!(
+        "### [{}] {} (`{:?}` / `{:?}`)\n\n",
+        status_label(f.status),
+        maybe_redact(&f.title),
+        f.severity_candidate,
+        f.class
+    ));
     out.push_str(&format!("- **ID**: `{}`\n", f.id));
     out.push_str(&format!("- **Target**: `{}`\n", maybe_redact(&f.target)));
     if let Some(cwe) = &f.cwe {

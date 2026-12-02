@@ -387,7 +387,7 @@ fn append_case_trace(broker: &RuntimeBroker, entry: &serde_json::Value) {
     if let Ok(meta) = std::fs::metadata(&path)
         && meta.len() >= MAX_TRACE_JSONL_BYTES
     {
-        let rotated = logs_dir.join("trace.jsonl.1");
+        let rotated = logs_dir.join("trace.1.jsonl");
         let _ = std::fs::rename(&path, rotated);
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -714,11 +714,14 @@ impl MissionHandle {
         }
         // Release any Claimed intents still held by aborted workers of this run immediately (#68.1).
         reopen_claimed_intents_for_workers(&self.broker, &self.worker_ids);
-        // Reap any headless or detached browsers opened for this Case (#68.2).
+        // Reap headless browser slots opened for this Case within a strict 3s bound (`#79.1`),
+        // keeping operator-launched `browser_open_real` windows untouched (`close_real = false`).
         if let Ok(st) = self.broker.store().read_arc() {
-            self.mcp
-                .close_actor_chrome_hook_slots(&st.case_id, "*")
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.mcp.close_case_chrome_hook_slots(&st.case_id, false),
+            )
+            .await;
         }
     }
 
@@ -740,12 +743,18 @@ impl MissionHandle {
         self.strategist_inflight.load(Ordering::SeqCst) > 0
     }
 
-    /// True while ANY actor (Lead, Strategist, Swarm Worker, or Independent Verifier) is in flight (#72).
+    /// True while ANY actor (Lead, Strategist, Swarm Worker, Verifier, or Curator) is in flight (#72, #79.3).
     pub fn is_any_actor_busy(&self) -> bool {
         self.is_lead_busy()
             || self.is_strategist_busy()
             || self.worker_inflight.load(Ordering::SeqCst) > 0
             || self.verifier_inflight.load(Ordering::SeqCst) > 0
+            || self
+                .broker
+                .store()
+                .read_arc()
+                .ok()
+                .is_some_and(|s| get_curator_status(&s.case_id).running)
     }
 }
 
@@ -781,13 +790,19 @@ fn clear_stale_sticky_affinities(broker: &RuntimeBroker, active_worker_ids: &[St
     let Ok(st) = broker.store().read_arc() else {
         return;
     };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     let stale_ids: Vec<String> = st
         .intents
         .values()
         .filter_map(|ci| match &ci.affinity {
             IntentAffinity::Sticky { worker_id }
-                if matches!(ci.status, IntentStatus::Open | IntentStatus::Parked)
-                    && !active_worker_ids.iter().any(|w| w == worker_id) =>
+                if !active_worker_ids.iter().any(|w| w == worker_id)
+                    && (matches!(ci.status, IntentStatus::Open | IntentStatus::Parked)
+                        || (ci.status == IntentStatus::Claimed
+                            && ci.lease_expires_at_ms.is_none_or(|exp| exp <= now))) =>
             {
                 Some(ci.id.clone())
             }
@@ -806,6 +821,19 @@ fn clear_stale_sticky_affinities(broker: &RuntimeBroker, active_worker_ids: &[St
                 break;
             }
             updated.affinity = IntentAffinity::Stateless;
+            let now_inner = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if updated.status == IntentStatus::Claimed
+                && updated
+                    .lease_expires_at_ms
+                    .is_none_or(|exp| exp <= now_inner)
+            {
+                updated.status = IntentStatus::Open;
+                updated.claimed_by = None;
+                updated.lease_expires_at_ms = None;
+            }
             match broker.store().append_event(
                 cur.revision,
                 ActorRole::Runtime,

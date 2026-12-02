@@ -221,10 +221,12 @@ pub(crate) fn load_or_replay(
                 reason: "entry hash verification failed".into(),
             });
         }
-        state.apply_replay(&entry).map_err(|e| Error::Corrupt {
-            line: line_count,
-            reason: e.to_string(),
-        })?;
+        state
+            .apply_replay_with_raw(&entry, Some(line))
+            .map_err(|e| Error::Corrupt {
+                line: line_count,
+                reason: e.to_string(),
+            })?;
         views.push(extract_event_record_view(&entry));
     }
 
@@ -278,10 +280,12 @@ fn try_tail_replay(
                 reason: "entry hash verification failed in tail".into(),
             });
         }
-        state.apply_replay(&entry).map_err(|e| Error::Corrupt {
-            line: line_no,
-            reason: e.to_string(),
-        })?;
+        state
+            .apply_replay_with_raw(&entry, Some(line))
+            .map_err(|e| Error::Corrupt {
+                line: line_no,
+                reason: e.to_string(),
+            })?;
         views.push(extract_event_record_view(&entry));
     }
     Ok(Some((state, views, line_no)))

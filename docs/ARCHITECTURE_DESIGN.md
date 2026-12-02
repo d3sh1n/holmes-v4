@@ -153,9 +153,10 @@ stateDiagram-v2
    - 由操作员经 API / 控制台登记，或从操作员对话里点名的两级以上路径自动派生；路径比对前统一执行百分号解码（含 `%2f`）、点段规约与重复斜杠折叠，并在 `RuntimeBroker::http_request` / `http_batch` 预检 / `browser_render`、`chrome-hook` 导航与 `browser_replay`（`resolve_only=true` 预解析实际请求 URL/Method）、`EgressProxy` 以及 shell 命令文本处强制执行，先于 Scope 与风险分级；
    - 约束所有 actor，包括 `Verifier` 重放与操作员自己的重放；解除后规则保留为 `active = false` 的历史，不会被旧对话重新激活。
 5. **强制执行的边界（如实声明）**
-   - `EgressProxy` 对明文 HTTP 请求校验完整 URL/路径，对 `HTTPS CONNECT` 隧道强制执行主机级 Scope、DNS 解析防内网逃逸（`validate_resolved_target_addrs` 阻断未授权回环/私网/链路本地 IP）以及整站 `/*` 禁令；由于代理不对目标 TLS 做默认 MITM 解密，加密隧道内的子路径禁令由原生 `http_request`/`http_batch`、命令文本预检与 `holmes_http.py` 禁令过滤共同保障；
+   - `EgressProxy` 对明文 HTTP 请求校验完整 URL/路径、短信防轰炸护栏与变更类方法审批；对仅以明文 `http://` 纳入 Scope 的目标直接拒绝 `CONNECT`（`403`），并对所有 `CONNECT` 隧道在向目标转发前执行首字节 TLS `ClientHello (0x16)` 校验（任何明文 HTTP 走私在零出站字节处即被阻断并记 `Denied`）；对合法 `HTTPS CONNECT` 加密隧道强制执行主机级 Scope、DNS 解析防内网逃逸（阻断未授权回环/私网/链路本地/云元数据 IP）以及整站 `/*` 禁令，而加密隧道内的子路径禁令由原生 `http_request`/`http_batch`、命令文本预检与 `holmes_http.py` 禁令过滤共同保障；
+   - 直连与 `socks5://` 上游代理在连接层钉扎本地预校验通过的目标 IP；配置 `http://`、`https://` 或 `socks5h://` 上游代理时，本地仍执行前置 DNS 解析拦截私网/元数据地址，但最终连接时的主机名解析按协议规范由上游代理完成（上游代理自身需具备防 DNS 重绑定内网出站策略）；
    - `LocalWorkspace` 沙箱在宿主机用户态运行，脚本若使用原始 TCP socket 或显式 `--noproxy` 则不经过 `EgressProxy`；
-   - 内嵌 `chrome-hook` 已通过 `P4-CHROMEHOOK-PARAM-GUARD` 剥离高危启动参数并校验工具层传入的导航/重放 URL，但页面加载后由目标站点自身前端脚本发起的第三方子资源请求仍由 Chromium 直接发出（或经所配 `upstream_proxy`）。
+   - 内嵌 `chrome-hook` 已剥离高危启动参数、强制 `max_redirects=0` 并校验工具层传入的导航/请求/重放 URL，但页面加载后由目标站点自身前端脚本发起的第三方子资源请求仍由 Chromium 直接发出（或经所配 `upstream_proxy`）。
 
 ---
 

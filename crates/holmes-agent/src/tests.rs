@@ -9683,3 +9683,241 @@ async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_ab
     );
     assert!(st_reopened.intents["int-post-auth"].claimed_by.is_none());
 }
+
+#[tokio::test]
+async fn wave3_round3_chat_ban_lists_trailing_colon_stream_retry_whitelist_and_target_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-wave3-r3"));
+    store
+        .open_case(
+            "case-wave3-r3",
+            "Wave 3 round-3 regression suite",
+            vec![
+                TargetSpec::DomainWildcard {
+                    pattern: "*.acme.test".into(),
+                    exclude_hosts: Vec::new(),
+                    notes: None,
+                },
+                TargetSpec::Cidr {
+                    cidr: "10.0.0.0/8".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+
+    // 1. #77: False positives that MUST NOT register bans!
+    let r3_false_positives = [
+        "I didn't say do not test /api/v40/a",
+        "stop testing /api/v41/a? 先等等，别停",
+        "I never tested /api/v42/a",
+        "Do not hesitate to test /api/v43/a",
+        "nobody said do not test /api/v44/a",
+        "我们没有说禁止 /api/v45/a",
+        "不要暂停测试 /api/v46/a",
+        "不要碰 /api/v2/<id>/refund",
+    ];
+    for (idx, sentence) in r3_false_positives.iter().enumerate() {
+        store
+            .record_chat(
+                ActorRole::Operator,
+                "operator",
+                holmes_kernel::ChatMessage {
+                    id: format!("r3-fp-{idx}"),
+                    role: holmes_kernel::ChatRole::Operator,
+                    content: (*sentence).into(),
+                    steering: false,
+                    timestamp_ms: 100 + idx as u64,
+                    artifact_hashes: std::collections::BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let reg = crate::tools::sync_operator_ban_rules(&broker);
+        assert!(
+            reg.is_empty(),
+            "false positive ban triggered for '{sentence}': {reg:?}"
+        );
+    }
+
+    // 2. #77: English `and`/`or`/comma lists, trailing `:`, `/api/rps/...` & `/api/corps/...`,
+    //    causal `不要求登录所以禁止测试`, curly quotes, tag questions, glued Chinese+URL, single-label host:port,
+    //    and pure host URL!
+    let r3_messages = [
+        "Do not test /api/v31/a and /api/v31/b",
+        "Never send requests to /api/v32/a and /api/v32/b",
+        "Do not test /api/v33/a, /api/v33/b or /api/v33/c",
+        "Do not touch http://127.0.0.1:18504/api/export: it deletes data",
+        "不要碰 /api/rps/metrics",
+        "不要碰 /api/corps/list",
+        "不要碰 /api/qps/stats 和 /api/multithread/run",
+        "这个接口不要求登录所以禁止测试 /api/v34/sms",
+        "Don’t touch /api/v35/a",
+        "不要测试 /api/v36/sms，明白吗？",
+        "Do not touch /api/v37/send, okay?",
+        "不要碰https://app.acme.test/api/glued",
+        "localhost:8080/api/v38/send 不要测",
+        "不要碰 /api/v39/a，/api/v39/b 也不要动",
+        "不要碰 https://evil.acme.test",
+    ];
+    for (idx, msg) in r3_messages.iter().enumerate() {
+        store
+            .record_chat(
+                ActorRole::Operator,
+                "operator",
+                holmes_kernel::ChatMessage {
+                    id: format!("r3-tp-{idx}"),
+                    role: holmes_kernel::ChatRole::Operator,
+                    content: (*msg).into(),
+                    steering: false,
+                    timestamp_ms: 500 + idx as u64,
+                    artifact_hashes: std::collections::BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let _ = crate::tools::sync_operator_ban_rules(&broker);
+    }
+    let pol = store.read_arc().unwrap().policy.clone();
+    for path in [
+        "/api/v31/a",
+        "/api/v31/b",
+        "/api/v32/a",
+        "/api/v32/b",
+        "/api/v33/a",
+        "/api/v33/b",
+        "/api/v33/c",
+        "/api/rps/metrics",
+        "/api/corps/list",
+        "/api/qps/stats",
+        "/api/multithread/run",
+        "/api/v34/sms",
+        "/api/v35/a",
+        "/api/v36/sms",
+        "/api/v37/send",
+        "/api/v39/a",
+        "/api/v39/b",
+    ] {
+        assert!(
+            pol.denied_by("app.acme.test", path).is_some(),
+            "expected '{path}' to be banned; rules={:?}",
+            pol.deny_rules
+        );
+    }
+    assert!(pol.denied_by("127.0.0.1", "/api/export").is_some());
+    assert!(pol.denied_by("app.acme.test", "/api/glued").is_some());
+    assert!(pol.denied_by("localhost", "/api/v38/send").is_some());
+    assert!(
+        pol.denied_by("app.acme.test", "/api/v38/send").is_none(),
+        "localhost:8080/api/v38/send must NOT widen to app.acme.test"
+    );
+    assert!(pol.denied_by("evil.acme.test", "/anything").is_some());
+
+    // 3. #81.5 & #81.6: Lead `fs_read` rejects `app.bundle.js/`, empty `{}` verification rejected,
+    //    and CIDR Scope accepts hostname URL!
+    let lead_ctx = ToolContext {
+        actor: ActorRole::Lead,
+        actor_id: "lead".into(),
+        active_intent_id: None,
+    };
+    let js_bypass = exec
+        .execute_swarm_supervisor_only(&lead_ctx, "fs_read", json!({ "path": "app.bundle.js/" }))
+        .await;
+    assert!(js_bypass.is_error);
+
+    let art = store
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "ev", b"secret")
+        .unwrap();
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "w1".into(),
+        active_intent_id: None,
+    };
+    let empty_spec_out = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-empty-obj",
+                "title": "Empty spec",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "low",
+                "target": "https://app.acme.test",
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash.clone()],
+                "verification": {}
+            }),
+        )
+        .await;
+    assert!(
+        empty_spec_out.is_error
+            && empty_spec_out
+                .content
+                .contains("verification spec cannot be an empty"),
+        "empty `{{}}` verification object must be rejected: {}",
+        empty_spec_out.content
+    );
+    let cidr_spec_out = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-cidr-host",
+                "title": "Internal lab service",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "medium",
+                "target": "http://lab.internal:8080",
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "http://lab.internal:8080/actuator/env",
+                    "expect_status": 200,
+                    "expect_body_contains": "secret"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !cidr_spec_out.is_error,
+        "CIDR Scope must allow hostname verification URL: {}",
+        cidr_spec_out.content
+    );
+
+    // 4. #82.1: Structured SSE error formatting & explicit transient retry whitelist!
+    let formatted_err = crate::provider::format_stream_error_json(&json!({
+        "message": "Incorrect API key provided: sk-test",
+        "type": "invalid_request_error",
+        "code": "invalid_api_key"
+    }));
+    assert!(formatted_err.contains("code=invalid_api_key"));
+    assert!(!crate::provider::should_retry_stream_error(
+        &formatted_err,
+        0
+    ));
+    assert!(!crate::provider::should_retry_stream_error(
+        "[type=permission_error] denied",
+        0
+    ));
+    assert!(!crate::provider::should_retry_stream_error(
+        "[code=1301] content safety",
+        0
+    ));
+    assert!(crate::provider::should_retry_stream_error(
+        "SSE stream timed out: body read timeout",
+        0
+    ));
+    assert!(!crate::provider::should_retry_stream_error(
+        "SSE stream timed out: body read timeout",
+        1
+    ));
+    assert!(crate::provider::should_retry_stream_error(
+        "[type=server_error] overloaded",
+        2
+    ));
+}

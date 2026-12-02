@@ -3393,3 +3393,284 @@ async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_gua
 
     server.abort();
 }
+
+#[tokio::test]
+async fn wave4_round3_multi_case_recon_delete_sync_report_precision_cidr_scrub_and_mcp_mask() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "tok-wave4-round3".to_string();
+    let state = AppState::new(temp.path(), token.clone()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = crate::build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. #80.2: Multi-child-Case Program `RECON_STATE.md` delete in Case A stays deleted across
+    //    Program-page save (zero resurrection!) AND preserves concurrent `## /api/new` section headings!
+    for cid in ["r3-case-a", "r3-case-b"] {
+        assert_eq!(
+            client
+                .post(format!("{base}/api/cases"))
+                .bearer_auth(&token)
+                .json(&json!({
+                    "case_id": cid,
+                    "objective": "multi-case recon delete sync",
+                    "program_id": "r3-prog",
+                    "targets": [{ "kind": "web_origin", "origin": "https://app.acme.test" }]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            201
+        );
+    }
+    let init_recon = "## /api/orders\n- stale note\n- keep-a\n";
+    assert_eq!(
+        client
+            .post(format!("{base}/api/programs/r3-prog/shared/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "filename": "RECON_STATE.md",
+                "content": init_recon,
+                "replace": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    // Delete `- stale note` in Case A with `base_content`.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/r3-case-a/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "RECON_STATE.md",
+                "content": "## /api/orders\n- keep-a\n",
+                "base_content": init_recon,
+                "append": false,
+                "replace": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    // Simulate concurrent worker appending a new section `## /api/new` in Case B before Program save!
+    let ws_b = temp.path().join("r3-case-b/workspace/RECON_STATE.md");
+    let b_now = std::fs::read_to_string(&ws_b).unwrap();
+    assert!(
+        !b_now.contains("stale note"),
+        "Case A deletion must propagate to sibling Case B: {b_now}"
+    );
+    std::fs::write(
+        &ws_b,
+        format!("{b_now}\n## /api/new\n- worker-discovered-route\n"),
+    )
+    .unwrap();
+
+    let prog_after_a = state
+        .program_store()
+        .read_shared_file("r3-prog", "RECON_STATE.md")
+        .unwrap();
+    assert!(!prog_after_a.contains("stale note"));
+
+    // Program-page save adds `- new program-level note` on top of `prog_after_a`.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/programs/r3-prog/shared/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "filename": "RECON_STATE.md",
+                "content": "## /api/orders\n- keep-a\n- new program-level note\n",
+                "base_content": prog_after_a,
+                "replace": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let a_final =
+        std::fs::read_to_string(temp.path().join("r3-case-a/workspace/RECON_STATE.md")).unwrap();
+    let b_final = std::fs::read_to_string(&ws_b).unwrap();
+    let p_final = state
+        .program_store()
+        .read_shared_file("r3-prog", "RECON_STATE.md")
+        .unwrap();
+    for (lbl, txt) in [("A", &a_final), ("B", &b_final), ("P", &p_final)] {
+        assert!(
+            !txt.contains("stale note"),
+            "{lbl} resurrected deleted line: {txt}"
+        );
+        assert!(
+            txt.contains("new program-level note"),
+            "{lbl} missing Program addition: {txt}"
+        );
+        assert!(
+            txt.contains("## /api/new") && txt.contains("- worker-discovered-route"),
+            "{lbl} dropped concurrent section heading or bullet: {txt}"
+        );
+    }
+
+    // 2. #80.4: `delete_role` works WITHOUT `content` field AND does NOT write `[]` to vault-less siblings!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/r3-case-a/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "auth_profiles.json",
+                "content": "[{\"role\":\"temp_role\",\"header_name\":\"Cookie\",\"header_value\":\"sid=1\"}]",
+                "append": false,
+                "replace": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/r3-case-a/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "auth_profiles.json",
+                "delete_role": "temp_role"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert!(
+        !temp
+            .path()
+            .join("r3-case-b/workspace/auth_profiles.json")
+            .exists(),
+        "deleting role must not create empty auth_profiles.json in siblings that never had one"
+    );
+
+    // 3. #80.4: CIDR Mind Palace scrubbing + uppercase `HTTPS://` scheme scrubbing!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": "r3-cidr-case",
+                "objective": "internal subnet",
+                "targets": [{ "kind": "cidr", "cidr": "10.1.2.0/24" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    let mp_resp: Value = client
+        .post(format!("{base}/api/mind-palace"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "card-cidr-scrub-1",
+            "title": "Exposed manager on 10.1.2.3:8443",
+            "class": "cloud_infra_misconfig",
+            "mechanism": "Unauthenticated Tomcat manager at HTTPS://internal.corp:8443/manager and 10.1.2.3:8443/manager",
+            "invariant_pattern": "Restrict management plane",
+            "signals": [],
+            "verification_hint": "GET /manager/html",
+            "source_case_id": "r3-cidr-case"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mp_list: Value = client
+        .get(format!("{base}/api/mind-palace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dump = mp_list.to_string();
+    assert!(
+        !dump.contains("10.1.2.3"),
+        "CIDR IP leaked into Mind Palace: {dump}"
+    );
+    assert!(
+        !dump.contains("internal.corp"),
+        "HTTPS:// uppercase host leaked: {dump}"
+    );
+    let _ = mp_resp;
+
+    // 4. #80.4 & #82.2: Report redaction precision (no false-positive mangling of `Basic auth`,
+    //    `Bearer token`, `{"author":"Jane Doe"}`, `token_type`, `X-Keyboard-Layout`, while redacting
+    //    numeric `"password":123456` and `client_secret=`) + `list_mcp` masks sensitive `env` values!
+    let sample = r#"The API uses Basic auth over HTTPS. The Bearer token must be rotated. {"author":"Jane Doe","token_type":"Bearer","password_policy":"strict","password":123456,"client_secret":"cs_super_secret_val"} ?csrf_token=csrf_secret_999"#;
+    let red = crate::report::redact_inline_credentials_in_text(sample);
+    assert!(red.contains("Basic auth over HTTPS"), "got: {red}");
+    assert!(red.contains("Bearer token must be rotated"), "got: {red}");
+    assert!(red.contains("\"author\":\"Jane Doe\""), "got: {red}");
+    assert!(red.contains("\"token_type\":\"Bearer\""), "got: {red}");
+    assert!(red.contains("\"password_policy\":\"strict\""), "got: {red}");
+    assert!(!red.contains("123456"), "numeric password leaked: {red}");
+    assert!(
+        !red.contains("cs_super_secret_val"),
+        "client_secret leaked: {red}"
+    );
+    assert!(!red.contains("csrf_secret_999"), "csrf_token leaked: {red}");
+    assert!(!crate::report::is_sensitive_header_name(
+        "X-Keyboard-Layout"
+    ));
+    assert!(!crate::report::is_sensitive_header_name("X-Assigned-To"));
+    assert!(crate::report::is_sensitive_header_name(
+        "Ocp-Apim-Subscription-Key"
+    ));
+
+    let _ = client
+        .post(format!("{base}/api/settings/mcp"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "env-secret-mcp",
+            "command": "echo",
+            "args": [],
+            "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_top_secret_value_123", " SAFE_MODE": "1" },
+            "disabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_get = client
+        .get(format!("{base}/api/settings/mcp"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !mcp_get.contains("ghp_top_secret_value_123"),
+        "MCP env secret leaked in GET /api/settings/mcp: {mcp_get}"
+    );
+
+    server.abort();
+}

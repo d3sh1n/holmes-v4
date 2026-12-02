@@ -54,7 +54,7 @@ export function canonicalTargetKey(spec: TargetSpec): string {
       return spec.port ? `${h}:${spec.port}` : h;
     }
     case "cidr":
-      return spec.cidr.trim();
+      return spec.cidr.trim().toLowerCase();
     case "repo_path":
       return `repo:${spec.id}`;
     case "binary_file":

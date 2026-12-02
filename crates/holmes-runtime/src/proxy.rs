@@ -135,6 +135,7 @@ impl EgressProxy {
         let active_conns: Arc<Mutex<HashMap<u64, (Option<String>, AbortHandle)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let conn_sem = Arc::new(Semaphore::new(MAX_ACTIVE_PROXY_CONNECTIONS));
+        let pre_auth_sem = Arc::new(Semaphore::new(MAX_ACTIVE_PROXY_CONNECTIONS * 2));
         let shared = Arc::new(ProxyState {
             store,
             approvals,
@@ -152,15 +153,30 @@ impl EgressProxy {
         let task = tokio::spawn(async move {
             let mut seq: u64 = 0;
             loop {
-                let Ok((stream, peer_addr)) = listener.accept().await else {
-                    break;
+                let (mut stream, peer_addr) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                // Bound pre-header idle sockets right at `accept()` (`#78.1`) while keeping the
+                // 64 authenticated tunnel slots in `conn_sem` isolated from unauthenticated noise.
+                let Ok(pre_permit) = Arc::clone(&pre_auth_sem).try_acquire_owned() else {
+                    write_simple_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "egress proxy pre-auth connection limit reached",
+                    )
+                    .await;
+                    continue;
                 };
                 seq = seq.wrapping_add(1);
                 let conn_id = seq;
                 let st = Arc::clone(&shared);
                 let conns_inner = Arc::clone(&conns_for_loop);
                 let jh = tokio::spawn(async move {
-                    let _ = handle_client(conn_id, stream, peer_addr, st).await;
+                    let _ = handle_client(conn_id, stream, peer_addr, st, pre_permit).await;
                     if let Ok(mut g) = conns_inner.lock() {
                         g.remove(&conn_id);
                     }
@@ -180,6 +196,10 @@ impl EgressProxy {
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.task.is_finished()
     }
 
     pub fn auth_token(&self) -> Option<&str> {
@@ -352,6 +372,7 @@ async fn handle_client(
     mut client_stream: TcpStream,
     peer_addr: SocketAddr,
     state: Arc<ProxyState>,
+    pre_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(2048);
     let header_end = match tokio::time::timeout(HEADER_READ_TIMEOUT, async {
@@ -447,6 +468,7 @@ async fn handle_client(
         .await;
         return Ok(());
     };
+    drop(pre_permit);
 
     let case = match ensure_case_proxy_runnable(&state).await {
         Ok(c) => c,
@@ -493,6 +515,24 @@ async fn handle_client(
             return Ok(());
         }
         let in_scope = case.is_network_in_scope(host, Some(port));
+        // Block raw `CONNECT` tunnels to targets authorized exclusively as plaintext `http://`
+        // (`#73`): sandboxed scripts must use HTTP forward-proxy requests so path-level operator
+        // bans, SMS flood guards, and mutating-method approvals are enforced on every request.
+        if in_scope && is_plaintext_only_http_scope_target(&case, host, port) {
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "proxy_connect",
+                format!("{host}:{port}"),
+                format!("CONNECT {host}:{port}"),
+                now_ms(),
+                "CONNECT tunnel denied for plaintext http:// target; send HTTP proxy requests instead",
+                None,
+            )
+            .await;
+            return Ok(());
+        }
         let class = if in_scope {
             RiskActionClass::NetworkRead
         } else if case.policy.is_osint_host(host) {
@@ -622,8 +662,17 @@ async fn handle_client(
         enforce_proxy_rate_limit(&state.host_last_req, host, case.policy.rate_limit_ms).await;
 
         if let Some(ref up_raw) = upstream_opt {
-            if let Err(err_msg) =
-                connect_via_upstream_proxy(&mut client_stream, up_raw, host, port).await
+            if let Err(err_msg) = connect_via_upstream_proxy(
+                &state,
+                &exec_id,
+                started_at_ms,
+                &mut client_stream,
+                up_raw,
+                host,
+                port,
+                &pinned_addrs,
+            )
+            .await
             {
                 write_simple_response(&mut client_stream, "502 Bad Gateway", &err_msg).await;
             }
@@ -640,7 +689,16 @@ async fn handle_client(
                 client_stream
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
-                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                let _ = relay_tls_only_tunnel(
+                    &state,
+                    &exec_id,
+                    host,
+                    port,
+                    started_at_ms,
+                    &mut client_stream,
+                    &mut upstream,
+                )
+                .await;
             }
             Ok(Err(err)) => {
                 write_simple_response(&mut client_stream, "502 Bad Gateway", &err.to_string())
@@ -1397,11 +1455,136 @@ async fn handle_client(
     Ok(())
 }
 
+/// Returns `true` when `(host, port)` is covered in `case.targets` exclusively by plaintext
+/// `http://` targets (or non-TLS `HostPort` HTTP targets), meaning a raw `CONNECT` tunnel has no
+/// legitimate TLS purpose and would bypass HTTP path-level guardrails (`#73`).
+fn is_plaintext_only_http_scope_target(
+    case: &holmes_kernel::CaseState,
+    host: &str,
+    port: u16,
+) -> bool {
+    let mut matched_plaintext = false;
+    for t in case.targets.values() {
+        if !t.matches_network(host, Some(port)) {
+            continue;
+        }
+        match t {
+            holmes_kernel::TargetSpec::WebOrigin { origin, .. } => {
+                let lc = origin.trim().to_ascii_lowercase();
+                if lc.starts_with("https://") {
+                    return false;
+                }
+                if lc.starts_with("http://") {
+                    matched_plaintext = true;
+                } else {
+                    return false;
+                }
+            }
+            holmes_kernel::TargetSpec::HostPort {
+                protocol: Some(proto),
+                ..
+            } => {
+                let lc = proto.trim().to_ascii_lowercase();
+                if lc == "http" {
+                    matched_plaintext = true;
+                } else {
+                    return false;
+                }
+            }
+            _ => {
+                return false;
+            }
+        }
+    }
+    matched_plaintext
+}
+
+/// Inspect the very first client byte entering an established `CONNECT` tunnel (`#73`):
+/// genuine TLS 1.0–1.3 handshakes ALWAYS begin with `ContentType::Handshake` (`0x16`).
+/// If a sandboxed script attempts to smuggle plaintext HTTP (`GET `, `POST`, `DELETE`, `PRI *`)
+/// over `CONNECT` on a `HostPort` / wildcard / CIDR target, abort BEFORE forwarding a single byte
+/// to `upstream` and record a `Denied` execution on the ledger.
+async fn relay_tls_only_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
+    state: &Arc<ProxyState>,
+    exec_id: &str,
+    host: &str,
+    port: u16,
+    started_at_ms: u64,
+    client_stream: &mut TcpStream,
+    upstream: &mut S,
+) -> std::io::Result<()> {
+    let mut first_buf = [0u8; 4096];
+    let first_read =
+        tokio::time::timeout(HEADER_READ_TIMEOUT, client_stream.read(&mut first_buf)).await;
+    let n = match first_read {
+        Ok(Ok(0)) => return Ok(()),
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Ok(()),
+    };
+    if first_buf[0] != 0x16 {
+        let store = state.store.clone();
+        let events = state.events.clone();
+        let eid = exec_id.to_string();
+        let tgt = format!("{host}:{port}");
+        let preview = format!("CONNECT {host}:{port}");
+        let _ = tokio::task::spawn_blocking(move || {
+            if !store.directory().join("events.jsonl").is_file() {
+                return;
+            }
+            let rec = ExecutionRecord {
+                id: eid,
+                actor: ActorRole::Worker,
+                actor_id: "egress-proxy".into(),
+                tool: "proxy_connect".into(),
+                target: Some(tgt),
+                args_preview: preview,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: std::collections::BTreeSet::new(),
+                started_at_ms,
+                finished_at_ms: Some(now_ms()),
+                intent_id: None,
+                error: Some(
+                    "non-TLS plaintext payload rejected inside CONNECT tunnel (expected TLS ClientHello 0x16)"
+                        .into(),
+                ),
+                endpoint: None,
+            };
+            if let Ok(updated) = store.record_execution(rec) {
+                let _ = events.send(RuntimeEvent::CaseUpdated {
+                    case_id: updated.case_id.clone(),
+                    revision: updated.revision,
+                });
+            }
+        })
+        .await;
+        if first_buf[0].is_ascii_alphabetic() {
+            let body = "plaintext HTTP inside CONNECT tunnel is forbidden; use HTTP proxy requests";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nX-Holmes-Proxy-Blocked: 1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = client_stream.write_all(resp.as_bytes()).await;
+        }
+        return Ok(());
+    }
+    upstream.write_all(&first_buf[..n]).await?;
+    upstream.flush().await?;
+    let _ = tokio::io::copy_bidirectional(client_stream, upstream).await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn connect_via_upstream_proxy(
+    state: &Arc<ProxyState>,
+    exec_id: &str,
+    started_at_ms: u64,
     client_stream: &mut TcpStream,
     up_raw: &str,
     target_host: &str,
     target_port: u16,
+    pinned_addrs: &[SocketAddr],
 ) -> std::result::Result<(), String> {
     let up_url =
         Url::parse(up_raw).map_err(|e| format!("invalid upstream proxy URL '{up_raw}': {e}"))?;
@@ -1430,6 +1613,9 @@ async fn connect_via_upstream_proxy(
         "http" => {
             let mut stream = tcp;
             http_connect_tunnel(
+                state,
+                exec_id,
+                started_at_ms,
                 client_stream,
                 &mut stream,
                 target_host,
@@ -1452,6 +1638,9 @@ async fn connect_via_upstream_proxy(
             .map_err(|_| "upstream proxy TLS handshake timed out".to_string())?
             .map_err(|e| format!("upstream proxy TLS handshake failed: {e}"))?;
             http_connect_tunnel(
+                state,
+                exec_id,
+                started_at_ms,
                 client_stream,
                 &mut tls_stream,
                 target_host,
@@ -1463,11 +1652,20 @@ async fn connect_via_upstream_proxy(
         }
         "socks5" | "socks5h" => {
             let mut stream = tcp;
+            let socks_target_ip = if up_url.scheme() == "socks5" {
+                pinned_addrs.first().map(SocketAddr::ip)
+            } else {
+                None
+            };
             socks5_connect_tunnel(
+                state,
+                exec_id,
+                started_at_ms,
                 client_stream,
                 &mut stream,
                 target_host,
                 target_port,
+                socks_target_ip,
                 (!user.is_empty() || pass.is_some())
                     .then(|| (user.as_str(), pass.as_deref().unwrap_or(""))),
             )
@@ -1477,7 +1675,11 @@ async fn connect_via_upstream_proxy(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
+    state: &Arc<ProxyState>,
+    exec_id: &str,
+    started_at_ms: u64,
     client_stream: &mut TcpStream,
     upstream: &mut S,
     host: &str,
@@ -1546,15 +1748,29 @@ async fn http_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
             .await
             .map_err(|e| e.to_string())?;
     }
-    let _ = tokio::io::copy_bidirectional(client_stream, upstream).await;
+    let _ = relay_tls_only_tunnel(
+        state,
+        exec_id,
+        host,
+        port,
+        started_at_ms,
+        client_stream,
+        upstream,
+    )
+    .await;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn socks5_connect_tunnel(
+    state: &Arc<ProxyState>,
+    exec_id: &str,
+    started_at_ms: u64,
     client_stream: &mut TcpStream,
     upstream: &mut TcpStream,
     host: &str,
     port: u16,
+    pinned_ip: Option<IpAddr>,
     creds: Option<(&str, &str)>,
 ) -> std::result::Result<(), String> {
     let handshake = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
@@ -1600,7 +1816,13 @@ async fn socks5_connect_tunnel(
 
         let clean_host = host.trim_matches(['[', ']']);
         let mut req = vec![0x05, 0x01, 0x00];
-        if let Ok(v4) = clean_host.parse::<Ipv4Addr>() {
+        if let Some(IpAddr::V4(v4)) = pinned_ip {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        } else if let Some(IpAddr::V6(v6)) = pinned_ip {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        } else if let Ok(v4) = clean_host.parse::<Ipv4Addr>() {
             req.push(0x01);
             req.extend_from_slice(&v4.octets());
         } else if let Ok(v6) = clean_host.parse::<std::net::Ipv6Addr>() {
@@ -1657,7 +1879,16 @@ async fn socks5_connect_tunnel(
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .map_err(|e| e.to_string())?;
-    let _ = tokio::io::copy_bidirectional(client_stream, upstream).await;
+    let _ = relay_tls_only_tunnel(
+        state,
+        exec_id,
+        host,
+        port,
+        started_at_ms,
+        client_stream,
+        upstream,
+    )
+    .await;
     Ok(())
 }
 
@@ -1749,7 +1980,7 @@ fn build_upstream_tls_connector() -> std::result::Result<tokio_rustls::TlsConnec
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let insecure = std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
         .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     if insecure {
         let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()

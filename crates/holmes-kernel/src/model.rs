@@ -1305,6 +1305,8 @@ impl BoundaryPolicy {
         if let Some(rate) = pol.rate_limit_ms {
             pol.rate_limit_ms = Some(rate.min(60_000));
         }
+        pol.approved_patterns
+            .retain(|p| valid_text(p, 256) && is_valid_http_approval_pattern(p));
         if pol.approved_patterns.len() > 256 {
             pol.approved_patterns = pol.approved_patterns.iter().take(256).cloned().collect();
         }

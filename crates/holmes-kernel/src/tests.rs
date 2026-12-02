@@ -3230,43 +3230,78 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
             },
         )],
     );
-    write_legacy_ledger(
-        &temp.path().join("case-compat-c"),
-        vec![
-            (
-                ActorRole::Operator,
-                "op",
-                Event::CaseOpened {
-                    case_id: "compat-c".into(),
-                    objective: "legacy bracketed IPv6 HostPort".into(),
-                    targets: vec![TargetSpec::HostPort {
-                        host: "[::1]".into(),
-                        port: Some(8080),
-                        protocol: None,
-                    }],
-                    policy: BoundaryPolicy::default(),
-                    program_id: None,
-                    focus_targets: Vec::new(),
-                },
-            ),
-            (
-                ActorRole::Strategist,
-                "strat",
-                Event::IntentUpserted {
-                    intent: Intent {
-                        id: "int-legacy-stall".into(),
-                        title: "legacy stall parked".into(),
-                        description: "legacy stall description".into(),
-                        status: IntentStatus::Parked,
-                        outcome_summary: Some(
-                            "[STALLGUARD] parked after 3 zero-yield attempts".into(),
-                        ),
-                        ..Intent::default()
-                    },
-                },
-            ),
-        ],
-    );
+    // Write `case-compat-c` with an authentic pre-upgrade `IntentUpserted` line lacking `"parked_by_guard"` (#74.2).
+    {
+        let c_dir = temp.path().join("case-compat-c");
+        std::fs::create_dir_all(&c_dir).unwrap();
+        let mut prev_hash = LedgerEntry::GENESIS_PREV_HASH.to_string();
+        let ev1 = Event::CaseOpened {
+            case_id: "compat-c".into(),
+            objective: "legacy bracketed IPv6 HostPort".into(),
+            targets: vec![TargetSpec::HostPort {
+                host: "[::1]".into(),
+                port: Some(8080),
+                protocol: None,
+            }],
+            policy: BoundaryPolicy::default(),
+            program_id: None,
+            focus_targets: Vec::new(),
+        };
+        let ts1 = 1_700_000_001_000u64;
+        let h1 =
+            LedgerEntry::compute_hash(1, ts1, &prev_hash, ActorRole::Operator, "op", &ev1).unwrap();
+        let line1 = serde_json::to_string(&LedgerEntry {
+            revision: 1,
+            timestamp_ms: ts1,
+            prev_hash: prev_hash.clone(),
+            hash: h1.clone(),
+            actor: ActorRole::Operator,
+            actor_id: "op".into(),
+            event: ev1,
+        })
+        .unwrap();
+        prev_hash = h1;
+
+        let ev2 = Event::IntentUpserted {
+            intent: Intent {
+                id: "int-legacy-stall".into(),
+                title: "legacy stall parked".into(),
+                description: "legacy stall description".into(),
+                status: IntentStatus::Parked,
+                outcome_summary: Some("[STALLGUARD] parked after 3 zero-yield attempts".into()),
+                ..Intent::default()
+            },
+        };
+        let mut ev2_val = serde_json::to_value(&ev2).unwrap();
+        if let Some(obj) = ev2_val.get_mut("intent").and_then(|v| v.as_object_mut()) {
+            obj.remove("parked_by_guard");
+        }
+        let ts2 = 1_700_000_002_000u64;
+        let payload2 = serde_json::to_vec(&(
+            2u64,
+            ts2,
+            prev_hash.as_str(),
+            ActorRole::Strategist,
+            "strat",
+            &ev2_val,
+        ))
+        .unwrap();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"holmes-v4-ledger-entry\0");
+        hasher.update(&payload2);
+        let h2 = hasher.finalize().to_hex().to_string();
+        let line2 = serde_json::to_string(&serde_json::json!({
+            "revision": 2,
+            "timestamp_ms": ts2,
+            "prev_hash": prev_hash,
+            "hash": h2,
+            "actor": ActorRole::Strategist,
+            "actor_id": "strat",
+            "event": ev2_val,
+        }))
+        .unwrap();
+        std::fs::write(c_dir.join("events.jsonl"), format!("{line1}\n{line2}\n")).unwrap();
+    }
 
     let store_a = CaseStore::new(temp.path().join("case-compat-a"));
     let state_a = store_a.read_arc().unwrap();
@@ -3489,4 +3524,224 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
             .is_err(),
         "revoked tombstone must survive subsequent publishes of other cards"
     );
+}
+
+#[test]
+fn wave1_round3_live_replay_equivalence_mind_palace_cap_and_program_bak() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. #74.1 & #74.2: Live `apply` and `apply_replay` fold identically for active foreign leases
+    //    and explicit `parked_by_guard = false` with `[STALLGUARD]` text!
+    let store = CaseStore::new(temp.path().join("case-live-eq"));
+    store
+        .open_case(
+            "live-eq",
+            "verify live vs replay equivalence",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://app.acme.test".into(),
+                    notes: None,
+                },
+                TargetSpec::HostPort {
+                    host: "::1".into(),
+                    port: Some(8080),
+                    protocol: None,
+                },
+            ],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Strategist,
+            "strat-1",
+            Event::IntentUpserted {
+                intent: Intent {
+                    id: "int-inflight".into(),
+                    title: "Probe /api/orders".into(),
+                    description: "desc".into(),
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            },
+        )
+        .unwrap();
+    let future_lease = unix_millis() + 300_000;
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-alpha",
+            Event::IntentClaimed {
+                intent_id: "int-inflight".into(),
+                worker_id: "worker-alpha".into(),
+                lease_expires_at_ms: future_lease,
+            },
+        )
+        .unwrap();
+    // Strategist reprioritizes with default `status = Open` while `worker-alpha` holds an active lease.
+    store
+        .append_latest(
+            ActorRole::Strategist,
+            "strat-1",
+            Event::IntentUpserted {
+                intent: Intent {
+                    id: "int-inflight".into(),
+                    title: "Probe /api/orders (reprioritized)".into(),
+                    description: "desc".into(),
+                    priority: 95,
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            },
+        )
+        .unwrap();
+    // Worker writes an explicit `parked_by_guard: false` intent copying `[STALLGUARD]` in summary.
+    let live_state = store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-alpha",
+            Event::IntentUpserted {
+                intent: Intent {
+                    id: "int-not-guard".into(),
+                    title: "Auth gated".into(),
+                    description: "desc".into(),
+                    status: IntentStatus::Parked,
+                    parked_by_guard: false,
+                    outcome_summary: Some("[STALLGUARD] copied marker by model".into()),
+                    ..Intent::default()
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        live_state.intents["int-inflight"].status,
+        IntentStatus::Claimed
+    );
+    assert_eq!(
+        live_state.intents["int-inflight"].claimed_by.as_deref(),
+        Some("worker-alpha")
+    );
+    assert!(!live_state.intents["int-not-guard"].parked_by_guard);
+
+    // Force a fresh replay into a brand-new directory copy so cache doesn't short-circuit!
+    let copy_dir = temp.path().join("case-live-eq-replayed");
+    std::fs::create_dir_all(&copy_dir).unwrap();
+    std::fs::copy(
+        temp.path().join("case-live-eq").join("events.jsonl"),
+        copy_dir.join("events.jsonl"),
+    )
+    .unwrap();
+    let replayed = CaseStore::new(&copy_dir).read_arc().unwrap();
+    assert_eq!(
+        *replayed, *live_state,
+        "full replay must produce state 100% identical to live folding"
+    );
+
+    // #74.3: Bracketed IPv6 `remove_keys: ["[::1]:8080"]` removes normalized `::1:8080`.
+    let after_rm = store
+        .append_latest(
+            ActorRole::Operator,
+            "op",
+            Event::TargetsUpdated {
+                add: Vec::new(),
+                remove_keys: vec!["[::1]:8080".into()],
+                reason: "remove legacy bracketed ipv6".into(),
+            },
+        )
+        .unwrap();
+    assert!(!after_rm.targets.contains_key("::1:8080"));
+
+    // 2. #75: Mind Palace 1024 active + revoke 1 + publish 1 + publish 1 more never bricks index!
+    let palace = MindPalaceStore::new(temp.path().join("palace-cap"));
+    for i in 0..1024usize {
+        palace
+            .publish(
+                MindPalaceKind::EpisodicCard,
+                EpisodicCard {
+                    id: format!("cap-{i:05}"),
+                    title: format!("Card {i}"),
+                    class: FindingClass::BrokenAccessControl,
+                    mechanism: "Tenant check missing".into(),
+                    invariant_pattern: "Bind tenant".into(),
+                    signals: Vec::new(),
+                    verification_hint: "Compare A vs B".into(),
+                    tags: BTreeSet::new(),
+                    source_case_id: "manual".into(),
+                    published_at_ms: i as u64 + 1,
+                },
+                None,
+                BTreeSet::new(),
+                30,
+            )
+            .unwrap();
+    }
+    assert!(
+        palace
+            .publish(
+                MindPalaceKind::EpisodicCard,
+                EpisodicCard {
+                    id: "cap-overflow".into(),
+                    title: "Overflow".into(),
+                    class: FindingClass::Injection,
+                    mechanism: "m".into(),
+                    invariant_pattern: "i".into(),
+                    signals: Vec::new(),
+                    verification_hint: "h".into(),
+                    tags: BTreeSet::new(),
+                    source_case_id: "manual".into(),
+                    published_at_ms: 2000,
+                },
+                None,
+                BTreeSet::new(),
+                30,
+            )
+            .is_err()
+    );
+    palace.revoke("cap-00000").unwrap();
+    // Publishing 1024th active card must evict the oldest tombstone so total stays <= 1024!
+    palace
+        .publish(
+            MindPalaceKind::EpisodicCard,
+            EpisodicCard {
+                id: "cap-01024".into(),
+                title: "Replacement Active".into(),
+                class: FindingClass::Injection,
+                mechanism: "m".into(),
+                invariant_pattern: "i".into(),
+                signals: Vec::new(),
+                verification_hint: "h".into(),
+                tags: BTreeSet::new(),
+                source_case_id: "manual".into(),
+                published_at_ms: 2001,
+            },
+            None,
+            BTreeSet::new(),
+            30,
+        )
+        .unwrap();
+    let search_res = palace
+        .search_for_case("any-case", &MindPalaceSearchQuery::default())
+        .unwrap();
+    assert!(!search_res.hits.is_empty());
+    assert!(palace.prune().is_ok());
+
+    // 3. #74.3: Corrupt `program.json` creates at most ONE `.corrupt.bak`, and non-existent ops leave zero `.lock`!
+    let pstore = AssetProgramStore::new(temp.path().join("progs"));
+    let broken_dir = temp.path().join("progs").join("broken-prog");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    std::fs::write(broken_dir.join("program.json"), b"{not valid json").unwrap();
+    let _ = pstore.list().unwrap();
+    let _ = pstore.list().unwrap();
+    let baks: Vec<_> = std::fs::read_dir(&broken_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt"))
+        .collect();
+    assert_eq!(baks.len(), 1);
+    assert!(
+        pstore
+            .write_shared_file("ghost-prog", "RECON_STATE.md", "hi")
+            .is_err()
+    );
+    assert!(!temp.path().join("progs").join("ghost-prog").exists());
 }

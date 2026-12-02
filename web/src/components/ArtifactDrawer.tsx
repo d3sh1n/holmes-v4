@@ -276,6 +276,12 @@ export function ArtifactDrawer({
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={Boolean(httpCap.request?.drawer_body_truncated)}
+                title={
+                  httpCap.request?.drawer_body_truncated
+                    ? "Request body exceeds 256 KB preview cap; cURL export disabled to avoid truncated payload"
+                    : undefined
+                }
                 onClick={() => doCopy("curl", buildCurlCommand(httpCap))}
               >
                 {copiedFlag === "curl" ? t(lang, "copied") : t(lang, "copyCurl")}

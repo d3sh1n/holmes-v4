@@ -3244,7 +3244,24 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
         VerificationOutcome::Falsified
     );
 
-    // #70.1: `abort_proxy_for_ban` immediately closes an already-established `CONNECT` tunnel!
+    // #70.1: `abort_proxy_for_ban` immediately closes an already-established TLS `CONNECT` tunnel!
+    let rev_tls = broker.store().read_arc().unwrap().revision;
+    broker
+        .store()
+        .append_event(
+            rev_tls,
+            ActorRole::Operator,
+            "op",
+            holmes_kernel::Event::TargetsUpdated {
+                add: vec![TargetSpec::WebOrigin {
+                    origin: format!("https://127.0.0.1:{}", addr_a.port()),
+                    notes: None,
+                }],
+                remove_keys: Vec::new(),
+                reason: "allow TLS origin for live CONNECT abort test".into(),
+            },
+        )
+        .unwrap();
     let px_url = broker.ensure_proxy().await.unwrap();
     let px_addr = px_url.trim_start_matches("http://");
     let mut tunnel = tokio::net::TcpStream::connect(px_addr).await.unwrap();
@@ -3260,6 +3277,10 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
         String::from_utf8_lossy(&cbuf[..cn]).contains("200 Connection Established"),
         "CONNECT tunnel must establish before ban"
     );
+    // Send TLS ClientHello record header (`0x16 0x03 0x01`) so `relay_tls_only_tunnel` opens relay.
+    let _ = tunnel
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x04, 1, 2, 3, 4])
+        .await;
     let ban_rule = holmes_kernel::DenyRule {
         id: "ban-live-tunnel".into(),
         label: "127.0.0.1/*".into(),
@@ -3271,7 +3292,7 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
         active: true,
     };
     broker.abort_proxy_for_ban(&ban_rule).await;
-    // Drain any buffered `PONG` and verify EOF (`0` bytes) within 1 second!
+    // Drain any buffered `PONG` and verify EOF (`0` bytes) within 2 seconds!
     let closed = tokio::time::timeout(Duration::from_secs(2), async {
         let mut drain = [0u8; 64];
         loop {
@@ -3290,4 +3311,292 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
 
     srv_a.abort();
     srv_b.abort();
+}
+
+#[tokio::test]
+async fn wave2_round3_plaintext_connect_smuggle_sms_unicode_xss_marker_and_openat() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. #81.5 & #78.2: `normalize_workspace_rel_path` strips `/.` and `write_jailed_file_at` rejects hardlinks!
+    assert_eq!(
+        crate::broker::normalize_workspace_rel_path("RECON_STATE.md/."),
+        "RECON_STATE.md"
+    );
+    assert_eq!(
+        crate::broker::normalize_workspace_rel_path("./workspace/auth_profiles.json/./."),
+        "auth_profiles.json"
+    );
+    assert_eq!(
+        crate::broker::normalize_workspace_rel_path("app.bundle.js/"),
+        "app.bundle.js"
+    );
+
+    // 2. #76.2: `verifier_command_action_class` catches `-X"$M"`, `wget --method=DELETE`, `fetch(...,{method:'DELETE'})`,
+    //    while `tar -xf archive.tar` stays `LocalAnalysis`!
+    let ws = temp.path().join("ws-classify");
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_eq!(
+        crate::broker::verifier_command_action_class(
+            &ws,
+            "curl",
+            &[
+                "-s".into(),
+                "-X\"$M\"".into(),
+                "http://127.0.0.1/api".into()
+            ]
+        ),
+        RiskActionClass::ExploitDelivery
+    );
+    assert_eq!(
+        crate::broker::verifier_command_action_class(
+            &ws,
+            "wget",
+            &["--method=DELETE".into(), "http://127.0.0.1/api/1".into()]
+        ),
+        RiskActionClass::ExploitDelivery
+    );
+    assert_eq!(
+        crate::broker::verifier_command_action_class(
+            &ws,
+            "tar",
+            &["-xf".into(), "delete.tar".into()]
+        ),
+        RiskActionClass::LocalAnalysis
+    );
+
+    // 3. #73, #76.1, #76.4, #76.5: Plaintext HTTP `CONNECT` smuggling blocked (both `http://` Scope
+    //    and non-TLS bytes on `HostPort`), SMS `%u0073` & `.xml` blocked, `X-Tenant-Id` preserved on
+    //    cross-origin redirect, and marker-only XSS needles (`xssmark97"><svg onload=...>`) Verified!
+    let target_hits: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hits_srv = Arc::clone(&target_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                hits.lock().unwrap().push(first_line.clone());
+                let body = if first_line.contains("/xss-breakout") {
+                    r#"<html><body><input value="xssmark97"><svg onload=alert(1)></body></html>"#
+                } else if first_line.contains("/xss-anchor") {
+                    r#"<html><body><a href="javascript:alert(1)">xssmark98</a></body></html>"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let mut pol = BoundaryPolicy::authorized_assessment_default();
+    pol.deny_rules.push(holmes_kernel::DenyRule {
+        id: "ban-locked".into(),
+        label: "/locked/*".into(),
+        host: None,
+        path_pattern: "/locked/*".into(),
+        reason: "ban locked".into(),
+        source: "api".into(),
+        created_at_ms: 1,
+        active: true,
+    });
+    let broker = setup_broker(
+        &temp.path().join("case-wave2-r3"),
+        vec![TargetSpec::WebOrigin {
+            origin: origin.clone(),
+            notes: None,
+        }],
+        pol,
+    );
+
+    // #73 Layer 1: `CONNECT` to plaintext `http://` WebOrigin is immediately refused with 403!
+    let px_url = broker.ensure_proxy().await.unwrap();
+    let px_addr = px_url.trim_start_matches("http://");
+    let mut smuggle = tokio::net::TcpStream::connect(px_addr).await.unwrap();
+    let conn_line = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port(),
+        addr.port()
+    );
+    smuggle.write_all(conn_line.as_bytes()).await.unwrap();
+    let mut rbuf = [0u8; 512];
+    let rn = smuggle.read(&mut rbuf).await.unwrap();
+    let rtxt = String::from_utf8_lossy(&rbuf[..rn]);
+    assert!(
+        rtxt.starts_with("HTTP/1.1 403"),
+        "CONNECT to plaintext http:// scope must return 403, got: {rtxt}"
+    );
+    assert!(target_hits.lock().unwrap().is_empty());
+
+    // #73 Layer 2: Even when `HostPort` (ambiguous scheme) is in Scope, sending plaintext `DELETE /api/orders/7`
+    // inside `CONNECT` is aborted on first-byte non-TLS (`!= 0x16`) check BEFORE reaching target!
+    let rev = broker.store().read_arc().unwrap().revision;
+    broker
+        .store()
+        .append_event(
+            rev,
+            ActorRole::Operator,
+            "op",
+            holmes_kernel::Event::TargetsUpdated {
+                add: vec![TargetSpec::HostPort {
+                    host: "127.0.0.1".into(),
+                    port: Some(addr.port()),
+                    protocol: None,
+                }],
+                remove_keys: Vec::new(),
+                reason: "add ambiguous HostPort".into(),
+            },
+        )
+        .unwrap();
+    let mut smuggle2 = tokio::net::TcpStream::connect(px_addr).await.unwrap();
+    smuggle2.write_all(conn_line.as_bytes()).await.unwrap();
+    let rn2 = smuggle2.read(&mut rbuf).await.unwrap();
+    assert!(String::from_utf8_lossy(&rbuf[..rn2]).contains("200 Connection Established"));
+    smuggle2
+        .write_all(b"DELETE /locked/secret HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let rn3 = smuggle2.read(&mut rbuf).await.unwrap_or(0);
+    if rn3 > 0 {
+        assert!(String::from_utf8_lossy(&rbuf[..rn3]).contains("403"));
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        target_hits.lock().unwrap().is_empty(),
+        "zero plaintext HTTP bytes may reach upstream target via CONNECT!"
+    );
+
+    // #76.1: SMS flood guard catches IIS `%u0073` & `.xml` suffix on second real-phone dispatch!
+    let sms1 = broker
+        .http_request(
+            ActorRole::Worker,
+            "w1",
+            HttpProbeRequest {
+                method: "POST".into(),
+                url: format!("{origin}/sso/sendSms"),
+                body: Some(r#"{"phone":"13912345678","text":"hi"}"#.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sms1.status, 200);
+    let sms_unicode = broker
+        .http_request(
+            ActorRole::Worker,
+            "w1",
+            HttpProbeRequest {
+                method: "POST".into(),
+                url: format!("{origin}/sso/%u0073endSms"),
+                body: Some(r#"{"phone":"13912345678","text":"hi"}"#.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        sms_unicode.is_err(),
+        "IIS %u0073endSms must hit SMS flood guard after /sso/sendSms"
+    );
+    let sms_xml = broker
+        .http_request(
+            ActorRole::Worker,
+            "w1",
+            HttpProbeRequest {
+                method: "POST".into(),
+                url: format!("{origin}/sso/sendSms.xml"),
+                body: Some(r#"{"phone":"13912345678","text":"hi"}"#.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        sms_xml.is_err(),
+        ".xml suffix must share canonical SMS quota with /sso/sendSms"
+    );
+
+    // #76.4: Marker-only XSS needles (`xssmark97` before `<svg onload=...>` and `xssmark98` inside `<a href="javascript:...">`) -> Verified!
+    for (fid, path, marker) in [
+        ("f-xss-breakout", "/xss-breakout", "xssmark97"),
+        ("f-xss-anchor", "/xss-anchor", "xssmark98"),
+    ] {
+        broker
+            .store()
+            .propose_finding(
+                ActorRole::Worker,
+                "w1",
+                Finding {
+                    id: fid.into(),
+                    title: format!("XSS {fid}"),
+                    class: FindingClass::CrossSiteScripting,
+                    severity_candidate: SeverityCandidate::Medium,
+                    cwe: Some("CWE-79".into()),
+                    target: origin.clone(),
+                    summary: "Marker XSS".into(),
+                    impact: "JS exec".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [sms1.artifact_hash.clone()].into(),
+                    verification: VerificationSpec::HttpReplay {
+                        method: "GET".into(),
+                        url: format!("{origin}{path}"),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        expect_status: Some(200),
+                        expect_body_contains: Some(marker.into()),
+                        negative_control_url: None,
+                        negative_control_method: None,
+                        negative_control_headers: BTreeMap::new(),
+                        negative_control_body: None,
+                        negative_control_must_not_contain: None,
+                    },
+                    status: FindingStatus::Candidate,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            broker
+                .run_verification("verifier-1", None, fid)
+                .await
+                .unwrap()
+                .outcome,
+            VerificationOutcome::Verified,
+            "{fid} must verify cleanly"
+        );
+    }
+
+    // #76.5: `is_safe_cross_origin_redirect_header` preserves `X-Tenant-Id` while stripping `X-Api-Key`!
+    assert!(crate::broker::is_safe_cross_origin_redirect_header(
+        "X-Tenant-Id"
+    ));
+    assert!(crate::broker::is_safe_cross_origin_redirect_header(
+        "X-Requested-With"
+    ));
+    assert!(!crate::broker::is_safe_cross_origin_redirect_header(
+        "X-Api-Key"
+    ));
+    assert!(!crate::broker::is_safe_cross_origin_redirect_header("Host"));
+
+    srv.abort();
 }

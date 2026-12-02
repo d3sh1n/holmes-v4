@@ -379,7 +379,9 @@ impl RuntimeBroker {
     /// Uses loopback-only bind for `LocalWorkspace` and authenticated bridge bind for networked Docker sandboxes.
     pub async fn ensure_proxy(&self) -> Result<String> {
         let mut guard = self.proxy.lock().await;
-        if let Some(existing) = guard.as_ref() {
+        if let Some(existing) = guard.as_ref()
+            && existing.is_alive()
+        {
             return Ok(existing.proxy_url());
         }
         let allow_docker_bridge = self.store.read_arc().ok().is_some_and(|s| {
@@ -1430,10 +1432,8 @@ impl RuntimeBroker {
                     drop(resp);
 
                     let record_hop_denied = |err_msg: String| {
-                        let hop_denied_id =
-                            format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
                         let endpoint = denied_observation(
-                            &hop_denied_id,
+                            &exec_id,
                             &next_method_upper,
                             &next_url,
                             req.auth_role.as_deref(),
@@ -1442,7 +1442,7 @@ impl RuntimeBroker {
                             actor,
                         );
                         let _ = self.store.record_execution(ExecutionRecord {
-                            id: hop_denied_id,
+                            id: exec_id.clone(),
                             actor,
                             actor_id: actor_id.to_string(),
                             tool: "http_request".into(),
@@ -1451,7 +1451,7 @@ impl RuntimeBroker {
                             status: ExecutionStatus::Denied,
                             exit_code: None,
                             artifact_hashes: BTreeSet::new(),
-                            started_at_ms: now_ms(),
+                            started_at_ms,
                             finished_at_ms: Some(now_ms()),
                             intent_id: req.intent_id.clone(),
                             error: Some(err_msg),
@@ -2501,26 +2501,9 @@ impl RuntimeBroker {
         let tools_dir = crate::sandbox::ensure_real_dir_within_workspace(ws_root, "tools")?;
         let _ =
             crate::sandbox::resolve_jailed_path_within(ws_root, &tools_dir, rel_entrypoint, false)?;
-        if let Some(parent_rel) = Path::new(rel_entrypoint)
-            .parent()
-            .and_then(Path::to_str)
-            .filter(|s| !s.is_empty() && *s != ".")
-        {
-            crate::sandbox::ensure_real_dir_within_workspace(
-                ws_root,
-                &format!("tools/{}", parent_rel.trim_start_matches('/')),
-            )?;
-        }
-        let dest =
-            crate::sandbox::resolve_jailed_path_within(ws_root, &tools_dir, rel_entrypoint, false)?;
-        write_nofollow_file(&dest, script_bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if fs::symlink_metadata(&dest).is_ok_and(|m| !m.file_type().is_symlink()) {
-                fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
-            }
-        }
+        let jailed_rel = format!("tools/{}", rel_entrypoint.trim_start_matches('/'));
+        let _dest =
+            crate::sandbox::write_jailed_file_at(ws_root, &jailed_rel, script_bytes, 0o700, true)?;
         let meta = self.store.store_artifact(
             actor,
             actor_id,
@@ -3171,7 +3154,8 @@ impl RuntimeBroker {
                         || uncommented.contains("sys.stdout.write")
                         || uncommented.contains("console.log(")
                 };
-                let touches_local_target = is_local_only_target
+                let is_inline_dash_c = args.iter().any(|a| a == "-c") || cmd_lc.contains(" -c ");
+                let touches_local_target = (is_local_only_target && !is_inline_dash_c)
                     || ["/targets/", "repo:", "binary:"]
                         .iter()
                         .any(|kw| full_inline.contains(kw));
@@ -4235,20 +4219,41 @@ fn normalize_shell_command_and_args(command: &str, args: &[String]) -> (String, 
 }
 
 fn percent_decode_multi(raw: &str) -> String {
-    let mut cur = raw.to_string();
-    for _ in 0..2 {
+    let mut cur = raw.replace('\0', "");
+    for _ in 0..3 {
         let bytes = cur.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%'
+                && i + 5 < bytes.len()
+                && matches!(bytes[i + 1], b'u' | b'U')
+                && let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+                    (bytes[i + 2] as char).to_digit(16),
+                    (bytes[i + 3] as char).to_digit(16),
+                    (bytes[i + 4] as char).to_digit(16),
+                    (bytes[i + 5] as char).to_digit(16),
+                )
+            {
+                let cp = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+                if cp != 0
+                    && let Some(ch) = char::from_u32(cp)
+                {
+                    let mut ubuf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut ubuf).as_bytes());
+                }
+                i += 6;
+            } else if bytes[i] == b'%'
                 && i + 2 < bytes.len()
                 && let (Some(hi), Some(lo)) = (
                     (bytes[i + 1] as char).to_digit(16),
                     (bytes[i + 2] as char).to_digit(16),
                 )
             {
-                out.push(((hi << 4) | lo) as u8);
+                let b = ((hi << 4) | lo) as u8;
+                if b != 0 {
+                    out.push(b);
+                }
                 i += 3;
             } else {
                 out.push(bytes[i]);
@@ -4292,7 +4297,7 @@ pub fn classify_http_action(
 }
 
 pub(crate) fn is_sms_dispatch_path(path: &str, query: &str) -> bool {
-    let decoded_path = percent_decode_multi(path).to_ascii_lowercase();
+    let decoded_path = holmes_kernel::model::normalize_rule_path(path).to_ascii_lowercase();
     let decoded_query = percent_decode_multi(query).to_ascii_lowercase();
     let direct = [
         "sendcheckcode",
@@ -4325,10 +4330,10 @@ pub(crate) fn is_sms_dispatch_path(path: &str, query: &str) -> bool {
     }
     let has_channel = ["sms", "otp", "vcode", "checkcode", "captcha", "verify"]
         .iter()
-        .any(|k| decoded_path.contains(k));
+        .any(|k| decoded_path.contains(k) || decoded_query.contains(k));
     let has_verb = ["send", "dispatch", "request", "trigger", "push"]
         .iter()
-        .any(|k| decoded_path.contains(k));
+        .any(|k| decoded_path.contains(k) || decoded_query.contains(k));
     has_channel && has_verb
 }
 
@@ -4414,11 +4419,20 @@ fn load_persisted_sms_dispatches(case_dir: &Path) -> HashSet<String> {
 
 fn canonical_sms_path_key(raw_path: &str) -> String {
     let mut canon = holmes_kernel::model::normalize_rule_path(raw_path);
-    for ext in [".json", ".do", ".action", ".php", ".jsp", ".aspx"] {
-        if let Some(stripped) = canon.strip_suffix(ext)
-            && !stripped.is_empty()
-        {
-            canon = stripped.to_string();
+    loop {
+        let mut stripped_any = false;
+        for ext in [
+            ".json", ".xml", ".html", ".htm", ".do", ".action", ".php", ".jsp", ".aspx",
+        ] {
+            if let Some(stripped) = canon.strip_suffix(ext)
+                && !stripped.is_empty()
+            {
+                canon = stripped.to_string();
+                stripped_any = true;
+                break;
+            }
+        }
+        if !stripped_any {
             break;
         }
     }
@@ -4789,9 +4803,24 @@ fn is_credential_header_name(name: &str) -> bool {
         || lc.contains("jwt")
 }
 
-fn is_safe_cross_origin_redirect_header(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
+pub(crate) fn is_safe_cross_origin_redirect_header(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    if lc.is_empty()
+        || matches!(
+            lc.as_str(),
+            "host"
+                | "cookie"
+                | "cookie2"
+                | "authorization"
+                | "proxy-authorization"
+                | "origin"
+                | "referer"
+        )
+    {
+        return false;
+    }
+    if matches!(
+        lc.as_str(),
         "accept"
             | "accept-encoding"
             | "accept-language"
@@ -4803,7 +4832,17 @@ fn is_safe_cross_origin_redirect_header(name: &str) -> bool {
             | "sec-fetch-user"
             | "upgrade-insecure-requests"
             | "user-agent"
-    )
+    ) {
+        return true;
+    }
+    // Preserve custom business/AJAX headers (`X-Tenant-Id`, `X-Requested-With`, `X-Request-Id`, `#76.5`)
+    // while stripping any header carrying credential/key/signature tokens (`#69.2`).
+    ![
+        "key", "token", "secret", "auth", "cookie", "sig", "pass", "pwd", "cred", "session", "jwt",
+        "bearer", "csrf", "xsrf",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
 }
 
 fn tag_slice_has_executable_sink(raw_tag_lc: &str) -> bool {
@@ -4948,6 +4987,55 @@ fn xss_needle_has_unescaped_reflection_context(body: &str, needle: &str) -> bool
                 return true;
             }
         }
+
+        // Case 4 (`#76.4`): marker-only `needle` breaks out of an attribute or sits immediately
+        // before an injected raw `<tag ...>` carrying an executable sink (e.g.
+        // `<input value="xssmark97"><svg onload=alert(1)>` or `MARK<img src=x onerror=...>`).
+        let after_idx = idx + needle.len();
+        let after_window_end = (after_idx + 256).min(right);
+        let after_window = &body[after_idx..after_window_end];
+        if let Some(next_lt_rel) = after_window.find('<')
+            && next_lt_rel <= 64
+        {
+            let between_lc = after_window[..next_lt_rel].to_ascii_lowercase();
+            if !between_lc.contains("&lt;") && !between_lc.contains("&gt;") {
+                let abs_lt = after_idx + next_lt_rel;
+                let tag_end = body[abs_lt..right]
+                    .find('>')
+                    .map(|p| abs_lt + p + 1)
+                    .unwrap_or(right);
+                let next_tag_lc = body[abs_lt..tag_end].to_ascii_lowercase();
+                if tag_slice_has_executable_sink(&next_tag_lc) {
+                    return true;
+                }
+            }
+        }
+
+        // Case 5 (`#76.4`): `needle` sits as text inside an unclosed raw container element whose
+        // opening tag carries an executable sink (e.g. `<a href="javascript:alert(1)">xssmark</a>`).
+        for anc in [
+            "<a", "<form", "<svg", "<math", "<details", "<button", "<iframe",
+        ] {
+            if let Some(anc_rel) = before_lc.rfind(anc) {
+                let after_anc = &before_lc[anc_rel + anc.len()..];
+                let valid_tag_boundary = after_anc
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+                let close_pat = format!("</{}", &anc[1..]);
+                if valid_tag_boundary && !after_anc.contains(&close_pat) {
+                    let abs_anc = left + anc_rel;
+                    let anc_tag_end = body[abs_anc..right]
+                        .find('>')
+                        .map(|p| abs_anc + p + 1)
+                        .unwrap_or(right);
+                    let anc_tag_lc = body[abs_anc..anc_tag_end].to_ascii_lowercase();
+                    if tag_slice_has_executable_sink(&anc_tag_lc) {
+                        return true;
+                    }
+                }
+            }
+        }
     }
     false
 }
@@ -4963,13 +5051,14 @@ fn collect_command_and_referenced_scripts(
             let trimmed = cand.trim_matches(['\'', '"', ';', ')', '(', ',']);
             let norm_rel = normalize_workspace_rel_path(trimmed);
             if !norm_rel.is_empty()
+                && !norm_rel.starts_with('-')
                 && (norm_rel.ends_with(".py")
                     || norm_rel.ends_with(".sh")
                     || norm_rel.ends_with(".js")
                     || norm_rel.ends_with(".mjs")
-                    || norm_rel.starts_with("tools/")
-                    || norm_rel.starts_with("intents/")
-                    || norm_rel.starts_with("scratch/"))
+                    || norm_rel.contains("tools/")
+                    || norm_rel.contains("intents/")
+                    || norm_rel.contains("scratch/"))
                 && let Ok(p) = crate::sandbox::resolve_jailed_path_within(
                     workspace_dir,
                     workspace_dir,
@@ -4979,7 +5068,7 @@ fn collect_command_and_referenced_scripts(
                 && let Ok(f) = open_nofollow_read(&p)
             {
                 let mut buf = Vec::with_capacity(4096);
-                if f.take(32_768).read_to_end(&mut buf).is_ok() {
+                if f.take(65_536).read_to_end(&mut buf).is_ok() {
                     inspect.push('\n');
                     inspect.push_str(&String::from_utf8_lossy(&buf));
                 }
@@ -4989,15 +5078,18 @@ fn collect_command_and_referenced_scripts(
     inspect
 }
 
-fn verifier_command_action_class(
+pub(crate) fn verifier_command_action_class(
     workspace_dir: &Path,
     command: &str,
     args: &[String],
 ) -> RiskActionClass {
     let inspect = collect_command_and_referenced_scripts(workspace_dir, command, args);
     let lc = inspect.to_ascii_lowercase();
-    let delete_or_opaque = lc.contains(".delete(")
+    let delete_or_opaque = lc.contains(".delete")
         || lc.contains("getattr(")
+        || lc.contains("__getattribute__")
+        || lc.contains("eval(")
+        || lc.contains("exec(")
         || lc.contains("base64 -d")
         || lc.contains("base64 --decode")
         || lc.contains("| sh")
@@ -5005,7 +5097,7 @@ fn verifier_command_action_class(
         || lc.contains("| zsh")
         || lc.contains("| python")
         || regex::Regex::new(
-            r#"(?i)(?:-[a-z0-9]*x\s*(?:['"]?delete\b|\$)|--request(?:\s+|=)(?:['"]?delete\b|\$)|\.request\s*\(\s*['"]delete\b|\bmethod\s*=\s*['"]delete\b)"#,
+            r#"(?:-[A-Za-z0-9]*X\s*(?:['"]?(?:DELETE|delete)\b|['"]?\$)|(?i)--(?:request|method)(?:\s+|=)(?:['"]?delete\b|['"]?\$)|(?i)\.request\s*\(\s*(?:['"]delete\b|[a-z_][a-z0-9_]*\s*,)|(?i)\bmethod\s*[:=]\s*(?:['"]delete\b|[a-z_][a-z0-9_]*\b)|(?i)\.open\s*\(\s*['"]delete\b)"#,
         )
         .ok()
         .is_some_and(|re| re.is_match(&inspect));
@@ -5015,16 +5107,16 @@ fn verifier_command_action_class(
     let has_mutating_http = lc.contains(" --data")
         || lc.contains(" -d ")
         || lc.contains(" -f ")
-        || lc.contains(".post(")
-        || lc.contains(".put(")
-        || lc.contains(".patch(")
+        || lc.contains(".post")
+        || lc.contains(".put")
+        || lc.contains(".patch")
         || lc.contains("holmes_post")
         || lc.contains("nc ")
         || lc.contains("ncat ")
         || lc.contains("socat ")
         || lc.contains("socket.")
         || regex::Regex::new(
-            r#"(?i)(?:-[a-z0-9]*x\s*['"]?(?:post|put|patch)\b|--request(?:\s+|=)['"]?(?:post|put|patch)\b|\.request\s*\(\s*['"](?:post|put|patch)\b|\bmethod\s*=\s*['"](?:post|put|patch)\b)"#,
+            r#"(?:-[A-Za-z0-9]*X\s*['"]?(?:POST|PUT|PATCH|post|put|patch)\b|(?i)--(?:request|method)(?:\s+|=)['"]?(?:post|put|patch)\b|(?i)\.request\s*\(\s*['"](?:post|put|patch)\b|(?i)\bmethod\s*[:=]\s*['"](?:post|put|patch)\b|(?i)\.open\s*\(\s*['"](?:post|put|patch)\b)"#,
         )
         .ok()
         .is_some_and(|re| re.is_match(&inspect));
@@ -5158,5 +5250,16 @@ pub fn normalize_workspace_rel_path(spec: &str) -> &str {
         }
         break;
     }
-    s.trim_end_matches('/')
+    loop {
+        if let Some(rest) = s.strip_suffix("/.") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_suffix('/') {
+            s = rest;
+            continue;
+        }
+        break;
+    }
+    if s == "." { "" } else { s }
 }

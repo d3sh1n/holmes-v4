@@ -386,21 +386,40 @@ where
     let mut saw_data_frame = false;
     let mut saw_done_marker = false;
     let mut non_sse_bytes: Vec<u8> = Vec::new();
+    let ttft_secs = std::env::var("HOLMES_LLM_TTFT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| (5..=600).contains(&n))
+        .unwrap_or(180);
+    let first_chunk_timeout = Duration::from_secs(ttft_secs);
     let chunk_idle_timeout = Duration::from_secs(60);
 
     loop {
-        let next_chunk = tokio::time::timeout(chunk_idle_timeout, stream.next())
+        let wait_limit = if saw_data_frame {
+            chunk_idle_timeout
+        } else {
+            first_chunk_timeout
+        };
+        let next_chunk = tokio::time::timeout(wait_limit, stream.next())
             .await
             .map_err(|_| {
                 AgentError::Provider(format!(
                     "SSE stream idle timeout after {}s",
-                    chunk_idle_timeout.as_secs()
+                    wait_limit.as_secs()
                 ))
             })?;
         let Some(chunk) = next_chunk else {
             break;
         };
-        let bytes = chunk?;
+        let bytes = chunk.map_err(|e| {
+            if e.is_timeout() {
+                AgentError::Provider(format!("SSE stream timed out: {e}"))
+            } else if e.is_connect() {
+                AgentError::Provider(format!("SSE stream connect error: {e}"))
+            } else {
+                AgentError::Http(e)
+            }
+        })?;
         if !saw_data_frame && non_sse_bytes.len() < 262_144 {
             let take = bytes.len().min(262_144 - non_sse_bytes.len());
             non_sse_bytes.extend_from_slice(&bytes[..take]);
@@ -461,29 +480,62 @@ fn is_retryable_stream_error_message(msg: &str) -> bool {
         || lc.contains("502")
 }
 
-/// Deterministic stream failures (non-SSE HTML/error bodies, safety/policy blocks, invalid API keys,
-/// schema validation errors) must fail fast without burning 4 retries (#72).
-fn should_retry_stream_error(msg: &str, stream_attempt: usize) -> bool {
-    let lc = msg.to_ascii_lowercase();
-    if lc.contains("non-sse http 200 payload")
-        || lc.contains("blocked by promptfeedback")
-        || lc.contains("invalid_api_key")
-        || lc.contains("authentication")
-        || lc.contains("unauthorized")
-        || lc.contains("permission_denied")
-        || lc.contains("invalid_request_error")
-        || lc.contains("returned http 400")
-        || lc.contains("returned http 401")
-        || lc.contains("returned http 403")
-        || lc.contains("returned http 404")
-        || lc.contains("returned http 422")
-    {
-        return false;
+pub(crate) fn format_stream_error_json(err_val: &Value) -> String {
+    let msg = err_val
+        .get("message")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| err_val.to_string());
+    let ty = err_val.get("type").and_then(Value::as_str).unwrap_or("");
+    let code = err_val
+        .get("code")
+        .map(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| v.to_string())
+        })
+        .unwrap_or_default();
+    let status = err_val.get("status").and_then(Value::as_str).unwrap_or("");
+    let mut prefix = Vec::new();
+    if !ty.is_empty() {
+        prefix.push(format!("type={ty}"));
     }
+    if !code.is_empty() && code != "null" {
+        prefix.push(format!("code={code}"));
+    }
+    if !status.is_empty() {
+        prefix.push(format!("status={status}"));
+    }
+    let full = if prefix.is_empty() {
+        msg
+    } else {
+        format!("[{}] {msg}", prefix.join(" "))
+    };
+    full.chars().take(500).collect()
+}
+
+/// Explicit transient whitelist for pre-delta SSE stream retries (`#72`, `#82.1`):
+/// timeouts retry at most once; capacity/transport hiccups retry up to 3 times; all deterministic
+/// auth, policy, schema, context-length, and non-SSE payload errors fail fast immediately.
+pub(crate) fn should_retry_stream_error(msg: &str, stream_attempt: usize) -> bool {
+    let lc = msg.to_ascii_lowercase();
     if lc.contains("idle timeout") || lc.contains("timed out") {
         return stream_attempt < 1;
     }
-    stream_attempt < 3
+    let is_transient = is_retryable_stream_error_message(msg)
+        || lc.contains("connect error")
+        || lc.contains("connection reset")
+        || lc.contains("connection closed")
+        || lc.contains("broken pipe")
+        || lc.contains("unexpected eof")
+        || lc.contains("incomplete")
+        || lc.contains("ended without")
+        || lc.contains("temporarily unavailable")
+        || lc.contains("internal_error")
+        || lc.contains("server_error")
+        || lc.contains("500")
+        || lc.contains("504");
+    is_transient && stream_attempt < 3
 }
 
 // ---------------------------------------------------------------------------
@@ -511,12 +563,7 @@ pub struct OpenAiStreamAccumulator {
 impl OpenAiStreamAccumulator {
     pub fn push_chunk(&mut self, val: &Value, on_delta: Option<&DeltaCallback>) {
         if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
-            let msg = err_val
-                .get("message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| err_val.to_string());
-            self.stream_error = Some(msg.chars().take(500).collect());
+            self.stream_error = Some(format_stream_error_json(err_val));
             return;
         }
         if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
@@ -1450,12 +1497,7 @@ pub struct GeminiStreamAccumulator {
 impl GeminiStreamAccumulator {
     pub fn push_chunk(&mut self, val: &Value, on_delta: Option<&DeltaCallback>) {
         if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
-            let msg = err_val
-                .get("message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| err_val.to_string());
-            self.stream_error = Some(msg.chars().take(500).collect());
+            self.stream_error = Some(format_stream_error_json(err_val));
             return;
         }
         if let Some(reason) = val

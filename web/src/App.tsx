@@ -289,13 +289,13 @@ export function App() {
   useEffect(() => {
     const onUnauth = () => {
       setAuthed(false);
-      setTokenInput("");
       setOverview(null);
       setProviders([]);
       setAllFindings([]);
       setMpHits([]);
       setMcpServers([]);
       setMcpTools([]);
+      setFormMsg(null);
       setAuthError(t(lang, "loginAuthErr"));
     };
     window.addEventListener("holmes:unauthorized", onUnauth);

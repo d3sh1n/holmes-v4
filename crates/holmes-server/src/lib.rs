@@ -36,6 +36,7 @@ pub struct AppState {
     pub operator_token: String,
     pub bound_port: Option<u16>,
     pub live_cases: Arc<Mutex<HashMap<String, LiveCase>>>,
+    pub starting_cases: Arc<Mutex<std::collections::HashSet<String>>>,
     pub providers: Arc<Mutex<Vec<ProviderConfig>>>,
     pub mcp_configs: Arc<Mutex<Vec<McpServerConfig>>>,
     pub mcp_registry: McpRegistry,
@@ -61,6 +62,7 @@ impl AppState {
             operator_token,
             bound_port: None,
             live_cases: Arc::new(Mutex::new(HashMap::new())),
+            starting_cases: Arc::new(Mutex::new(std::collections::HashSet::new())),
             providers: Arc::new(Mutex::new(providers)),
             mcp_configs: Arc::new(Mutex::new(mcp_configs)),
             mcp_registry: McpRegistry::new(),
@@ -377,18 +379,67 @@ pub fn remove_auth_profile_by_role(
         .map(parse_auth_profiles_list)
         .transpose()?
         .unwrap_or_default();
-    entries.retain(|e| {
-        e.as_object()
-            .and_then(profile_entry_key)
-            .is_none_or(|k| !k.eq_ignore_ascii_case(target))
+    entries.retain(|e| match e.as_object().and_then(profile_entry_key) {
+        Some(k) => !k.eq_ignore_ascii_case(target),
+        None => true,
     });
     serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
 }
 
-/// Three-way merge for `RECON_STATE.md` (#66):
+/// Extract non-empty non-heading lines that existed in `base` and were deleted in `edited` (`#80.2`).
+pub fn compute_recon_deleted_lines(
+    base: Option<&str>,
+    edited: &str,
+) -> std::collections::HashSet<String> {
+    let Some(base_raw) = base.filter(|b| !b.trim().is_empty()) else {
+        return std::collections::HashSet::new();
+    };
+    let edited_set: std::collections::HashSet<&str> = edited
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    base_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !edited_set.contains(*l))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Remove `deleted_lines` from an existing `RECON_STATE.md` while preserving all remaining sections (`#80.2`).
+pub fn apply_recon_line_deletions(
+    existing: Option<&str>,
+    deleted_lines: &std::collections::HashSet<String>,
+) -> String {
+    let raw = existing.unwrap_or("").trim();
+    if raw.is_empty() || deleted_lines.is_empty() {
+        return if raw.is_empty() {
+            String::new()
+        } else {
+            format!("{raw}\n")
+        };
+    }
+    let kept: Vec<&str> = raw
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.is_empty() || t.starts_with('#') || !deleted_lines.contains(t)
+        })
+        .collect();
+    let joined = kept.join("\n").trim().to_string();
+    if joined.is_empty() {
+        String::new()
+    } else {
+        format!("{joined}\n")
+    }
+}
+
+/// Three-way merge for `RECON_STATE.md` (#66, #80.2):
 /// - When `base` (the content loaded into the operator's editor) is supplied, any line present in
 ///   `base` that the operator deleted or rewrote in `edited` stays deleted, while ONLY lines newly
-///   appended to `current_disk` AFTER `base` (`!in base && !in edited`) are preserved!
+///   appended to `current_disk` AFTER `base` (`!in base && !in edited`) — together with any newly
+///   introduced section heading — are preserved!
 /// - When `base` is `None`, falls back to `merge_recon_markdown(current_disk, edited)`.
 pub fn merge_recon_markdown_three_way(
     base: Option<&str>,
@@ -411,10 +462,22 @@ pub fn merge_recon_markdown_three_way(
         .filter(|l| !l.is_empty())
         .collect();
     let mut concurrent_appends = Vec::new();
+    let mut pending_heading: Option<&str> = None;
     for line in disk_txt.lines() {
         let t = line.trim();
-        if !t.is_empty() && !t.starts_with('#') && !base_lines.contains(t) && !new_lines.contains(t)
-        {
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') {
+            pending_heading = Some(line);
+            continue;
+        }
+        if !base_lines.contains(t) && !new_lines.contains(t) {
+            if let Some(hdr) = pending_heading.take()
+                && !new_lines.contains(hdr.trim())
+            {
+                concurrent_appends.push(hdr);
+            }
             concurrent_appends.push(line);
         }
     }

@@ -22,9 +22,24 @@ const SAFE_MCP_HOST_ENV_VARS: &[&str] = &[
     "PATH",
     "HOME",
     "TMPDIR",
+    "TEMP",
+    "TMP",
     "USER",
     "LOGNAME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PATHEXT",
+    "WINDIR",
+    "COMSPEC",
     "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
     "LANG",
     "LC_ALL",
     "SSL_CERT_FILE",
@@ -45,8 +60,11 @@ const SAFE_MCP_HOST_ENV_VARS: &[&str] = &[
     "all_proxy",
     "npm_config_registry",
     "NPM_CONFIG_REGISTRY",
+    "npm_config_cache",
+    "NPM_CONFIG_CACHE",
     "UV_INDEX_URL",
     "UV_DEFAULT_INDEX",
+    "UV_CACHE_DIR",
     "PIP_INDEX_URL",
     "PIP_EXTRA_INDEX_URL",
     "DISPLAY",
@@ -91,24 +109,43 @@ pub struct McpToolInfo {
 }
 
 struct StdioTransport {
-    child: Child,
+    child: Option<Child>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
         #[cfg(unix)]
-        if let Some(pid) = self.child.id()
+        if let Some(pid) = child.id()
             && pid > 1
         {
-            // Spawned with `process_group(0)` so `-(pid as i32)` terminates `npx` / `uvx`
-            // grandchild MCP servers alongside the direct wrapper (#60.3).
+            // Send `SIGTERM` to the entire MCP process group first (`#60.3`), then grant a 350ms
+            // cleanup window (so `docker run -i --rm` wrappers can remove their container cleanly,
+            // `#82.2`) before escalating to group `SIGKILL` (`9`).
             unsafe {
                 let _ = kill(-(pid as i32), 15);
             }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if tokio::time::timeout(std::time::Duration::from_millis(350), child.wait())
+                        .await
+                        .is_err()
+                    {
+                        unsafe {
+                            let _ = kill(-(pid as i32), 9);
+                        }
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                    }
+                });
+                return;
+            }
         }
-        let _ = self.child.start_kill();
+        let _ = child.start_kill();
     }
 }
 
@@ -124,7 +161,7 @@ impl McpClient {
     fn spawn_transport(cfg: &McpServerConfig) -> Result<StdioTransport> {
         let mut cmd = Command::new(&cfg.command);
         cmd.env_clear()
-            .kill_on_drop(true)
+            .kill_on_drop(cfg!(not(unix)))
             .args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -156,7 +193,7 @@ impl McpClient {
             .take()
             .ok_or_else(|| AgentError::Mcp("MCP stdout unavailable".into()))?;
         Ok(StdioTransport {
-            child,
+            child: Some(child),
             stdin,
             stdout: BufReader::new(stdout),
         })
@@ -214,7 +251,6 @@ impl McpClient {
         let new_tr = Self::spawn_transport(&self.cfg)?;
         {
             let mut guard = self.transport.lock().await;
-            let _ = guard.child.start_kill();
             *guard = new_tr;
         }
         let _ = self
@@ -533,6 +569,21 @@ impl McpRegistry {
     /// Automatically persist and close any live `chrome-hook` browser slots owned by `actor_prefix`
     /// (or all slots when `actor_prefix == "*"`) so headless Chromium instances never leak across intents.
     pub async fn close_actor_chrome_hook_slots(&self, case_id: &str, actor_prefix: &str) {
+        self.close_actor_chrome_hook_slots_ext(case_id, actor_prefix, actor_prefix != "*")
+            .await;
+    }
+
+    pub async fn close_case_chrome_hook_slots(&self, case_id: &str, close_real: bool) {
+        self.close_actor_chrome_hook_slots_ext(case_id, "*", close_real)
+            .await;
+    }
+
+    async fn close_actor_chrome_hook_slots_ext(
+        &self,
+        case_id: &str,
+        actor_prefix: &str,
+        close_real: bool,
+    ) {
         let Some(client) = self.clients.lock().await.get("chrome-hook").cloned() else {
             return;
         };
@@ -552,7 +603,7 @@ impl McpRegistry {
             let _ = client
                 .call_tool(
                     "browser_close",
-                    json!({ "all_slots": true, "persist": true, "close_real": true }),
+                    json!({ "all_slots": true, "persist": true, "close_real": close_real }),
                 )
                 .await;
             return;

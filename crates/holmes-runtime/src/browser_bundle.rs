@@ -107,14 +107,8 @@ pub fn seed_workspace_browser_tools(workspace_dir: &Path) -> Result<()> {
             })
             .unwrap_or(false);
         if !up_to_date {
-            crate::sandbox::write_nofollow_file(&target, body.as_bytes())?;
-            #[cfg(unix)]
-            if exec {
-                use std::os::unix::fs::PermissionsExt;
-                if fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_symlink()) {
-                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
-                }
-            }
+            let mode = if exec { 0o755 } else { 0o644 };
+            crate::sandbox::write_jailed_file_at(workspace_dir, rel, body.as_bytes(), mode, false)?;
         }
     }
     Ok(())

@@ -140,17 +140,32 @@ impl CaseState {
     /// Apply one verified `LedgerEntry` deterministically, validating security
     /// and integrity invariants before mutating state.
     pub fn apply(&mut self, entry: &LedgerEntry) -> Result<()> {
-        self.apply_inner(entry, false)
+        self.apply_inner(entry, false, None)
     }
 
     /// Replay a hash-verified historical `LedgerEntry` already committed on disk (`#57`):
     /// normalizes legacy host/port/bracket syntax and relaxes newly introduced stricter
     /// write-time guards so existing Cases never break across upgrades.
     pub fn apply_replay(&mut self, entry: &LedgerEntry) -> Result<()> {
-        self.apply_inner(entry, true)
+        self.apply_inner(entry, true, None)
     }
 
-    fn apply_inner(&mut self, entry: &LedgerEntry, is_replay: bool) -> Result<()> {
+    /// Replay a hash-verified historical `LedgerEntry` together with its raw JSON line (`#74.2`)
+    /// so schema-migration heuristics only trigger when a field was genuinely absent on disk.
+    pub fn apply_replay_with_raw(
+        &mut self,
+        entry: &LedgerEntry,
+        raw_line: Option<&str>,
+    ) -> Result<()> {
+        self.apply_inner(entry, true, raw_line)
+    }
+
+    fn apply_inner(
+        &mut self,
+        entry: &LedgerEntry,
+        is_replay: bool,
+        raw_line: Option<&str>,
+    ) -> Result<()> {
         ensure(
             entry.revision == self.revision + 1,
             format!(
@@ -273,6 +288,18 @@ impl CaseState {
                 for key in remove_keys {
                     next.remove(key);
                     self.suppressed_target_keys.insert(key.clone());
+                    // Also normalize legacy bracketed IPv6 HostPort keys (`[::1]:8080` -> `::1:8080`, `#74.3`).
+                    let norm_key = if let Some(rest) = key.strip_prefix('[')
+                        && let Some((ipv6, after)) = rest.split_once(']')
+                    {
+                        format!("{}{}", ipv6.to_ascii_lowercase(), after)
+                    } else {
+                        key.trim().to_ascii_lowercase()
+                    };
+                    if norm_key != *key {
+                        next.remove(&norm_key);
+                        self.suppressed_target_keys.insert(norm_key);
+                    }
                 }
                 for raw_target in add {
                     let target = if is_replay {
@@ -537,19 +564,21 @@ impl CaseState {
                 )?;
                 if let ApprovalDecision::ApprovedPattern { pattern } = decision {
                     ensure(valid_text(pattern, 256), "approval pattern is invalid")?;
-                    if !is_replay {
-                        ensure(
-                            is_valid_http_approval_pattern(pattern),
-                            "approved pattern must be '<METHOD> http(s)://host[:port]/path[*]'",
-                        )?;
+                    if is_valid_http_approval_pattern(pattern) {
+                        if !self.policy.approved_patterns.contains(pattern)
+                            && self.policy.approved_patterns.len() >= 256
+                            && let Some(evict) =
+                                self.policy.approved_patterns.iter().next().cloned()
+                        {
+                            self.policy.approved_patterns.remove(&evict);
+                        }
+                        self.policy.approved_patterns.insert(pattern.clone());
+                    } else if !is_replay {
+                        return Err(Error::Denied(
+                            "approved pattern must be '<METHOD> http(s)://host[:port]/path[*]'"
+                                .into(),
+                        ));
                     }
-                    if !self.policy.approved_patterns.contains(pattern)
-                        && self.policy.approved_patterns.len() >= 256
-                        && let Some(evict) = self.policy.approved_patterns.iter().next().cloned()
-                    {
-                        self.policy.approved_patterns.remove(&evict);
-                    }
-                    self.policy.approved_patterns.insert(pattern.clone());
                 }
                 if let ApprovalDecision::Denied { reason } = decision {
                     ensure(
@@ -784,14 +813,6 @@ impl CaseState {
                 stored.updated_at_revision = entry.revision;
                 if stored.status != IntentStatus::Parked {
                     stored.parked_by_guard = false;
-                } else if is_replay
-                    && !stored.parked_by_guard
-                    && stored
-                        .outcome_summary
-                        .as_deref()
-                        .is_some_and(|s| s.starts_with("[STALLGUARD]"))
-                {
-                    stored.parked_by_guard = true;
                 }
                 if let Some(prev) = self.intents.get(&stored.id) {
                     if stored.outcome_summary.is_none() {
@@ -814,11 +835,10 @@ impl CaseState {
                     if stored.escalation_tier == 0 {
                         stored.escalation_tier = prev.escalation_tier;
                     }
-                    // Protect active Worker leases (`#42.4`): a planner (`Lead` / `Strategist`)
+                    // Protect active Worker leases (`#42.4`, `#74.1`): a planner (`Lead` / `Strategist`)
                     // reprioritizing an in-flight intent with default `status = Open` must NOT
-                    // silently revoke an unexpired lease held by a Worker!
-                    let active_foreign_lease = !is_replay
-                        && prev.status == IntentStatus::Claimed
+                    // silently revoke an unexpired lease held by a Worker — both live and on replay!
+                    let active_foreign_lease = prev.status == IntentStatus::Claimed
                         && prev
                             .lease_expires_at_ms
                             .is_some_and(|exp| exp > entry.timestamp_ms)
@@ -845,6 +865,21 @@ impl CaseState {
                             _ => {}
                         }
                     }
+                }
+                // Migrate genuine pre-`parked_by_guard` ledgers (`#74.2`) AFTER `outcome_summary`
+                // inheritance, and ONLY when the raw JSON event omitted `"parked_by_guard"`.
+                let missing_parked_by_guard_field =
+                    raw_line.is_some_and(|l| !l.contains("\"parked_by_guard\""));
+                if is_replay
+                    && missing_parked_by_guard_field
+                    && stored.status == IntentStatus::Parked
+                    && !stored.parked_by_guard
+                    && stored
+                        .outcome_summary
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("[STALLGUARD]"))
+                {
+                    stored.parked_by_guard = true;
                 }
                 self.intents.insert(stored.id.clone(), stored);
             }

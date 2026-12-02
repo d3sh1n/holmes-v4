@@ -273,6 +273,8 @@ export function CaseWorkbench({
   const [policyDraft, setPolicyDraft] = useState<BoundaryPolicy | null>(null);
   const [policyDirty, setPolicyDirty] = useState(false);
   const policyDirtyRef = useRef(false);
+  const policyBaseRef = useRef<BoundaryPolicy | null>(null);
+  const approvalCooldownUntilRef = useRef<number>(0);
   const patternsEditedRef = useRef(false);
   const [osintHostsText, setOsintHostsText] = useState<string>("");
   const [banPathInput, setBanPathInput] = useState("");
@@ -282,6 +284,9 @@ export function CaseWorkbench({
   policyDirtyRef.current = policyDirty;
 
   const updatePolicyDraft = (next: BoundaryPolicy, patternsEdited = false) => {
+    if (!policyDirtyRef.current && snap) {
+      policyBaseRef.current = snap.state.policy;
+    }
     setPolicyDraft(next);
     setPolicyDirty(true);
     policyDirtyRef.current = true;
@@ -317,6 +322,7 @@ export function CaseWorkbench({
       onCaseSync?.(data.overview, data.mission_running);
       if (!policyDirtyRef.current) {
         setPolicyDraft(data.state.policy);
+        policyBaseRef.current = data.state.policy;
         setOsintHostsText((data.state.policy.osint_allowed_hosts || []).join(", "));
       }
       if (data.token_usage) {
@@ -516,6 +522,7 @@ export function CaseWorkbench({
   useEffect(() => {
     if (snap && tab === "approvals" && !policyDirtyRef.current) {
       setPolicyDraft(snap.state.policy);
+      policyBaseRef.current = snap.state.policy;
       setOsintHostsText((snap.state.policy.osint_allowed_hosts || []).join(", "));
     }
   }, [snap?.overview.revision, tab]);
@@ -809,7 +816,7 @@ export function CaseWorkbench({
   }
 
   async function handleApprove(reqId: string, mode: "once" | "pattern" | "deny", summary: string) {
-    if (!snap || approvingIds[reqId]) return;
+    if (!snap || approvingIds[reqId] || Date.now() < approvalCooldownUntilRef.current) return;
     setApprovingIds((prev) => ({ ...prev, [reqId]: true }));
     setError(null);
     try {
@@ -834,6 +841,7 @@ export function CaseWorkbench({
       setError((e as Error).message);
       await refresh();
     } finally {
+      approvalCooldownUntilRef.current = Date.now() + 350;
       setApprovingIds((prev) => {
         const next = { ...prev };
         delete next[reqId];
@@ -1149,9 +1157,10 @@ export function CaseWorkbench({
         nextPolicy,
         "Operator updated BoundaryPolicy from Web Console",
         replacePatterns,
-        snap.state.policy
+        policyBaseRef.current ?? snap.state.policy
       );
       setPolicyDraft(nextPolicy);
+      policyBaseRef.current = nextPolicy;
       setPolicyDirty(false);
       policyDirtyRef.current = false;
       patternsEditedRef.current = false;

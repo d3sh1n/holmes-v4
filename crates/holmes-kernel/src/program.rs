@@ -601,10 +601,10 @@ impl AssetProgramStore {
                 match self.load(id) {
                     Ok(prog) => out.push(prog),
                     Err(Error::Json(_)) => {
-                        let bak = entry
-                            .path()
-                            .join(format!("program.json.corrupt-{}.bak", unix_millis()));
-                        let _ = fs::copy(&p, &bak);
+                        let bak = entry.path().join("program.json.corrupt.bak");
+                        if !bak.exists() {
+                            let _ = fs::copy(&p, &bak);
+                        }
                     }
                     Err(_) => {}
                 }
@@ -788,6 +788,9 @@ impl AssetProgramStore {
         add: Vec<TargetSpec>,
         remove_keys: Vec<String>,
     ) -> Result<AssetProgram> {
+        if !self.exists(program_id) {
+            return Err(Error::NotInitialized);
+        }
         let lock = self.open_program_lock(program_id)?;
         lock.lock_exclusive()?;
         let mut prog = self.load_unlocked(program_id)?;
@@ -823,6 +826,9 @@ impl AssetProgramStore {
         approve: bool,
         reason: impl Into<String>,
     ) -> Result<AssetProgram> {
+        if !self.exists(program_id) {
+            return Err(Error::NotInitialized);
+        }
         let lock = self.open_program_lock(program_id)?;
         lock.lock_exclusive()?;
         let mut prog = self.load_unlocked(program_id)?;
@@ -1043,6 +1049,9 @@ impl AssetProgramStore {
             matches!(filename, "RECON_STATE.md" | "auth_profiles.json"),
             "unsupported shared program file name",
         )?;
+        if !self.exists(program_id) {
+            return Err(Error::NotInitialized);
+        }
         let lock = self.open_program_lock(program_id)?;
         lock.lock_exclusive()?;
         let shared = self.shared_dir(program_id)?;

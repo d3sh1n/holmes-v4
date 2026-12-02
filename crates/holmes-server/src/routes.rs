@@ -713,6 +713,17 @@ async fn write_program_shared_file(
             && crate::parse_auth_profiles_list(&final_content)
                 .ok()
                 .is_some_and(|v| !v.is_empty());
+        let prog_deleted_lines = if req.filename == "RECON_STATE.md" && !req.replace {
+            let eff_base = req
+                .base_content
+                .as_deref()
+                .filter(|b| !b.trim().is_empty())
+                .or(existing_prog.as_deref());
+            crate::compute_recon_deleted_lines(eff_base, &req.content)
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut child_brokers = Vec::new();
         for (cid, dir) in state.list_case_dirs() {
             let matches_prog = CaseStore::new(&dir)
                 .read_arc()
@@ -722,58 +733,66 @@ async fn write_program_shared_file(
                 continue;
             }
             if let Some(broker) = state.ensure_live_broker(&cid).await {
-                let to_write = if let Some(role) = delete_role_clean
-                    && req.filename == "auth_profiles.json"
-                {
-                    let cur_case_auth = broker.fs_read("auth_profiles.json", None, None).ok();
-                    crate::remove_auth_profile_by_role(cur_case_auth.as_deref(), role)
-                        .unwrap_or_else(|_| final_content.clone())
-                } else if req.filename == "RECON_STATE.md" && !req.replace {
+                if req.filename == "RECON_STATE.md" && !req.replace {
                     let cur_case_recon = broker.fs_read("RECON_STATE.md", None, None).ok();
-                    let child_base = req.base_content.as_deref().or(existing_prog.as_deref());
-                    let merged_case = crate::merge_recon_markdown_three_way(
-                        child_base,
+                    let pruned_case = crate::apply_recon_line_deletions(
                         cur_case_recon.as_deref(),
-                        &final_content,
+                        &prog_deleted_lines,
                     );
+                    let child_base = req
+                        .base_content
+                        .as_deref()
+                        .filter(|b| !b.trim().is_empty())
+                        .or(existing_prog.as_deref());
                     final_content = crate::merge_recon_markdown_three_way(
                         child_base,
-                        Some(&merged_case),
+                        Some(&pruned_case),
                         &final_content,
                     );
-                    merged_case
-                } else {
-                    final_content.clone()
+                }
+                child_brokers.push(broker);
+            }
+        }
+        for broker in child_brokers {
+            let to_write = if let Some(role) = delete_role_clean
+                && req.filename == "auth_profiles.json"
+            {
+                let Ok(cur_case_auth) = broker.fs_read("auth_profiles.json", None, None) else {
+                    continue;
                 };
-                if let Ok(meta) = broker.fs_write(
+                crate::remove_auth_profile_by_role(Some(&cur_case_auth), role)
+                    .unwrap_or_else(|_| final_content.clone())
+            } else {
+                final_content.clone()
+            };
+            if let Ok(meta) = broker.fs_write(
+                ActorRole::Operator,
+                "operator",
+                &req.filename,
+                to_write.as_bytes(),
+            ) && has_creds
+            {
+                if let Ok(updated) = broker.store().record_primitive(
                     ActorRole::Operator,
                     "operator",
-                    &req.filename,
-                    to_write.as_bytes(),
-                ) && has_creds
-                {
-                    if let Ok(updated) = broker.store().record_primitive(
-                        ActorRole::Operator,
-                        "operator",
-                        holmes_kernel::Primitive {
-                            id: "prim-vault-auth".into(),
-                            kind: "auth_session".into(),
-                            target: "*".into(),
-                            summary: format!(
-                                "Operator supplied shared AssetProgram '{program_id}' credentials in auth_profiles.json"
-                            ),
-                            conditions: Vec::new(),
-                            artifact_hashes: [meta.hash].into(),
-                            reusable_tool_id: None,
-                            verified: true,
-                            recorded_at_revision: 0,
-                        },
-                    ) {
-                        let _ = broker.events().send(RuntimeEvent::CaseUpdated {
-                            case_id: updated.case_id.clone(),
-                            revision: updated.revision,
-                        });
-                    }
+                    holmes_kernel::Primitive {
+                        id: "prim-vault-auth".into(),
+                        kind: "auth_session".into(),
+                        target: "*".into(),
+                        summary: format!(
+                            "Operator supplied shared AssetProgram '{program_id}' credentials in auth_profiles.json"
+                        ),
+                        conditions: Vec::new(),
+                        artifact_hashes: [meta.hash].into(),
+                        reusable_tool_id: None,
+                        verified: true,
+                        recorded_at_revision: 0,
+                    },
+                ) {
+                    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                        case_id: updated.case_id.clone(),
+                        revision: updated.revision,
+                    });
                 }
             }
         }
@@ -904,6 +923,11 @@ async fn delete_case(
         live.broker.approvals().cancel_all();
         live.broker.shutdown_proxy().await;
     }
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.mcp_registry.close_case_chrome_hook_slots(&id, true),
+    )
+    .await;
     let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&id).await;
     std::fs::remove_dir_all(&dir)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1480,6 +1504,7 @@ async fn read_workspace_file(
 #[derive(Deserialize)]
 struct WriteWorkspaceFileReq {
     path: String,
+    #[serde(default)]
     content: String,
     #[serde(default)]
     append: bool,
@@ -1512,8 +1537,8 @@ async fn write_workspace_file(
             && let Ok(f) = std::fs::File::open(&existing_p)
         {
             use std::io::Read;
-            let mut sample = Vec::with_capacity(4096);
-            if f.take(16_384).read_to_end(&mut sample).is_ok()
+            let mut sample = Vec::with_capacity(8192);
+            if f.take(65_536).read_to_end(&mut sample).is_ok()
                 && (sample.contains(&0) || std::str::from_utf8(&sample).is_err())
             {
                 return Err(api_err(
@@ -1645,9 +1670,12 @@ async fn write_workspace_file(
                         continue;
                     }
                     if let Some(sib_broker) = state.ensure_live_broker(&sib_id).await {
-                        let cur_sib = sib_broker.fs_read("auth_profiles.json", None, None).ok();
+                        let Ok(cur_sib) = sib_broker.fs_read("auth_profiles.json", None, None)
+                        else {
+                            continue;
+                        };
                         if let Ok(cleaned_sib) =
-                            crate::remove_auth_profile_by_role(cur_sib.as_deref(), role)
+                            crate::remove_auth_profile_by_role(Some(&cur_sib), role)
                         {
                             let _ = sib_broker.fs_write(
                                 ActorRole::Operator,
@@ -1669,11 +1697,48 @@ async fn write_workspace_file(
                     }
                 } else {
                     // Case-level RECON_STATE.md edits NEVER clobber sibling Cases' notes in Program-level
-                    // RECON_STATE.md even if `replace == true` (#65, #66)!
+                    // RECON_STATE.md, while propagating explicit line deletions (`#65, #66, #80.2`)!
+                    let deleted_lines = crate::compute_recon_deleted_lines(
+                        req.base_content.as_deref(),
+                        &req.content,
+                    );
+                    if !deleted_lines.is_empty() {
+                        for (sib_id, sib_dir) in state.list_case_dirs() {
+                            if sib_id == id {
+                                continue;
+                            }
+                            let is_sib = CaseStore::new(&sib_dir)
+                                .read_arc()
+                                .ok()
+                                .is_some_and(|s| s.program_id.as_deref() == Some(pid));
+                            if !is_sib {
+                                continue;
+                            }
+                            if let Some(sib_broker) = state.ensure_live_broker(&sib_id).await
+                                && let Ok(cur_sib_recon) =
+                                    sib_broker.fs_read("RECON_STATE.md", None, None)
+                            {
+                                let next_sib = crate::apply_recon_line_deletions(
+                                    Some(&cur_sib_recon),
+                                    &deleted_lines,
+                                );
+                                if next_sib != cur_sib_recon {
+                                    let _ = sib_broker.fs_write(
+                                        ActorRole::Operator,
+                                        "operator",
+                                        "RECON_STATE.md",
+                                        next_sib.as_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let prev = pstore.read_shared_file(pid, "RECON_STATE.md");
+                    let pruned_prog =
+                        crate::apply_recon_line_deletions(prev.as_deref(), &deleted_lines);
                     crate::merge_recon_markdown_three_way(
                         req.base_content.as_deref(),
-                        prev.as_deref(),
+                        Some(&pruned_prog),
                         &latest_txt,
                     )
                 };
@@ -1840,7 +1905,13 @@ async fn get_case_trace(
 
         let logs_dir = dir.join("logs");
         let trace_path = logs_dir.join("trace.jsonl");
-        let rotated_path = logs_dir.join("trace.1.jsonl");
+        let rotated_primary = logs_dir.join("trace.1.jsonl");
+        let rotated_legacy = logs_dir.join("trace.jsonl.1");
+        let rotated_path = if rotated_primary.is_file() || !rotated_legacy.is_file() {
+            rotated_primary
+        } else {
+            rotated_legacy
+        };
         let stats_path = logs_dir.join("trace_stats.json");
 
         let exists = trace_path.is_file() || rotated_path.is_file();
@@ -1852,14 +1923,15 @@ async fn get_case_trace(
         if let Ok(mut tf) = std::fs::File::open(&trace_path)
             && let Ok(meta) = tf.metadata()
         {
-            let mut file_len = meta.len();
+            let file_len = meta.len();
             let mut first_buf = String::new();
             let _ = BufReader::new(&tf).read_line(&mut first_buf);
             let cur_sig: String = first_buf.trim().chars().take(96).collect();
             if stats.scanned_bytes > file_len
                 || (!stats.first_line_sig.is_empty() && stats.first_line_sig != cur_sig)
             {
-                // File was externally replaced or truncated (and no prior rotation): rescan cleanly.
+                // When `append_case_trace` rotated `trace.jsonl` -> `trace.1.jsonl` (`#79.2`),
+                // preserve cumulative `stats.by_actor` and scan the fresh active file from byte 0.
                 if !rotated_path.is_file() {
                     stats = PersistedTraceStats::default();
                 } else {
@@ -1875,7 +1947,6 @@ async fn get_case_trace(
                     (file_len - stats.scanned_bytes).min(8 * 1024 * 1024) as usize,
                 );
                 if tf.read_to_end(&mut delta).is_ok() {
-                    // Only advance scanned_bytes up to the last newline (or EOF if no trailing newline on static file).
                     let text = String::from_utf8_lossy(&delta);
                     for line in text.lines().filter(|l| !l.trim().is_empty()) {
                         stats.absorb_line(line);
@@ -1884,16 +1955,7 @@ async fn get_case_trace(
                 }
             }
 
-            // Rotate unbounded `trace.jsonl` at 16 MiB while preserving cumulative metrics (`#5`).
-            if file_len > MAX_TRACE_FILE_BYTES {
-                drop(tf);
-                let _ = std::fs::rename(&trace_path, &rotated_path);
-                let _ = std::fs::write(&trace_path, b"");
-                stats.scanned_bytes = 0;
-                stats.first_line_sig.clear();
-                file_len = 0;
-            }
-            let _ = file_len;
+            let _ = MAX_TRACE_FILE_BYTES;
             if let Ok(encoded) = serde_json::to_vec(&stats) {
                 let _ = std::fs::write(&stats_path, encoded);
             }
@@ -2070,6 +2132,27 @@ fn default_true() -> bool {
     true
 }
 
+struct StartingCaseGuard {
+    set: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    case_id: String,
+}
+
+impl Drop for StartingCaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.try_lock() {
+            g.remove(&self.case_id);
+        } else {
+            let set = Arc::clone(&self.set);
+            let cid = self.case_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    set.lock().await.remove(&cid);
+                });
+            }
+        }
+    }
+}
+
 async fn start_mission(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2077,6 +2160,19 @@ async fn start_mission(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    {
+        let mut starting = state.starting_cases.lock().await;
+        if !starting.insert(id.clone()) {
+            return Err(api_err(
+                StatusCode::CONFLICT,
+                "Mission start/restart is already in progress for this Case",
+            ));
+        }
+    }
+    let _starting_guard = StartingCaseGuard {
+        set: Arc::clone(&state.starting_cases),
+        case_id: id.clone(),
     };
     let prov_cfg = {
         let list = state.providers.lock().await;
@@ -2576,7 +2672,9 @@ async fn patch_policy(
                 }
                 if !replace_patterns {
                     for pat in &latest.policy.approved_patterns {
-                        merged.approved_patterns.insert(pat.clone());
+                        if holmes_kernel::model::is_valid_http_approval_pattern(pat) {
+                            merged.approved_patterns.insert(pat.clone());
+                        }
                     }
                 }
                 broker.store().update_policy(rev, merged, reason.clone())
@@ -3090,6 +3188,23 @@ fn scrub_mind_palace_text(
                     }
                 }
             }
+            TargetSpec::Cidr { .. } => {
+                // Scrub any IPv4 literal matching this CIDR target (`#80.4`)!
+                static IPV4_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let re = IPV4_RE.get_or_init(|| {
+                    regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("valid ipv4 regex")
+                });
+                out = re
+                    .replace_all(&out, |caps: &regex::Captures<'_>| {
+                        let cand = &caps[0];
+                        if t.matches_network(cand, None) {
+                            "<target-ip>".to_string()
+                        } else {
+                            cand.to_string()
+                        }
+                    })
+                    .into_owned();
+            }
             _ => {}
         }
     }
@@ -3101,15 +3216,15 @@ fn scrub_mind_palace_text(
             out = re.replace_all(&out, "<target-domain>").into_owned();
         }
     }
-    // Also scrub any generic `http(s)://<host>[:port]` hostnames appearing inline in summary/impact,
+    // Also scrub any generic `http(s)://<host>[:port]` hostnames (case-insensitive scheme, `#80.4`),
     // advancing strictly along UTF-8 char boundaries so `https://目标站` or trailing `https://` NEVER panics (#61)!
-    for scheme in ["https://", "http://"] {
+    for scheme_lc in ["https://", "http://"] {
         let mut idx = 0usize;
         while idx < out.len() {
-            let Some(rel) = out[idx..].find(scheme) else {
+            let Some(rel) = out[idx..].to_ascii_lowercase().find(scheme_lc) else {
                 break;
             };
-            let h_start = idx + rel + scheme.len();
+            let h_start = idx + rel + scheme_lc.len();
             if h_start >= out.len() {
                 break;
             }
@@ -3799,21 +3914,37 @@ async fn list_mcp(State(state): State<AppState>) -> impl IntoResponse {
             servers.insert(0, live_cfg);
         }
     }
+    for srv in &mut servers {
+        for (ek, ev) in &mut srv.env {
+            if crate::report::is_sensitive_header_name(ek) && !ev.is_empty() {
+                *ev = "<redacted>".into();
+            }
+        }
+    }
     let tools = state.mcp_registry.all_tools().await;
     Json(json!({ "servers": servers, "tools": tools }))
 }
 
 async fn add_mcp(
     State(state): State<AppState>,
-    Json(cfg): Json<McpServerConfig>,
+    Json(mut cfg): Json<McpServerConfig>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut warning: Option<String> = None;
     let connected_tools = if cfg.is_active() {
-        let tools = state
-            .mcp_registry
-            .connect_server(&cfg)
-            .await
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-        tools.len()
+        match state.mcp_registry.connect_server(&cfg).await {
+            Ok(tools) => tools.len(),
+            Err(e) if e.to_string().to_ascii_lowercase().contains("timed out") => {
+                // Persist slow-initializing `npx`/`uvx` entries as `disabled: true` (`#82.2`)
+                // so operators don't lose configuration after a cold package download timeout.
+                cfg.disabled = true;
+                warning = Some(format!(
+                    "Initial MCP handshake timed out; saved server '{}' as disabled so you can retry: {e}",
+                    cfg.name
+                ));
+                0
+            }
+            Err(e) => return Err(api_err(StatusCode::BAD_REQUEST, e.to_string())),
+        }
     } else {
         let _ = state.mcp_registry.remove_server(&cfg.name).await;
         0
@@ -3827,7 +3958,11 @@ async fn add_mcp(
     state
         .save_mcp_configs_disk(&list)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "connected_tools": connected_tools })))
+    Ok(Json(json!({
+        "connected_tools": connected_tools,
+        "saved_disabled": warning.is_some(),
+        "warning": warning,
+    })))
 }
 
 async fn delete_mcp(
