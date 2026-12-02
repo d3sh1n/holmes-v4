@@ -81,6 +81,26 @@ fn is_sensitive_json_key_name(key: &str) -> bool {
         "-count",
         "_expired",
         "-expired",
+        "_doc",
+        "-doc",
+        "_docs",
+        "-docs",
+        "_mode",
+        "-mode",
+        "_method",
+        "-method",
+        "_scheme",
+        "-scheme",
+        "_status",
+        "-status",
+        "_header",
+        "-header",
+        "_field",
+        "-field",
+        "_name",
+        "-name",
+        "_owner",
+        "-owner",
     ] {
         if lc.ends_with(meta_suffix) {
             return false;
@@ -238,6 +258,129 @@ fn jwt_token_regex() -> &'static regex::Regex {
     })
 }
 
+fn prose_secret_kv_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)([`'"]?([a-z0-9_.-]{2,80})[`'"]?\s*(?::|：|=|为|是|值(?:为|是)?|\(|（)\s*)([`'"]([^`'"\r\n]{4,4096})[`'"])"#,
+        )
+        .expect("valid prose_secret_kv_regex")
+    })
+}
+
+pub fn harvest_artifact_secret_literals(
+    store: Option<&CaseStore>,
+    hashes: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let Some(st) = store else {
+        return Vec::new();
+    };
+    let mut found = std::collections::BTreeSet::new();
+    let mut push_candidate = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 12
+            && !trimmed.contains("<redacted>")
+            && !trimmed.contains('@')
+            && !trimmed.contains("://")
+            && looks_like_inline_auth_token(trimmed)
+        {
+            if let Some((_, rest)) = trimmed.split_once(' ') {
+                let tok = rest.trim();
+                if tok.len() >= 12
+                    && !tok.contains('@')
+                    && !tok.contains("://")
+                    && !tok.chars().any(char::is_whitespace)
+                {
+                    found.insert(tok.to_string());
+                }
+            } else if !trimmed.chars().any(char::is_whitespace) {
+                found.insert(trimmed.to_string());
+            }
+        }
+    };
+
+    for hash in hashes.iter().take(8) {
+        let Ok(bytes) = st.read_artifact(hash) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        for section in ["request", "response"] {
+            if let Some(sec) = val.get(section) {
+                if let Some(hmap) = sec.get("headers").and_then(Value::as_object) {
+                    for (hk, hv) in hmap {
+                        if is_sensitive_header_name(hk)
+                            && let Some(s) = hv.as_str()
+                        {
+                            if hk.eq_ignore_ascii_case("cookie")
+                                || hk.eq_ignore_ascii_case("set-cookie")
+                            {
+                                for seg in s.split(';') {
+                                    if let Some((_, cv)) = seg.trim().split_once('=') {
+                                        push_candidate(cv);
+                                    }
+                                }
+                            } else {
+                                push_candidate(s);
+                            }
+                        }
+                    }
+                }
+                if let Some(body) = sec
+                    .get("body")
+                    .or_else(|| sec.get("body_preview"))
+                    .and_then(Value::as_str)
+                {
+                    for caps in json_secret_kv_regex().captures_iter(body) {
+                        let key_name = &caps[2];
+                        if is_sensitive_json_key_name(key_name)
+                            && let Some(sv) = caps.get(4).or_else(|| caps.get(5))
+                        {
+                            push_candidate(sv.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut vec: Vec<String> = found.into_iter().collect();
+    vec.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    vec
+}
+
+fn scrub_harvested_literals(mut text: String, literals: &[String]) -> String {
+    for lit in literals {
+        if !lit.is_empty() && text.contains(lit.as_str()) {
+            let masked = mask_token_atom(lit);
+            text = text.replace(lit.as_str(), &masked);
+        }
+    }
+    text
+}
+
+fn scrub_harvested_literals_in_value(val: &mut Value, literals: &[String]) {
+    if literals.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            *s = scrub_harvested_literals(std::mem::take(s), literals);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_harvested_literals_in_value(item, literals);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                scrub_harvested_literals_in_value(v, literals);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn redact_inline_credentials_in_text(raw: &str) -> String {
     // 1. Redact `Bearer <tok>` / `Basic <tok>` (skipping ordinary English prose like `Basic auth`)
     //    and inline header lines.
@@ -335,7 +478,25 @@ pub fn redact_inline_credentials_in_text(raw: &str) -> String {
             }
         })
         .into_owned();
-    // 4. Redact raw JWT tokens anywhere in text/JSON/summaries (#71).
+    // 4. Redact Markdown / YAML / prose key-value secret references (e.g. `` `jwt_secret`: `...` ``).
+    out = prose_secret_kv_regex()
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let full = &caps[0];
+            let prefix = &caps[1];
+            let key_name = &caps[2];
+            let quoted_whole = &caps[3];
+            let val = &caps[4];
+            if !is_sensitive_json_key_name(key_name) || val.contains("<redacted>") {
+                return full.to_string();
+            }
+            let quote_ch = quoted_whole.chars().next().unwrap_or('`');
+            format!(
+                "{prefix}{quote_ch}{}{quote_ch}",
+                mask_header_value(key_name, val)
+            )
+        })
+        .into_owned();
+    // 5. Redact raw JWT tokens anywhere in text/JSON/summaries (#71).
     out = jwt_token_regex()
         .replace_all(&out, |caps: &regex::Captures<'_>| mask_token_atom(&caps[0]))
         .into_owned();
@@ -405,18 +566,26 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
 }
 
 pub fn finding_for_json_export(f: &Finding, include_secrets: bool) -> Value {
+    finding_for_json_export_with_store(f, None, include_secrets)
+}
+
+pub fn finding_for_json_export_with_store(
+    f: &Finding,
+    store: Option<&CaseStore>,
+    include_secrets: bool,
+) -> Value {
     let mut val = serde_json::to_value(f).unwrap_or(Value::Null);
     if !include_secrets && let Some(obj) = val.as_object_mut() {
+        let harvested = harvest_artifact_secret_literals(store, &f.artifact_hashes);
         for str_field in ["title", "target", "summary", "impact", "remediation"] {
             if let Some(raw_s) = obj
                 .get(str_field)
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
             {
-                obj.insert(
-                    str_field.into(),
-                    Value::String(redact_inline_credentials_in_text(&raw_s)),
-                );
+                let redacted =
+                    scrub_harvested_literals(redact_inline_credentials_in_text(&raw_s), &harvested);
+                obj.insert(str_field.into(), Value::String(redacted));
             }
         }
         if let Some(verifs) = obj.get_mut("verifications").and_then(Value::as_array_mut) {
@@ -427,10 +596,11 @@ pub fn finding_for_json_export(f: &Finding, include_secrets: bool) -> Value {
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned)
                 {
-                    vobj.insert(
-                        "summary".into(),
-                        Value::String(redact_inline_credentials_in_text(&sum)),
+                    let redacted = scrub_harvested_literals(
+                        redact_inline_credentials_in_text(&sum),
+                        &harvested,
                     );
+                    vobj.insert("summary".into(), Value::String(redacted));
                 }
             }
         }
@@ -440,15 +610,13 @@ pub fn finding_for_json_export(f: &Finding, include_secrets: bool) -> Value {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         {
-            sobj.insert(
-                "reason".into(),
-                Value::String(redact_inline_credentials_in_text(&r)),
-            );
+            let redacted =
+                scrub_harvested_literals(redact_inline_credentials_in_text(&r), &harvested);
+            sobj.insert("reason".into(), Value::String(redacted));
         }
-        obj.insert(
-            "verification".into(),
-            serialize_verification_for_export(&f.verification, false),
-        );
+        let mut spec_val = serialize_verification_for_export(&f.verification, false);
+        scrub_harvested_literals_in_value(&mut spec_val, &harvested);
+        obj.insert("verification".into(), spec_val);
     }
     val
 }
@@ -610,11 +778,16 @@ fn render_finding_markdown(
     store: Option<&CaseStore>,
     opts: ReportExportOptions,
 ) {
+    let harvested = if opts.include_secrets {
+        Vec::new()
+    } else {
+        harvest_artifact_secret_literals(store, &f.artifact_hashes)
+    };
     let maybe_redact = |s: &str| -> String {
         if opts.include_secrets {
             s.to_string()
         } else {
-            redact_inline_credentials_in_text(s)
+            scrub_harvested_literals(redact_inline_credentials_in_text(s), &harvested)
         }
     };
     out.push_str(&format!(
@@ -782,7 +955,11 @@ fn render_finding_markdown(
         }
     }
 
-    let exported_spec = serialize_verification_for_export(&f.verification, opts.include_secrets);
+    let mut exported_spec =
+        serialize_verification_for_export(&f.verification, opts.include_secrets);
+    if !opts.include_secrets {
+        scrub_harvested_literals_in_value(&mut exported_spec, &harvested);
+    }
     out.push_str("\n#### Verification Specification\n\n```json\n");
     out.push_str(&serde_json::to_string_pretty(&exported_spec).unwrap_or_default());
     out.push_str("\n```\n\n");
@@ -813,11 +990,19 @@ pub fn json_report(state: &CaseState) -> String {
 }
 
 pub fn json_report_with_options(state: &CaseState, opts: ReportExportOptions) -> String {
+    json_report_with_store_and_options(state, None, opts)
+}
+
+pub fn json_report_with_store_and_options(
+    state: &CaseState,
+    store: Option<&CaseStore>,
+    opts: ReportExportOptions,
+) -> String {
     let findings: Vec<Value> = state
         .findings
         .values()
         .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
-        .map(|f| finding_for_json_export(f, opts.include_secrets))
+        .map(|f| finding_for_json_export_with_store(f, store, opts.include_secrets))
         .collect();
     let primitives: Vec<Value> = state
         .primitives
@@ -831,9 +1016,13 @@ pub fn json_report_with_options(state: &CaseState, opts: ReportExportOptions) ->
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
             {
+                let harvested = harvest_artifact_secret_literals(store, &p.artifact_hashes);
                 pobj.insert(
                     "summary".into(),
-                    Value::String(redact_inline_credentials_in_text(&sum)),
+                    Value::String(scrub_harvested_literals(
+                        redact_inline_credentials_in_text(&sum),
+                        &harvested,
+                    )),
                 );
             }
             pv
@@ -862,18 +1051,31 @@ pub fn sarif_report(state: &CaseState) -> String {
 }
 
 pub fn sarif_report_with_options(state: &CaseState, opts: ReportExportOptions) -> String {
-    let redact_if_needed = |s: &str| -> String {
-        if opts.include_secrets {
-            s.to_string()
-        } else {
-            redact_inline_credentials_in_text(s)
-        }
-    };
+    sarif_report_with_store_and_options(state, None, opts)
+}
+
+pub fn sarif_report_with_store_and_options(
+    state: &CaseState,
+    store: Option<&CaseStore>,
+    opts: ReportExportOptions,
+) -> String {
     let results: Vec<_> = state
         .findings
         .values()
         .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
         .map(|f| {
+            let harvested = if opts.include_secrets {
+                Vec::new()
+            } else {
+                harvest_artifact_secret_literals(store, &f.artifact_hashes)
+            };
+            let redact_if_needed = |s: &str| -> String {
+                if opts.include_secrets {
+                    s.to_string()
+                } else {
+                    scrub_harvested_literals(redact_inline_credentials_in_text(s), &harvested)
+                }
+            };
             let level = match f.severity_candidate {
                 SeverityCandidate::Critical | SeverityCandidate::High => "error",
                 SeverityCandidate::Medium => "warning",

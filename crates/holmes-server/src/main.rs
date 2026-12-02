@@ -211,8 +211,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let store = CaseStore::new(case_dir);
             let state = store.read_arc()?;
             match fmt.as_str() {
-                "json" => println!("{}", report::json_report(&state)),
-                "sarif" => println!("{}", report::sarif_report(&state)),
+                "json" => println!(
+                    "{}",
+                    report::json_report_with_store_and_options(
+                        &state,
+                        Some(&store),
+                        report::ReportExportOptions::default()
+                    )
+                ),
+                "sarif" => println!(
+                    "{}",
+                    report::sarif_report_with_store_and_options(
+                        &state,
+                        Some(&store),
+                        report::ReportExportOptions::default()
+                    )
+                ),
                 _ => println!(
                     "{}",
                     report::markdown_report_with_store(&state, Some(&store))
@@ -807,9 +821,38 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
         });
     }
+    // Fall back to saved Web Console provider configuration (`platform/providers.json`)
+    // under `HOLMES_ROOT` or `default_platform_root()` when env API keys are unset.
+    let mut candidate_roots = Vec::new();
+    if let Ok(custom_root) = std::env::var("HOLMES_ROOT")
+        && !custom_root.trim().is_empty()
+    {
+        candidate_roots.push(PathBuf::from(custom_root.trim()));
+    }
+    candidate_roots.push(default_platform_root());
+    for root in candidate_roots {
+        let providers_path = root.join("platform/providers.json");
+        if let Ok(raw) = std::fs::read_to_string(&providers_path)
+            && let Ok(list) = serde_json::from_str::<Vec<ProviderConfig>>(&raw)
+            && let Some(mut saved) = list.into_iter().find(|p| !p.api_key.trim().is_empty())
+        {
+            if let Ok(override_model) = std::env::var("HOLMES_MODEL")
+                && !override_model.trim().is_empty()
+            {
+                saved.default_model = override_model;
+            }
+            if let Ok(override_fast) = std::env::var("HOLMES_FAST_MODEL")
+                && !override_fast.trim().is_empty()
+            {
+                saved.fast_model = Some(override_fast);
+            }
+            return Ok(saved);
+        }
+    }
     Err(
-        "No LLM API key found. Set HOLMES_LLM_API_KEY (+ HOLMES_LLM_BASE_URL / HOLMES_MODEL), \
-         DEEPSEEK_API_KEY, BIGMODEL_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY."
+        "No LLM API key found. Configure a provider in the Web Console (platform/providers.json) \
+         or set HOLMES_LLM_API_KEY (+ HOLMES_LLM_BASE_URL / HOLMES_MODEL), DEEPSEEK_API_KEY, \
+         BIGMODEL_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY."
             .into(),
     )
 }

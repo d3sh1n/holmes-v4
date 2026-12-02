@@ -3644,6 +3644,13 @@ async fn wave4_round3_multi_case_recon_delete_sync_report_precision_cidr_scrub_a
     assert!(crate::report::is_sensitive_header_name(
         "Ocp-Apim-Subscription-Key"
     ));
+    let cn_prose = "接口返回 `auth_doc` 为 `Supports Basic auth` 且泄露了 `jwt_secret` 为 `live-staging-jwt-secret-991122`";
+    let cn_red = crate::report::redact_inline_credentials_in_text(cn_prose);
+    assert!(cn_red.contains("Supports Basic auth"), "got: {cn_red}");
+    assert!(
+        !cn_red.contains("live-staging-jwt-secret-991122"),
+        "backticked Chinese prose secret leaked: {cn_red}"
+    );
 
     let _ = client
         .post(format!("{base}/api/settings/mcp"))

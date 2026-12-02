@@ -3484,7 +3484,7 @@ async fn export_report(
         "json" => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-            report::json_report_with_options(&case_state, opts),
+            report::json_report_with_store_and_options(&case_state, Some(&store), opts),
         )
             .into_response(),
         "sarif" => (
@@ -3493,7 +3493,7 @@ async fn export_report(
                 header::CONTENT_TYPE,
                 "application/sarif+json; charset=utf-8",
             )],
-            report::sarif_report_with_options(&case_state, opts),
+            report::sarif_report_with_store_and_options(&case_state, Some(&store), opts),
         )
             .into_response(),
         _ => (
@@ -3537,13 +3537,13 @@ async fn export_program_report(
                 "secrets_redacted": !opts.include_secrets,
                 "rejected_included": opts.include_rejected,
                 "program": program,
-                "cases": child_cases.iter().map(|(s, _)| json!({
+                "cases": child_cases.iter().map(|(s, st)| json!({
                     "case_id": s.case_id,
                     "objective": s.objective,
                     "findings": s.findings
                         .values()
                         .filter(|f| opts.include_rejected || f.status != holmes_kernel::FindingStatus::Rejected)
-                        .map(|f| report::finding_for_json_export(f, opts.include_secrets))
+                        .map(|f| report::finding_for_json_export_with_store(f, Some(st), opts.include_secrets))
                         .collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             }))
