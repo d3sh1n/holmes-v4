@@ -7,18 +7,19 @@ import type {
   EndpointMethodCoverage,
   EndpointSignal,
 } from "../types";
+import { IconAlertTriangle, IconCheck, IconSearch } from "./Icons";
 
 const SIGNAL_BADGE: Record<EndpointSignal, string> = {
   allowed: "b-green",
   auth_wall: "b-amber",
   not_found: "b-muted",
-  client_error: "b-amber",
+  client_error: "b-muted",
   server_error: "b-red",
   soft_404: "b-amber",
   waf_block: "b-red",
   denied: "b-red",
   transport_error: "b-red",
-  discovered: "b-cyan",
+  discovered: "b-muted",
 };
 
 function statusLabel(status: number | null, signal: EndpointSignal): string {
@@ -145,71 +146,103 @@ export function EndpointLedger({
     };
   }, [caseId, revision, debouncedOrigin, unprobed, singleRole, selfReported, limit]);
 
+  const totalCount = view?.total ?? 0;
+  const unprobedCount = view?.unprobed ?? 0;
+  const selfOnlyCount = view?.self_reported_only ?? 0;
+  const onWireCount = Math.max(0, totalCount - unprobedCount - selfOnlyCount);
+  const onWirePct = totalCount > 0 ? Math.round((onWireCount / totalCount) * 100) : 0;
+  const selfPct = totalCount > 0 ? Math.round((selfOnlyCount / totalCount) * 100) : 0;
+
   const matchedCount = view ? (view.matched_total ?? view.total) : 0;
   const droppedNodes = view?.dropped_nodes ?? 0;
 
   const totals =
     lang === "zh"
-      ? `共 ${view?.total ?? 0} · 未请求 ${view?.unprobed ?? 0} · 单身份 ${view?.single_role ?? 0} · 仅自述 ${
-          view?.self_reported_only ?? 0
-        } · 被拒尝试 ${view?.denied_attempts ?? 0}`
-      : `${view?.total ?? 0} tracked · ${view?.unprobed ?? 0} never requested · ${
+      ? `共 ${totalCount} · 实测 ${onWireCount} (${onWirePct}%) · 未请求 ${unprobedCount} · 单身份 ${
           view?.single_role ?? 0
-        } single-identity · ${view?.self_reported_only ?? 0} self-reported only · ${
+        } · 仅自述 ${selfOnlyCount} · 被拒尝试 ${view?.denied_attempts ?? 0}`
+      : `${totalCount} tracked · ${onWireCount} on-wire (${onWirePct}%) · ${unprobedCount} never requested · ${
+          view?.single_role ?? 0
+        } single-identity · ${selfOnlyCount} self-reported · ${
           view?.denied_attempts ?? 0
         } refused`;
 
   return (
     <div>
-      <p style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-dim)" }}>
-        {t(lang, "endpointsHelp")}
-      </p>
-      <div className="target-add-row" style={{ marginBottom: 8, alignItems: "center" }}>
-        <span className="badge b-muted mono">{totals}</span>
-        <input
-          className="input mono"
-          style={{ flex: "1 1 220px", minWidth: 160 }}
-          placeholder={t(lang, "endpointsOriginPlaceholder")}
-          value={origin}
-          onChange={(e) => setOrigin(e.target.value)}
-        />
-        <label className="mono" style={{ fontSize: 12 }}>
-          <input type="checkbox" checked={unprobed} onChange={(e) => setUnprobed(e.target.checked)} />{" "}
-          {t(lang, "endpointsFilterUnprobed")}
-        </label>
-        <label className="mono" style={{ fontSize: 12 }}>
-          <input
-            type="checkbox"
-            checked={singleRole}
-            onChange={(e) => setSingleRole(e.target.checked)}
-          />{" "}
-          {t(lang, "endpointsFilterSingle")}
-        </label>
-        <label className="mono" style={{ fontSize: 12 }}>
-          <input
-            type="checkbox"
-            checked={selfReported}
-            onChange={(e) => setSelfReported(e.target.checked)}
-          />{" "}
-          {t(lang, "endpointsFilterSelf")}
-        </label>
+      <p className="panel-subnote">{t(lang, "endpointsHelp")}</p>
+
+      <div className="endpoint-summary-bar">
+        <div className="row-between">
+          <span className="mono text-secondary" style={{ fontSize: 11.5 }}>
+            {totals}
+          </span>
+          <span className="mono muted" style={{ fontSize: 11 }}>
+            {onWirePct}% {lang === "zh" ? "线缆覆盖" : "on-wire"}
+          </span>
+        </div>
+        <div className="endpoint-progress-track">
+          <div className="endpoint-progress-probed" style={{ width: `${onWirePct}%` }} />
+          <div className="endpoint-progress-self" style={{ width: `${selfPct}%` }} />
+        </div>
       </div>
+
+      <div className="panel-toolbar">
+        <div className="search-input-wrap" style={{ flex: "1 1 220px", minWidth: 160 }}>
+          <IconSearch size={13} />
+          <input
+            className="input input-compact mono"
+            placeholder={t(lang, "endpointsOriginPlaceholder")}
+            value={origin}
+            onChange={(e) => setOrigin(e.target.value)}
+          />
+        </div>
+        <button
+          type="button"
+          className={`filter-chip mono ${unprobed ? "active" : ""}`}
+          onClick={() => setUnprobed((v) => !v)}
+        >
+          {unprobed && <IconCheck size={12} />}
+          {t(lang, "endpointsFilterUnprobed")} ({unprobedCount})
+        </button>
+        <button
+          type="button"
+          className={`filter-chip mono ${singleRole ? "active" : ""}`}
+          onClick={() => setSingleRole((v) => !v)}
+        >
+          {singleRole && <IconCheck size={12} />}
+          {t(lang, "endpointsFilterSingle")} ({view?.single_role ?? 0})
+        </button>
+        <button
+          type="button"
+          className={`filter-chip mono ${selfReported ? "active" : ""}`}
+          onClick={() => setSelfReported((v) => !v)}
+        >
+          {selfReported && <IconCheck size={12} />}
+          {t(lang, "endpointsFilterSelf")} ({selfOnlyCount})
+        </button>
+      </div>
+
       {droppedNodes > 0 && (
-        <p className="mono" style={{ fontSize: 11.5, color: "var(--amber)", margin: "0 0 8px" }}>
-          {lang === "zh"
-            ? `⚠ 端点账本已达容量上限，已丢弃 ${droppedNodes} 条随机/未请求噪声节点以保护内存。`
-            : `⚠ Endpoint ledger cap reached; ${droppedNodes} overflow node(s) were dropped to bound memory.`}
-        </p>
+        <div className="alert-strip alert-amber alert-strip-inline">
+          <span className="row mono" style={{ gap: 6, fontSize: 11.5 }}>
+            <IconAlertTriangle size={13} style={{ color: "var(--sem-amber)" }} />
+            <span>
+              {lang === "zh"
+                ? `端点账本已达容量上限，已丢弃 ${droppedNodes} 条随机/未请求噪声节点以保护内存。`
+                : `Endpoint ledger cap reached; ${droppedNodes} overflow node(s) were dropped to bound memory.`}
+            </span>
+          </span>
+        </div>
       )}
       {failed && (
-        <p className="mono" style={{ fontSize: 12, color: "var(--red)" }}>
+        <p className="mono" style={{ fontSize: 12, color: "var(--sem-crimson)" }}>
           {t(lang, "endpointsLoadError")}
         </p>
       )}
       {view && view.endpoints.length === 0 && !failed && (
-        <p className="mono" style={{ fontSize: 12, color: "var(--text-dim)" }}>
+        <div className="empty">
           {t(lang, filtered ? "endpointsNoMatch" : "endpointsEmpty")}
-        </p>
+        </div>
       )}
       {view && view.endpoints.length > 0 && (
         <div className="table-wrap">
@@ -234,8 +267,8 @@ export function EndpointLedger({
             </tbody>
           </table>
           {view.endpoints.length < matchedCount && limit < 500 && (
-            <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
-              <span className="mono" style={{ fontSize: 12, color: "var(--text-dim)" }}>
+            <div className="row" style={{ marginTop: 8, gap: 8 }}>
+              <span className="mono text-secondary" style={{ fontSize: 12 }}>
                 {lang === "zh"
                   ? `当前显示前 ${view.endpoints.length} / ${matchedCount} 条匹配项`
                   : `Showing first ${view.endpoints.length} of ${matchedCount} matching rows`}
@@ -250,7 +283,7 @@ export function EndpointLedger({
             </div>
           )}
           {matchedCount > 500 && view.endpoints.length >= 500 && (
-            <div className="mono" style={{ marginTop: 8, fontSize: 12, color: "var(--amber)" }}>
+            <div className="mono" style={{ marginTop: 8, fontSize: 12, color: "var(--sem-amber)" }}>
               {lang === "zh"
                 ? `已显示单页上限 500 条（共 ${matchedCount} 条匹配）；请使用上方源站或筛选条件缩小范围。`
                 : `Showing page cap of 500 rows (${matchedCount} matched); narrow with the origin/filter controls above.`}
@@ -276,19 +309,19 @@ function EndpointRow({
   return (
     <tr>
       <td className="mono" style={{ wordBreak: "break-all" }}>
-        {node.path_template}{" "}
-        {!probed && <span className="badge b-cyan">{t(lang, "endpointsNeverRequested")}</span>}{" "}
+        <span>{node.path_template}</span>{" "}
+        {!probed && <span className="badge">{t(lang, "endpointsNeverRequested")}</span>}{" "}
         {probed && selfReportedOnly(node) && (
           <span className="badge b-amber">{t(lang, "endpointsScriptOnly")}</span>
         )}{" "}
         {probed && fromRouteList && (
-          <span className="badge b-muted">{t(lang, "endpointsDiscovered")}</span>
+          <span className="badge">{t(lang, "endpointsDiscovered")}</span>
         )}{" "}
         {node.denied_attempts > 0 && (
-          <span className="badge b-red">×{node.denied_attempts}</span>
+          <span className="badge b-red">x{node.denied_attempts}</span>
         )}
       </td>
-      <td className="mono">
+      <td className="mono text-secondary">
         {(node.origins && node.origins.length > 0 ? node.origins : [node.origin])
           .map(hostOf)
           .join(" · ")}
@@ -302,6 +335,7 @@ function EndpointRow({
               <span
                 key={method}
                 className={`badge ${SIGNAL_BADGE[sig] || "b-muted"}`}
+                style={{ marginRight: 4 }}
                 title={`${coverage.request_count} request(s) · signal=${sig} · statuses ${
                   coverage.statuses.join(", ") || "—"
                 }`}
@@ -332,6 +366,7 @@ function EndpointRow({
                 return outcome.artifact_hash ? (
                   <button
                     key={`${method}|${vector}|${role}`}
+                    type="button"
                     className={`badge ${badgeCls} mono`}
                     style={{ cursor: "pointer", margin: 2 }}
                     title={t(lang, "endpointsOpenArtifact")}
@@ -340,7 +375,11 @@ function EndpointRow({
                     {label}
                   </button>
                 ) : (
-                  <span key={`${method}|${vector}|${role}`} className={`badge ${badgeCls} mono`} style={{ margin: 2 }}>
+                  <span
+                    key={`${method}|${vector}|${role}`}
+                    className={`badge ${badgeCls} mono`}
+                    style={{ margin: 2 }}
+                  >
                     {label}
                   </span>
                 );

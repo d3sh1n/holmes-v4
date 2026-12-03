@@ -1,6 +1,24 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, getStoredToken, setStoredToken } from "./api";
 import { CaseWorkbench, type WorkbenchTab } from "./components/CaseWorkbench";
+import {
+  HolmesMark,
+  IconActivity,
+  IconAlertTriangle,
+  IconBrainCircuit,
+  IconCheck,
+  IconChevronRight,
+  IconDashboard,
+  IconLayers,
+  IconPlus,
+  IconRefresh,
+  IconSearch,
+  IconShieldAlert,
+  IconSliders,
+  IconTrash,
+  IconX,
+  Switch,
+} from "./components/Icons";
 import { ProgramWorkbench, type ProgramTab } from "./components/ProgramWorkbench";
 import { getStoredLang, setStoredLang, t, type Lang } from "./i18n";
 import { formatTargetLabel, parseMcpArgs, parseTargetSpec } from "./targetUtils";
@@ -127,6 +145,14 @@ function buildLocationHash(
     return `#/program/${encodeURIComponent(programId)}/${progTab}`;
   }
   return `#/${page}`;
+}
+
+function severityDotClass(sev?: string): string {
+  const s = (sev || "").toLowerCase();
+  if (s === "critical" || s === "high") return s;
+  if (s === "medium") return "medium";
+  if (s === "low") return "low";
+  return "info";
 }
 
 const PROVIDER_PRESETS: Array<{
@@ -260,8 +286,8 @@ export function App() {
   const [mcpCmd, setMcpCmd] = useState("");
   const [mcpArgs, setMcpArgs] = useState("");
 
-  function toggleLang() {
-    const next: Lang = lang === "zh" ? "en" : "zh";
+  function selectLang(next: Lang) {
+    if (next === lang) return;
     setLang(next);
     setStoredLang(next);
   }
@@ -439,8 +465,7 @@ export function App() {
       );
       return;
     }
-    const derivedName =
-      progFormName.trim() || formatTargetLabel(targets[0]);
+    const derivedName = progFormName.trim() || formatTargetLabel(targets[0]);
     try {
       const created = await api.createProgram({
         id: progFormId.trim() || undefined,
@@ -504,7 +529,9 @@ export function App() {
       } else {
         setProvTestResult({
           ok: false,
-          msg: `${p.name}: ${t(lang, "connFailed")} (${res.latency_ms}ms) — ${res.error || "Unknown error"}`,
+          msg: `${p.name}: ${t(lang, "connFailed")} (${res.latency_ms}ms) — ${
+            res.error || "Unknown error"
+          }`,
         });
       }
     } catch (err) {
@@ -537,7 +564,9 @@ export function App() {
       } else {
         setProvTestResult({
           ok: false,
-          msg: `${provName}: ${t(lang, "connFailed")} (${res.latency_ms}ms) — ${res.error || "Unknown error"}`,
+          msg: `${provName}: ${t(lang, "connFailed")} (${res.latency_ms}ms) — ${
+            res.error || "Unknown error"
+          }`,
         });
       }
     } catch (err) {
@@ -566,7 +595,7 @@ export function App() {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "");
-      const providerId = editingProvId || (slug || `provider-${Date.now().toString(36)}`);
+      const providerId = editingProvId || slug || `provider-${Date.now().toString(36)}`;
       if (!editingProvId && providers.some((p) => p.id === providerId)) {
         setFormMsg(
           lang === "zh"
@@ -649,9 +678,7 @@ export function App() {
 
   async function handleDeleteMcp(name: string) {
     const confirmMsg =
-      lang === "zh"
-        ? `确定移除 MCP 服务 "${name}" 吗？`
-        : `Remove MCP server "${name}"?`;
+      lang === "zh" ? `确定移除 MCP 服务 "${name}" 吗？` : `Remove MCP server "${name}"?`;
     if (!window.confirm(confirmMsg)) return;
     try {
       await api.deleteMcp(name);
@@ -668,7 +695,11 @@ export function App() {
     e.preventDefault();
     setFormMsg(null);
     if (!mpTitle.trim() || !mpMechanism.trim() || !mpInvariant.trim()) {
-      setFormMsg(lang === "zh" ? "请填写标题、机理与不变量模式。" : "Title, mechanism, and invariant are required.");
+      setFormMsg(
+        lang === "zh"
+          ? "请填写标题、机理与不变量模式。"
+          : "Title, mechanism, and invariant are required."
+      );
       return;
     }
     try {
@@ -744,6 +775,7 @@ export function App() {
   const activeMissionSet = new Set(overview?.active_missions || []);
   const totalFindings = cases.reduce((s, c) => s + c.findings_total, 0);
   const totalVerified = cases.reduce((s, c) => s + c.findings_verified, 0);
+  const totalPendingApprovals = cases.reduce((s, c) => s + c.pending_approvals_count, 0);
   const totalPrims =
     programs.length > 0
       ? programs.reduce((s, p) => s + p.primitives_count, 0)
@@ -775,21 +807,45 @@ export function App() {
   if (!authed) {
     return (
       <div className="login-wrap">
-        <form className="login-card" onSubmit={handleLogin}>
-          <div className="row" style={{ justifyContent: "space-between", marginBottom: 16 }}>
-            <div className="brand" style={{ padding: 0 }}>
-              <div className="brand-mark">H4</div>
-              <div>
-                <div className="brand-title">{t(lang, "loginTitle")}</div>
-                <div className="brand-sub">{t(lang, "brandSub")}</div>
-              </div>
-            </div>
-            <button type="button" className="btn btn-sm" onClick={toggleLang}>
-              {lang === "zh" ? "EN" : "中文"}
+        <div className="login-lang-corner">
+          <div className="seg-control" role="group" aria-label="Language">
+            <button
+              type="button"
+              className={`seg-btn ${lang === "zh" ? "active" : ""}`}
+              onClick={() => selectLang("zh")}
+            >
+              中文
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${lang === "en" ? "active" : ""}`}
+              onClick={() => selectLang("en")}
+            >
+              EN
             </button>
           </div>
+        </div>
+        <form className="login-card" onSubmit={handleLogin}>
+          <div className="login-brand-stack">
+            <div className="login-brand-mark">
+              <HolmesMark size={20} />
+            </div>
+            <div>
+              <div className="brand-title" style={{ fontSize: 15 }}>
+                {t(lang, "loginTitle")}
+              </div>
+              <div className="brand-sub" style={{ marginTop: 2 }}>
+                {t(lang, "brandSub")}
+              </div>
+            </div>
+          </div>
           {authError && (
-            <p style={{ color: "#fca5a5", fontSize: 12, marginTop: 0 }}>{authError}</p>
+            <div className="alert-strip alert-error alert-strip-inline">
+              <span className="row" style={{ gap: 6 }}>
+                <IconAlertTriangle size={14} />
+                <span>{authError}</span>
+              </span>
+            </div>
           )}
           <div className="form-field">
             <label>{t(lang, "loginTokenLabel")}</label>
@@ -804,7 +860,7 @@ export function App() {
           </div>
           <button
             className="btn btn-primary"
-            style={{ width: "100%" }}
+            style={{ width: "100%", height: 34, marginTop: 4 }}
             type="submit"
             disabled={loginBusy}
           >
@@ -819,7 +875,9 @@ export function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">H4</div>
+          <div className="brand-mark">
+            <HolmesMark size={16} />
+          </div>
           <div>
             <div className="brand-title">Holmes v4</div>
             <div className="brand-sub">{t(lang, "brandSub")}</div>
@@ -828,41 +886,115 @@ export function App() {
 
         <div className="nav-section">
           <div className="nav-label">{t(lang, "navCommand")}</div>
-          {(
-            [
-              ["dashboard", t(lang, "navDashboard"), null],
-              ["cases", t(lang, "navCases"), programs.length],
-              ["findings", t(lang, "navFindings"), totalFindings],
-              ["mind_palace", t(lang, "navMindPalace"), null],
-              ["settings", t(lang, "navSettings"), null],
-            ] as Array<[NavPage, string, number | null]>
-          ).map(([id, label, count]) => (
-            <button
-              key={id}
-              className={`nav-btn ${!activeCaseId && !activeProgramId && page === id ? "active" : ""}`}
-              onClick={() => {
-                setActiveCaseId(null);
-                setActiveProgramId(null);
-                setFocusFindingId(null);
-                setFromFindingsPage(false);
-                setFormMsg(null);
-                setPage(id);
-              }}
-            >
-              <span>{label}</span>
-              {count !== null && <span className="badge b-muted">{count}</span>}
-            </button>
-          ))}
+          <button
+            type="button"
+            aria-current={!activeCaseId && !activeProgramId && page === "dashboard" ? "page" : undefined}
+            className={`nav-btn ${!activeCaseId && !activeProgramId && page === "dashboard" ? "active" : ""}`}
+            onClick={() => {
+              setActiveCaseId(null);
+              setActiveProgramId(null);
+              setFocusFindingId(null);
+              setFromFindingsPage(false);
+              setFormMsg(null);
+              setPage("dashboard");
+            }}
+          >
+            <span className="nav-btn-main">
+              <IconDashboard size={15} />
+              <span className="nav-btn-text">{t(lang, "navDashboard")}</span>
+            </span>
+            {totalPendingApprovals > 0 && (
+              <span className="nav-count amber">{totalPendingApprovals}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            aria-current={!activeCaseId && !activeProgramId && page === "cases" ? "page" : undefined}
+            className={`nav-btn ${!activeCaseId && !activeProgramId && page === "cases" ? "active" : ""}`}
+            onClick={() => {
+              setActiveCaseId(null);
+              setActiveProgramId(null);
+              setFocusFindingId(null);
+              setFromFindingsPage(false);
+              setFormMsg(null);
+              setPage("cases");
+            }}
+          >
+            <span className="nav-btn-main">
+              <IconLayers size={15} />
+              <span className="nav-btn-text">{t(lang, "navCases")}</span>
+            </span>
+            <span className="nav-count">{programs.length}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-current={!activeCaseId && !activeProgramId && page === "findings" ? "page" : undefined}
+            className={`nav-btn ${!activeCaseId && !activeProgramId && page === "findings" ? "active" : ""}`}
+            onClick={() => {
+              setActiveCaseId(null);
+              setActiveProgramId(null);
+              setFocusFindingId(null);
+              setFromFindingsPage(false);
+              setFormMsg(null);
+              setPage("findings");
+            }}
+          >
+            <span className="nav-btn-main">
+              <IconShieldAlert size={15} />
+              <span className="nav-btn-text">{t(lang, "navFindings")}</span>
+            </span>
+            <span className="nav-count">{totalFindings}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-current={!activeCaseId && !activeProgramId && page === "mind_palace" ? "page" : undefined}
+            className={`nav-btn ${!activeCaseId && !activeProgramId && page === "mind_palace" ? "active" : ""}`}
+            onClick={() => {
+              setActiveCaseId(null);
+              setActiveProgramId(null);
+              setFocusFindingId(null);
+              setFromFindingsPage(false);
+              setFormMsg(null);
+              setPage("mind_palace");
+            }}
+          >
+            <span className="nav-btn-main">
+              <IconBrainCircuit size={15} />
+              <span className="nav-btn-text">{t(lang, "navMindPalace")}</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            aria-current={!activeCaseId && !activeProgramId && page === "settings" ? "page" : undefined}
+            className={`nav-btn ${!activeCaseId && !activeProgramId && page === "settings" ? "active" : ""}`}
+            onClick={() => {
+              setActiveCaseId(null);
+              setActiveProgramId(null);
+              setFocusFindingId(null);
+              setFromFindingsPage(false);
+              setFormMsg(null);
+              setPage("settings");
+            }}
+          >
+            <span className="nav-btn-main">
+              <IconSliders size={15} />
+              <span className="nav-btn-text">{t(lang, "navSettings")}</span>
+            </span>
+          </button>
         </div>
 
         {programs.length > 0 && (
-          <div className="nav-section" style={{ flex: 1, overflowY: "auto" }}>
+          <div className="nav-section nav-section-scroll">
             <div className="nav-label">{t(lang, "navActiveCases")}</div>
             {programs.map((prog) => {
               const mounted = cases.filter((c) => c.program_id === prog.id);
               const isProgActive = !activeCaseId && activeProgramId === prog.id;
               return (
-                <div key={prog.id} style={{ marginBottom: 4 }}>
+                <div key={prog.id} className="nav-tree-group">
                   <button
                     type="button"
                     className={`nav-tree-prog ${isProgActive ? "active" : ""}`}
@@ -873,59 +1005,49 @@ export function App() {
                       setActiveProgramTab("cases");
                       setActiveProgramId(prog.id);
                     }}
+                    title={`${prog.name} (${prog.id})`}
                   >
-                    <span
-                      style={{
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                      title={`${prog.name} (${prog.id})`}
-                    >
-                      🏢 {prog.name}
+                    <span className="nav-btn-main">
+                      <IconLayers size={13} className="muted" />
+                      <span className="nav-btn-text">{prog.name}</span>
                     </span>
-                    <span className="badge b-cyan">{mounted.length}</span>
+                    <span className="nav-count">{mounted.length}</span>
                   </button>
-                  {mounted.map((c) => {
-                    const running = activeMissionSet.has(c.case_id);
-                    return (
-                      <button
-                        key={c.case_id}
-                        className={`nav-btn nav-tree-case ${
-                          activeCaseId === c.case_id ? "active" : ""
-                        }`}
-                        onClick={() => {
-                          if (activeCaseId !== c.case_id) {
-                            setActiveCaseTab("exec");
-                          }
-                          setActiveProgramId(null);
-                          setActiveCaseId(c.case_id);
-                        }}
-                      >
-                        <span className="row" style={{ gap: 5, minWidth: 0, flexWrap: "nowrap" }}>
-                          <span style={{ color: "var(--text-muted)" }}>↳</span>
-                          <span className={`pulse-dot ${running ? "live" : ""}`} />
-                          <span
-                            className="mono"
-                            title={c.case_id}
-                            style={{
-                              fontSize: 11.8,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
+                  {mounted.length > 0 && (
+                    <div className="nav-tree-children">
+                      {mounted.map((c) => {
+                        const running = activeMissionSet.has(c.case_id);
+                        return (
+                          <button
+                            key={c.case_id}
+                            type="button"
+                            className={`nav-btn nav-tree-case ${
+                              activeCaseId === c.case_id ? "active" : ""
+                            }`}
+                            onClick={() => {
+                              if (activeCaseId !== c.case_id) {
+                                setActiveCaseTab("exec");
+                              }
+                              setActiveProgramId(null);
+                              setActiveCaseId(c.case_id);
                             }}
                           >
-                            {c.case_id}
-                          </span>
-                        </span>
-                        {c.pending_approvals_count > 0 ? (
-                          <span className="badge b-amber">⚠ {c.pending_approvals_count}</span>
-                        ) : (
-                          <span className="badge b-muted">r{c.revision}</span>
-                        )}
-                      </button>
-                    );
-                  })}
+                            <span className="nav-btn-main">
+                              <span className={`pulse-dot ${running ? "live" : ""}`} />
+                              <span className="mono nav-btn-text" title={c.case_id}>
+                                {c.case_id}
+                              </span>
+                            </span>
+                            {c.pending_approvals_count > 0 ? (
+                              <span className="nav-count amber">{c.pending_approvals_count}</span>
+                            ) : (
+                              <span className="nav-count">r{c.revision}</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -933,30 +1055,41 @@ export function App() {
         )}
 
         <div className="sidebar-footer">
-          <div className="row" style={{ gap: 6 }}>
-            <button className="btn btn-sm" style={{ flex: 1 }} onClick={toggleLang}>
-              {lang === "zh" ? "🌐 EN" : "🌐 中文"}
+          <div className="seg-control" role="group" aria-label="Language">
+            <button
+              type="button"
+              className={`seg-btn ${lang === "zh" ? "active" : ""}`}
+              onClick={() => selectLang("zh")}
+            >
+              中文
             </button>
             <button
-              className="btn btn-sm"
-              style={{ flex: 1 }}
-              onClick={() => {
-                setStoredToken("");
-                setTokenInput("");
-                setOverview(null);
-                setProviders([]);
-                setAllFindings([]);
-                setMpHits([]);
-                setActiveCaseId(null);
-                setActiveProgramId(null);
-                setAuthError(null);
-                setFormMsg(null);
-                setAuthed(false);
-              }}
+              type="button"
+              className={`seg-btn ${lang === "en" ? "active" : ""}`}
+              onClick={() => selectLang("en")}
             >
-              {t(lang, "signOut")}
+              EN
             </button>
           </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              setStoredToken("");
+              setTokenInput("");
+              setOverview(null);
+              setProviders([]);
+              setAllFindings([]);
+              setMpHits([]);
+              setActiveCaseId(null);
+              setActiveProgramId(null);
+              setAuthError(null);
+              setFormMsg(null);
+              setAuthed(false);
+            }}
+          >
+            {t(lang, "signOut")}
+          </button>
         </div>
       </aside>
 
@@ -1037,7 +1170,7 @@ export function App() {
           />
         ) : (
           <>
-            <div className="topbar">
+            <header className="topbar">
               <div className="topbar-title">
                 <h1>
                   {page === "dashboard"
@@ -1051,63 +1184,102 @@ export function App() {
                           : t(lang, "titleSettings")}
                 </h1>
               </div>
-              <div className="row">
+              <div className="topbar-telemetry">
                 {overviewLoading && !overview ? (
-                  <span className="badge b-muted">{t(lang, "loadingPlatform")}</span>
+                  <span className="status-chip">{t(lang, "loadingPlatform")}</span>
                 ) : (
                   <>
-                    <span className={`badge ${overview?.docker_available ? "b-green" : "b-muted"}`}>
-                      {overview?.docker_available ? t(lang, "dockerReady") : t(lang, "dockerUnavailable")}
+                    <span className="status-chip">
+                      <span
+                        className={`pulse-dot ${overview?.docker_available ? "live" : ""}`}
+                      />
+                      <span>
+                        {overview?.docker_available
+                          ? t(lang, "dockerReady")
+                          : t(lang, "dockerUnavailable")}
+                      </span>
                     </span>
-                    <span className="badge b-cyan">
-                      {t(lang, "providersCount")}: {overview?.providers_configured ?? 0}
+                    <span className="status-chip mono">
+                      {t(lang, "providersCount")} · {overview?.providers_configured ?? 0}
                     </span>
-                    <span className="badge b-violet">
-                      {t(lang, "mcpCount")}: {overview?.mcp_servers_connected ?? 0}
+                    <span className="status-chip mono">
+                      {t(lang, "mcpCount")} · {overview?.mcp_servers_connected ?? 0}
                     </span>
                   </>
                 )}
-                <button className="btn btn-sm" onClick={() => void loadAll()}>
-                  ↻ {t(lang, "refresh")}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-icon"
+                  title={t(lang, "refresh")}
+                  aria-label={t(lang, "refresh")}
+                  onClick={() => void loadAll()}
+                >
+                  <IconRefresh size={14} />
                 </button>
+                <div className="seg-control" role="group" aria-label="Language">
+                  <button
+                    type="button"
+                    className={`seg-btn ${lang === "zh" ? "active" : ""}`}
+                    onClick={() => selectLang("zh")}
+                  >
+                    中文
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${lang === "en" ? "active" : ""}`}
+                    onClick={() => selectLang("en")}
+                  >
+                    EN
+                  </button>
+                </div>
               </div>
-            </div>
+            </header>
 
             <div className="content">
               {formMsg && (
-                <div className="alert-strip alert-error" style={{ marginBottom: 14, borderRadius: 8 }}>
-                  <span>{formMsg}</span>
-                  <button className="btn-ghost-xs" onClick={() => setFormMsg(null)}>
-                    ✕
+                <div className="alert-strip alert-error alert-strip-inline">
+                  <span className="row" style={{ gap: 6 }}>
+                    <IconAlertTriangle size={14} />
+                    <span>{formMsg}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    aria-label={t(lang, "close")}
+                    onClick={() => setFormMsg(null)}
+                  >
+                    <IconX size={13} />
                   </button>
                 </div>
               )}
 
               {(overview?.corrupt_cases?.length ?? 0) > 0 && (
-                <div className="alert-strip alert-error" style={{ marginBottom: 14, borderRadius: 8 }}>
-                  <span>
-                    ⚠{" "}
-                    {lang === "zh"
-                      ? `发现 ${overview!.corrupt_cases!.length} 个账本校验异常案件：`
-                      : `${overview!.corrupt_cases!.length} case ledger(s) failed verification: `}
-                    <span className="mono">
-                      {overview!.corrupt_cases!.map((c) => `${c.case_id} (${c.error})`).join("; ")}
+                <div className="alert-strip alert-error alert-strip-inline">
+                  <span className="row" style={{ gap: 6 }}>
+                    <IconAlertTriangle size={14} />
+                    <span>
+                      {lang === "zh"
+                        ? `发现 ${overview!.corrupt_cases!.length} 个账本校验异常案件：`
+                        : `${overview!.corrupt_cases!.length} case ledger(s) failed verification: `}
+                      <span className="mono">
+                        {overview!.corrupt_cases!.map((c) => `${c.case_id} (${c.error})`).join("; ")}
+                      </span>
                     </span>
                   </span>
                 </div>
               )}
 
-              {/* DASHBOARD: GROUPED BY ASSET PROGRAM -> MOUNTED CASES */}
+              {/* DASHBOARD: 5-CELL HAIRLINE KPI STRIP + GROUPED ASSET PROGRAM CARDS */}
               {page === "dashboard" && (
                 <>
-                  {cases.some((c) => c.pending_approvals_count > 0) && (
-                    <div className="approval-banner" style={{ marginBottom: 14 }}>
-                      <div>
+                  {totalPendingApprovals > 0 && (
+                    <div className="approval-banner">
+                      <div className="row" style={{ gap: 8 }}>
+                        <IconAlertTriangle size={15} style={{ color: "var(--sem-amber)" }} />
                         <strong>
-                          ⚠{" "}
                           {lang === "zh"
-                            ? `有 ${cases.reduce((s, c) => s + c.pending_approvals_count, 0)} 项高风险操作正在等待人工审批`
-                            : `${cases.reduce((s, c) => s + c.pending_approvals_count, 0)} high-risk action(s) awaiting operator approval`}
+                            ? `有 ${totalPendingApprovals} 项高风险操作正在等待人工审批`
+                            : `${totalPendingApprovals} high-risk action(s) awaiting operator approval`}
                         </strong>
                       </div>
                       <div className="row" style={{ gap: 6 }}>
@@ -1118,7 +1290,7 @@ export function App() {
                             <button
                               key={c.case_id}
                               type="button"
-                              className="btn btn-sm btn-amber"
+                              className="btn btn-sm btn-amber mono"
                               onClick={() => {
                                 setActiveCaseTab("approvals");
                                 setActiveCaseId(c.case_id);
@@ -1130,46 +1302,67 @@ export function App() {
                       </div>
                     </div>
                   )}
-                  <div className="cards-grid cards-grid-5">
-                    <div className="stat-card accent-cyan">
-                      <div className="stat-label">{t(lang, "statPrograms")}</div>
-                      <div className="stat-value" style={{ color: "var(--cyan)" }}>
+
+                  <div className="kpi-strip kpi-strip-5">
+                    <div className="kpi-cell">
+                      <div className="kpi-label">{t(lang, "statPrograms")}</div>
+                      <div className="kpi-value">
                         {overviewLoading && !overview ? "…" : programs.length}
                       </div>
                     </div>
-                    <div className="stat-card accent-slate">
-                      <div className="stat-label">{t(lang, "statCases")}</div>
-                      <div className="stat-value">{overviewLoading && !overview ? "…" : cases.length}</div>
+                    <div className="kpi-cell">
+                      <div className="kpi-label">{t(lang, "statCases")}</div>
+                      <div className="kpi-value">
+                        {overviewLoading && !overview ? "…" : cases.length}
+                      </div>
                     </div>
-                    <div className="stat-card accent-amber">
-                      <div className="stat-label">{t(lang, "statActiveMissions")}</div>
-                      <div className="stat-value" style={{ color: "var(--amber)" }}>
+                    <div className="kpi-cell">
+                      <div className="kpi-label">
+                        {t(lang, "statActiveMissions")}
+                        {(overview?.active_missions.length ?? 0) > 0 && (
+                          <span className="pulse-dot live" />
+                        )}
+                      </div>
+                      <div
+                        className={`kpi-value ${
+                          (overview?.active_missions.length ?? 0) > 0 ? "emerald" : ""
+                        }`}
+                      >
                         {overviewLoading && !overview ? "…" : (overview?.active_missions.length ?? 0)}
                       </div>
                     </div>
-                    <div className="stat-card accent-green">
-                      <div className="stat-label">{t(lang, "statVerifiedFindings")}</div>
-                      <div className="stat-value" style={{ color: "var(--green)" }}>
-                        {overviewLoading && !overview ? "…" : `${totalVerified} / ${totalFindings}`}
+                    <div className="kpi-cell">
+                      <div className="kpi-label">{t(lang, "statVerifiedFindings")}</div>
+                      <div className={`kpi-value ${totalVerified > 0 ? "emerald" : ""}`}>
+                        {overviewLoading && !overview
+                          ? "…"
+                          : `${totalVerified} / ${totalFindings}`}
                       </div>
                     </div>
-                    <div className="stat-card accent-violet">
-                      <div className="stat-label">{t(lang, "statPrimitives")}</div>
-                      <div className="stat-value" style={{ color: "var(--violet)" }}>
+                    <div className="kpi-cell">
+                      <div className="kpi-label">{t(lang, "statPrimitives")}</div>
+                      <div className="kpi-value">
                         {overviewLoading && !overview ? "…" : totalPrims}
                       </div>
                     </div>
                   </div>
 
-                  <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
-                    <input
-                      className="input input-compact"
-                      style={{ width: 280 }}
-                      placeholder={t(lang, "filterCasesPlaceholder")}
-                      value={caseQuery}
-                      onChange={(e) => setCaseQuery(e.target.value)}
-                    />
-                    <button className="btn btn-primary btn-sm" onClick={() => setPage("cases")}>
+                  <div className="row-between" style={{ marginBottom: 12 }}>
+                    <div className="search-input-wrap" style={{ width: 280 }}>
+                      <IconSearch size={13} />
+                      <input
+                        className="input input-compact"
+                        placeholder={t(lang, "filterCasesPlaceholder")}
+                        value={caseQuery}
+                        onChange={(e) => setCaseQuery(e.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => setPage("cases")}
+                    >
+                      <IconPlus size={14} />
                       {t(lang, "openNewProgram")}
                     </button>
                   </div>
@@ -1184,23 +1377,29 @@ export function App() {
                     </div>
                   ) : (
                     groupedPrograms.map(({ prog, cases: mounted }) => (
-                      <div key={prog.id} className="panel">
-                        <h3>
-                          <span
-                            className="row"
-                            style={{ gap: 8, cursor: "pointer" }}
-                            onClick={() => {
-                              setActiveProgramTab("cases");
-                              setActiveProgramId(prog.id);
-                            }}
-                          >
-                            <span style={{ color: "var(--cyan)", fontSize: 15 }}>🏢 {prog.name}</span>
-                            <span className="badge b-muted mono">{prog.id}</span>
-                            <span className="badge b-cyan">{mounted.length} Cases</span>
-                            <span className="badge b-violet">
-                              {prog.product_models_count}M · {prog.primitives_count}P · {prog.dead_ends_count}D
-                            </span>
-                          </span>
+                      <div key={prog.id} className="prog-card">
+                        <div className="prog-card-head">
+                          <div className="prog-card-title-group">
+                            <div
+                              className="prog-card-title"
+                              onClick={() => {
+                                setActiveProgramTab("cases");
+                                setActiveProgramId(prog.id);
+                              }}
+                            >
+                              <IconLayers size={15} className="text-secondary" />
+                              <span>{prog.name}</span>
+                              <span className="badge mono">{prog.id}</span>
+                              <span className="badge mono">{mounted.length} Cases</span>
+                              <span className="badge mono">
+                                {prog.product_models_count}M · {prog.primitives_count}P ·{" "}
+                                {prog.dead_ends_count}D
+                              </span>
+                            </div>
+                            <div className="prog-card-scope">
+                              Scope: {prog.target_labels.join(" · ")}
+                            </div>
+                          </div>
                           <div className="row" style={{ gap: 6 }}>
                             <button
                               type="button"
@@ -1220,15 +1419,10 @@ export function App() {
                                 setActiveProgramId(prog.id);
                               }}
                             >
+                              <IconPlus size={13} />
                               {t(lang, "spawnCaseBtn")}
                             </button>
                           </div>
-                        </h3>
-                        <div
-                          className="mono"
-                          style={{ fontSize: 11.8, color: "var(--text-muted)", marginBottom: 10 }}
-                        >
-                          Scope: {prog.target_labels.join(" · ")}
                         </div>
 
                         {mounted.length > 0 && (
@@ -1261,23 +1455,24 @@ export function App() {
                                       }}
                                     >
                                       <td className="td-nowrap">
-                                        <span
-                                          className="row mono"
-                                          style={{ gap: 6, flexWrap: "nowrap", color: "var(--cyan)" }}
-                                        >
+                                        <span className="row mono" style={{ gap: 6, flexWrap: "nowrap" }}>
                                           <span className={`pulse-dot ${running ? "live" : ""}`} />
-                                          {c.case_id}
+                                          <strong>{c.case_id}</strong>
                                         </span>
                                       </td>
-                                      <td className="mono td-cmd" style={{ maxWidth: 210 }}>
+                                      <td className="mono td-cmd text-secondary" style={{ maxWidth: 210 }}>
                                         {focusSummary}
                                       </td>
                                       <td className="td-cmd">{c.objective}</td>
-                                      <td className="mono td-nowrap">
+                                      <td className="mono td-nowrap text-secondary">
                                         {c.primitives_count}P / {c.open_gaps_count}G
                                       </td>
                                       <td className="td-nowrap">
-                                        <span className="badge b-green">
+                                        <span
+                                          className={`badge ${
+                                            c.findings_verified > 0 ? "b-green" : "b-muted"
+                                          }`}
+                                        >
                                           {c.findings_verified}/{c.findings_total}
                                         </span>
                                       </td>
@@ -1285,8 +1480,10 @@ export function App() {
                                         <button
                                           type="button"
                                           className="btn btn-sm btn-danger"
+                                          title={t(lang, "delete")}
                                           onClick={(e) => void handleDeleteCase(e, c.case_id)}
                                         >
+                                          <IconTrash size={13} />
                                           {t(lang, "delete")}
                                         </button>
                                       </td>
@@ -1303,7 +1500,7 @@ export function App() {
                 </>
               )}
 
-              {/* ASSETS & PROGRAMS HUB (CREATE ASSET PROGRAM + MANAGE EXISTING) */}
+              {/* ASSETS & PROGRAMS HUB */}
               {page === "cases" && (
                 <>
                   <div className="panel">
@@ -1331,7 +1528,9 @@ export function App() {
                             className="input"
                             value={progFormName}
                             onChange={(e) => setProgFormName(e.target.value)}
-                            placeholder={lang === "zh" ? "如：理想汽车 SRC / XX集团" : "e.g. Li Auto SRC"}
+                            placeholder={
+                              lang === "zh" ? "如：理想汽车 SRC / XX集团" : "e.g. Li Auto SRC"
+                            }
                           />
                         </div>
                         <div className="form-field">
@@ -1340,7 +1539,9 @@ export function App() {
                             className="input"
                             value={progFormDesc}
                             onChange={(e) => setProgFormDesc(e.target.value)}
-                            placeholder={lang === "zh" ? "测试范围、禁测注意事项…" : "Scope rules & notes…"}
+                            placeholder={
+                              lang === "zh" ? "测试范围、禁测注意事项…" : "Scope rules & notes…"
+                            }
                           />
                         </div>
                       </div>
@@ -1375,7 +1576,10 @@ export function App() {
                             />
                           </div>
                         )}
-                        <div className="form-field" style={{ flex: "1 1 240px", minWidth: 200, marginBottom: 0 }}>
+                        <div
+                          className="form-field"
+                          style={{ flex: "1 1 240px", minWidth: 200, marginBottom: 0 }}
+                        >
                           <label>{t(lang, "targetValue")}</label>
                           <input
                             className="input mono"
@@ -1396,23 +1600,16 @@ export function App() {
                           <button
                             type="button"
                             className="btn td-nowrap"
-                            style={{ height: 34 }}
                             onClick={handleAddStagedTarget}
                           >
+                            <IconPlus size={14} />
                             {t(lang, "addTargetToList")}
                           </button>
                         </div>
                       </div>
 
                       {newTargetKind === "organization" && (
-                        <div
-                          style={{
-                            display: "grid",
-                            gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                            gap: 10,
-                            marginBottom: 10,
-                          }}
-                        >
+                        <div className="grid-auto" style={{ marginBottom: 10 }}>
                           <div className="form-field" style={{ marginBottom: 0 }}>
                             <label>{t(lang, "orgAliasesLabel")}</label>
                             <input
@@ -1451,23 +1648,24 @@ export function App() {
                           {t(lang, "stagedTargets")} ({stagedTargets.length})
                         </div>
                         {stagedTargets.length === 0 ? (
-                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                          <div className="muted" style={{ fontSize: 12 }}>
                             {t(lang, "noTargetsStaged")}
                           </div>
                         ) : (
                           <div className="row" style={{ gap: 6 }}>
                             {stagedTargets.map((st, idx) => (
                               <span key={idx} className="target-pill mono">
-                                <span className="badge b-cyan">{st.kind}</span>
+                                <span className="badge">{st.kind}</span>
                                 <span>{formatTargetLabel(st)}</span>
                                 <button
                                   type="button"
                                   className="btn-ghost-xs"
+                                  aria-label={t(lang, "remove")}
                                   onClick={() =>
                                     setStagedTargets((prev) => prev.filter((_, i) => i !== idx))
                                   }
                                 >
-                                  ✕
+                                  <IconX size={12} />
                                 </button>
                               </span>
                             ))}
@@ -1476,18 +1674,16 @@ export function App() {
                       </div>
 
                       <div className="row" style={{ marginTop: 12, marginBottom: 12 }}>
-                        <label className={`toggle-chip ${newAutoPromote ? "on" : ""}`}>
-                          <input
-                            type="checkbox"
-                            checked={newAutoPromote}
-                            onChange={(e) => setNewAutoPromote(e.target.checked)}
-                          />
-                          {t(lang, "autoPromoteAssetsLabel")}
-                        </label>
+                        <Switch
+                          checked={newAutoPromote}
+                          onChange={setNewAutoPromote}
+                          label={t(lang, "autoPromoteAssetsLabel")}
+                        />
                       </div>
 
                       <button className="btn btn-primary" type="submit">
                         {t(lang, "createAndOpenProgram")}
+                        <IconChevronRight size={14} />
                       </button>
                     </form>
                   </div>
@@ -1495,7 +1691,9 @@ export function App() {
                   {programs.length > 0 && (
                     <div className="panel">
                       <h3>
-                        {t(lang, "navCases")} ({programs.length})
+                        <span>
+                          {t(lang, "navCases")} ({programs.length})
+                        </span>
                       </h3>
                       <div className="table-wrap">
                         <table className="compact-table">
@@ -1520,18 +1718,26 @@ export function App() {
                                 }}
                               >
                                 <td className="td-nowrap">
-                                  <strong style={{ color: "var(--cyan)" }}>🏢 {p.name}</strong>
-                                  <span className="mono cell-sub" style={{ marginLeft: 6 }}>
-                                    ({p.id})
+                                  <span className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+                                    <IconLayers size={14} className="text-secondary" />
+                                    <strong>{p.name}</strong>
+                                    <span className="mono cell-sub">({p.id})</span>
                                   </span>
                                 </td>
-                                <td className="mono td-cmd">{p.target_labels.join(", ")}</td>
+                                <td className="mono td-cmd text-secondary">
+                                  {p.target_labels.join(", ")}
+                                </td>
                                 <td className="mono td-nowrap">{p.cases_count}</td>
-                                <td className="mono td-nowrap">
-                                  {p.product_models_count}M · {p.primitives_count}P · {p.dead_ends_count}D
+                                <td className="mono td-nowrap text-secondary">
+                                  {p.product_models_count}M · {p.primitives_count}P ·{" "}
+                                  {p.dead_ends_count}D
                                 </td>
                                 <td className="td-nowrap">
-                                  <span className="badge b-green">
+                                  <span
+                                    className={`badge ${
+                                      p.findings_verified > 0 ? "b-green" : "b-muted"
+                                    }`}
+                                  >
                                     {p.findings_verified}/{p.findings_total}
                                   </span>
                                 </td>
@@ -1545,6 +1751,7 @@ export function App() {
                                       setActiveProgramId(p.id);
                                     }}
                                   >
+                                    <IconPlus size={13} />
                                     {t(lang, "spawnCaseBtn")}
                                   </button>
                                 </td>
@@ -1558,19 +1765,23 @@ export function App() {
                 </>
               )}
 
-              {/* CROSS-CASE FINDINGS */}
+              {/* CROSS-CASE FINDINGS LIBRARY */}
               {page === "findings" && (
                 <div className="panel">
                   <h3>
-                    {t(lang, "titleFindings")} ({filteredFindings.length} / {allFindings.length})
+                    <span>
+                      {t(lang, "titleFindings")} ({filteredFindings.length} / {allFindings.length})
+                    </span>
                     <div className="row" style={{ gap: 6 }}>
-                      <input
-                        className="input input-compact"
-                        style={{ width: 220 }}
-                        placeholder={`${t(lang, "search")}…`}
-                        value={findingQuery}
-                        onChange={(e) => setFindingQuery(e.target.value)}
-                      />
+                      <div className="search-input-wrap" style={{ width: 220 }}>
+                        <IconSearch size={13} />
+                        <input
+                          className="input input-compact"
+                          placeholder={`${t(lang, "search")}…`}
+                          value={findingQuery}
+                          onChange={(e) => setFindingQuery(e.target.value)}
+                        />
+                      </div>
                       {["all", "critical", "high", "medium", "low", "info"].map((sev) => (
                         <button
                           key={sev}
@@ -1578,6 +1789,7 @@ export function App() {
                           className={`filter-chip ${findingSev === sev ? "active" : ""}`}
                           onClick={() => setFindingSev(sev)}
                         >
+                          {sev !== "all" && <span className={`sev-dot ${severityDotClass(sev)}`} />}
                           {sev === "all" ? t(lang, "all") : sev}
                         </button>
                       ))}
@@ -1587,7 +1799,7 @@ export function App() {
                     <div className="empty">{t(lang, "noFindingsYet")}</div>
                   ) : (
                     <div className="table-wrap">
-                      <table>
+                      <table className="compact-table">
                         <thead>
                           <tr>
                             <th>{t(lang, "colCase")}</th>
@@ -1610,16 +1822,16 @@ export function App() {
                                 setActiveCaseId(case_id);
                               }}
                             >
-                              <td className="mono td-nowrap" style={{ color: "var(--cyan)" }}>
-                                {case_id}
+                              <td className="mono td-nowrap">
+                                <strong>{case_id}</strong>
                               </td>
                               <td className="td-nowrap">
                                 <span
                                   className={`badge ${
-                                    finding.status === "signed"
+                                    finding.status === "signed" || finding.status === "verified"
                                       ? "b-green"
-                                      : finding.status === "verified"
-                                        ? "b-cyan"
+                                      : finding.status === "rejected"
+                                        ? "b-red"
                                         : "b-amber"
                                   }`}
                                 >
@@ -1627,13 +1839,20 @@ export function App() {
                                 </span>
                               </td>
                               <td className="td-nowrap">
-                                <span className="badge b-red">{finding.severity_candidate}</span>
+                                <span className="sev-indicator">
+                                  <span
+                                    className={`sev-dot ${severityDotClass(
+                                      finding.severity_candidate
+                                    )}`}
+                                  />
+                                  {finding.severity_candidate}
+                                </span>
                               </td>
                               <td className="td-nowrap">
-                                <span className="badge b-violet">{finding.class}</span>
+                                <span className="badge">{finding.class}</span>
                               </td>
                               <td>{finding.title}</td>
-                              <td className="mono td-cmd">{finding.target}</td>
+                              <td className="mono td-cmd text-secondary">{finding.target}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1643,32 +1862,37 @@ export function App() {
                 </div>
               )}
 
-              {/* MIND PALACE (SEARCH + PUBLISH + REVOKE) */}
+              {/* MIND PALACE */}
               {page === "mind_palace" && (
                 <div className="panel">
                   <h3>
-                    {t(lang, "palaceTitle")} ({mpHits.length})
+                    <span>
+                      {t(lang, "palaceTitle")} ({mpHits.length})
+                    </span>
                     <div className="row" style={{ gap: 6 }}>
-                      <input
-                        className="input input-compact"
-                        style={{ width: 220 }}
-                        placeholder={t(lang, "palaceSearchPlaceholder")}
-                        value={mpSearch}
-                        onChange={(e) => setMpSearch(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (
-                            e.key === "Enter" &&
-                            !e.nativeEvent.isComposing &&
-                            e.keyCode !== 229
-                          ) {
-                            api
-                              .listMindPalace(mpSearch || undefined)
-                              .then((r) => setMpHits(r.hits))
-                              .catch((err) => setFormMsg((err as Error).message));
-                          }
-                        }}
-                      />
+                      <div className="search-input-wrap" style={{ width: 220 }}>
+                        <IconSearch size={13} />
+                        <input
+                          className="input input-compact"
+                          placeholder={t(lang, "palaceSearchPlaceholder")}
+                          value={mpSearch}
+                          onChange={(e) => setMpSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === "Enter" &&
+                              !e.nativeEvent.isComposing &&
+                              e.keyCode !== 229
+                            ) {
+                              api
+                                .listMindPalace(mpSearch || undefined)
+                                .then((r) => setMpHits(r.hits))
+                                .catch((err) => setFormMsg((err as Error).message));
+                            }
+                          }}
+                        />
+                      </div>
                       <button
+                        type="button"
                         className="btn btn-sm"
                         onClick={() =>
                           api
@@ -1680,21 +1904,25 @@ export function App() {
                         {t(lang, "search")}
                       </button>
                       <button
+                        type="button"
                         className="btn btn-primary btn-sm"
                         onClick={() => setShowMpForm((v) => !v)}
                       >
-                        {showMpForm ? t(lang, "cancel") : t(lang, "palaceNewCard")}
+                        {showMpForm ? (
+                          t(lang, "cancel")
+                        ) : (
+                          <>
+                            <IconPlus size={13} />
+                            {t(lang, "palaceNewCard")}
+                          </>
+                        )}
                       </button>
                     </div>
                   </h3>
 
                   {showMpForm && (
-                    <form
-                      onSubmit={handlePublishMindPalace}
-                      className="panel"
-                      style={{ background: "var(--bg-elev)", marginBottom: 14 }}
-                    >
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
+                    <form onSubmit={handlePublishMindPalace} className="panel panel-elevated">
+                      <div className="grid-auto">
                         <div className="form-field">
                           <label>{t(lang, "mpTitle")}</label>
                           <input
@@ -1745,7 +1973,7 @@ export function App() {
                           onChange={(e) => setMpMechanism(e.target.value)}
                         />
                       </div>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10 }}>
+                      <div className="grid-auto">
                         <div className="form-field">
                           <label>{t(lang, "mpInvariant")}</label>
                           <input
@@ -1773,6 +2001,7 @@ export function App() {
                         </div>
                       </div>
                       <button className="btn btn-primary btn-sm" type="submit">
+                        <IconCheck size={13} />
                         {t(lang, "save")}
                       </button>
                     </form>
@@ -1782,7 +2011,7 @@ export function App() {
                     <div className="empty">{t(lang, "palaceEmpty")}</div>
                   ) : (
                     <div className="table-wrap">
-                      <table>
+                      <table className="compact-table">
                         <thead>
                           <tr>
                             <th>{t(lang, "colCard")}</th>
@@ -1796,17 +2025,19 @@ export function App() {
                         <tbody>
                           {mpHits.map((h) => (
                             <tr key={h.id}>
-                              <td className="mono">{h.title}</td>
+                              <td className="mono">
+                                <strong>{h.title}</strong>
+                              </td>
                               <td className="td-nowrap">
-                                <span className="badge b-violet">{h.class}</span>
+                                <span className="badge">{h.class}</span>
                               </td>
                               <td>{h.mechanism}</td>
-                              <td>{h.invariant_pattern}</td>
+                              <td className="text-secondary">{h.invariant_pattern}</td>
                               <td>
                                 {h.tags.map((tg) => (
                                   <span
                                     key={tg}
-                                    className="badge b-muted"
+                                    className="badge"
                                     style={{ marginRight: 4, marginBottom: 2 }}
                                   >
                                     {tg}
@@ -1815,6 +2046,7 @@ export function App() {
                               </td>
                               <td className="td-nowrap">
                                 <button
+                                  type="button"
                                   className="btn btn-sm btn-danger"
                                   onClick={async () => {
                                     try {
@@ -1843,19 +2075,31 @@ export function App() {
                 <>
                   <div className="panel">
                     <h3>
-                      {t(lang, "providersTitle")} ({providers.length})
+                      <span>
+                        {t(lang, "providersTitle")} ({providers.length})
+                      </span>
                     </h3>
                     {provTestResult && (
                       <div
-                        className={`alert-strip ${provTestResult.ok ? "alert-ok" : "alert-error"}`}
-                        style={{ marginBottom: 12, borderRadius: 8 }}
+                        className={`alert-strip alert-strip-inline ${
+                          provTestResult.ok ? "alert-ok" : "alert-error"
+                        }`}
                       >
-                        <span>
-                          {provTestResult.ok ? "✓ " : "✕ "}
-                          {provTestResult.msg}
+                        <span className="row" style={{ gap: 6 }}>
+                          {provTestResult.ok ? (
+                            <IconCheck size={14} />
+                          ) : (
+                            <IconAlertTriangle size={14} />
+                          )}
+                          <span>{provTestResult.msg}</span>
                         </span>
-                        <button className="btn-ghost-xs" onClick={() => setProvTestResult(null)}>
-                          ✕
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          aria-label={t(lang, "close")}
+                          onClick={() => setProvTestResult(null)}
+                        >
+                          <IconX size={13} />
                         </button>
                       </div>
                     )}
@@ -1877,7 +2121,7 @@ export function App() {
                                   <div className="cell-stack">
                                     <span className="row" style={{ gap: 6 }}>
                                       <strong>{p.name}</strong>
-                                      <span className="badge b-cyan">{p.kind}</span>
+                                      <span className="badge">{p.kind}</span>
                                       {p.web_intel && (
                                         <span className="badge b-green mono">{p.web_intel}</span>
                                       )}
@@ -1885,7 +2129,7 @@ export function App() {
                                     <span
                                       className="mono cell-sub"
                                       title={p.base_url}
-                                      style={{ maxWidth: 260 }}
+                                      style={{ maxWidth: 280 }}
                                     >
                                       {p.base_url}
                                     </span>
@@ -1900,7 +2144,7 @@ export function App() {
                                   </div>
                                 </td>
                                 <td className="td-nowrap">
-                                  <span className="badge b-muted mono">{p.api_key || "—"}</span>
+                                  <span className="badge mono">{p.api_key || "—"}</span>
                                 </td>
                                 <td className="td-nowrap">
                                   <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
@@ -1910,6 +2154,7 @@ export function App() {
                                       disabled={provTestingId === p.id}
                                       onClick={() => void handleTestProviderRow(p)}
                                     >
+                                      <IconActivity size={13} />
                                       {provTestingId === p.id
                                         ? t(lang, "testingConn")
                                         : t(lang, "testConnBtn")}
@@ -1926,6 +2171,7 @@ export function App() {
                                       type="button"
                                       onClick={() => void handleDeleteProvider(p.id)}
                                     >
+                                      <IconTrash size={13} />
                                       {t(lang, "delete")}
                                     </button>
                                   </div>
@@ -1938,7 +2184,7 @@ export function App() {
                     )}
 
                     <div className="row" style={{ marginBottom: 12, gap: 6 }}>
-                      <span style={{ fontSize: 12, color: "var(--text-dim)" }}>
+                      <span className="text-secondary" style={{ fontSize: 12 }}>
                         {t(lang, "quickPresets")}
                       </span>
                       {PROVIDER_PRESETS.map((pre) => (
@@ -1963,13 +2209,7 @@ export function App() {
                     </div>
 
                     <form onSubmit={handleSaveProvider}>
-                      <div
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                          gap: 10,
-                        }}
-                      >
+                      <div className="grid-auto">
                         <div className="form-field">
                           <label>{t(lang, "provNameLabel")}</label>
                           <input
@@ -2055,6 +2295,7 @@ export function App() {
                           disabled={provTestingId === "__form__"}
                           onClick={() => void handleTestProviderForm()}
                         >
+                          <IconActivity size={13} />
                           {provTestingId === "__form__"
                             ? t(lang, "testingConn")
                             : t(lang, "testConnBtn")}
@@ -2077,12 +2318,14 @@ export function App() {
 
                   <div className="panel">
                     <h3>
-                      {t(lang, "mcpTitle")} ({mcpServers.length} {t(lang, "mcpServersUnit")} ·{" "}
-                      {mcpTools.length} {t(lang, "mcpToolsUnit")})
+                      <span>
+                        {t(lang, "mcpTitle")} ({mcpServers.length} {t(lang, "mcpServersUnit")} ·{" "}
+                        {mcpTools.length} {t(lang, "mcpToolsUnit")})
+                      </span>
                     </h3>
                     {mcpServers.length > 0 && (
                       <div className="table-wrap" style={{ marginBottom: 12 }}>
-                        <table>
+                        <table className="compact-table">
                           <thead>
                             <tr>
                               <th>{t(lang, "colServer")}</th>
@@ -2094,15 +2337,18 @@ export function App() {
                           <tbody>
                             {mcpServers.map((s) => (
                               <tr key={s.name}>
-                                <td className="mono td-nowrap">{s.name}</td>
+                                <td className="mono td-nowrap">
+                                  <strong>{s.name}</strong>
+                                </td>
                                 <td className="mono td-nowrap">{s.command}</td>
-                                <td className="mono td-cmd">{s.args.join(" ")}</td>
+                                <td className="mono td-cmd text-secondary">{s.args.join(" ")}</td>
                                 <td className="td-nowrap">
                                   <button
                                     className="btn btn-sm btn-danger"
                                     type="button"
                                     onClick={() => void handleDeleteMcp(s.name)}
                                   >
+                                    <IconTrash size={13} />
                                     {t(lang, "remove")}
                                   </button>
                                 </td>
@@ -2117,7 +2363,7 @@ export function App() {
                         {mcpTools.map((tool) => (
                           <span
                             key={`${tool.server}:${tool.name}`}
-                            className="badge b-violet"
+                            className="badge mono"
                             style={{ marginRight: 6, marginBottom: 4 }}
                           >
                             {tool.server}:{tool.name}
@@ -2126,13 +2372,7 @@ export function App() {
                       </div>
                     )}
                     <form onSubmit={handleAddMcp}>
-                      <div
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-                          gap: 10,
-                        }}
-                      >
+                      <div className="grid-auto">
                         <div className="form-field">
                           <label>{t(lang, "mcpServerNameLabel")}</label>
                           <input
@@ -2162,6 +2402,7 @@ export function App() {
                         </div>
                       </div>
                       <button className="btn btn-primary" type="submit">
+                        <IconPlus size={14} />
                         {t(lang, "connectMcp")}
                       </button>
                     </form>

@@ -1,17 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { t, type Lang } from "../i18n";
-import { DEFAULT_WEB_INTEL_POLICY } from "../types";
-import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
 import { canonicalTargetKey, formatTargetLabel, parseTargetSpec } from "../targetUtils";
-import type {
-  AssetProgramSnapshot,
-  AuthProfileEntry,
-  DiscoveredAsset,
-  SandboxMode,
-  TargetSpec,
-  WebIntelPolicy,
+import {
+  DEFAULT_WEB_INTEL_POLICY,
+  type AssetProgramSnapshot,
+  type AuthProfileEntry,
+  type DiscoveredAsset,
+  type SandboxMode,
+  type TargetSpec,
+  type WebIntelPolicy,
 } from "../types";
+import {
+  IconAlertTriangle,
+  IconArrowLeft,
+  IconCheck,
+  IconChevronRight,
+  IconCopy,
+  IconFileText,
+  IconLayers,
+  IconPlus,
+  IconRefresh,
+  IconTrash,
+  IconX,
+  Switch,
+} from "./Icons";
+import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
+
+function severityDotClass(sev?: string): string {
+  const s = (sev || "").toLowerCase();
+  if (s === "critical" || s === "high") return s;
+  if (s === "medium") return "medium";
+  if (s === "low") return "low";
+  return "info";
+}
 
 function parseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
   if (!raw || !raw.trim()) return [];
@@ -189,10 +211,11 @@ export function ProgramWorkbench({
   if (!snap) {
     return (
       <div className="content">
-        <button className="btn btn-sm" onClick={onBack}>
-          ← {t(lang, "backToDashboard")}
+        <button type="button" className="btn btn-sm" onClick={onBack}>
+          <IconArrowLeft size={14} />
+          {t(lang, "backToDashboard")}
         </button>
-        <p style={{ color: "var(--text-dim)", marginTop: 14 }}>
+        <p className="text-secondary" style={{ marginTop: 14 }}>
           {error ? `Error: ${error}` : t(lang, "loadingPlatform")}
         </p>
       </div>
@@ -210,37 +233,95 @@ export function ProgramWorkbench({
     if (preset === "src") {
       return lang === "zh"
         ? [
-            { title: "OSINT 资产测绘：收集企业主域名、子域名、关联云存储及对外暴露系统并纳入 Scope", priority: 90 },
-            { title: "全量基础与认证面审计：排查敏感配置/信息泄露、前端硬编码密钥与弱加密、登录枚举/会话缺陷、CORS/重定向及组件安全", priority: 80 },
-            { title: "全量深度漏洞挖掘：覆盖注入/XSS/SSRF/文件上传、未授权接口、多角色越权与业务逻辑缺陷，高/中/低危随发现随取证入库", priority: 70 },
+            {
+              title:
+                "OSINT 资产测绘：收集企业主域名、子域名、关联云存储及对外暴露系统并纳入 Scope",
+              priority: 90,
+            },
+            {
+              title:
+                "全量基础与认证面审计：排查敏感配置/信息泄露、前端硬编码密钥与弱加密、登录枚举/会话缺陷、CORS/重定向及组件安全",
+              priority: 80,
+            },
+            {
+              title:
+                "全量深度漏洞挖掘：覆盖注入/XSS/SSRF/文件上传、未授权接口、多角色越权与业务逻辑缺陷，高/中/低危随发现随取证入库",
+              priority: 70,
+            },
           ]
         : [
-            { title: "OSINT discovery: enumerate domains, subdomains, and linked cloud assets into Scope", priority: 90 },
-            { title: "Pre-auth & config audit: info leaks, hardcoded JS keys/crypto, auth enumeration, session/CORS/redirect flaws", priority: 80 },
-            { title: "Full-spectrum vuln testing: injection/XSS/SSRF, unauthenticated APIs, IDOR, and business logic (log all severities)", priority: 70 },
+            {
+              title:
+                "OSINT discovery: enumerate domains, subdomains, and linked cloud assets into Scope",
+              priority: 90,
+            },
+            {
+              title:
+                "Pre-auth & config audit: info leaks, hardcoded JS keys/crypto, auth enumeration, session/CORS/redirect flaws",
+              priority: 80,
+            },
+            {
+              title:
+                "Full-spectrum vuln testing: injection/XSS/SSRF, unauthenticated APIs, IDOR, and business logic (log all severities)",
+              priority: 70,
+            },
           ];
     }
     if (preset === "web") {
       return lang === "zh"
         ? [
-            { title: "全量攻击面测绘：梳理接口路由、前端 JS 包密钥/加密逻辑、配置暴露面与认证会话机制", priority: 90 },
-            { title: "全量漏洞验证：覆盖信息泄露、配置缺陷、认证枚举、CORS/重定向、注入/XSS/SSRF、越权与业务逻辑", priority: 80 },
-            { title: "全等级实时取证入库：将所有已验证的高/中/低危安全问题即时通过 Truth Gate #2 提交可复现报告", priority: 70 },
+            {
+              title: "全量攻击面测绘：梳理接口路由、前端 JS 包密钥/加密逻辑、配置暴露面与认证会话机制",
+              priority: 90,
+            },
+            {
+              title:
+                "全量漏洞验证：覆盖信息泄露、配置缺陷、认证枚举、CORS/重定向、注入/XSS/SSRF、越权与业务逻辑",
+              priority: 80,
+            },
+            {
+              title:
+                "全等级实时取证入库：将所有已验证的高/中/低危安全问题即时通过 Truth Gate #2 提交可复现报告",
+              priority: 70,
+            },
           ]
         : [
-            { title: "Full surface mapping: API routes, JS bundle secrets/crypto, config exposure, and session mechanics", priority: 90 },
-            { title: "Comprehensive vuln testing: info leaks, misconfigs, auth/enumeration, CORS/redirect, injection/XSS/SSRF, IDOR & logic", priority: 80 },
-            { title: "Immediate multi-severity reporting: submit deterministic PoCs for all confirmed High/Medium/Low findings", priority: 70 },
+            {
+              title:
+                "Full surface mapping: API routes, JS bundle secrets/crypto, config exposure, and session mechanics",
+              priority: 90,
+            },
+            {
+              title:
+                "Comprehensive vuln testing: info leaks, misconfigs, auth/enumeration, CORS/redirect, injection/XSS/SSRF, IDOR & logic",
+              priority: 80,
+            },
+            {
+              title:
+                "Immediate multi-severity reporting: submit deterministic PoCs for all confirmed High/Medium/Low findings",
+              priority: 70,
+            },
           ];
     }
     return lang === "zh"
       ? [
-          { title: "白盒全量审计：梳理鉴权中间件、硬编码凭证/密钥、安全配置缺陷与危险 Sink", priority: 90 },
+          {
+            title: "白盒全量审计：梳理鉴权中间件、硬编码凭证/密钥、安全配置缺陷与危险 Sink",
+            priority: 90,
+          },
           { title: "黑白盒联动验证：逐一复现高/中/低危全等级漏洞并提交确定性证据包", priority: 75 },
         ]
       : [
-          { title: "Comprehensive white-box audit: auth middleware, hardcoded secrets, misconfigs, and dangerous sinks", priority: 90 },
-          { title: "Live verification: validate and report confirmed vulnerabilities across all severity tiers", priority: 75 },
+          {
+            title:
+              "Comprehensive white-box audit: auth middleware, hardcoded secrets, misconfigs, and dangerous sinks",
+            priority: 90,
+          },
+          {
+            title:
+              "Live verification: validate and report confirmed vulnerabilities across all severity tiers",
+            priority: 75,
+          },
         ];
   }
 
@@ -434,7 +515,9 @@ export function ProgramWorkbench({
   }
 
   async function handleDeleteWholeProgram() {
-    if (!window.confirm(`${t(lang, "deleteProgramConfirm")}\n\nAsset: ${program.name} (${program.id})`)) {
+    if (
+      !window.confirm(`${t(lang, "deleteProgramConfirm")}\n\nAsset: ${program.name} (${program.id})`)
+    ) {
       return;
     }
     try {
@@ -447,51 +530,47 @@ export function ProgramWorkbench({
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
+    <div className="wb-root">
       <div className="wb-header">
         <div className="wb-header-row">
-          <div className="topbar-title" style={{ flex: 1 }}>
-            <button className="btn btn-sm td-nowrap" onClick={onBack}>
-              ← {t(lang, "backToDashboard")}
+          <div className="wb-breadcrumb">
+            <button type="button" className="btn btn-sm td-nowrap" onClick={onBack}>
+              <IconArrowLeft size={13} />
+              {t(lang, "backToDashboard")}
             </button>
-            <h1>
-              <span style={{ color: "var(--cyan)", fontWeight: 700 }}>🏢 {program.name}</span>
-              <span className="mono" style={{ color: "var(--text-muted)", marginLeft: 8, fontSize: 12.5 }}>
-                ({program.id})
-              </span>
-              {program.description && (
-                <span style={{ color: "var(--text-dim)", marginLeft: 10, fontWeight: 400, fontSize: 13 }}>
-                  · {program.description}
-                </span>
-              )}
-            </h1>
+            <span className="wb-sep">/</span>
+            <IconLayers size={14} className="text-secondary" />
+            <span className="td-nowrap" style={{ fontWeight: 600, fontSize: 13.5 }}>
+              {program.name}
+            </span>
+            <span className="badge mono">{program.id}</span>
+            {program.description && <span className="wb-objective">· {program.description}</span>}
           </div>
-          <div className="row" style={{ gap: 6 }}>
-            <span className="badge b-cyan">
+          <div className="wb-telemetry-group">
+            <span className="badge mono">
               {overview.cases_count} Cases · {overview.targets_count} Scope
             </span>
-            <span className="badge b-violet">
-              {overview.product_models_count}M · {overview.primitives_count}P · {overview.dead_ends_count}D
+            <span className="badge mono">
+              {overview.product_models_count}M · {overview.primitives_count}P ·{" "}
+              {overview.dead_ends_count}D
             </span>
-            <span className="badge b-green">
+            <span className={`badge ${overview.findings_verified > 0 ? "b-green" : "b-muted"}`}>
               {overview.findings_verified}/{overview.findings_total} {t(lang, "colFindings")}
             </span>
-            <label
-              className={`toggle-chip ${includeSecretsExport ? "on" : ""}`}
+            <span className="wb-divider-v" />
+            <Switch
+              size="sm"
+              checked={includeSecretsExport}
+              onChange={setIncludeSecretsExport}
+              label={lang === "zh" ? "含凭证" : "Secrets"}
               title={
                 lang === "zh"
-                  ? "默认已自动脱敏 Cookie / Authorization / Set-Cookie；勾选后导出未脱敏完整会话凭证（请勿直接外发）"
-                  : "Credentials are redacted by default; check to include live cookies/tokens"
+                  ? "默认已自动脱敏 Cookie / Authorization / Set-Cookie；开启后导出未脱敏完整会话凭证（请勿直接外发）"
+                  : "Credentials are redacted by default; enable to include live cookies/tokens"
               }
-            >
-              <input
-                type="checkbox"
-                checked={includeSecretsExport}
-                onChange={(e) => setIncludeSecretsExport(e.target.checked)}
-              />
-              {lang === "zh" ? "含未脱敏凭证" : "Include Secrets"}
-            </label>
+            />
             <button
+              type="button"
               className="btn btn-sm btn-primary"
               onClick={async () => {
                 try {
@@ -507,107 +586,130 @@ export function ProgramWorkbench({
                 }
               }}
             >
-              📄 {lang === "zh" ? "导出资产汇总报告" : "Export Asset Report"}
+              <IconFileText size={13} />
+              {lang === "zh" ? "导出汇总报告" : "Export Report"}
             </button>
-            <button className="btn btn-sm" onClick={() => void refresh()}>
-              ↻ {t(lang, "refresh")}
+            <button
+              type="button"
+              className="btn btn-sm btn-icon"
+              title={t(lang, "refresh")}
+              aria-label={t(lang, "refresh")}
+              onClick={() => void refresh()}
+            >
+              <IconRefresh size={14} />
             </button>
-            <button className="btn btn-sm btn-danger" onClick={() => void handleDeleteWholeProgram()}>
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              onClick={() => void handleDeleteWholeProgram()}
+            >
+              <IconTrash size={13} />
               {t(lang, "delete")}
             </button>
           </div>
         </div>
+      </div>
 
-        <div className="tab-bar" style={{ padding: "4px 0 0", background: "transparent", borderBottom: "none" }}>
-          {(
+      <div className="tab-bar">
+        {(
+          [
+            ["cases", t(lang, "progTabCases"), String(cases.length)],
             [
-              ["cases", `${t(lang, "progTabCases")} (${cases.length})`],
-              [
-                "scope",
-                `${t(lang, "progTabScope")} (${targetEntries.length} + ${discoveredList.length} OSINT)`,
-              ],
-              [
-                "cognition",
-                `${t(lang, "progTabCognition")} (${
-                  overview.product_models_count + overview.primitives_count + findings.length
-                })`,
-              ],
-              ["vault", `${t(lang, "progTabVault")} (${authProfiles.length})`],
-            ] as Array<[ProgramTab, string]>
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              className={`tab-btn ${tab === id ? "active" : ""}`}
-              onClick={() => selectTab(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+              "scope",
+              t(lang, "progTabScope"),
+              `${targetEntries.length}+${discoveredList.length}`,
+            ],
+            [
+              "cognition",
+              t(lang, "progTabCognition"),
+              String(overview.product_models_count + overview.primitives_count + findings.length),
+            ],
+            ["vault", t(lang, "progTabVault"), String(authProfiles.length)],
+          ] as Array<[ProgramTab, string, string]>
+        ).map(([id, label, count]) => (
+          <button
+            key={id}
+            type="button"
+            className={`tab-btn ${tab === id ? "active" : ""}`}
+            onClick={() => selectTab(id)}
+          >
+            <span>{label}</span>
+            <span className="tab-count">{count}</span>
+          </button>
+        ))}
       </div>
 
       {error && (
         <div className="alert-strip alert-error">
-          <span>{error}</span>
-          <button className="btn-ghost-xs" onClick={() => setError(null)}>
-            ✕
+          <span className="row" style={{ gap: 6 }}>
+            <IconAlertTriangle size={14} />
+            <span>{error}</span>
+          </span>
+          <button type="button" className="btn-ghost-xs" onClick={() => setError(null)}>
+            <IconX size={13} />
           </button>
         </div>
       )}
       {notice && (
         <div className="alert-strip alert-ok">
-          <span>✓ {notice}</span>
-          <button className="btn-ghost-xs" onClick={() => setNotice(null)}>
-            ✕
+          <span className="row" style={{ gap: 6 }}>
+            <IconCheck size={14} />
+            <span>{notice}</span>
+          </span>
+          <button type="button" className="btn-ghost-xs" onClick={() => setNotice(null)}>
+            <IconX size={13} />
           </button>
         </div>
       )}
 
       <div className="content">
         {progReport && (
-          <div className="panel" style={{ borderColor: "rgba(56, 189, 248, 0.45)" }}>
+          <div className="panel panel-elevated">
             <h3>
-              <span>
-                📄 {lang === "zh" ? "资产级 SRC 汇总报告（含原始 HTTP 证据包）" : "Consolidated Asset Report"}
+              <span className="row" style={{ gap: 6 }}>
+                <IconFileText size={14} />
+                <span>
+                  {lang === "zh"
+                    ? "资产级 SRC 汇总报告（含原始 HTTP 证据包）"
+                    : "Consolidated Asset Report"}
+                </span>
               </span>
               <div className="row" style={{ gap: 6 }}>
                 <button
+                  type="button"
                   className="btn btn-sm"
                   onClick={() => {
                     void navigator.clipboard?.writeText(progReport.text);
                     flash(lang === "zh" ? "报告已复制到剪贴板" : "Copied report");
                   }}
                 >
+                  <IconCopy size={13} />
                   {lang === "zh" ? "复制 Markdown" : "Copy"}
                 </button>
-                <button className="btn btn-sm" onClick={() => setProgReport(null)}>
-                  ✕
+                <button
+                  type="button"
+                  className="btn btn-sm btn-icon"
+                  aria-label={t(lang, "close")}
+                  onClick={() => setProgReport(null)}
+                >
+                  <IconX size={13} />
                 </button>
               </div>
             </h3>
-            <pre
-              className="mono"
-              style={{
-                maxHeight: 340,
-                overflow: "auto",
-                background: "var(--bg-deep)",
-                padding: 12,
-                borderRadius: 6,
-                fontSize: 12,
-                whiteSpace: "pre-wrap",
-              }}
-            >
-              {progReport.text}
-            </pre>
+            <pre className="pre-box">{progReport.text}</pre>
           </div>
         )}
+
         {/* TAB 1: MOUNTED CASES + QUICK SPAWN */}
         {tab === "cases" && (
           <>
             <div className="panel">
               <h3>
-                <span>+ {t(lang, "spawnCaseUnderProgram")}</span>
-                <span className="badge b-cyan">{t(lang, "sharedCognitionTitle").split("（")[0]}</span>
+                <span className="row" style={{ gap: 6 }}>
+                  <IconPlus size={14} />
+                  <span>{t(lang, "spawnCaseUnderProgram")}</span>
+                </span>
+                <span className="badge">{t(lang, "sharedCognitionTitle").split("（")[0]}</span>
               </h3>
               <form onSubmit={handleSpawnCase}>
                 <div className="form-field">
@@ -626,7 +728,7 @@ export function ProgramWorkbench({
                             )
                           }
                         >
-                          {active ? "✓ " : ""}
+                          {active && <IconCheck size={12} />}
                           {formatTargetLabel(spec)}
                         </button>
                       );
@@ -680,13 +782,7 @@ export function ProgramWorkbench({
                   </div>
                 </div>
 
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-                    gap: 10,
-                  }}
-                >
+                <div className="grid-auto">
                   <div className="form-field">
                     <label>{t(lang, "goalPresetsLabel")}</label>
                     <select
@@ -746,26 +842,35 @@ export function ProgramWorkbench({
                 />
                 {webIntel && (
                   <div className="row" style={{ marginTop: 8 }}>
-                    <label className={`toggle-chip ${webIntelAsDefault ? "on" : ""}`}>
-                      <input
-                        type="checkbox"
-                        checked={webIntelAsDefault}
-                        onChange={(e) => setWebIntelAsDefault(e.target.checked)}
-                      />
-                      {t(lang, "webIntelSaveAsProgramDefault")}
-                    </label>
+                    <Switch
+                      size="sm"
+                      checked={webIntelAsDefault}
+                      onChange={setWebIntelAsDefault}
+                      label={t(lang, "webIntelSaveAsProgramDefault")}
+                    />
                   </div>
                 )}
 
-                <button className="btn btn-primary" type="submit" disabled={spawningCase}>
-                  {spawningCase ? t(lang, "running") : t(lang, "createAndEnter")}
-                </button>
+                <div style={{ marginTop: 12 }}>
+                  <button className="btn btn-primary" type="submit" disabled={spawningCase}>
+                    {spawningCase ? (
+                      t(lang, "running")
+                    ) : (
+                      <>
+                        {t(lang, "createAndEnter")}
+                        <IconChevronRight size={14} />
+                      </>
+                    )}
+                  </button>
+                </div>
               </form>
             </div>
 
             <div className="panel">
               <h3>
-                {t(lang, "progTabCases")} ({cases.length})
+                <span>
+                  {t(lang, "progTabCases")} ({cases.length})
+                </span>
               </h3>
               {cases.length === 0 ? (
                 <div className="empty">{t(lang, "noCasesYet")}</div>
@@ -798,23 +903,24 @@ export function ProgramWorkbench({
                             onClick={() => onOpenCase(c.case_id, "exec")}
                           >
                             <td className="td-nowrap">
-                              <span
-                                className="row mono"
-                                style={{ gap: 6, flexWrap: "nowrap", color: "var(--cyan)" }}
-                              >
+                              <span className="row mono" style={{ gap: 6, flexWrap: "nowrap" }}>
                                 <span className={`pulse-dot ${running ? "live" : ""}`} />
-                                {c.case_id}
+                                <strong>{c.case_id}</strong>
                               </span>
                             </td>
-                            <td className="mono td-cmd" style={{ maxWidth: 220 }}>
+                            <td className="mono td-cmd text-secondary" style={{ maxWidth: 220 }}>
                               {focusText}
                             </td>
                             <td className="td-cmd">{c.objective}</td>
-                            <td className="mono td-nowrap">
+                            <td className="mono td-nowrap text-secondary">
                               {c.primitives_count}P / {c.open_gaps_count}G
                             </td>
                             <td className="td-nowrap">
-                              <span className="badge b-green">
+                              <span
+                                className={`badge ${
+                                  c.findings_verified > 0 ? "b-green" : "b-muted"
+                                }`}
+                              >
                                 {c.findings_verified}/{c.findings_total}
                               </span>
                             </td>
@@ -831,6 +937,7 @@ export function ProgramWorkbench({
                                   }
                                 }}
                               >
+                                <IconTrash size={13} />
                                 {t(lang, "delete")}
                               </button>
                             </td>
@@ -850,12 +957,14 @@ export function ProgramWorkbench({
           <>
             <div className="panel">
               <h3>
-                {t(lang, "targetsManagerTitle")} ({targetEntries.length})
+                <span>
+                  {t(lang, "targetsManagerTitle")} ({targetEntries.length})
+                </span>
               </h3>
               <div className="row" style={{ gap: 6, marginBottom: 12 }}>
                 {targetEntries.map(([key, spec]) => (
                   <span key={key} className="target-pill mono">
-                    <span className="badge b-cyan">{spec.kind}</span>
+                    <span className="badge">{spec.kind}</span>
                     <span>{formatTargetLabel(spec)}</span>
                     <button
                       type="button"
@@ -863,15 +972,16 @@ export function ProgramWorkbench({
                       title={t(lang, "spawnCaseFromAsset")}
                       onClick={() => handlePrepareCaseForScopeTarget(key, spec)}
                     >
-                      ⚡
+                      <IconPlus size={12} />
                     </button>
                     {targetEntries.length > 1 && (
                       <button
                         type="button"
                         className="btn-ghost-xs"
+                        aria-label={t(lang, "remove")}
                         onClick={() => void handleRemoveProgramTarget(key)}
                       >
-                        ✕
+                        <IconX size={12} />
                       </button>
                     )}
                   </span>
@@ -919,11 +1029,12 @@ export function ProgramWorkbench({
                   className="btn btn-primary td-nowrap"
                   onClick={() => void handleAddProgramTarget()}
                 >
-                  + {t(lang, "add")}
+                  <IconPlus size={14} />
+                  {t(lang, "add")}
                 </button>
               </div>
               {addKind === "organization" && (
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8 }}>
+                <div className="grid-2" style={{ marginTop: 8 }}>
                   <input
                     className="input input-compact"
                     value={addAliases}
@@ -952,20 +1063,22 @@ export function ProgramWorkbench({
 
             <div className="panel">
               <h3>
-                {t(lang, "discoveredAssetsTitle")} ({discoveredList.length})
+                <span>
+                  {t(lang, "discoveredAssetsTitle")} ({discoveredList.length})
+                </span>
               </h3>
               {discoveredList.length === 0 ? (
                 <div className="empty">{t(lang, "noDiscoveredAssets")}</div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   {discoveredList.map((a) => (
-                    <div key={a.id} className="policy-item" style={{ gap: 10, flexWrap: "wrap" }}>
+                    <div key={a.id} className="policy-item" style={{ flexWrap: "wrap" }}>
                       <div style={{ flex: "1 1 260px", minWidth: 0 }}>
                         <div className="row" style={{ gap: 6 }}>
                           <span
                             className={`badge ${
                               a.status === "promoted"
-                                ? "b-cyan"
+                                ? "b-green"
                                 : a.status === "rejected"
                                   ? "b-red"
                                   : "b-amber"
@@ -973,13 +1086,11 @@ export function ProgramWorkbench({
                           >
                             {a.status}
                           </span>
-                          <span className="badge b-green">{a.confidence}</span>
-                          <span className="badge b-violet mono">{a.source}</span>
-                          <span className="mono" style={{ color: "var(--cyan)", fontWeight: 600 }}>
-                            {formatTargetLabel(a.target)}
-                          </span>
+                          <span className="badge">{a.confidence}</span>
+                          <span className="badge mono">{a.source}</span>
+                          <strong className="mono">{formatTargetLabel(a.target)}</strong>
                         </div>
-                        <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 4 }}>
+                        <div className="text-secondary" style={{ fontSize: 12, marginTop: 4 }}>
                           {a.attribution_evidence}
                         </div>
                       </div>
@@ -990,6 +1101,7 @@ export function ProgramWorkbench({
                             className="btn btn-sm btn-primary"
                             onClick={() => void handlePrepareCaseForDiscoveredAsset(a)}
                           >
+                            <IconPlus size={13} />
                             {t(lang, "spawnCaseFromAsset")}
                           </button>
                         )}
@@ -999,6 +1111,7 @@ export function ProgramWorkbench({
                             className="btn btn-sm btn-ok"
                             onClick={() => void handleDecideAsset(a.id, true)}
                           >
+                            <IconCheck size={13} />
                             {t(lang, "assetPromote")}
                           </button>
                         )}
@@ -1008,6 +1121,7 @@ export function ProgramWorkbench({
                             className="btn btn-sm btn-danger"
                             onClick={() => void handleDecideAsset(a.id, false)}
                           >
+                            <IconX size={13} />
                             {t(lang, "assetReject")}
                           </button>
                         )}
@@ -1020,12 +1134,12 @@ export function ProgramWorkbench({
           </>
         )}
 
-        {/* TAB 3: SHARED COGNITION (MODELS, INVARIANTS, PRIMITIVES, DEAD-ENDS) & FINDINGS */}
+        {/* TAB 3: SHARED COGNITION & FINDINGS */}
         {tab === "cognition" && (
           <>
             <div className="panel">
               <h3>{t(lang, "sharedCognitionTitle")}</h3>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+              <div className="grid-2">
                 <div>
                   <div className="stat-label" style={{ marginBottom: 6 }}>
                     ProductModels ({Object.keys(program.product_models).length}) & Invariants (
@@ -1043,14 +1157,14 @@ export function ProgramWorkbench({
                       {Object.values(program.product_models).map((pm) => {
                         const cur = pm.versions[String(pm.current_version)];
                         return (
-                          <div key={pm.id} className="chat-bubble" style={{ marginBottom: 8 }}>
+                          <div key={pm.id} className="cognition-card">
                             <strong className="mono">
                               {pm.id}@v{pm.current_version}
                             </strong>{" "}
-                            <span className="badge b-muted">{pm.target}</span>
+                            <span className="badge">{pm.target}</span>
                             {cur?.entries.map((e) => (
                               <div key={e.id} style={{ fontSize: 12, marginTop: 4 }}>
-                                <span className="badge b-violet">{e.kind}</span> {e.statement}
+                                <span className="badge">{e.kind}</span> {e.statement}
                               </div>
                             ))}
                           </div>
@@ -1059,7 +1173,7 @@ export function ProgramWorkbench({
                       {Object.values(program.invariants).map((inv) => {
                         const cur = inv.versions[String(inv.current_version)];
                         return (
-                          <div key={inv.id} className="chat-bubble" style={{ marginBottom: 6 }}>
+                          <div key={inv.id} className="cognition-card">
                             <span className="badge b-amber">
                               INV {inv.id}@v{inv.current_version}
                             </span>{" "}
@@ -1082,13 +1196,13 @@ export function ProgramWorkbench({
                   ) : (
                     <>
                       {Object.values(program.primitives).map((p) => (
-                        <div key={p.id} className="chat-bubble" style={{ marginBottom: 6 }}>
+                        <div key={p.id} className="cognition-card">
                           <span className="badge b-green">{p.kind}</span>{" "}
                           <strong className="mono">{p.id}</strong> ({p.target}) — {p.summary}
                         </div>
                       ))}
                       {Object.values(program.dead_ends).map((de) => (
-                        <div key={de.fingerprint} className="chat-bubble" style={{ marginBottom: 6 }}>
+                        <div key={de.fingerprint} className="cognition-card">
                           <span className="badge b-red">DEAD-END</span>{" "}
                           <span className="mono">{de.fingerprint}</span> ({de.target}) — {de.reason}
                         </div>
@@ -1101,7 +1215,9 @@ export function ProgramWorkbench({
 
             <div className="panel">
               <h3>
-                {t(lang, "colFindings")} ({findings.length})
+                <span>
+                  {t(lang, "colFindings")} ({findings.length})
+                </span>
               </h3>
               {findings.length === 0 ? (
                 <div className="empty">{t(lang, "noFindingsYet")}</div>
@@ -1124,17 +1240,34 @@ export function ProgramWorkbench({
                           style={{ cursor: "pointer" }}
                           onClick={() => onOpenCase(case_id, "findings", finding.id)}
                         >
-                          <td className="mono td-nowrap" style={{ color: "var(--cyan)" }}>
-                            {case_id}
+                          <td className="mono td-nowrap">
+                            <strong>{case_id}</strong>
                           </td>
                           <td className="td-nowrap">
-                            <span className="badge b-cyan">{finding.status}</span>
+                            <span
+                              className={`badge ${
+                                finding.status === "signed" || finding.status === "verified"
+                                  ? "b-green"
+                                  : finding.status === "rejected"
+                                    ? "b-red"
+                                    : "b-amber"
+                              }`}
+                            >
+                              {finding.status}
+                            </span>
                           </td>
                           <td className="td-nowrap">
-                            <span className="badge b-red">{finding.severity_candidate}</span>
+                            <span className="sev-indicator">
+                              <span
+                                className={`sev-dot ${severityDotClass(
+                                  finding.severity_candidate
+                                )}`}
+                              />
+                              {finding.severity_candidate}
+                            </span>
                           </td>
                           <td>{finding.title}</td>
-                          <td className="mono td-cmd">{finding.target}</td>
+                          <td className="mono td-cmd text-secondary">{finding.target}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1150,12 +1283,12 @@ export function ProgramWorkbench({
           <>
             <div className="panel">
               <h3>
-                {t(lang, "credVaultTitle")} ({authProfiles.length})
+                <span>
+                  {t(lang, "credVaultTitle")} ({authProfiles.length})
+                </span>
               </h3>
-              <p style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-dim)" }}>
-                {t(lang, "credVaultHint")}
-              </p>
-              <div className="target-add-row" style={{ marginBottom: 8, flexWrap: "nowrap" }}>
+              <p className="panel-subnote">{t(lang, "credVaultHint")}</p>
+              <div className="target-add-row" style={{ marginBottom: 8 }}>
                 <input
                   className="input mono"
                   style={{ flex: "0 0 130px" }}
@@ -1204,16 +1337,17 @@ export function ProgramWorkbench({
                     void persistSharedAuth([entry], false);
                   }}
                 >
-                  + {t(lang, "add")}
+                  <IconPlus size={14} />
+                  {t(lang, "add")}
                 </button>
               </div>
               {authProfiles.map((p) => (
                 <div key={p.id} className="policy-item" style={{ marginBottom: 6 }}>
                   <div className="row" style={{ gap: 6, flex: 1, minWidth: 0 }}>
-                    <span className="badge b-cyan mono">{p.role}</span>
-                    <span className="badge b-violet mono">{p.header_name}</span>
+                    <span className="badge mono">{p.role}</span>
+                    <span className="badge mono">{p.header_name}</span>
                     <span
-                      className="mono"
+                      className="mono text-secondary"
                       style={{
                         fontSize: 12,
                         overflow: "hidden",
@@ -1225,12 +1359,15 @@ export function ProgramWorkbench({
                       {p.header_value}
                     </span>
                     {p.notes && (
-                      <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>({p.notes})</span>
+                      <span className="muted" style={{ fontSize: 11.5 }}>
+                        ({p.notes})
+                      </span>
                     )}
                   </div>
                   <button
                     type="button"
-                    className="btn btn-sm btn-danger"
+                    className="btn btn-sm btn-danger btn-icon"
+                    aria-label={t(lang, "remove")}
                     onClick={async () => {
                       try {
                         await api.writeProgramSharedFile(
@@ -1247,7 +1384,7 @@ export function ProgramWorkbench({
                       }
                     }}
                   >
-                    ✕
+                    <IconX size={13} />
                   </button>
                 </div>
               ))}
@@ -1255,8 +1392,9 @@ export function ProgramWorkbench({
 
             <div className="panel">
               <h3>
-                {t(lang, "reconStateTitle")}
+                <span>{t(lang, "reconStateTitle")}</span>
                 <button
+                  type="button"
                   className="btn btn-primary btn-sm"
                   disabled={!reconDirty && !reconText.trim()}
                   onClick={async () => {
@@ -1282,6 +1420,7 @@ export function ProgramWorkbench({
                     }
                   }}
                 >
+                  <IconCheck size={13} />
                   {t(lang, "save")}
                 </button>
               </h3>

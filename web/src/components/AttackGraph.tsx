@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { t, type Lang } from "../i18n";
 import type { AttackGraphView } from "../types";
+import { IconX } from "./Icons";
 
 const LAYER_ORDER: Record<string, number> = {
   goal: 0,
@@ -16,22 +17,22 @@ const LAYER_ORDER: Record<string, number> = {
 };
 
 const NODE_COLOR: Record<string, string> = {
-  goal: "#14b8a6",
-  target: "#38bdf8",
-  product_model: "#818cf8",
-  invariant: "#a78bfa",
-  hypothesis: "#f59e0b",
-  primitive: "#22c55e",
-  gap: "#fb7185",
-  intent: "#06b6d4",
-  approval: "#f97316",
-  finding: "#ef4444",
+  goal: "#A1A1AA",
+  target: "#E4E4E7",
+  product_model: "#71717A",
+  invariant: "#A1A1AA",
+  hypothesis: "#F59E0B",
+  primitive: "#10B981",
+  gap: "#F59E0B",
+  intent: "#A1A1AA",
+  approval: "#F59E0B",
+  finding: "#EF4444",
 };
 
 const ALL_KINDS = Object.keys(NODE_COLOR);
 
 export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lang }) {
-  const [zoom, setZoom] = useState(0.9);
+  const [zoom, setZoom] = useState(0.92);
   const [dragging, setDragging] = useState(false);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const dragOrigin = useRef({ mx: 0, my: 0, sl: 0, st: 0 });
@@ -106,7 +107,7 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
   }
   const sortedCols = Array.from(rawLayers.keys()).sort((a, b) => a - b);
 
-  const colWidth = 212;
+  const colWidth = 216;
   const rowHeight = 72;
   const numCols = Math.max(sortedCols.length, 1);
   const maxRows = Math.max(...Array.from(rawLayers.values()).map((v) => v.length), 1);
@@ -143,11 +144,7 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
               <button
                 key={kind}
                 type="button"
-                className={`filter-chip ${active ? "active" : ""}`}
-                style={{
-                  borderColor: active ? color : undefined,
-                  color: active ? color : undefined,
-                }}
+                className={`filter-chip mono ${active ? "active" : ""}`}
                 onClick={() =>
                   setHiddenKinds((prev) => ({
                     ...prev,
@@ -161,44 +158,48 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
             );
           })}
         </div>
-        <div className="row" style={{ gap: 6 }}>
-          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+        <div className="row" style={{ gap: 8 }}>
+          <span className="muted" style={{ fontSize: 11.5 }}>
             {t(lang, "graphClickHint")}
           </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.15).toFixed(2))))}
-          >
-            −
-          </button>
-          <span className="badge b-muted mono">{Math.round(zoom * 100)}%</span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setZoom((z) => Math.min(1.9, Number((z + 0.15).toFixed(2))))}
-          >
-            +
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              const stageW = stageRef.current?.clientWidth || 640;
-              const fit = Math.max(0.62, Math.min(1, Number(((stageW - 16) / width).toFixed(2))));
-              setZoom(fit);
-              if (stageRef.current) {
-                stageRef.current.scrollLeft = 0;
-                stageRef.current.scrollTop = 0;
-              }
-              setSelectedId(null);
-            }}
-          >
-            {t(lang, "graphFit")}
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => setZoom(1)}>
-            100%
-          </button>
+          <div className="graph-zoom-dock">
+            <button
+              type="button"
+              className="btn-ghost-xs mono"
+              onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.15).toFixed(2))))}
+            >
+              −
+            </button>
+            <span className="mono text-secondary" style={{ fontSize: 11, minWidth: 36, textAlign: "center" }}>
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              type="button"
+              className="btn-ghost-xs mono"
+              onClick={() => setZoom((z) => Math.min(1.9, Number((z + 0.15).toFixed(2))))}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-xs"
+              onClick={() => {
+                const stageW = stageRef.current?.clientWidth || 640;
+                const fit = Math.max(0.62, Math.min(1, Number(((stageW - 16) / width).toFixed(2))));
+                setZoom(fit);
+                if (stageRef.current) {
+                  stageRef.current.scrollLeft = 0;
+                  stageRef.current.scrollTop = 0;
+                }
+                setSelectedId(null);
+              }}
+            >
+              {t(lang, "graphFit")}
+            </button>
+            <button type="button" className="btn-ghost-xs mono" onClick={() => setZoom(1)}>
+              100%
+            </button>
+          </div>
         </div>
       </div>
 
@@ -239,36 +240,46 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
             }}
           >
             <defs>
-              <pattern id="tac-grid" width="28" height="28" patternUnits="userSpaceOnUse">
-                <path
-                  d="M 28 0 L 0 0 0 28"
-                  fill="none"
-                  stroke="rgba(56,189,248,0.06)"
-                  strokeWidth="1"
-                />
+              <pattern id="obsidian-dots" width="18" height="18" patternUnits="userSpaceOnUse">
+                <circle cx="2" cy="2" r="1" fill="#27272A" />
               </pattern>
-              <marker id="holmes-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
-                <path d="M0,0 L7,3 L0,6 Z" fill="#5d7291" />
+              <marker
+                id="holmes-arrow"
+                markerWidth="7"
+                markerHeight="7"
+                refX="6"
+                refY="2.5"
+                orient="auto"
+              >
+                <path d="M0,0 L6,2.5 L0,5 Z" fill="#52525B" />
               </marker>
-              <marker id="holmes-arrow-hi" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
-                <path d="M0,0 L7,3 L0,6 Z" fill="#38bdf8" />
+              <marker
+                id="holmes-arrow-hi"
+                markerWidth="7"
+                markerHeight="7"
+                refX="6"
+                refY="2.5"
+                orient="auto"
+              >
+                <path d="M0,0 L6,2.5 L0,5 Z" fill="#F4F4F5" />
               </marker>
             </defs>
 
-            <rect width={width} height={height} fill="url(#tac-grid)" />
+            <rect width={width} height={height} fill="url(#obsidian-dots)" />
 
             <g>
               {visibleEdges.map((e, idx) => {
                 const p1 = pos.get(e.from);
                 const p2 = pos.get(e.to);
                 if (!p1 || !p2) return null;
-                const x1 = p1.x + 88;
+                const x1 = p1.x + 90;
                 const y1 = p1.y;
-                const x2 = p2.x - 88;
+                const x2 = p2.x - 90;
                 const y2 = p2.y;
                 const dx = Math.max(36, Math.abs(x2 - x1) * 0.45);
                 const pathD = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-                const isLit = !highlightedIds || (highlightedIds.has(e.from) && highlightedIds.has(e.to));
+                const isLit =
+                  !highlightedIds || (highlightedIds.has(e.from) && highlightedIds.has(e.to));
                 const mx = (x1 + x2) / 2;
                 const my = (y1 + y2) / 2;
                 return (
@@ -276,15 +287,18 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
                     <path
                       d={pathD}
                       fill="none"
-                      stroke={highlightedIds && isLit ? "#38bdf8" : "#334a6b"}
-                      strokeWidth={highlightedIds && isLit ? 2.2 : 1.5}
-                      markerEnd={highlightedIds && isLit ? "url(#holmes-arrow-hi)" : "url(#holmes-arrow)"}
+                      stroke={highlightedIds && isLit ? "#F4F4F5" : "#3F3F46"}
+                      strokeWidth={highlightedIds && isLit ? 1.8 : 1.2}
+                      markerEnd={
+                        highlightedIds && isLit ? "url(#holmes-arrow-hi)" : "url(#holmes-arrow)"
+                      }
                     />
                     <text
                       x={mx}
-                      y={my - 6}
-                      fill={highlightedIds && isLit ? "#7dd3fc" : "#64748b"}
-                      fontSize="10"
+                      y={my - 5}
+                      fill={highlightedIds && isLit ? "#E4E4E7" : "#71717A"}
+                      fontSize="9.5"
+                      fontFamily='var(--mono)'
                       textAnchor="middle"
                     >
                       <title>{e.relation}</title>
@@ -297,7 +311,7 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
               {visibleNodes.map((n) => {
                 const p = pos.get(n.id);
                 if (!p) return null;
-                const color = NODE_COLOR[n.kind] || "#8ea1bd";
+                const color = NODE_COLOR[n.kind] || "#A1A1AA";
                 const label = n.label.length > 23 ? `${n.label.slice(0, 22)}…` : n.label;
                 const isSelected = selectedId === n.id;
                 const isLit = !highlightedIds || highlightedIds.has(n.id);
@@ -305,7 +319,7 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
                   <g
                     key={n.id}
                     data-graph-node="true"
-                    transform={`translate(${p.x - 88}, ${p.y - 24})`}
+                    transform={`translate(${p.x - 90}, ${p.y - 24})`}
                     opacity={isLit ? 1 : 0.22}
                     style={{ cursor: "pointer" }}
                     onClick={(ev) => {
@@ -314,18 +328,25 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
                     }}
                   >
                     <rect
-                      width={176}
+                      width={180}
                       height={48}
-                      rx={8}
-                      fill={isSelected ? "#16243a" : "#0e1522"}
-                      stroke={isSelected ? "#38bdf8" : color}
-                      strokeWidth={isSelected ? 2.4 : 1.5}
+                      rx={6}
+                      fill={isSelected ? "#16161A" : "#111114"}
+                      stroke={isSelected ? "#F4F4F5" : "#27272A"}
+                      strokeWidth={isSelected ? 1.8 : 1}
                     />
-                    <rect width={4} height={48} rx={2} fill={color} />
-                    <text x={12} y={17} fill={color} fontSize="9.5" fontWeight="700">
+                    <rect x={0.5} y={1} width={3} height={46} rx={1.5} fill={color} />
+                    <text
+                      x={11}
+                      y={17}
+                      fill={color}
+                      fontSize="9"
+                      fontWeight="600"
+                      fontFamily="var(--mono)"
+                    >
                       {n.kind.toUpperCase()} · {n.status}
                     </text>
-                    <text x={12} y={35} fill="#e6edf7" fontSize="11.5">
+                    <text x={11} y={34} fill="#F4F4F5" fontSize="11.2">
                       {label}
                     </text>
                   </g>
@@ -337,33 +358,31 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
 
         {selectedNode && (
           <div className="graph-inspector">
-            <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+            <div className="row-between" style={{ marginBottom: 10 }}>
               <strong>{t(lang, "graphInspector")}</strong>
               <button
                 type="button"
                 className="btn-ghost-xs"
+                aria-label={t(lang, "close")}
                 onClick={() => setSelectedId(null)}
               >
-                ✕
+                <IconX size={13} />
               </button>
             </div>
-            <div style={{ marginBottom: 10 }}>
-              <span
-                className="badge"
-                style={{
-                  color: NODE_COLOR[selectedNode.kind],
-                  borderColor: NODE_COLOR[selectedNode.kind],
-                  background: "rgba(56,189,248,0.08)",
-                }}
-              >
+            <div className="row" style={{ gap: 6, marginBottom: 10 }}>
+              <span className="badge mono">
+                <span
+                  className="sev-dot"
+                  style={{ background: NODE_COLOR[selectedNode.kind] || "#A1A1AA" }}
+                />
                 {selectedNode.kind}
-              </span>{" "}
-              <span className="badge b-muted">{selectedNode.status}</span>
+              </span>
+              <span className="badge mono">{selectedNode.status}</span>
             </div>
             <div style={{ fontWeight: 600, marginBottom: 6, wordBreak: "break-word" }}>
               {selectedNode.label}
             </div>
-            <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 12 }}>
+            <div className="mono muted" style={{ fontSize: 11, marginBottom: 12 }}>
               ID: {selectedNode.id}
             </div>
 
@@ -371,7 +390,9 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
               {t(lang, "graphUpstream")} ({incomingEdges.length})
             </div>
             {incomingEdges.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 10 }}>—</div>
+              <div className="muted" style={{ fontSize: 12, marginBottom: 10 }}>
+                —
+              </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 5, marginBottom: 12 }}>
                 {incomingEdges.map((e, i) => {
@@ -383,7 +404,7 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
                       className="graph-link-btn"
                       onClick={() => setSelectedId(e.from)}
                     >
-                      <span className="badge b-muted">{e.relation}</span>
+                      <span className="badge mono">{e.relation}</span>
                       <span className="mono" style={{ fontSize: 11.5 }}>
                         {src?.label || e.from}
                       </span>
@@ -397,7 +418,9 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
               {t(lang, "graphDownstream")} ({outgoingEdges.length})
             </div>
             {outgoingEdges.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>—</div>
+              <div className="muted" style={{ fontSize: 12 }}>
+                —
+              </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                 {outgoingEdges.map((e, i) => {
@@ -409,7 +432,7 @@ export function AttackGraph({ graph, lang }: { graph: AttackGraphView; lang: Lan
                       className="graph-link-btn"
                       onClick={() => setSelectedId(e.to)}
                     >
-                      <span className="badge b-cyan">{e.relation}</span>
+                      <span className="badge mono">{e.relation}</span>
                       <span className="mono" style={{ fontSize: 11.5 }}>
                         {dst?.label || e.to}
                       </span>

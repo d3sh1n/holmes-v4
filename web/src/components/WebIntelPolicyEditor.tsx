@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { t, type Lang } from "../i18n";
 import type { WebIntelPolicy } from "../types";
+import { IconChevronRight, Switch } from "./Icons";
 
 const splitList = (text: string) =>
   text
@@ -74,38 +75,33 @@ export function WebIntelPolicyEditor({
   const [expanded, setExpanded] = useState(false);
   const patch = (part: Partial<WebIntelPolicy>) => onChange({ ...value, ...part });
   return (
-    <div style={{ marginTop: 10, marginBottom: 0 }}>
-      <div className="row" style={{ marginTop: 0, alignItems: "center", flexWrap: "wrap" }}>
-        <label className={`toggle-chip ${value.enabled ? "on" : ""}`}>
-          <input
-            type="checkbox"
-            disabled={disabled}
-            checked={value.enabled}
-            onChange={(e) => patch({ enabled: e.target.checked })}
-          />
-          {t(lang, "webIntelEnabledLabel")}
-        </label>
+    <div className="web-intel-editor">
+      <div className="row">
+        <Switch
+          disabled={disabled}
+          checked={value.enabled}
+          onChange={(enabled) => patch({ enabled })}
+          label={t(lang, "webIntelEnabledLabel")}
+        />
         <button
           type="button"
-          className="btn btn-sm btn-ghost-xs"
+          className="btn-ghost-xs"
           onClick={() => setExpanded((open) => !open)}
           aria-expanded={expanded}
         >
+          <IconChevronRight
+            size={13}
+            style={{
+              transform: expanded ? "rotate(90deg)" : "none",
+              transition: "transform 0.12s ease",
+            }}
+          />
           {expanded ? t(lang, "webIntelHideDetails") : t(lang, "webIntelShowDetails")}
         </button>
       </div>
-      <div className="mono" style={{ fontSize: 11, opacity: 0.7, marginTop: 6 }}>
-        {t(lang, "webIntelHint")}
-      </div>
+      <div className="mono web-intel-hint">{t(lang, "webIntelHint")}</div>
       {expanded && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            gap: 12,
-            marginTop: 10,
-          }}
-        >
+        <div className="web-intel-grid">
           <div className="form-field" style={{ marginBottom: 0 }}>
             <label>{t(lang, "webIntelAllowedDomainsLabel")}</label>
             <DomainListInput
@@ -169,34 +165,28 @@ export function WebIntelPolicyEditor({
               }
             />
           </div>
-          <div className="row" style={{ gridColumn: "1 / -1", marginTop: 0, flexWrap: "wrap" }}>
-            <label className={`toggle-chip ${value.enable_x_search ? "on" : ""}`}>
-              <input
-                type="checkbox"
-                disabled={disabled}
-                checked={value.enable_x_search}
-                onChange={(e) => patch({ enable_x_search: e.target.checked })}
-              />
-              {t(lang, "webIntelXSearchLabel")}
-            </label>
-            <label className={`toggle-chip ${value.allow_local_exec_after_intel ? "on" : ""}`}>
-              <input
-                type="checkbox"
-                disabled={disabled}
-                checked={value.allow_local_exec_after_intel}
-                onChange={(e) => patch({ allow_local_exec_after_intel: e.target.checked })}
-              />
-              {t(lang, "webIntelExecAfterLabel")}
-            </label>
-            <label className={`toggle-chip ${value.allow_auto_write_after_intel ? "on" : ""}`}>
-              <input
-                type="checkbox"
-                disabled={disabled}
-                checked={value.allow_auto_write_after_intel}
-                onChange={(e) => patch({ allow_auto_write_after_intel: e.target.checked })}
-              />
-              {t(lang, "webIntelAutoWriteLabel")}
-            </label>
+          <div className="web-intel-switches">
+            <Switch
+              size="sm"
+              disabled={disabled}
+              checked={value.enable_x_search}
+              onChange={(enable_x_search) => patch({ enable_x_search })}
+              label={t(lang, "webIntelXSearchLabel")}
+            />
+            <Switch
+              size="sm"
+              disabled={disabled}
+              checked={value.allow_local_exec_after_intel}
+              onChange={(allow_local_exec_after_intel) => patch({ allow_local_exec_after_intel })}
+              label={t(lang, "webIntelExecAfterLabel")}
+            />
+            <Switch
+              size="sm"
+              disabled={disabled}
+              checked={value.allow_auto_write_after_intel}
+              onChange={(allow_auto_write_after_intel) => patch({ allow_auto_write_after_intel })}
+              label={t(lang, "webIntelAutoWriteLabel")}
+            />
           </div>
         </div>
       )}

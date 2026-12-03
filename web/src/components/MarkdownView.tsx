@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { t, type Lang } from "../i18n";
+import { IconCheck, IconCopy } from "./Icons";
 
 interface Block {
   type: "code" | "text";
@@ -72,6 +73,7 @@ function CodeBlock({ code, codeLang, lang }: { code: string; codeLang: string; l
             setTimeout(() => setCopied(false), 1500);
           }}
         >
+          {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
           {copied ? t(lang, "copied") : t(lang, "copy")}
         </button>
       </div>
@@ -100,7 +102,7 @@ export function MarkdownView({ text, lang }: { text: string; lang: Lang }) {
           <div key={bIdx} className="md-text-block">
             {lines.map((line, lIdx) => {
               const trimmed = line.trim();
-              if (!trimmed) return <div key={lIdx} style={{ height: 5 }} />;
+              if (!trimmed) return <div key={lIdx} className="md-spacer" />;
               if (trimmed === "---" || trimmed === "***") {
                 return <hr key={lIdx} className="md-hr" />;
               }
@@ -128,7 +130,7 @@ export function MarkdownView({ text, lang }: { text: string; lang: Lang }) {
               if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
                 return (
                   <div key={lIdx} className="md-li">
-                    <span className="md-bullet">▸</span>
+                    <span className="md-bullet-dot" aria-hidden="true" />
                     <span>{renderInline(trimmed.slice(2))}</span>
                   </div>
                 );

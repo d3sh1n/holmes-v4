@@ -1,28 +1,59 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api, downloadTextFile, subscribeCaseStream } from "../api";
 import { t, type Lang } from "../i18n";
-import { DEFAULT_WEB_INTEL_POLICY } from "../types";
 import { formatTargetLabel, parseTargetSpec } from "../targetUtils";
-import type {
-  AssetProgramOverview,
-  AuthProfileEntry,
-  BoundaryPolicy,
-  CaseOverview,
-  CaseSnapshot,
-  CaseTraceReport,
-  Finding,
-  Goal,
-  GoalStatus,
-  ProviderConfig,
-  RiskTier,
-  TargetSpec,
-  TokenUsageSnapshot,
+import {
+  DEFAULT_WEB_INTEL_POLICY,
+  type AssetProgramOverview,
+  type AuthProfileEntry,
+  type BoundaryPolicy,
+  type CaseOverview,
+  type CaseSnapshot,
+  type CaseTraceReport,
+  type Finding,
+  type Goal,
+  type GoalStatus,
+  type ProviderConfig,
+  type RiskTier,
+  type TargetSpec,
+  type TokenUsageSnapshot,
 } from "../types";
 import { ArtifactDrawer } from "./ArtifactDrawer";
-import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
-import { EndpointLedger } from "./EndpointLedger";
 import { AttackGraph } from "./AttackGraph";
+import { EndpointLedger } from "./EndpointLedger";
+import {
+  IconActivity,
+  IconAlertTriangle,
+  IconArrowLeft,
+  IconBrainCircuit,
+  IconCheck,
+  IconChevronRight,
+  IconCode,
+  IconCompass,
+  IconCopy,
+  IconCornerDownRight,
+  IconFileText,
+  IconFolderGit,
+  IconGitBranch,
+  IconGlobe,
+  IconLayers,
+  IconLock,
+  IconPause,
+  IconPlay,
+  IconPlus,
+  IconRefresh,
+  IconSearch,
+  IconSend,
+  IconShieldAlert,
+  IconSliders,
+  IconSparkles,
+  IconSquare,
+  IconTerminal,
+  IconX,
+  Switch,
+} from "./Icons";
 import { MarkdownView } from "./MarkdownView";
+import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
 
 export type WorkbenchTab =
   | "exec"
@@ -47,6 +78,14 @@ const RISK_ACTION_CLASSES = [
   "out_of_scope_egress",
   "destructive_op",
 ] as const;
+
+function severityDotClass(sev?: string): string {
+  const s = (sev || "").toLowerCase();
+  if (s === "critical" || s === "high") return s;
+  if (s === "medium") return "medium";
+  if (s === "low") return "low";
+  return "info";
+}
 
 /**
  * Derive a safe `METHOD https://host/*` approval pattern from an approval summary (#19, #41.2).
@@ -184,6 +223,26 @@ export function CaseWorkbench({
   });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Draggable 1px split handle state
+  const [chatPaneWidth, setChatPaneWidth] = useState<number>(332);
+  const [splitDragging, setSplitDragging] = useState<boolean>(false);
+  const splitStartRef = useRef<{ x: number; w: number }>({ x: 0, w: 332 });
+
+  useEffect(() => {
+    if (!splitDragging) return;
+    const onMove = (e: MouseEvent) => {
+      const next = Math.min(620, Math.max(270, splitStartRef.current.w + (e.clientX - splitStartRef.current.x)));
+      setChatPaneWidth(next);
+    };
+    const onUp = () => setSplitDragging(false);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [splitDragging]);
 
   // Mission options
   const [selectedProvider, setSelectedProvider] = useState(providers[0]?.id || "");
@@ -663,10 +722,11 @@ export function CaseWorkbench({
   if (!snap) {
     return (
       <div className="content">
-        <button className="btn" onClick={onBack}>
-          ← {t(lang, "backToCases")}
+        <button type="button" className="btn btn-sm" onClick={onBack}>
+          <IconArrowLeft size={14} />
+          {t(lang, "backToCases")}
         </button>
-        <p style={{ color: "var(--text-dim)", marginTop: 14 }}>
+        <p className="text-secondary" style={{ marginTop: 14 }}>
           {error ? `Error: ${error}` : t(lang, "loadingCase")}
         </p>
       </div>
@@ -727,22 +787,44 @@ export function CaseWorkbench({
       if (traceKindFilter === "tool" && ev.kind === "llm_call") return false;
       if (traceKindFilter === "err" && !isErr) return false;
       if (!q) return true;
-      const hay = `${ev.actor_id || ""} ${ev.model || ""} ${ev.tool_name || ""} ${ev.args_preview || ""} ${
-        ev.error || ""
-      } ${ev.error_preview || ""}`.toLowerCase();
+      const hay = `${ev.actor_id || ""} ${ev.model || ""} ${ev.tool_name || ""} ${
+        ev.args_preview || ""
+      } ${ev.error || ""} ${ev.error_preview || ""}`.toLowerCase();
       return hay.includes(q);
     });
   })();
+
   const allCaseFindings = Object.values(snap.state.findings).sort(
     (a, b) => b.proposed_at_revision - a.proposed_at_revision
   );
   const activeFindings = allCaseFindings.filter((f) => f.status !== "rejected");
   const rejectedFindings = allCaseFindings.filter((f) => f.status === "rejected");
   const findings = showRejectedFindings ? allCaseFindings : activeFindings;
-  const repoTargets = Object.entries(snap.state.targets).filter(([, tSpec]) => tSpec.kind === "repo_path");
+  const repoTargets = Object.entries(snap.state.targets).filter(
+    ([, tSpec]) => tSpec.kind === "repo_path"
+  );
   const filteredWsFiles = wsFiles.filter((f) =>
     wsFileQuery.trim() ? f.toLowerCase().includes(wsFileQuery.trim().toLowerCase()) : true
   );
+
+  async function handleExportFormat(fmt: "md" | "json" | "sarif") {
+    const reqCaseId = caseId;
+    try {
+      const txt = await api.exportReport(reqCaseId, fmt, {
+        includeSecrets: exportIncludeSecrets,
+        includeRejected: showRejectedFindings,
+      });
+      if (activeCaseRef.current !== reqCaseId) return;
+      setReportState({
+        format: fmt,
+        text: typeof txt === "string" ? txt : JSON.stringify(txt, null, 2),
+      });
+    } catch (e) {
+      if (activeCaseRef.current === reqCaseId) {
+        setError((e as Error).message);
+      }
+    }
+  }
 
   async function handleSendChat() {
     if (!chatInput.trim()) return;
@@ -761,7 +843,9 @@ export function CaseWorkbench({
     try {
       await api.sendHint(caseId, null, chatInput.trim());
       setChatInput("");
-      flashNotice(lang === "zh" ? "已广播全局线索给所有 Worker" : "OperatorHint broadcast to Swarm");
+      flashNotice(
+        lang === "zh" ? "已广播全局线索给所有 Worker" : "OperatorHint broadcast to Swarm"
+      );
       await refresh();
     } catch (e) {
       setError((e as Error).message);
@@ -811,6 +895,44 @@ export function CaseWorkbench({
         enable_strategist: optStrategist,
         enable_proxy: optProxy,
       });
+      await refresh();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
+  async function handleToggleWebIntelQuick(nextEnabled: boolean) {
+    if (!snap) return;
+    setError(null);
+    try {
+      const latestSnap = await api.getCase(caseId);
+      const curWebIntel = latestSnap.state.policy.web_intel ?? DEFAULT_WEB_INTEL_POLICY;
+      const nextPolicy: BoundaryPolicy = {
+        ...latestSnap.state.policy,
+        web_intel: { ...curWebIntel, enabled: nextEnabled },
+      };
+      await api.updatePolicy(
+        caseId,
+        latestSnap.overview.revision,
+        nextPolicy,
+        `Operator ${nextEnabled ? "enabled" : "disabled"} Web Intel`,
+        false,
+        latestSnap.state.policy
+      );
+      if (!policyDirtyRef.current) {
+        setPolicyDraft(nextPolicy);
+        policyBaseRef.current = nextPolicy;
+      } else {
+        setPolicyDraft((prev) =>
+          prev
+            ? {
+                ...prev,
+                web_intel: { ...(prev.web_intel ?? DEFAULT_WEB_INTEL_POLICY), enabled: nextEnabled },
+              }
+            : nextPolicy
+        );
+      }
+      flashNotice(t(lang, "policySaved"));
       await refresh();
     } catch (e) {
       setError((e as Error).message);
@@ -1173,13 +1295,19 @@ export function CaseWorkbench({
     }
   }
 
+  const webIntelEnabled = Boolean(
+    (policyDraft ?? snap.state.policy).web_intel?.enabled
+  );
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
-      {/* Clean 2-Row Tactical Workbench Header */}
+    <div className="wb-root">
+      {/* Slim 2-Row Obsidian Workbench Header */}
       <div className="wb-header">
+        {/* Row 1: Breadcrumb & Live Telemetry + Export + Refresh */}
         <div className="wb-header-row">
-          <div className="topbar-title" style={{ flex: 1 }}>
+          <div className="wb-breadcrumb" title={`${snap.overview.case_id} · ${snap.overview.objective}`}>
             <button
+              type="button"
               className="btn btn-sm td-nowrap"
               onClick={() => {
                 if (returnToLabel) {
@@ -1191,63 +1319,65 @@ export function CaseWorkbench({
                 }
               }}
             >
-              ←{" "}
+              <IconArrowLeft size={13} />
               {returnToLabel
                 ? returnToLabel
                 : snap.program
-                  ? `🏢 ${snap.program.name}`
+                  ? snap.program.name
                   : t(lang, "backToCases")}
             </button>
-            <h1 title={`${snap.overview.case_id} · ${snap.overview.objective}`}>
-              <span className="mono" style={{ color: "var(--cyan)" }}>
-                {snap.overview.case_id}
-              </span>
-              {snap.state.focus_targets && snap.state.focus_targets.length > 0 && (
-                <span
-                  className="badge b-violet mono"
-                  style={{ marginLeft: 8, verticalAlign: "middle" }}
-                  title={snap.state.focus_targets.join(", ")}
-                >
-                  🎯 {snap.state.focus_targets[0]}
-                  {snap.state.focus_targets.length > 1
-                    ? ` +${snap.state.focus_targets.length - 1}`
-                    : ""}
-                </span>
-              )}
-              <span style={{ color: "var(--text-muted)", margin: "0 8px" }}>/</span>
-              <span style={{ fontWeight: 500, color: "var(--text)" }}>{snap.overview.objective}</span>
-            </h1>
-          </div>
-          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+
             {programs && programs.length > 1 && (
-              <select
-                className="select select-compact"
-                style={{ width: 138, maxWidth: 138 }}
-                title={t(lang, "moveProgramLabel")}
-                value={snap.state.program_id || ""}
-                onChange={async (e) => {
-                  const nextPid = e.target.value;
-                  if (!nextPid || nextPid === snap.state.program_id) return;
-                  try {
-                    await api.bindCaseProgram(
-                      caseId,
-                      nextPid,
-                      snap.state.focus_targets || []
-                    );
-                    await refresh();
-                  } catch (err) {
-                    setError((err as Error).message);
-                  }
-                }}
-              >
-                {programs.map((pr) => (
-                  <option key={pr.id} value={pr.id}>
-                    🏢 {pr.name}
-                  </option>
-                ))}
-              </select>
+              <>
+                <span className="wb-sep">/</span>
+                <select
+                  className="select select-compact"
+                  style={{ width: 132, maxWidth: 132 }}
+                  title={t(lang, "moveProgramLabel")}
+                  value={snap.state.program_id || ""}
+                  onChange={async (e) => {
+                    const nextPid = e.target.value;
+                    if (!nextPid || nextPid === snap.state.program_id) return;
+                    try {
+                      await api.bindCaseProgram(
+                        caseId,
+                        nextPid,
+                        snap.state.focus_targets || []
+                      );
+                      await refresh();
+                    } catch (err) {
+                      setError((err as Error).message);
+                    }
+                  }}
+                >
+                  {programs.map((pr) => (
+                    <option key={pr.id} value={pr.id}>
+                      {pr.name}
+                    </option>
+                  ))}
+                </select>
+              </>
             )}
-            <span className="badge b-muted mono">r{snap.overview.revision}</span>
+
+            <span className="wb-sep">/</span>
+            <span className="wb-case-id">{snap.overview.case_id}</span>
+            {snap.state.focus_targets && snap.state.focus_targets.length > 0 && (
+              <span
+                className="badge mono"
+                title={snap.state.focus_targets.join(", ")}
+              >
+                {snap.state.focus_targets[0]}
+                {snap.state.focus_targets.length > 1
+                  ? ` +${snap.state.focus_targets.length - 1}`
+                  : ""}
+              </span>
+            )}
+            <span className="wb-sep">·</span>
+            <span className="wb-objective">{snap.overview.objective}</span>
+          </div>
+
+          <div className="wb-telemetry-group">
+            <span className="badge mono">r{snap.overview.revision}</span>
             <span
               className={`badge ${
                 snap.overview.operational_state === "active"
@@ -1259,30 +1389,74 @@ export function CaseWorkbench({
             >
               {snap.overview.operational_state}
             </span>
-            <span className={`badge ${liveConnected ? "b-cyan" : "b-muted"}`}>
-              <span className={`pulse-dot ${liveConnected ? "live" : ""}`} />
-              {liveConnected ? t(lang, "sseLive").replace("● ", "") : t(lang, "sseOffline").replace("○ ", "")}
-            </span>
             {(tokenUsage.llm_calls > 0 || snap.mission_running) && (
               <span
-                className="badge b-violet mono"
+                className="badge mono"
                 title={`Input: ${tokenUsage.input_tokens} · Output: ${tokenUsage.output_tokens} · Calls: ${tokenUsage.llm_calls}`}
               >
-                {tokenUsage.input_tokens.toLocaleString()} in / {tokenUsage.output_tokens.toLocaleString()} out ·{" "}
-                {tokenUsage.llm_calls} calls
+                {tokenUsage.input_tokens.toLocaleString()} in /{" "}
+                {tokenUsage.output_tokens.toLocaleString()} out · {tokenUsage.llm_calls}c
               </span>
             )}
+            <span className="status-chip">
+              <span className={`pulse-dot ${liveConnected ? "live" : ""}`} />
+              <span>{liveConnected ? t(lang, "sseLive") : t(lang, "sseOffline")}</span>
+            </span>
+            <span className="wb-divider-v" />
+            <Switch
+              size="sm"
+              checked={exportIncludeSecrets}
+              onChange={setExportIncludeSecrets}
+              label={lang === "zh" ? "含凭证" : "Secrets"}
+              title={
+                lang === "zh"
+                  ? "默认脱敏 Cookie/Bearer/密钥；开启后在导出报告中保留原始凭证"
+                  : "Credentials are redacted by default; enable to include raw secrets in exported reports"
+              }
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void handleExportFormat("md")}
+            >
+              MD
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void handleExportFormat("json")}
+            >
+              JSON
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-icon"
+              title={t(lang, "refresh")}
+              aria-label={t(lang, "refresh")}
+              onClick={() => void refresh()}
+            >
+              <IconRefresh size={14} />
+            </button>
           </div>
         </div>
 
+        {/* Row 2: Mission Control Pod */}
         <div className="wb-header-row wb-controls-row">
-          <div className="row" style={{ gap: 6 }}>
+          <div className="row" style={{ gap: 10 }}>
             {!snap.mission_running ? (
               <>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void handleStartMission()}
+                >
+                  <IconPlay size={12} />
+                  {t(lang, "startMission")}
+                </button>
                 {providers.length > 0 ? (
                   <select
                     className="select select-compact"
-                    style={{ width: 210 }}
+                    style={{ width: 205 }}
                     value={selectedProvider}
                     onChange={(e) => setSelectedProvider(e.target.value)}
                   >
@@ -1299,36 +1473,35 @@ export function CaseWorkbench({
                     </button>
                   )
                 )}
-                <label className={`toggle-chip ${optSwarm ? "on" : ""}`}>
-                  <input
-                    type="checkbox"
-                    checked={optSwarm}
-                    onChange={(e) => setOptSwarm(e.target.checked)}
-                  />
-                  {t(lang, "optSwarm")}
-                </label>
-                <label className={`toggle-chip ${optStrategist ? "on" : ""}`}>
-                  <input
-                    type="checkbox"
-                    checked={optStrategist}
-                    onChange={(e) => setOptStrategist(e.target.checked)}
-                  />
-                  {t(lang, "optStrategist")}
-                </label>
-                <label className={`toggle-chip ${optProxy ? "on" : ""}`}>
-                  <input
-                    type="checkbox"
-                    checked={optProxy}
-                    onChange={(e) => setOptProxy(e.target.checked)}
-                  />
-                  {t(lang, "optProxy")}
-                </label>
-                <button className="btn btn-primary btn-sm" onClick={handleStartMission}>
-                  {t(lang, "startMission")}
-                </button>
+                <span className="wb-divider-v" />
+                <Switch
+                  size="sm"
+                  checked={optSwarm}
+                  onChange={setOptSwarm}
+                  label={t(lang, "optSwarm")}
+                />
+                <Switch
+                  size="sm"
+                  checked={optStrategist}
+                  onChange={setOptStrategist}
+                  label={t(lang, "optStrategist")}
+                />
+                <Switch
+                  size="sm"
+                  checked={optProxy}
+                  onChange={setOptProxy}
+                  label={t(lang, "optProxy")}
+                />
+                <Switch
+                  size="sm"
+                  checked={webIntelEnabled}
+                  onChange={(next) => void handleToggleWebIntelQuick(next)}
+                  label={lang === "zh" ? "漏洞情报" : "Web Intel"}
+                />
               </>
             ) : (
               <button
+                type="button"
                 className="btn btn-danger btn-sm"
                 onClick={async () => {
                   try {
@@ -1341,6 +1514,7 @@ export function CaseWorkbench({
                   }
                 }}
               >
+                <IconSquare size={12} />
                 {t(lang, "stopMission")}
               </button>
             )}
@@ -1348,17 +1522,28 @@ export function CaseWorkbench({
 
           <div className="row" style={{ gap: 6 }}>
             {pendingApprovals.length > 0 && (
-              <button className="btn btn-sm btn-amber" onClick={() => selectTab("approvals")}>
-                ⚠ {pendingApprovals.length} {t(lang, "approvalAlert")}
+              <button
+                type="button"
+                className="btn btn-sm btn-amber"
+                onClick={() => selectTab("approvals")}
+              >
+                <IconAlertTriangle size={13} />
+                {pendingApprovals.length} {t(lang, "approvalAlert")}
               </button>
             )}
             {pendingAssets.length > 0 && (
-              <button className="btn btn-sm btn-primary" onClick={() => selectTab("approvals")}>
-                ✦ {pendingAssets.length} {t(lang, "pendingAssetsAlert")}
+              <button
+                type="button"
+                className="btn btn-sm btn-amber"
+                onClick={() => selectTab("approvals")}
+              >
+                <IconCompass size={13} />
+                {pendingAssets.length} {t(lang, "pendingAssetsAlert")}
               </button>
             )}
             {snap.overview.operational_state === "active" ? (
               <button
+                type="button"
                 className="btn btn-sm"
                 onClick={async () => {
                   try {
@@ -1371,10 +1556,12 @@ export function CaseWorkbench({
                   }
                 }}
               >
+                <IconPause size={12} />
                 {t(lang, "pauseCase")}
               </button>
             ) : (
               <button
+                type="button"
                 className="btn btn-sm btn-ok"
                 onClick={async () => {
                   try {
@@ -1397,11 +1584,13 @@ export function CaseWorkbench({
                   }
                 }}
               >
+                <IconPlay size={12} />
                 {t(lang, "resumeCase")}
               </button>
             )}
             {snap.overview.operational_state !== "stopped" && (
               <button
+                type="button"
                 className="btn btn-sm btn-danger"
                 onClick={async () => {
                   try {
@@ -1417,9 +1606,6 @@ export function CaseWorkbench({
                 {t(lang, "stopCase")}
               </button>
             )}
-            <button className="btn btn-sm" onClick={() => void refresh()}>
-              ↻ {t(lang, "refresh")}
-            </button>
           </div>
         </div>
       </div>
@@ -1427,6 +1613,7 @@ export function CaseWorkbench({
       {error && (
         <div className="alert-strip alert-error">
           <span className="row" style={{ gap: 8 }}>
+            <IconAlertTriangle size={14} />
             <span>{error}</span>
             {providers.length === 0 &&
               error.toLowerCase().includes("provider") &&
@@ -1436,84 +1623,89 @@ export function CaseWorkbench({
                 </button>
               )}
           </span>
-          <button className="btn-ghost-xs" onClick={() => setError(null)}>
-            ✕
+          <button type="button" className="btn-ghost-xs" onClick={() => setError(null)}>
+            <IconX size={13} />
           </button>
         </div>
       )}
       {notice && (
         <div className="alert-strip alert-ok">
-          <span>✓ {notice}</span>
-          <button className="btn-ghost-xs" onClick={() => setNotice(null)}>
-            ✕
+          <span className="row" style={{ gap: 6 }}>
+            <IconCheck size={14} />
+            <span>{notice}</span>
+          </span>
+          <button type="button" className="btn-ghost-xs" onClick={() => setNotice(null)}>
+            <IconX size={13} />
           </button>
         </div>
       )}
-      {pendingApprovals.length > 0 && tab !== "approvals" && (() => {
-        const topApproval = pendingApprovals[0];
-        const topPattern = deriveSafeApprovalPattern(topApproval.summary);
-        return (
-          <div
-            className="alert-strip"
-            style={{
-              background: "rgba(245, 158, 11, 0.14)",
-              borderBottom: "1px solid rgba(245, 158, 11, 0.4)",
-              color: "var(--text)",
-              flexWrap: "wrap",
-              gap: 8,
-            }}
-          >
-            <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-              <span className="badge b-amber">⚠ {pendingApprovals.length} Pending</span>
-              <span className="mono" style={{ fontSize: 12 }}>
-                [{topApproval.action_class}] {topApproval.summary}
+      {pendingApprovals.length > 0 &&
+        tab !== "approvals" &&
+        (() => {
+          const topApproval = pendingApprovals[0];
+          const topPattern = deriveSafeApprovalPattern(topApproval.summary);
+          return (
+            <div className="alert-strip alert-amber" style={{ flexWrap: "wrap", gap: 8 }}>
+              <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <span className="badge b-amber">
+                  <IconAlertTriangle size={12} />
+                  {pendingApprovals.length} Pending
+                </span>
+                <span className="mono" style={{ fontSize: 12 }}>
+                  [{topApproval.action_class}] {topApproval.summary}
+                </span>
               </span>
-            </span>
-            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-              <button
-                className="btn btn-sm btn-ok"
-                disabled={Boolean(approvingIds[topApproval.id])}
-                onClick={() =>
-                  void handleApprove(topApproval.id, "once", topApproval.summary)
-                }
-              >
-                {t(lang, "approveOnce")}
-              </button>
-              {topPattern && (
+              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                 <button
-                  className="btn btn-sm btn-primary"
+                  type="button"
+                  className="btn btn-sm btn-ok"
                   disabled={Boolean(approvingIds[topApproval.id])}
-                  title={topPattern}
-                  onClick={() =>
-                    void handleApprove(topApproval.id, "pattern", topApproval.summary)
-                  }
+                  onClick={() => void handleApprove(topApproval.id, "once", topApproval.summary)}
                 >
-                  {lang === "zh"
-                    ? `放行模式 (${topPattern})`
-                    : `${t(lang, "approvePattern")} (${topPattern})`}
+                  {t(lang, "approveOnce")}
                 </button>
-              )}
-              <button
-                className="btn btn-sm btn-danger"
-                disabled={Boolean(approvingIds[topApproval.id])}
-                onClick={() =>
-                  void handleApprove(topApproval.id, "deny", topApproval.summary)
-                }
-              >
-                {t(lang, "denyAction")}
-              </button>
-              {pendingApprovals.length > 1 && (
-                <button className="btn btn-sm" onClick={() => selectTab("approvals")}>
-                  {lang === "zh" ? `查看全部 (${pendingApprovals.length})` : "View All"}
+                {topPattern && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={Boolean(approvingIds[topApproval.id])}
+                    title={topPattern}
+                    onClick={() =>
+                      void handleApprove(topApproval.id, "pattern", topApproval.summary)
+                    }
+                  >
+                    {lang === "zh"
+                      ? `放行模式 (${topPattern})`
+                      : `${t(lang, "approvePattern")} (${topPattern})`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={Boolean(approvingIds[topApproval.id])}
+                  onClick={() => void handleApprove(topApproval.id, "deny", topApproval.summary)}
+                >
+                  {t(lang, "denyAction")}
                 </button>
-              )}
+                {pendingApprovals.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => selectTab("approvals")}
+                  >
+                    {lang === "zh" ? `查看全部 (${pendingApprovals.length})` : "View All"}
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        );
-      })()}
+          );
+        })()}
 
-      <div className="workbench-content">
-        {/* Left Pane: Mission Chat & Mid-Run Steering */}
+      <div
+        className="workbench-content"
+        style={{ "--chat-pane-width": `${chatPaneWidth}px` } as CSSProperties}
+      >
+        {/* Left Pane: Lead Investigator Thread & Mid-Run Steering */}
         <div className="chat-pane">
           <div className="chat-pane-head">
             <strong>{t(lang, "chatHeader")}</strong>
@@ -1547,7 +1739,7 @@ export function CaseWorkbench({
                         {m.role.toUpperCase()}
                         {m.steering ? " · STEER" : ""}
                       </span>
-                      <span>{new Date(m.timestamp_ms).toLocaleTimeString()}</span>
+                      <span className="mono">{new Date(m.timestamp_ms).toLocaleTimeString()}</span>
                     </div>
                     {m.role === "system" ? (
                       <div style={{ whiteSpace: "pre-wrap" }}>{m.content}</div>
@@ -1562,7 +1754,7 @@ export function CaseWorkbench({
                       <span>{t(lang, "leadStreaming")}</span>
                       <span className="mono">live</span>
                     </div>
-                    <MarkdownView text={`${streamingText}▍`} lang={lang} />
+                    <MarkdownView text={`${streamingText}|`} lang={lang} />
                   </div>
                 )}
               </>
@@ -1592,85 +1784,266 @@ export function CaseWorkbench({
           )}
 
           <div className="chat-composer">
-            <textarea
-              className="textarea"
-              rows={3}
-              placeholder={t(lang, "chatPlaceholder")}
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                  void handleSendChat();
-                }
-              }}
-            />
-            <div className="row" style={{ justifyContent: "space-between" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={steeringMode}
-                  onChange={(e) => setSteeringMode(e.target.checked)}
-                />
-                {t(lang, "midRunSteer")}
-              </label>
-              <div className="row">
-                <button className="btn btn-sm" onClick={() => void handleSendHint()}>
-                  {t(lang, "broadcastHint")}
-                </button>
-                <button className="btn btn-primary btn-sm" onClick={() => void handleSendChat()}>
-                  {t(lang, "sendShortcut")}
-                </button>
+            <div className="chat-composer-box">
+              <textarea
+                className="chat-composer-textarea"
+                rows={3}
+                placeholder={t(lang, "chatPlaceholder")}
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                    void handleSendChat();
+                  }
+                }}
+              />
+              <div className="chat-composer-foot">
+                <div className="row" style={{ gap: 8 }}>
+                  <Switch
+                    size="sm"
+                    checked={steeringMode}
+                    onChange={setSteeringMode}
+                    label={t(lang, "midRunSteer")}
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => void handleSendHint()}
+                  >
+                    <IconPlus size={12} />
+                    {t(lang, "broadcastHint")}
+                  </button>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="kbd-hint">⌘↵</span>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void handleSendChat()}
+                  >
+                    <IconSend size={12} />
+                    {t(lang, "sendShortcut")}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Right Pane: 8-Tab Tactical Security Research Workspace */}
+        {/* 1px Draggable Vertical Split Handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          className={`wb-split-handle ${splitDragging ? "dragging" : ""}`}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            splitStartRef.current = { x: e.clientX, w: chatPaneWidth };
+            setSplitDragging(true);
+          }}
+        />
+
+        {/* Right Pane: 3-Domain Segmented Security Research Workspace */}
         <div className="right-pane">
-          <div className="tab-bar">
-            {(
-              [
-                ["exec", `${t(lang, "tabExec")} (${execSignalOnly ? signalExecCount : executions.length})`],
-                ["traffic", `${t(lang, "tabTraffic")} (${trafficSignalOnly ? signalTrafficCount : trafficExecs.length})`],
-                ["trace", t(lang, "tabTrace")],
-                ["workspace", t(lang, "tabWorkspace")],
-                [
-                  "cognition",
-                  lang === "zh"
-                    ? `${t(lang, "tabCognition")} (${goals.length}目标·${snap.overview.primitives_count}原语)`
-                    : `${t(lang, "tabCognition")} (${goals.length} Goals·${snap.overview.primitives_count}P)`,
-                ],
-                ["graph", t(lang, "tabGraph")],
-                ["endpoints", t(lang, "tabEndpoints")],
-                ["findings", `${t(lang, "tabFindings")} (${activeFindings.length})`],
-                [
-                  "approvals",
-                  `${t(lang, "tabApprovals")} (${pendingApprovals.length + pendingAssets.length})`,
-                ],
-              ] as Array<[Tab, string]>
-            ).map(([id, label]) => (
+          <div className="wb-domain-nav" role="tablist">
+            {/* Domain 1: Observe */}
+            <div className="wb-domain-group">
+              <span className="wb-domain-label">{lang === "zh" ? "观测" : "Observe"}</span>
               <button
-                key={id}
-                className={`tab-btn ${tab === id ? "active" : ""}`}
-                onClick={() => selectTab(id)}
+                type="button"
+                role="tab"
+                aria-selected={tab === "exec"}
+                className={`tab-btn ${tab === "exec" ? "active" : ""}`}
+                onClick={() => selectTab("exec")}
               >
-                {label}
+                <IconTerminal size={13} />
+                <span>{t(lang, "tabExec")}</span>
+                <span className="tab-count">
+                  {execSignalOnly ? signalExecCount : executions.length}
+                </span>
               </button>
-            ))}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "traffic"}
+                className={`tab-btn ${tab === "traffic" ? "active" : ""}`}
+                onClick={() => selectTab("traffic")}
+              >
+                <IconGlobe size={13} />
+                <span>{t(lang, "tabTraffic")}</span>
+                <span className="tab-count">
+                  {trafficSignalOnly ? signalTrafficCount : trafficExecs.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "trace"}
+                className={`tab-btn ${tab === "trace" ? "active" : ""}`}
+                onClick={() => selectTab("trace")}
+              >
+                <IconActivity size={13} />
+                <span>{t(lang, "tabTrace")}</span>
+              </button>
+            </div>
+
+            {/* Domain 2: Model */}
+            <div className="wb-domain-group">
+              <span className="wb-domain-label">{lang === "zh" ? "建模" : "Model"}</span>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "endpoints"}
+                className={`tab-btn ${tab === "endpoints" ? "active" : ""}`}
+                onClick={() => selectTab("endpoints")}
+              >
+                <IconCompass size={13} />
+                <span>{t(lang, "tabEndpoints")}</span>
+                {(snap.overview.endpoints_tracked ?? 0) > 0 && (
+                  <span className="tab-count">{snap.overview.endpoints_tracked}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "cognition"}
+                className={`tab-btn ${tab === "cognition" ? "active" : ""}`}
+                onClick={() => selectTab("cognition")}
+              >
+                <IconBrainCircuit size={13} />
+                <span>{t(lang, "tabCognition")}</span>
+                <span className="tab-count">
+                  {goals.length}/{snap.overview.primitives_count}P
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "graph"}
+                className={`tab-btn ${tab === "graph" ? "active" : ""}`}
+                onClick={() => selectTab("graph")}
+              >
+                <IconGitBranch size={13} />
+                <span>{t(lang, "tabGraph")}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "workspace"}
+                className={`tab-btn ${tab === "workspace" ? "active" : ""}`}
+                onClick={() => selectTab("workspace")}
+              >
+                <IconFolderGit size={13} />
+                <span>{t(lang, "tabWorkspace")}</span>
+              </button>
+            </div>
+
+            {/* Domain 3: Govern */}
+            <div className="wb-domain-group">
+              <span className="wb-domain-label">{lang === "zh" ? "治理" : "Govern"}</span>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "findings"}
+                className={`tab-btn ${tab === "findings" ? "active" : ""}`}
+                onClick={() => selectTab("findings")}
+              >
+                <IconShieldAlert size={13} />
+                <span>{t(lang, "tabFindings")}</span>
+                <span className="tab-count">{activeFindings.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "approvals"}
+                className={`tab-btn ${tab === "approvals" ? "active" : ""}`}
+                onClick={() => selectTab("approvals")}
+              >
+                <IconLock size={13} />
+                <span>{t(lang, "tabApprovals")}</span>
+                {pendingApprovals.length + pendingAssets.length > 0 ? (
+                  <>
+                    <span className="pulse-dot amber" />
+                    <span className="nav-count amber">
+                      {pendingApprovals.length + pendingAssets.length}
+                    </span>
+                  </>
+                ) : (
+                  <span className="tab-count">0</span>
+                )}
+              </button>
+            </div>
           </div>
 
           <div ref={tabBodyRef} className="tab-body">
             {pendingApprovals.length > 0 && tab !== "approvals" && (
               <div className="approval-banner">
-                <div>
-                  <strong>
-                    {t(lang, "riskGateBanner")} ({pendingApprovals.length})
-                  </strong>{" "}
-                  — <span className="mono">{pendingApprovals[0].summary}</span>
+                <div className="row" style={{ gap: 8 }}>
+                  <IconAlertTriangle size={14} style={{ color: "var(--sem-amber)" }} />
+                  <div>
+                    <strong>
+                      {t(lang, "riskGateBanner")} ({pendingApprovals.length})
+                    </strong>{" "}
+                    — <span className="mono">{pendingApprovals[0].summary}</span>
+                  </div>
                 </div>
-                <button className="btn btn-sm btn-primary" onClick={() => selectTab("approvals")}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => selectTab("approvals")}
+                >
                   {t(lang, "reviewApprove")}
+                  <IconChevronRight size={13} />
                 </button>
+              </div>
+            )}
+
+            {reportState && (
+              <div className="panel panel-elevated">
+                <h3>
+                  <span className="row" style={{ gap: 6 }}>
+                    <IconFileText size={14} />
+                    <span>
+                      {t(lang, "exportReportPreview")} ({reportState.format.toUpperCase()})
+                    </span>
+                  </span>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(reportState.text).catch(() => {});
+                        flashNotice(t(lang, "copied"));
+                      }}
+                    >
+                      <IconCopy size={13} />
+                      {t(lang, "copy")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => {
+                        const ext =
+                          reportState.format === "md"
+                            ? "md"
+                            : reportState.format === "sarif"
+                              ? "sarif.json"
+                              : "json";
+                        downloadTextFile(`${caseId}-report.${ext}`, reportState.text);
+                      }}
+                    >
+                      {t(lang, "download")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-icon"
+                      aria-label={t(lang, "close")}
+                      onClick={() => setReportState(null)}
+                    >
+                      <IconX size={13} />
+                    </button>
+                  </div>
+                </h3>
+                <div className="pre-box">{reportState.text}</div>
               </div>
             )}
 
@@ -1679,13 +2052,16 @@ export function CaseWorkbench({
               <>
                 <div className="panel">
                   <h3>
-                    {t(lang, "directShell")}
-                    <span className="badge b-cyan">{snap.state.policy.sandbox.mode}</span>
+                    <span className="row" style={{ gap: 6 }}>
+                      <IconTerminal size={14} className="text-secondary" />
+                      <span>{t(lang, "directShell")}</span>
+                    </span>
+                    <span className="badge mono">{snap.state.policy.sandbox.mode}</span>
                   </h3>
-                  <div className="row">
+                  <div className="shell-prompt-bar">
+                    <span className="shell-prompt-glyph">$</span>
                     <input
-                      className="input mono"
-                      style={{ flex: 1 }}
+                      className="shell-prompt-input"
                       placeholder={t(lang, "shellPlaceholder")}
                       value={shellCmd}
                       disabled={shellBusy}
@@ -1701,7 +2077,8 @@ export function CaseWorkbench({
                       }}
                     />
                     <button
-                      className="btn btn-primary"
+                      type="button"
+                      className="btn btn-primary btn-sm"
                       disabled={shellBusy}
                       onClick={() => void handleShellRun()}
                     >
@@ -1711,10 +2088,17 @@ export function CaseWorkbench({
                 </div>
 
                 {Object.keys(snap.state.crystallized_tools || {}).length > 0 && (
-                  <div className="panel" style={{ marginBottom: 12 }}>
-                    <h3 style={{ marginBottom: 8 }}>
-                      ⚙ {lang === "zh" ? "Agent 自研结晶化工具 (Automated Tools)" : "Crystallized Automated Tools"} (
-                      {Object.keys(snap.state.crystallized_tools).length})
+                  <div className="panel">
+                    <h3>
+                      <span className="row" style={{ gap: 6 }}>
+                        <IconCode size={14} className="text-secondary" />
+                        <span>
+                          {lang === "zh"
+                            ? "Agent 自研结晶化工具 (Automated Tools)"
+                            : "Crystallized Automated Tools"}{" "}
+                          ({Object.keys(snap.state.crystallized_tools).length})
+                        </span>
+                      </span>
                     </h3>
                     <div className="table-wrap">
                       <table className="compact-table">
@@ -1733,7 +2117,7 @@ export function CaseWorkbench({
                                 <strong className="mono">{ct.id}</strong>
                                 <div className="cell-sub">{ct.name}</div>
                               </td>
-                              <td className="mono td-nowrap">tools/{ct.entrypoint}</td>
+                              <td className="mono td-nowrap text-secondary">tools/{ct.entrypoint}</td>
                               <td>
                                 <div>{ct.description}</div>
                                 <div className="mono cell-sub">{ct.usage}</div>
@@ -1741,7 +2125,8 @@ export function CaseWorkbench({
                               <td className="td-nowrap">
                                 {ct.content_hash && (
                                   <button
-                                    className="btn btn-sm"
+                                    type="button"
+                                    className="btn btn-sm mono"
                                     onClick={() => void openArtifact(ct.content_hash!)}
                                   >
                                     {ct.content_hash.slice(0, 8)}
@@ -1757,8 +2142,10 @@ export function CaseWorkbench({
                 )}
 
                 <div className="panel">
-                  <h3 style={{ marginBottom: 8 }}>
-                    {t(lang, "execStream")} ({filteredExecs.length} / {executions.length})
+                  <h3>
+                    <span>
+                      {t(lang, "execStream")} ({filteredExecs.length} / {executions.length})
+                    </span>
                   </h3>
                   <div className="panel-toolbar">
                     <button
@@ -1771,21 +2158,24 @@ export function CaseWorkbench({
                           : "Hide 404/static/proxy noise and show only high-signal actions"
                       }
                     >
+                      <IconSparkles size={12} />
                       {execSignalOnly
                         ? lang === "zh"
-                          ? `✦ 仅关键动作 (${signalExecCount})`
-                          : `✦ Signal Only (${signalExecCount})`
+                          ? `仅关键动作 (${signalExecCount})`
+                          : `Signal Only (${signalExecCount})`
                         : lang === "zh"
                           ? `显示全部 (${executions.length})`
                           : `All Raw (${executions.length})`}
                     </button>
-                    <input
-                      className="input input-compact"
-                      style={{ flex: "1 1 160px", maxWidth: 240 }}
-                      placeholder={t(lang, "filterExecPlaceholder")}
-                      value={execQuery}
-                      onChange={(e) => setExecQuery(e.target.value)}
-                    />
+                    <div className="search-input-wrap" style={{ flex: "1 1 160px", maxWidth: 240 }}>
+                      <IconSearch size={13} />
+                      <input
+                        className="input input-compact"
+                        placeholder={t(lang, "filterExecPlaceholder")}
+                        value={execQuery}
+                        onChange={(e) => setExecQuery(e.target.value)}
+                      />
+                    </div>
                     {(["all", "succeeded", "failed", "denied"] as const).map((st) => (
                       <button
                         key={st}
@@ -1821,15 +2211,11 @@ export function CaseWorkbench({
                             <tr key={ex.id}>
                               <td className="td-nowrap">
                                 <div className="cell-stack">
-                                  <span
-                                    className="mono actor-cell"
-                                    style={{ fontSize: 12 }}
-                                    title={ex.actor_id}
-                                  >
+                                  <span className="mono actor-cell" title={ex.actor_id}>
                                     {ex.actor_id}
                                   </span>
                                   <span>
-                                    <span className="badge b-violet">{ex.tool}</span>
+                                    <span className="badge mono">{ex.tool}</span>
                                   </span>
                                 </div>
                               </td>
@@ -1852,7 +2238,8 @@ export function CaseWorkbench({
                                 {ex.artifact_hashes.map((h) => (
                                   <button
                                     key={h}
-                                    className="btn btn-sm"
+                                    type="button"
+                                    className="btn btn-sm mono"
                                     style={{ marginRight: 4 }}
                                     onClick={() => void openArtifact(h)}
                                   >
@@ -1873,8 +2260,10 @@ export function CaseWorkbench({
             {/* 2. TRAFFIC */}
             {tab === "traffic" && (
               <div className="panel">
-                <h3 style={{ marginBottom: 8 }}>
-                  {t(lang, "trafficTitle")} ({filteredTraffic.length} / {trafficExecs.length})
+                <h3>
+                  <span>
+                    {t(lang, "trafficTitle")} ({filteredTraffic.length} / {trafficExecs.length})
+                  </span>
                 </h3>
                 <div className="panel-toolbar">
                   <button
@@ -1887,21 +2276,24 @@ export function CaseWorkbench({
                         : "Filter out 404s, timeouts, static assets, and Soft-404 canaries by default"
                     }
                   >
+                    <IconSparkles size={12} />
                     {trafficSignalOnly
                       ? lang === "zh"
-                        ? `✦ 仅关键流量 (${signalTrafficCount})`
-                        : `✦ Signal Only (${signalTrafficCount})`
+                        ? `仅关键流量 (${signalTrafficCount})`
+                        : `Signal Only (${signalTrafficCount})`
                       : lang === "zh"
                         ? `全部原始流量 (${trafficExecs.length})`
                         : `All Raw (${trafficExecs.length})`}
                   </button>
-                  <input
-                    className="input input-compact"
-                    style={{ flex: "1 1 180px", maxWidth: 260 }}
-                    placeholder={t(lang, "filterTrafficPlaceholder")}
-                    value={trafficQuery}
-                    onChange={(e) => setTrafficQuery(e.target.value)}
-                  />
+                  <div className="search-input-wrap" style={{ flex: "1 1 180px", maxWidth: 260 }}>
+                    <IconSearch size={13} />
+                    <input
+                      className="input input-compact"
+                      placeholder={t(lang, "filterTrafficPlaceholder")}
+                      value={trafficQuery}
+                      onChange={(e) => setTrafficQuery(e.target.value)}
+                    />
+                  </div>
                   {(["all", "2xx", "3xx", "4xx", "5xx"] as const).map((cls) => (
                     <button
                       key={cls}
@@ -1934,22 +2326,19 @@ export function CaseWorkbench({
                             code >= 200 && code < 300
                               ? "b-green"
                               : code >= 300 && code < 400
-                                ? "b-cyan"
+                                ? "b-muted"
                                 : code >= 400 && code < 500
                                   ? "b-amber"
                                   : "b-red";
                           return (
                             <tr key={ex.id}>
-                              <td
-                                className="mono td-nowrap"
-                                style={{ fontSize: 11.5, color: "var(--text-dim)" }}
-                              >
+                              <td className="mono td-nowrap muted" style={{ fontSize: 11.5 }}>
                                 {new Date(ex.started_at_ms).toLocaleTimeString()}
                               </td>
                               <td className="td-nowrap">
                                 <div className="cell-stack">
                                   <span>
-                                    <span className="badge b-cyan">{ex.tool}</span>
+                                    <span className="badge mono">{ex.tool}</span>
                                   </span>
                                   <span className="mono cell-sub actor-cell" title={ex.actor_id}>
                                     {ex.actor_id}
@@ -1958,12 +2347,15 @@ export function CaseWorkbench({
                               </td>
                               <td className="mono td-cmd">{ex.args_preview}</td>
                               <td className="td-nowrap">
-                                <span className={`badge ${statusCls}`}>{ex.exit_code ?? ex.status}</span>
+                                <span className={`badge ${statusCls}`}>
+                                  {ex.exit_code ?? ex.status}
+                                </span>
                               </td>
                               <td className="td-nowrap">
                                 {ex.artifact_hashes[0] && (
                                   <button
-                                    className="btn btn-sm btn-primary"
+                                    type="button"
+                                    className="btn btn-sm"
                                     onClick={() => void openArtifact(ex.artifact_hashes[0])}
                                   >
                                     {t(lang, "inspectHttp")}
@@ -1985,20 +2377,22 @@ export function CaseWorkbench({
               <>
                 <div className="panel">
                   <h3>
-                    {t(lang, "credVaultTitle")} ({authProfiles.length})
+                    <span>
+                      {t(lang, "credVaultTitle")} ({authProfiles.length})
+                    </span>
                     {authDirty && (
                       <button
+                        type="button"
                         className="btn btn-primary btn-sm"
                         disabled={authSaving}
                         onClick={() => void persistAuthProfiles(authProfiles, true)}
                       >
+                        <IconCheck size={13} />
                         {t(lang, "save")}
                       </button>
                     )}
                   </h3>
-                  <p style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-dim)" }}>
-                    {t(lang, "credVaultHint")}
-                  </p>
+                  <p className="panel-subnote">{t(lang, "credVaultHint")}</p>
                   <div className="target-add-row" style={{ marginBottom: 8 }}>
                     <input
                       className="input mono"
@@ -2033,22 +2427,22 @@ export function CaseWorkbench({
                     <button
                       type="button"
                       className="btn btn-primary td-nowrap"
-                      style={{ height: 34 }}
                       disabled={authSaving}
                       onClick={() => void handleAddAuthProfile()}
                     >
-                      + {t(lang, "add")}
+                      <IconPlus size={14} />
+                      {t(lang, "add")}
                     </button>
                   </div>
                   {authProfiles.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       {authProfiles.map((p, idx) => (
-                        <div key={`${p.role}-${idx}`} className="policy-item" style={{ gap: 8 }}>
+                        <div key={`${p.role}-${idx}`} className="policy-item">
                           <div className="row" style={{ gap: 6, flex: 1, minWidth: 0 }}>
-                            <span className="badge b-cyan mono">{p.role}</span>
-                            <span className="badge b-violet mono">{p.header_name}</span>
+                            <span className="badge mono">{p.role}</span>
+                            <span className="badge mono">{p.header_name}</span>
                             <span
-                              className="mono"
+                              className="mono text-secondary"
                               title={p.header_value}
                               style={{
                                 fontSize: 12,
@@ -2061,18 +2455,19 @@ export function CaseWorkbench({
                               {p.header_value}
                             </span>
                             {p.notes && (
-                              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                              <span className="muted" style={{ fontSize: 11.5 }}>
                                 ({p.notes})
                               </span>
                             )}
                           </div>
                           <button
                             type="button"
-                            className="btn btn-sm btn-danger"
+                            className="btn btn-sm btn-danger btn-icon"
+                            aria-label={t(lang, "remove")}
                             disabled={!traceLoaded || authSaving}
                             onClick={() => void handleRemoveAuthProfile(idx)}
                           >
-                            ✕
+                            <IconX size={13} />
                           </button>
                         </div>
                       ))}
@@ -2082,9 +2477,10 @@ export function CaseWorkbench({
 
                 <div className="panel">
                   <h3>
-                    {t(lang, "reconStateTitle")}
-                    <div className="row">
+                    <span>{t(lang, "reconStateTitle")}</span>
+                    <div className="row" style={{ gap: 6 }}>
                       <button
+                        type="button"
                         className="btn btn-sm"
                         onClick={() => {
                           setReconDirty(false);
@@ -2092,20 +2488,21 @@ export function CaseWorkbench({
                           void loadTraceAndRecon();
                         }}
                       >
-                        ↻ {t(lang, "refresh")}
+                        <IconRefresh size={13} />
+                        {t(lang, "refresh")}
                       </button>
                       <button
+                        type="button"
                         className="btn btn-primary btn-sm"
                         disabled={reconSaving || !reconDirty}
                         onClick={() => void handleSaveRecon()}
                       >
+                        <IconCheck size={13} />
                         {t(lang, "save")}
                       </button>
                     </div>
                   </h3>
-                  <p style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-dim)" }}>
-                    {t(lang, "reconStateHint")}
-                  </p>
+                  <p className="panel-subnote">{t(lang, "reconStateHint")}</p>
                   <textarea
                     className="textarea mono"
                     rows={8}
@@ -2121,55 +2518,48 @@ export function CaseWorkbench({
 
                 <div className="panel">
                   <h3>
-                    {t(lang, "traceTitle")}
-                    <button className="btn btn-sm" onClick={() => void loadTraceAndRecon()}>
-                      ↻ {t(lang, "refresh")}
+                    <span>{t(lang, "traceTitle")}</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void loadTraceAndRecon()}
+                    >
+                      <IconRefresh size={13} />
+                      {t(lang, "refresh")}
                     </button>
                   </h3>
                   {!traceData || !traceData.exists ? (
                     <div className="empty">{t(lang, "traceEmpty")}</div>
                   ) : (
                     <>
-                      <div className="cards-grid" style={{ marginBottom: 12 }}>
-                        <div className="stat-card">
-                          <div className="stat-label">{t(lang, "llmCalls")}</div>
-                          <div className="stat-value" style={{ color: "var(--cyan)" }}>
-                            {traceData.llm_calls}
-                          </div>
+                      <div className="kpi-strip kpi-strip-6">
+                        <div className="kpi-cell">
+                          <div className="kpi-label">{t(lang, "llmCalls")}</div>
+                          <div className="kpi-value">{traceData.llm_calls}</div>
                         </div>
-                        <div className="stat-card">
-                          <div className="stat-label">{t(lang, "llmErrors")}</div>
-                          <div
-                            className="stat-value"
-                            style={{ color: traceData.llm_errors > 0 ? "var(--red)" : "var(--green)" }}
-                          >
+                        <div className="kpi-cell">
+                          <div className="kpi-label">{t(lang, "llmErrors")}</div>
+                          <div className={`kpi-value ${traceData.llm_errors > 0 ? "crimson" : ""}`}>
                             {traceData.llm_errors}
                           </div>
                         </div>
-                        <div className="stat-card">
-                          <div className="stat-label">{t(lang, "compactions")}</div>
-                          <div className="stat-value" style={{ color: "var(--amber)" }}>
-                            {traceData.compactions}
-                          </div>
+                        <div className="kpi-cell">
+                          <div className="kpi-label">{t(lang, "compactions")}</div>
+                          <div className="kpi-value">{traceData.compactions}</div>
                         </div>
-                        <div className="stat-card">
-                          <div className="stat-label">{t(lang, "toolCalls")}</div>
-                          <div className="stat-value">{traceData.tool_calls}</div>
+                        <div className="kpi-cell">
+                          <div className="kpi-label">{t(lang, "toolCalls")}</div>
+                          <div className="kpi-value">{traceData.tool_calls}</div>
                         </div>
-                        <div className="stat-card">
-                          <div className="stat-label">{t(lang, "toolErrors")}</div>
-                          <div
-                            className="stat-value"
-                            style={{ color: traceData.tool_errors > 0 ? "var(--amber)" : "var(--green)" }}
-                          >
+                        <div className="kpi-cell">
+                          <div className="kpi-label">{t(lang, "toolErrors")}</div>
+                          <div className={`kpi-value ${traceData.tool_errors > 0 ? "amber" : ""}`}>
                             {traceData.tool_errors}
                           </div>
                         </div>
-                        <div className="stat-card">
-                          <div className="stat-label">{t(lang, "foldedOutputs")}</div>
-                          <div className="stat-value" style={{ color: "var(--violet)" }}>
-                            {traceData.folded_outputs}
-                          </div>
+                        <div className="kpi-cell">
+                          <div className="kpi-label">{t(lang, "foldedOutputs")}</div>
+                          <div className="kpi-value">{traceData.folded_outputs}</div>
                         </div>
                       </div>
 
@@ -2179,7 +2569,7 @@ export function CaseWorkbench({
                             {t(lang, "actorBreakdown")}
                           </div>
                           <div className="table-wrap">
-                            <table>
+                            <table className="compact-table">
                               <thead>
                                 <tr>
                                   <th>{t(lang, "colActor")}</th>
@@ -2195,7 +2585,7 @@ export function CaseWorkbench({
                                     <td className="mono td-nowrap">{a.actor_id}</td>
                                     <td className="mono td-nowrap">{a.calls}</td>
                                     <td className="td-nowrap">
-                                      <span className={`badge ${a.errors > 0 ? "b-red" : "b-green"}`}>
+                                      <span className={`badge ${a.errors > 0 ? "b-red" : "b-muted"}`}>
                                         {a.errors}
                                       </span>
                                     </td>
@@ -2209,19 +2599,21 @@ export function CaseWorkbench({
                         </div>
                       )}
 
-                      <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                      <div className="row-between" style={{ marginBottom: 8 }}>
                         <div className="stat-label">
                           {t(lang, "recentTraceTimeline")} ({filteredTraceRecent.length} /{" "}
                           {traceData.recent.length})
                         </div>
                         <div className="row" style={{ gap: 6 }}>
-                          <input
-                            className="input input-compact"
-                            style={{ width: 170 }}
-                            placeholder={`${t(lang, "search")}…`}
-                            value={traceQuery}
-                            onChange={(e) => setTraceQuery(e.target.value)}
-                          />
+                          <div className="search-input-wrap" style={{ width: 170 }}>
+                            <IconSearch size={13} />
+                            <input
+                              className="input input-compact"
+                              placeholder={`${t(lang, "search")}…`}
+                              value={traceQuery}
+                              onChange={(e) => setTraceQuery(e.target.value)}
+                            />
+                          </div>
                           {(["all", "llm", "tool", "err"] as const).map((kf) => (
                             <button
                               key={kf}
@@ -2246,12 +2638,10 @@ export function CaseWorkbench({
                             key={idx}
                             className={`trace-row ${ev.error || ev.is_error ? "trace-err" : ""}`}
                           >
-                            <span className={`badge ${ev.kind === "llm_call" ? "b-cyan" : "b-violet"}`}>
+                            <span className="badge mono">
                               {ev.kind === "llm_call" ? "LLM" : "TOOL"}
                             </span>
-                            <span className="mono" style={{ color: "var(--text-dim)" }}>
-                              {ev.actor_id || ev.actor}
-                            </span>
+                            <span className="mono text-secondary">{ev.actor_id || ev.actor}</span>
                             {ev.kind === "llm_call" ? (
                               <span className="mono" style={{ flex: 1 }}>
                                 {ev.model} · {ev.latency_ms ?? 0}ms · tok={ev.input_tokens ?? 0}/
@@ -2268,7 +2658,8 @@ export function CaseWorkbench({
                             )}
                             {ev.artifact_hash && (
                               <button
-                                className="btn btn-sm"
+                                type="button"
+                                className="btn btn-sm mono"
                                 onClick={() => void openArtifact(ev.artifact_hash!)}
                               >
                                 {ev.artifact_hash.slice(0, 8)}
@@ -2287,15 +2678,17 @@ export function CaseWorkbench({
             {tab === "workspace" && (
               <div className="panel">
                 <h3>
-                  {t(lang, "workspaceTitle")}
+                  <span>{t(lang, "workspaceTitle")}</span>
                   <div className="row" style={{ gap: 6 }}>
-                    <input
-                      className="input input-compact"
-                      style={{ width: 170 }}
-                      placeholder={t(lang, "filterFilesPlaceholder")}
-                      value={wsFileQuery}
-                      onChange={(e) => setWsFileQuery(e.target.value)}
-                    />
+                    <div className="search-input-wrap" style={{ width: 170 }}>
+                      <IconSearch size={13} />
+                      <input
+                        className="input input-compact"
+                        placeholder={t(lang, "filterFilesPlaceholder")}
+                        value={wsFileQuery}
+                        onChange={(e) => setWsFileQuery(e.target.value)}
+                      />
+                    </div>
                     <select
                       className="select select-compact"
                       style={{ width: 220 }}
@@ -2316,52 +2709,55 @@ export function CaseWorkbench({
                     </select>
                   </div>
                 </h3>
-                <div style={{ display: "grid", gridTemplateColumns: "270px 1fr", gap: 12 }}>
-                  <div className="pre-box" style={{ maxHeight: 500 }}>
+                <div className="ws-split-grid">
+                  <div className="ws-file-list">
                     {filteredWsFiles.length === 0 ? (
-                      <span style={{ color: "var(--text-muted)" }}>{t(lang, "noFilesYet")}</span>
+                      <div className="muted" style={{ padding: 8 }}>
+                        {t(lang, "noFilesYet")}
+                      </div>
                     ) : (
                       filteredWsFiles.map((f) => {
                         const fullPath = wsScope ? `${wsScope}/${f}` : f;
                         const active = wsPreview?.path === fullPath;
                         return (
-                          <div key={f} style={{ marginBottom: 3 }}>
-                            <a
-                              href="#view"
-                              className={`ws-file-link ${active ? "active" : ""}`}
-                              onClick={async (e) => {
-                                e.preventDefault();
-                                const reqCaseId = caseId;
-                                try {
-                                  const r = await api.readWorkspaceFile(reqCaseId, fullPath);
-                                  if (activeCaseRef.current !== reqCaseId) return;
-                                  setWsPreview(r);
-                                  setWsEditing(false);
-                                  setWsEditText(r.content);
-                                } catch (err) {
-                                  if (activeCaseRef.current === reqCaseId) {
-                                    setError((err as Error).message);
-                                  }
+                          <a
+                            key={f}
+                            href="#view"
+                            className={`ws-file-link ${active ? "active" : ""}`}
+                            onClick={async (e) => {
+                              e.preventDefault();
+                              const reqCaseId = caseId;
+                              try {
+                                const r = await api.readWorkspaceFile(reqCaseId, fullPath);
+                                if (activeCaseRef.current !== reqCaseId) return;
+                                setWsPreview(r);
+                                setWsEditing(false);
+                                setWsEditText(r.content);
+                              } catch (err) {
+                                if (activeCaseRef.current === reqCaseId) {
+                                  setError((err as Error).message);
                                 }
-                              }}
-                            >
+                              }
+                            }}
+                          >
+                            <IconFileText size={12} className="muted" />
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
                               {f}
-                            </a>
-                          </div>
+                            </span>
+                          </a>
                         );
                       })
                     )}
                   </div>
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     {wsPreview ? (
                       <>
-                        <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
-                          <span className="mono" style={{ color: "var(--cyan)" }}>
-                            {wsPreview.path}
-                          </span>
+                        <div className="row-between" style={{ marginBottom: 8 }}>
+                          <strong className="mono">{wsPreview.path}</strong>
                           <div className="row" style={{ gap: 6 }}>
                             {!wsScope && !wsEditing && (
                               <button
+                                type="button"
                                 className="btn btn-sm"
                                 disabled={Boolean(wsPreview.truncated || wsPreview.binary)}
                                 title={
@@ -2380,12 +2776,13 @@ export function CaseWorkbench({
                                   setWsEditing(true);
                                 }}
                               >
-                                {lang === "zh" ? "编辑" : "Edit"}
+                                {t(lang, "edit")}
                               </button>
                             )}
                             {!wsScope && wsEditing && (
                               <>
                                 <button
+                                  type="button"
                                   className="btn btn-sm btn-primary"
                                   disabled={wsSaving}
                                   onClick={async () => {
@@ -2424,9 +2821,11 @@ export function CaseWorkbench({
                                     }
                                   }}
                                 >
+                                  <IconCheck size={13} />
                                   {t(lang, "save")}
                                 </button>
                                 <button
+                                  type="button"
                                   className="btn btn-sm"
                                   disabled={wsSaving}
                                   onClick={() => {
@@ -2439,6 +2838,7 @@ export function CaseWorkbench({
                               </>
                             )}
                             <button
+                              type="button"
                               className="btn btn-sm"
                               onClick={() => {
                                 navigator.clipboard
@@ -2447,6 +2847,7 @@ export function CaseWorkbench({
                                 flashNotice(t(lang, "copied"));
                               }}
                             >
+                              <IconCopy size={13} />
                               {t(lang, "copy")}
                             </button>
                           </div>
@@ -2476,11 +2877,13 @@ export function CaseWorkbench({
             {tab === "cognition" && (
               <>
                 {snap.program && (
-                  <div className="panel" style={{ borderColor: "rgba(56, 189, 248, 0.38)" }}>
+                  <div className="panel panel-elevated">
                     <h3>
-                      <span>
-                        ✦ {t(lang, "sharedCognitionTitle").split("（")[0]} ·{" "}
-                        <span style={{ color: "var(--cyan)" }}>🏢 {snap.program.name}</span>
+                      <span className="row" style={{ gap: 6 }}>
+                        <IconLayers size={14} className="text-secondary" />
+                        <span>
+                          {t(lang, "sharedCognitionTitle").split("（")[0]} · {snap.program.name}
+                        </span>
                       </span>
                       {onOpenProgram && (
                         <button
@@ -2488,27 +2891,28 @@ export function CaseWorkbench({
                           className="btn btn-sm"
                           onClick={() => onOpenProgram(snap.program!.id)}
                         >
-                          {t(lang, "progTabCognition")} →
+                          {t(lang, "progTabCognition")}
+                          <IconChevronRight size={13} />
                         </button>
                       )}
                     </h3>
-                    <div className="row" style={{ gap: 8 }}>
-                      <span className="badge b-cyan">
+                    <div className="row" style={{ gap: 6 }}>
+                      <span className="badge mono">
                         {Object.keys(snap.program.targets).length} Scope
                       </span>
-                      <span className="badge b-violet">
+                      <span className="badge mono">
                         {Object.keys(snap.program.product_models).length} ProductModels
                       </span>
-                      <span className="badge b-amber">
+                      <span className="badge mono">
                         {Object.keys(snap.program.invariants).length} Invariants
                       </span>
-                      <span className="badge b-green">
+                      <span className="badge b-green mono">
                         {Object.keys(snap.program.primitives).length} Shared Primitives
                       </span>
-                      <span className="badge b-red">
+                      <span className="badge mono">
                         {Object.keys(snap.program.dead_ends).length} Shared DeadEnds
                       </span>
-                      <span className="badge b-muted">
+                      <span className="badge mono">
                         {snap.program.source_cases.length} Mounted Cases
                       </span>
                     </div>
@@ -2517,11 +2921,14 @@ export function CaseWorkbench({
 
                 {snap.stale_references.length > 0 && (
                   <div className="approval-banner">
-                    <div>
-                      <strong>
-                        {t(lang, "staleDepsTitle")} ({snap.stale_references.length})
-                      </strong>
-                      : {t(lang, "staleDepsHint")}
+                    <div className="row" style={{ gap: 8 }}>
+                      <IconAlertTriangle size={14} style={{ color: "var(--sem-amber)" }} />
+                      <div>
+                        <strong>
+                          {t(lang, "staleDepsTitle")} ({snap.stale_references.length})
+                        </strong>
+                        : {t(lang, "staleDepsHint")}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -2529,8 +2936,10 @@ export function CaseWorkbench({
                 {/* Live Mission Goal Tree Manager */}
                 <div className="panel">
                   <h3>
-                    {t(lang, "goalsPanelTitle")} ({goals.length})
-                    <span className="badge b-cyan">
+                    <span>
+                      {t(lang, "goalsPanelTitle")} ({goals.length})
+                    </span>
+                    <span className="badge b-green mono">
                       {goals.filter((g) => g.status === "completed").length}/{goals.length}{" "}
                       {t(lang, "goalStatusCompleted")}
                     </span>
@@ -2562,12 +2971,12 @@ export function CaseWorkbench({
                       <option value="">{t(lang, "goalParentNone")}</option>
                       {goals.map((g) => (
                         <option key={g.id} value={g.id}>
-                          ↳ {g.id}
+                          -- {g.id}
                         </option>
                       ))}
                     </select>
                     <div className="row" style={{ gap: 4, flex: "0 0 auto" }}>
-                      <span style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
+                      <span className="text-secondary" style={{ fontSize: 11.5 }}>
                         {t(lang, "priorityLabel")}
                       </span>
                       <input
@@ -2584,9 +2993,9 @@ export function CaseWorkbench({
                     <button
                       type="button"
                       className="btn btn-primary td-nowrap"
-                      style={{ height: 34 }}
                       onClick={() => void handleAddGoal()}
                     >
+                      <IconPlus size={14} />
                       {t(lang, "addGoalBtn")}
                     </button>
                   </div>
@@ -2600,7 +3009,7 @@ export function CaseWorkbench({
                           g.status === "completed"
                             ? "b-green"
                             : g.status === "in_progress"
-                              ? "b-cyan"
+                              ? "b-amber"
                               : g.status === "abandoned"
                                 ? "b-red"
                                 : "b-muted";
@@ -2618,23 +3027,18 @@ export function CaseWorkbench({
                             className="policy-item"
                             style={{
                               marginLeft: Math.min(depth, 5) * 18,
-                              gap: 8,
                               flexWrap: "wrap",
                             }}
                           >
                             <div style={{ flex: "1 1 220px", minWidth: 0 }}>
                               <div className="row" style={{ gap: 6 }}>
-                                {depth > 0 && (
-                                  <span className="mono" style={{ color: "var(--text-muted)" }}>
-                                    ↳
-                                  </span>
-                                )}
+                                {depth > 0 && <IconCornerDownRight size={12} className="muted" />}
                                 <span className={`badge ${statusCls}`}>{statusText}</span>
-                                <span className="badge b-muted mono">P{g.priority}</span>
-                                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                <span className="badge mono">P{g.priority}</span>
+                                <span className="mono muted" style={{ fontSize: 11 }}>
                                   {g.id}
                                 </span>
-                                {g.target && <span className="badge b-violet mono">{g.target}</span>}
+                                {g.target && <span className="badge mono">{g.target}</span>}
                               </div>
                               <div style={{ marginTop: 4, fontSize: 13 }}>{g.title}</div>
                             </div>
@@ -2642,36 +3046,40 @@ export function CaseWorkbench({
                               {g.status !== "in_progress" && g.status !== "completed" && (
                                 <button
                                   type="button"
-                                  className="btn btn-sm"
+                                  className="btn btn-sm btn-icon"
+                                  title={t(lang, "goalStatusInProgress")}
                                   onClick={() => void handleSetGoalStatus(g, "in_progress")}
                                 >
-                                  ▶
+                                  <IconPlay size={12} />
                                 </button>
                               )}
                               {g.status !== "completed" ? (
                                 <button
                                   type="button"
-                                  className="btn btn-sm btn-ok"
+                                  className="btn btn-sm btn-ok btn-icon"
+                                  title={t(lang, "goalStatusCompleted")}
                                   onClick={() => void handleSetGoalStatus(g, "completed")}
                                 >
-                                  ✓
+                                  <IconCheck size={13} />
                                 </button>
                               ) : (
                                 <button
                                   type="button"
-                                  className="btn btn-sm"
+                                  className="btn btn-sm btn-icon"
+                                  title={t(lang, "goalStatusOpen")}
                                   onClick={() => void handleSetGoalStatus(g, "open")}
                                 >
-                                  ↺
+                                  <IconRefresh size={12} />
                                 </button>
                               )}
                               {g.status !== "abandoned" && (
                                 <button
                                   type="button"
-                                  className="btn btn-sm btn-danger"
+                                  className="btn btn-sm btn-danger btn-icon"
+                                  title={t(lang, "goalStatusAbandoned")}
                                   onClick={() => void handleSetGoalStatus(g, "abandoned")}
                                 >
-                                  ✕
+                                  <IconX size={13} />
                                 </button>
                               )}
                             </div>
@@ -2684,10 +3092,10 @@ export function CaseWorkbench({
 
                 <div className="panel">
                   <h3>
-                    {t(lang, "biSearchTitle")}
-                    <span className="badge b-violet">Gen-4 Search</span>
+                    <span>{t(lang, "biSearchTitle")}</span>
+                    <span className="badge mono">Gen-4 Search</span>
                   </h3>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                  <div className="grid-2">
                     <div>
                       <div className="stat-label" style={{ marginBottom: 6 }}>
                         {t(lang, "forwardPrims")} ({Object.keys(snap.state.primitives).length})
@@ -2696,7 +3104,7 @@ export function CaseWorkbench({
                         <div className="empty">{t(lang, "noPrimsYet")}</div>
                       ) : (
                         Object.values(snap.state.primitives).map((p) => (
-                          <div key={p.id} className="chat-bubble" style={{ marginBottom: 6 }}>
+                          <div key={p.id} className="cognition-card">
                             <span className="badge b-green">{p.kind}</span>{" "}
                             <strong className="mono">{p.id}</strong> — {p.summary}
                           </div>
@@ -2711,14 +3119,12 @@ export function CaseWorkbench({
                         <div className="empty">{t(lang, "noGapsYet")}</div>
                       ) : (
                         Object.values(snap.state.gaps).map((g) => (
-                          <div key={g.id} className="chat-bubble" style={{ marginBottom: 6 }}>
+                          <div key={g.id} className="cognition-card">
                             <span
                               className={`badge ${
-                                g.status === "bridged"
-                                  ? "b-cyan"
-                                  : g.status === "closed"
-                                    ? "b-green"
-                                    : "b-red"
+                                g.status === "bridged" || g.status === "closed"
+                                  ? "b-green"
+                                  : "b-amber"
                               }`}
                             >
                               {g.status}
@@ -2726,7 +3132,7 @@ export function CaseWorkbench({
                             <strong>{g.required_capability}</strong> — {g.description}
                             {g.bridged_by_primitive_ids?.length > 0 && (
                               <div className="muted mono" style={{ fontSize: 11, marginTop: 3 }}>
-                                ⚡ bridged by: {g.bridged_by_primitive_ids.join(", ")}
+                                bridged by: {g.bridged_by_primitive_ids.join(", ")}
                               </div>
                             )}
                           </div>
@@ -2738,150 +3144,146 @@ export function CaseWorkbench({
 
                 <div className="panel">
                   <h3>
-                    {t(lang, "intentsTitle")} ({Object.keys(snap.state.intents).length})
+                    <span>
+                      {t(lang, "intentsTitle")} ({Object.keys(snap.state.intents).length})
+                    </span>
                   </h3>
                   {Object.values(snap.state.intents).length === 0 ? (
                     <div className="empty">{t(lang, "noIntentsYet")}</div>
                   ) : (
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>ID</th>
-                          <th>Kind / Tier</th>
-                          <th>Title & Graph Signals</th>
-                          <th>Priority</th>
-                          <th>Status / Worker</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {Object.values(snap.state.intents)
-                          .sort((a, b) => b.priority - a.priority)
-                          .map((i) => {
-                            const isT2 =
-                              (i.escalation_tier ?? 0) >= 2 ||
-                              i.kind === "deep_dive" ||
-                              i.kind === "chain" ||
-                              i.kind === "probe_synthesis" ||
-                              (i.source_primitive_ids?.length ?? 0) > 0;
-                            return (
-                              <tr key={i.id}>
-                                <td className="mono">{i.id}</td>
-                                <td>
-                                  <span className="badge b-cyan">{i.kind}</span>{" "}
-                                  <span className={`badge ${isT2 ? "b-amber" : "b-muted"}`}>
-                                    {isT2 ? "T2" : "T1"}
-                                  </span>
-                                </td>
-                                <td>
-                                  <div>{i.title}</div>
-                                  {i.outcome_summary && (
-                                    <div
-                                      className="muted"
-                                      style={{ fontSize: 11, marginTop: 3, lineHeight: 1.35 }}
-                                    >
-                                      ↳ {i.outcome_summary}
-                                    </div>
-                                  )}
-                                  {((i.depends_on_intent_ids?.length ?? 0) > 0 ||
-                                    (i.required_capabilities?.length ?? 0) > 0 ||
-                                    (i.source_primitive_ids?.length ?? 0) > 0) && (
-                                    <div
-                                      style={{
-                                        display: "flex",
-                                        flexWrap: "wrap",
-                                        gap: 4,
-                                        marginTop: 4,
-                                      }}
-                                    >
-                                      {i.depends_on_intent_ids?.map((dep) => (
-                                        <span key={dep} className="badge b-muted mono">
-                                          dep:{dep}
-                                        </span>
-                                      ))}
-                                      {i.required_capabilities?.map((cap) => (
-                                        <span key={cap} className="badge b-amber mono">
-                                          needs:{cap}
-                                        </span>
-                                      ))}
-                                      {i.source_primitive_ids?.map((pid) => (
-                                        <span key={pid} className="badge b-green mono">
-                                          ⚡{pid}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  )}
-                                  {(i.parent_intent_id ||
-                                    i.lineage_capsule_hash ||
-                                    i.parked_by_guard ||
-                                    i.outcome_summary?.startsWith("[STALLGUARD]")) && (
-                                    <div
-                                      style={{
-                                        display: "flex",
-                                        flexWrap: "wrap",
-                                        gap: 4,
-                                        marginTop: 4,
-                                      }}
-                                    >
-                                      {i.parent_intent_id && (
-                                        <span
-                                          className="badge b-cyan mono"
-                                          title={t(lang, "lineageParentHint")}
-                                        >
-                                          ↳ {i.parent_intent_id}
-                                        </span>
-                                      )}
-                                      {i.lineage_capsule_hash && (
-                                        <button
-                                          className="badge b-muted mono"
-                                          style={{ cursor: "pointer" }}
-                                          title={t(lang, "lineageCapsuleHint")}
-                                          onClick={() =>
-                                            void openArtifact(i.lineage_capsule_hash as string)
-                                          }
-                                        >
-                                          {t(lang, "lineageCapsule")}
-                                        </button>
-                                      )}
-                                      {(i.parked_by_guard ||
-                                        i.outcome_summary?.startsWith("[STALLGUARD]")) && (
-                                        <span
-                                          className="badge b-amber mono"
-                                          title={t(lang, "stallGuardHint")}
-                                        >
-                                          StallGuard
-                                        </span>
-                                      )}
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="mono">{i.priority}</td>
-                                <td>
-                                  <span
-                                    className={`badge ${
-                                      i.status === "completed"
-                                        ? "b-green"
-                                        : i.status === "claimed"
-                                          ? "b-cyan"
+                    <div className="table-wrap">
+                      <table className="compact-table">
+                        <thead>
+                          <tr>
+                            <th>ID</th>
+                            <th>Kind / Tier</th>
+                            <th>Title & Graph Signals</th>
+                            <th>Priority</th>
+                            <th>Status / Worker</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Object.values(snap.state.intents)
+                            .sort((a, b) => b.priority - a.priority)
+                            .map((i) => {
+                              const isT2 =
+                                (i.escalation_tier ?? 0) >= 2 ||
+                                i.kind === "deep_dive" ||
+                                i.kind === "chain" ||
+                                i.kind === "probe_synthesis" ||
+                                (i.source_primitive_ids?.length ?? 0) > 0;
+                              return (
+                                <tr key={i.id}>
+                                  <td className="mono">{i.id}</td>
+                                  <td className="td-nowrap">
+                                    <span className="badge mono">{i.kind}</span>{" "}
+                                    <span className={`badge ${isT2 ? "b-amber" : "b-muted"}`}>
+                                      {isT2 ? "T2" : "T1"}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <div>{i.title}</div>
+                                    {i.outcome_summary && (
+                                      <div
+                                        className="row muted"
+                                        style={{
+                                          gap: 4,
+                                          fontSize: 11,
+                                          marginTop: 3,
+                                          lineHeight: 1.35,
+                                        }}
+                                      >
+                                        <IconCornerDownRight size={11} />
+                                        <span>{i.outcome_summary}</span>
+                                      </div>
+                                    )}
+                                    {((i.depends_on_intent_ids?.length ?? 0) > 0 ||
+                                      (i.required_capabilities?.length ?? 0) > 0 ||
+                                      (i.source_primitive_ids?.length ?? 0) > 0) && (
+                                      <div className="row" style={{ gap: 4, marginTop: 4 }}>
+                                        {i.depends_on_intent_ids?.map((dep) => (
+                                          <span key={dep} className="badge mono">
+                                            dep:{dep}
+                                          </span>
+                                        ))}
+                                        {i.required_capabilities?.map((cap) => (
+                                          <span key={cap} className="badge b-amber mono">
+                                            needs:{cap}
+                                          </span>
+                                        ))}
+                                        {i.source_primitive_ids?.map((pid) => (
+                                          <span key={pid} className="badge b-green mono">
+                                            prim:{pid}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {(i.parent_intent_id ||
+                                      i.lineage_capsule_hash ||
+                                      i.parked_by_guard ||
+                                      i.outcome_summary?.startsWith("[STALLGUARD]")) && (
+                                      <div className="row" style={{ gap: 4, marginTop: 4 }}>
+                                        {i.parent_intent_id && (
+                                          <span
+                                            className="badge mono"
+                                            title={t(lang, "lineageParentHint")}
+                                          >
+                                            <IconCornerDownRight size={11} />
+                                            {i.parent_intent_id}
+                                          </span>
+                                        )}
+                                        {i.lineage_capsule_hash && (
+                                          <button
+                                            type="button"
+                                            className="badge mono"
+                                            style={{ cursor: "pointer" }}
+                                            title={t(lang, "lineageCapsuleHint")}
+                                            onClick={() =>
+                                              void openArtifact(i.lineage_capsule_hash as string)
+                                            }
+                                          >
+                                            {t(lang, "lineageCapsule")}
+                                          </button>
+                                        )}
+                                        {(i.parked_by_guard ||
+                                          i.outcome_summary?.startsWith("[STALLGUARD]")) && (
+                                          <span
+                                            className="badge b-amber mono"
+                                            title={t(lang, "stallGuardHint")}
+                                          >
+                                            StallGuard
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="mono">{i.priority}</td>
+                                  <td className="td-nowrap">
+                                    <span
+                                      className={`badge ${
+                                        i.status === "completed"
+                                          ? "b-green"
                                           : i.status === "parked" || i.status === "exhausted"
                                             ? "b-amber"
                                             : "b-muted"
-                                    }`}
-                                  >
-                                    {i.status === "exhausted" ? "exhausted · 待续" : i.status}
-                                    {i.claimed_by ? ` · ${i.claimed_by}` : ""}
-                                  </span>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                      </tbody>
-                    </table>
+                                      }`}
+                                    >
+                                      {i.status === "exhausted" ? "exhausted · 待续" : i.status}
+                                      {i.claimed_by ? ` · ${i.claimed_by}` : ""}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
 
                 <div className="panel">
                   <h3>{t(lang, "modelsTitle")}</h3>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                  <div className="grid-2">
                     <div>
                       <div className="stat-label" style={{ marginBottom: 6 }}>
                         ProductModels ({Object.keys(snap.state.product_models).length}) & Invariants (
@@ -2890,17 +3292,17 @@ export function CaseWorkbench({
                       {Object.values(snap.state.product_models).map((pm) => {
                         const cur = pm.versions[String(pm.current_version)];
                         return (
-                          <div key={pm.id} className="chat-bubble" style={{ marginBottom: 8 }}>
+                          <div key={pm.id} className="cognition-card">
                             <div>
                               <strong className="mono">
                                 {pm.id}@v{pm.current_version}
                               </strong>{" "}
-                              <span className="badge b-muted">{pm.target}</span>
+                              <span className="badge">{pm.target}</span>
                             </div>
                             {cur?.entries.map((e) => (
                               <div key={e.id} style={{ fontSize: 12, marginTop: 4 }}>
-                                <span className="badge b-violet">{e.kind}</span> {e.statement}{" "}
-                                <span style={{ color: "var(--text-muted)" }}>({e.basis})</span>
+                                <span className="badge">{e.kind}</span> {e.statement}{" "}
+                                <span className="muted">({e.basis})</span>
                               </div>
                             ))}
                           </div>
@@ -2909,7 +3311,7 @@ export function CaseWorkbench({
                       {Object.values(snap.state.invariants).map((inv) => {
                         const cur = inv.versions[String(inv.current_version)];
                         return (
-                          <div key={inv.id} className="chat-bubble" style={{ marginBottom: 6 }}>
+                          <div key={inv.id} className="cognition-card">
                             <span className="badge b-amber">
                               INV {inv.id}@v{inv.current_version}
                             </span>{" "}
@@ -2925,24 +3327,24 @@ export function CaseWorkbench({
                         {Object.keys(snap.state.dead_ends).length})
                       </div>
                       {Object.values(snap.state.hypotheses).map((h) => (
-                        <div key={h.id} className="chat-bubble" style={{ marginBottom: 6 }}>
-                          <span className="badge b-cyan">{h.status}</span> <strong>{h.title}</strong>
-                          <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 3 }}>
+                        <div key={h.id} className="cognition-card">
+                          <span className="badge">{h.status}</span> <strong>{h.title}</strong>
+                          <div className="text-secondary" style={{ fontSize: 12, marginTop: 3 }}>
                             {h.mechanism}
                           </div>
                         </div>
                       ))}
                       {Object.values(snap.state.crystallized_tools).map((tool) => (
-                        <div key={tool.id} className="chat-bubble" style={{ marginBottom: 6 }}>
+                        <div key={tool.id} className="cognition-card">
                           <span className="badge b-green">TOOL {tool.name}</span>{" "}
                           <span className="mono">tools/{tool.entrypoint}</span>
-                          <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
+                          <div className="text-secondary" style={{ fontSize: 12 }}>
                             {tool.description}
                           </div>
                         </div>
                       ))}
                       {Object.values(snap.state.dead_ends).map((de) => (
-                        <div key={de.fingerprint} className="chat-bubble" style={{ marginBottom: 6 }}>
+                        <div key={de.fingerprint} className="cognition-card">
                           <span className="badge b-red">DEAD-END</span>{" "}
                           <span className="mono">{de.fingerprint}</span> — {de.reason}
                         </div>
@@ -2957,8 +3359,8 @@ export function CaseWorkbench({
             {tab === "graph" && (
               <div className="panel">
                 <h3>
-                  {t(lang, "graphTitle")}
-                  <span className="badge b-muted mono">
+                  <span>{t(lang, "graphTitle")}</span>
+                  <span className="badge mono">
                     {snap.graph.nodes.length} nodes · {snap.graph.edges.length} edges
                   </span>
                 </h3>
@@ -2970,8 +3372,8 @@ export function CaseWorkbench({
             {tab === "endpoints" && (
               <div className="panel">
                 <h3>
-                  {t(lang, "endpointsTitle")}
-                  <span className="badge b-muted mono">{snap.overview.endpoints_tracked ?? 0}</span>
+                  <span>{t(lang, "endpointsTitle")}</span>
+                  <span className="badge mono">{snap.overview.endpoints_tracked ?? 0}</span>
                 </h3>
                 <EndpointLedger
                   caseId={caseId}
@@ -2986,10 +3388,11 @@ export function CaseWorkbench({
             {tab === "findings" && (
               <div className="panel">
                 <h3>
-                  {t(lang, "findingsTitle")}
-                  <div className="row">
+                  <span>{t(lang, "findingsTitle")}</span>
+                  <div className="row" style={{ gap: 6 }}>
                     {(activeFindings.length > 0 || Boolean(snap.curator_status?.running)) && (
                       <button
+                        type="button"
                         className="btn btn-sm btn-primary"
                         disabled={curatingFindings || Boolean(snap.curator_status?.running)}
                         onClick={async () => {
@@ -3003,11 +3406,11 @@ export function CaseWorkbench({
                             flashNotice(
                               res?.already_running
                                 ? lang === "zh"
-                                  ? "✨ 漏洞编审官 Curator 正在后台运行中，请查看下方实时编审进度条"
-                                  : "✨ Curator is already running — check the live progress banner below"
+                                  ? "漏洞编审官 Curator 正在后台运行中，请查看下方实时编审进度条"
+                                  : "Curator is already running — check the live progress banner below"
                                 : lang === "zh"
-                                  ? "✨ 已通过 VIP 优先通道启动 Curator：毫秒级同源预归并 + 分批精修运行中"
-                                  : "✨ Curator launched on VIP priority lane"
+                                  ? "已通过 VIP 优先通道启动 Curator：毫秒级同源预归并 + 分批精修运行中"
+                                  : "Curator launched on VIP priority lane"
                             );
                           } catch (e) {
                             setError((e as Error).message);
@@ -3016,21 +3419,23 @@ export function CaseWorkbench({
                           }
                         }}
                       >
+                        <IconSparkles size={13} />
                         {curatingFindings || snap.curator_status?.running
                           ? lang === "zh"
                             ? snap.curator_status && snap.curator_status.batches_total > 0
-                              ? `✨ 编审运行中 (${snap.curator_status.batches_done}/${snap.curator_status.batches_total})…`
-                              : "✨ 编审运行中…"
+                              ? `编审运行中 (${snap.curator_status.batches_done}/${snap.curator_status.batches_total})…`
+                              : "编审运行中…"
                             : snap.curator_status && snap.curator_status.batches_total > 0
-                              ? `✨ Curating (${snap.curator_status.batches_done}/${snap.curator_status.batches_total})…`
-                              : "✨ Curating…"
+                              ? `Curating (${snap.curator_status.batches_done}/${snap.curator_status.batches_total})…`
+                              : "Curating…"
                           : lang === "zh"
-                            ? "✨ AI 编审归纳与润色"
-                            : "✨ AI Curate & Deduplicate"}
+                            ? "AI 编审归纳与润色"
+                            : "AI Curate & Deduplicate"}
                       </button>
                     )}
                     {activeFindings.some((f) => f.status === "candidate") && (
                       <button
+                        type="button"
                         className="btn btn-sm"
                         disabled={verifyingAll}
                         onClick={async () => {
@@ -3070,17 +3475,19 @@ export function CaseWorkbench({
                           }
                         }}
                       >
+                        <IconRefresh size={13} />
                         {verifyingAll
                           ? lang === "zh"
-                            ? "⚡ 批量验证中…"
-                            : "⚡ Verifying…"
+                            ? "批量验证中…"
+                            : "Verifying…"
                           : lang === "zh"
-                            ? "⚡ 一键验证全部候选"
-                            : "⚡ Verify All Candidates"}
+                            ? "一键验证全部候选"
+                            : "Verify All Candidates"}
                       </button>
                     )}
                     {rejectedFindings.length > 0 && (
                       <button
+                        type="button"
                         className="btn btn-sm"
                         onClick={() => setShowRejectedFindings((v) => !v)}
                       >
@@ -3093,40 +3500,23 @@ export function CaseWorkbench({
                             : `Show Merged/Rejected (${rejectedFindings.length})`}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className={`filter-chip ${exportIncludeSecrets ? "active" : ""}`}
+                    <Switch
+                      size="sm"
+                      checked={exportIncludeSecrets}
+                      onChange={setExportIncludeSecrets}
+                      label={lang === "zh" ? "含原始凭证" : "Include Secrets"}
                       title={
                         lang === "zh"
                           ? "默认脱敏 Cookie/Bearer/密钥；开启后在导出报告中保留原始凭证"
                           : "Credentials are redacted by default; enable to include raw secrets in exported reports"
                       }
-                      onClick={() => setExportIncludeSecrets((v) => !v)}
-                    >
-                      {lang === "zh" ? "含原始凭证" : "Include Secrets"}
-                    </button>
+                    />
                     {(["md", "json", "sarif"] as const).map((fmt) => (
                       <button
                         key={fmt}
+                        type="button"
                         className="btn btn-sm"
-                        onClick={async () => {
-                          const reqCaseId = caseId;
-                          try {
-                            const txt = await api.exportReport(reqCaseId, fmt, {
-                              includeSecrets: exportIncludeSecrets,
-                              includeRejected: showRejectedFindings,
-                            });
-                            if (activeCaseRef.current !== reqCaseId) return;
-                            setReportState({
-                              format: fmt,
-                              text: typeof txt === "string" ? txt : JSON.stringify(txt, null, 2),
-                            });
-                          } catch (e) {
-                            if (activeCaseRef.current === reqCaseId) {
-                              setError((e as Error).message);
-                            }
-                          }
-                        }}
+                        onClick={() => void handleExportFormat(fmt)}
                       >
                         {fmt.toUpperCase()}
                       </button>
@@ -3139,33 +3529,22 @@ export function CaseWorkbench({
                     Boolean(snap.curator_status.last_error) ||
                     snap.curator_status.updated_at_ms > 0) && (
                     <div
-                      style={{
-                        marginBottom: 14,
-                        padding: "10px 14px",
-                        borderRadius: 8,
-                        border: snap.curator_status.running
-                          ? "1px solid rgba(56, 189, 248, 0.45)"
+                      className={`curator-banner ${
+                        snap.curator_status.running
+                          ? "is-running"
                           : snap.curator_status.last_error
-                            ? "1px solid rgba(245, 158, 11, 0.5)"
-                            : "1px solid rgba(34, 197, 94, 0.38)",
-                        background: snap.curator_status.running
-                          ? "rgba(14, 116, 144, 0.14)"
-                          : snap.curator_status.last_error
-                            ? "rgba(120, 53, 15, 0.16)"
-                            : "rgba(20, 83, 45, 0.14)",
-                      }}
+                            ? "has-error"
+                            : "is-done"
+                      }`}
                     >
-                      <div
-                        className="row"
-                        style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}
-                      >
+                      <div className="row-between">
                         <div className="row" style={{ gap: 8 }}>
                           {snap.curator_status.running ? (
                             <span className="pulse-dot live" />
                           ) : snap.curator_status.last_error ? (
-                            <span className="badge b-amber">⚠</span>
+                            <IconAlertTriangle size={14} style={{ color: "var(--sem-amber)" }} />
                           ) : (
-                            <span className="badge b-green">✓</span>
+                            <IconCheck size={14} style={{ color: "var(--sem-emerald)" }} />
                           )}
                           <strong style={{ fontSize: 13 }}>
                             {snap.curator_status.running
@@ -3180,18 +3559,18 @@ export function CaseWorkbench({
                                   ? "最近一次 AI 编审归纳已完成"
                                   : "Latest AI Curation Complete"}
                           </strong>
-                          <span style={{ color: "var(--text-dim)", fontSize: 12.5 }}>
+                          <span className="text-secondary" style={{ fontSize: 12.5 }}>
                             {snap.curator_status.phase}
                           </span>
                         </div>
                         <div className="row" style={{ gap: 6 }}>
                           {snap.curator_status.batches_total > 0 && (
-                            <span className="badge b-cyan mono">
+                            <span className="badge mono">
                               {snap.curator_status.batches_done}/{snap.curator_status.batches_total}{" "}
                               {lang === "zh" ? "批" : "batches"}
                             </span>
                           )}
-                          <span className="badge b-violet mono">
+                          <span className="badge mono">
                             {lang === "zh"
                               ? `归并重复 ${snap.curator_status.merged_count}`
                               : `Merged ${snap.curator_status.merged_count}`}
@@ -3204,18 +3583,10 @@ export function CaseWorkbench({
                         </div>
                       </div>
                       {snap.curator_status.running && snap.curator_status.batches_total > 0 && (
-                        <div
-                          style={{
-                            marginTop: 8,
-                            height: 5,
-                            borderRadius: 999,
-                            background: "rgba(255,255,255,0.08)",
-                            overflow: "hidden",
-                          }}
-                        >
+                        <div className="curator-progress-track">
                           <div
+                            className="curator-progress-fill"
                             style={{
-                              height: "100%",
                               width: `${Math.max(
                                 8,
                                 Math.min(
@@ -3227,8 +3598,6 @@ export function CaseWorkbench({
                                   )
                                 )
                               )}%`,
-                              background: "var(--cyan)",
-                              transition: "width 0.35s ease",
                             }}
                           />
                         </div>
@@ -3239,7 +3608,7 @@ export function CaseWorkbench({
                           style={{
                             marginTop: 6,
                             fontSize: 12,
-                            color: "var(--amber)",
+                            color: "var(--sem-amber)",
                             wordBreak: "break-word",
                           }}
                         >
@@ -3248,45 +3617,6 @@ export function CaseWorkbench({
                       )}
                     </div>
                   )}
-
-                {reportState && (
-                  <div style={{ marginBottom: 14 }}>
-                    <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
-                      <strong>
-                        {t(lang, "exportReportPreview")} ({reportState.format.toUpperCase()})
-                      </strong>
-                      <div className="row">
-                        <button
-                          className="btn btn-sm"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(reportState.text).catch(() => {});
-                            flashNotice(t(lang, "copied"));
-                          }}
-                        >
-                          {t(lang, "copy")}
-                        </button>
-                        <button
-                          className="btn btn-sm btn-primary"
-                          onClick={() => {
-                            const ext =
-                              reportState.format === "md"
-                                ? "md"
-                                : reportState.format === "sarif"
-                                  ? "sarif.json"
-                                  : "json";
-                            downloadTextFile(`${caseId}-report.${ext}`, reportState.text);
-                          }}
-                        >
-                          ↓ {t(lang, "download")}
-                        </button>
-                        <button className="btn btn-sm" onClick={() => setReportState(null)}>
-                          {t(lang, "close")}
-                        </button>
-                      </div>
-                    </div>
-                    <div className="pre-box">{reportState.text}</div>
-                  </div>
-                )}
 
                 {(() => {
                   const focusedFinding = selectedFindingId
@@ -3303,94 +3633,89 @@ export function CaseWorkbench({
                       curIdx >= 0 && curIdx < navPool.length - 1 ? navPool[curIdx + 1] : null;
                     return (
                       <div>
-                        <div
-                          className="row"
-                          style={{
-                            justifyContent: "space-between",
-                            marginBottom: 10,
-                            flexWrap: "wrap",
-                            gap: 8,
-                          }}
-                        >
+                        <div className="row-between" style={{ marginBottom: 10 }}>
                           <div className="row" style={{ gap: 8 }}>
                             <button
+                              type="button"
                               className="btn btn-sm"
                               onClick={() => selectFinding(null)}
                             >
-                              ←{" "}
+                              <IconArrowLeft size={13} />
                               {lang === "zh"
                                 ? `查看本案全部漏洞 (${findings.length})`
                                 : `All Case Findings (${findings.length})`}
                             </button>
-                            <span className="badge b-cyan mono">{focusedFinding.id}</span>
-                            <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            <span className="badge mono">{focusedFinding.id}</span>
+                            <span className="mono muted" style={{ fontSize: 12 }}>
                               {focusedFinding.proposed_by} · r{focusedFinding.proposed_at_revision}
                             </span>
                           </div>
                           <div className="row" style={{ gap: 6 }}>
                             <button
+                              type="button"
                               className="btn btn-sm"
                               disabled={!prevF}
                               onClick={() => prevF && selectFinding(prevF.id)}
                             >
-                              ← {lang === "zh" ? "上一条" : "Prev"}
+                              <IconArrowLeft size={12} />
+                              {lang === "zh" ? "上一条" : "Prev"}
                             </button>
                             {curIdx >= 0 && (
-                              <span className="badge b-muted mono">
+                              <span className="badge mono">
                                 {curIdx + 1} / {navPool.length}
                               </span>
                             )}
                             <button
+                              type="button"
                               className="btn btn-sm"
                               disabled={!nextF}
                               onClick={() => nextF && selectFinding(nextF.id)}
                             >
-                              {lang === "zh" ? "下一条" : "Next"} →
+                              {lang === "zh" ? "下一条" : "Next"}
+                              <IconChevronRight size={12} />
                             </button>
                           </div>
                         </div>
 
-                        <div
-                          className="panel"
-                          style={{
-                            background: "var(--bg-elev)",
-                            border: "1px solid rgba(56, 189, 248, 0.45)",
-                            boxShadow: "0 0 0 1px rgba(56, 189, 248, 0.12)",
-                          }}
-                        >
+                        <div className="panel panel-elevated">
                           <h3>
-                            <span>
+                            <span className="row" style={{ gap: 8 }}>
                               <span
                                 className={`badge ${
-                                  focusedFinding.status === "signed"
+                                  focusedFinding.status === "signed" ||
+                                  focusedFinding.status === "verified"
                                     ? "b-green"
-                                    : focusedFinding.status === "verified"
-                                      ? "b-cyan"
-                                      : focusedFinding.status === "rejected"
-                                        ? "b-red"
-                                        : "b-amber"
+                                    : focusedFinding.status === "rejected"
+                                      ? "b-red"
+                                      : "b-amber"
                                 }`}
                               >
                                 {focusedFinding.status.toUpperCase()}
-                              </span>{" "}
-                              <span className="badge b-red">
+                              </span>
+                              <span className="sev-indicator">
+                                <span
+                                  className={`sev-dot ${severityDotClass(
+                                    focusedFinding.severity_candidate
+                                  )}`}
+                                />
                                 {focusedFinding.severity_candidate}
-                              </span>{" "}
-                              <span className="badge b-violet">{focusedFinding.class}</span>{" "}
+                              </span>
+                              <span className="badge">{focusedFinding.class}</span>
                               {focusedFinding.cwe && (
-                                <span className="badge b-muted mono">{focusedFinding.cwe}</span>
-                              )}{" "}
-                              {focusedFinding.title}
+                                <span className="badge mono">{focusedFinding.cwe}</span>
+                              )}
+                              <span>{focusedFinding.title}</span>
                               {focusedFinding.signoff?.merged_into && (
-                                <span className="badge" style={{ marginLeft: 6 }}>
+                                <span className="badge mono">
                                   {lang === "zh"
-                                    ? `已并入 → ${focusedFinding.signoff.merged_into}`
-                                    : `Merged → ${focusedFinding.signoff.merged_into}`}
+                                    ? `已并入: ${focusedFinding.signoff.merged_into}`
+                                    : `Merged: ${focusedFinding.signoff.merged_into}`}
                                 </span>
                               )}
                             </span>
-                            <div className="row">
+                            <div className="row" style={{ gap: 6 }}>
                               <button
+                                type="button"
                                 className="btn btn-sm"
                                 disabled={Boolean(verifyingIds[focusedFinding.id]) || verifyingAll}
                                 onClick={async () => {
@@ -3406,6 +3731,7 @@ export function CaseWorkbench({
                                   }
                                 }}
                               >
+                                <IconRefresh size={12} />
                                 {verifyingIds[focusedFinding.id]
                                   ? t(lang, "running")
                                   : t(lang, "independentVerify")}
@@ -3413,16 +3739,17 @@ export function CaseWorkbench({
                               {(focusedFinding.status === "verified" ||
                                 focusedFinding.status === "signed") && (
                                 <button
+                                  type="button"
                                   className="btn btn-sm"
-                                  onClick={() =>
-                                    void handlePublishFindingToPalace(focusedFinding)
-                                  }
+                                  onClick={() => void handlePublishFindingToPalace(focusedFinding)}
                                 >
+                                  <IconSparkles size={12} />
                                   {t(lang, "publishToPalace")}
                                 </button>
                               )}
                               {focusedFinding.status === "verified" && (
                                 <button
+                                  type="button"
                                   className="btn btn-sm btn-ok"
                                   onClick={async () => {
                                     try {
@@ -3444,11 +3771,13 @@ export function CaseWorkbench({
                                     }
                                   }}
                                 >
+                                  <IconCheck size={12} />
                                   {t(lang, "signFinding")}
                                 </button>
                               )}
                               {focusedFinding.status !== "rejected" && (
                                 <button
+                                  type="button"
                                   className="btn btn-sm btn-danger"
                                   onClick={async () => {
                                     try {
@@ -3465,30 +3794,28 @@ export function CaseWorkbench({
                                     }
                                   }}
                                 >
+                                  <IconX size={12} />
                                   {t(lang, "rejectFinding")}
                                 </button>
                               )}
                             </div>
                           </h3>
 
-                          <div style={{ margin: "10px 0" }}>
-                            <strong>{t(lang, "labelTarget")}:</strong>{" "}
-                            <span className="mono" style={{ color: "var(--cyan)" }}>
-                              {focusedFinding.target}
-                            </span>
+                          <div className="row" style={{ margin: "10px 0" }}>
+                            <strong>{t(lang, "labelTarget")}:</strong>
+                            <span className="mono">{focusedFinding.target}</span>
                             {focusedFinding.root_cause_key && (
-                              <span className="badge b-muted mono" style={{ marginLeft: 8 }}>
-                                {focusedFinding.root_cause_key}
-                              </span>
+                              <span className="badge mono">{focusedFinding.root_cause_key}</span>
                             )}
                             {focusedFinding.appends_to && (
-                              <span style={{ marginLeft: 8 }}>
+                              <>
                                 <span className="badge b-amber">
                                   {lang === "zh"
-                                    ? `待并入已签发主项 → ${focusedFinding.appends_to}`
-                                    : `Pending append → ${focusedFinding.appends_to}`}
-                                </span>{" "}
+                                    ? `待并入已签发主项: ${focusedFinding.appends_to}`
+                                    : `Pending append: ${focusedFinding.appends_to}`}
+                                </span>
                                 <button
+                                  type="button"
                                   className="btn btn-sm btn-ok"
                                   onClick={async () => {
                                     try {
@@ -3501,7 +3828,7 @@ export function CaseWorkbench({
                                 >
                                   {lang === "zh" ? "确认并入" : "Confirm Append"}
                                 </button>
-                              </span>
+                              </>
                             )}
                           </div>
 
@@ -3514,24 +3841,12 @@ export function CaseWorkbench({
                               </strong>
                               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                                 {focusedFinding.instances.map((inst) => (
-                                  <div
-                                    key={inst.id}
-                                    style={{
-                                      display: "flex",
-                                      justifyContent: "space-between",
-                                      alignItems: "center",
-                                      gap: 8,
-                                      padding: "6px 10px",
-                                      borderRadius: 6,
-                                      border: "1px solid var(--border)",
-                                      background: "rgba(255,255,255,0.02)",
-                                    }}
-                                  >
+                                  <div key={inst.id} className="instance-row">
                                     <div>
                                       <span
                                         className={`badge ${
                                           inst.status === "verified"
-                                            ? "b-cyan"
+                                            ? "b-green"
                                             : inst.status === "falsified"
                                               ? "b-red"
                                               : "b-amber"
@@ -3539,14 +3854,13 @@ export function CaseWorkbench({
                                       >
                                         {inst.status.toUpperCase()}
                                       </span>{" "}
-                                      <span className="mono" style={{ color: "var(--cyan)" }}>
-                                        {inst.location}
-                                      </span>
-                                      <span style={{ color: "var(--text-dim)", marginLeft: 8 }}>
+                                      <span className="mono">{inst.location}</span>
+                                      <span className="text-secondary" style={{ marginLeft: 8 }}>
                                         {inst.symptom}
                                       </span>
                                     </div>
                                     <button
+                                      type="button"
                                       className="btn btn-sm"
                                       onClick={async () => {
                                         try {
@@ -3573,21 +3887,11 @@ export function CaseWorkbench({
 
                           <div style={{ margin: "12px 0" }}>
                             <strong style={{ display: "block", marginBottom: 4 }}>
-                              {lang === "zh" ? "漏洞详情与复现分析" : "Vulnerability Details & Summary"}
+                              {lang === "zh"
+                                ? "漏洞详情与复现分析"
+                                : "Vulnerability Details & Summary"}
                             </strong>
-                            <div
-                              style={{
-                                whiteSpace: "pre-wrap",
-                                lineHeight: 1.65,
-                                color: "var(--text)",
-                                background: "rgba(255,255,255,0.02)",
-                                padding: "10px 12px",
-                                borderRadius: 6,
-                                border: "1px solid var(--border)",
-                              }}
-                            >
-                              {focusedFinding.summary}
-                            </div>
+                            <div className="finding-detail-box">{focusedFinding.summary}</div>
                           </div>
 
                           <div style={{ margin: "12px 0" }}>
@@ -3605,11 +3909,8 @@ export function CaseWorkbench({
                                 {lang === "zh" ? "修复建议" : "Remediation"}
                               </strong>
                               <div
-                                style={{
-                                  whiteSpace: "pre-wrap",
-                                  lineHeight: 1.6,
-                                  color: "var(--text-dim)",
-                                }}
+                                className="text-secondary"
+                                style={{ whiteSpace: "pre-wrap", lineHeight: 1.6 }}
                               >
                                 {focusedFinding.remediation}
                               </div>
@@ -3622,14 +3923,16 @@ export function CaseWorkbench({
                                 {lang === "zh" ? "关联原始证据报文" : "Evidence Artifacts"} (
                                 {focusedFinding.artifact_hashes.length})
                               </strong>
-                              <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                              <div className="row" style={{ gap: 6 }}>
                                 {focusedFinding.artifact_hashes.map((h) => (
                                   <button
                                     key={h}
-                                    className="btn btn-sm"
+                                    type="button"
+                                    className="btn btn-sm mono"
                                     onClick={() => void openArtifact(h)}
                                   >
-                                    📦 Artifact {h.slice(0, 10)}
+                                    <IconFileText size={13} />
+                                    Artifact {h.slice(0, 10)}
                                   </button>
                                 ))}
                               </div>
@@ -3665,8 +3968,17 @@ export function CaseWorkbench({
                                   </span>{" "}
                                   <span className="mono">{v.verifier_id}</span>: {v.summary}
                                   {v.repair_hint && (
-                                    <div style={{ color: "var(--amber)", marginTop: 2, marginLeft: 8 }}>
-                                      ↳ repair_hint: {v.repair_hint}
+                                    <div
+                                      className="row"
+                                      style={{
+                                        gap: 4,
+                                        color: "var(--sem-amber)",
+                                        marginTop: 3,
+                                        marginLeft: 8,
+                                      }}
+                                    >
+                                      <IconCornerDownRight size={12} />
+                                      <span>repair_hint: {v.repair_hint}</span>
                                     </div>
                                   )}
                                 </div>
@@ -3682,49 +3994,54 @@ export function CaseWorkbench({
                     <div className="empty">{t(lang, "noFindingsYet")}</div>
                   ) : (
                     findings.map((f) => (
-                      <div
-                        key={f.id}
-                        id={`finding-${f.id}`}
-                        className="panel"
-                        style={{ background: "var(--bg-elev)" }}
-                      >
+                      <div key={f.id} id={`finding-${f.id}`} className="panel panel-elevated">
                         <h3>
                           <span
-                            style={{ cursor: "pointer" }}
+                            className="row"
+                            style={{ gap: 8, cursor: "pointer" }}
                             onClick={() => selectFinding(f.id)}
-                            title={lang === "zh" ? "点击查看完整漏洞详情" : "Click to open finding detail"}
+                            title={
+                              lang === "zh" ? "点击查看完整漏洞详情" : "Click to open finding detail"
+                            }
                           >
                             <span
                               className={`badge ${
-                                f.status === "signed"
+                                f.status === "signed" || f.status === "verified"
                                   ? "b-green"
-                                  : f.status === "verified"
-                                    ? "b-cyan"
-                                    : f.status === "rejected"
-                                      ? "b-red"
-                                      : "b-amber"
+                                  : f.status === "rejected"
+                                    ? "b-red"
+                                    : "b-amber"
                               }`}
                             >
                               {f.status.toUpperCase()}
-                            </span>{" "}
-                            <span className="badge b-red">{f.severity_candidate}</span>{" "}
-                            <span className="badge b-violet">{f.class}</span> {f.title}
+                            </span>
+                            <span className="sev-indicator">
+                              <span
+                                className={`sev-dot ${severityDotClass(f.severity_candidate)}`}
+                              />
+                              {f.severity_candidate}
+                            </span>
+                            <span className="badge">{f.class}</span>
+                            <span>{f.title}</span>
                             {f.signoff?.merged_into && (
-                              <span className="badge" style={{ marginLeft: 6 }}>
+                              <span className="badge mono">
                                 {lang === "zh"
-                                  ? `已并入 → ${f.signoff.merged_into}`
-                                  : `Merged → ${f.signoff.merged_into}`}
+                                  ? `已并入: ${f.signoff.merged_into}`
+                                  : `Merged: ${f.signoff.merged_into}`}
                               </span>
                             )}
                           </span>
-                          <div className="row">
+                          <div className="row" style={{ gap: 6 }}>
                             <button
+                              type="button"
                               className="btn btn-sm"
                               onClick={() => selectFinding(f.id)}
                             >
-                              {lang === "zh" ? "查看详情 →" : "Details →"}
+                              {lang === "zh" ? "查看详情" : "Details"}
+                              <IconChevronRight size={12} />
                             </button>
                             <button
+                              type="button"
                               className="btn btn-sm"
                               disabled={Boolean(verifyingIds[f.id]) || verifyingAll}
                               onClick={async () => {
@@ -3740,20 +4057,22 @@ export function CaseWorkbench({
                                 }
                               }}
                             >
-                              {verifyingIds[f.id]
-                                ? t(lang, "running")
-                                : t(lang, "independentVerify")}
+                              <IconRefresh size={12} />
+                              {verifyingIds[f.id] ? t(lang, "running") : t(lang, "independentVerify")}
                             </button>
                             {(f.status === "verified" || f.status === "signed") && (
                               <button
+                                type="button"
                                 className="btn btn-sm"
                                 onClick={() => void handlePublishFindingToPalace(f)}
                               >
+                                <IconSparkles size={12} />
                                 {t(lang, "publishToPalace")}
                               </button>
                             )}
                             {f.status === "verified" && (
                               <button
+                                type="button"
                                 className="btn btn-sm btn-ok"
                                 onClick={async () => {
                                   try {
@@ -3775,11 +4094,13 @@ export function CaseWorkbench({
                                   }
                                 }}
                               >
+                                <IconCheck size={12} />
                                 {t(lang, "signFinding")}
                               </button>
                             )}
                             {f.status !== "rejected" && (
                               <button
+                                type="button"
                                 className="btn btn-sm btn-danger"
                                 onClick={async () => {
                                   try {
@@ -3796,6 +4117,7 @@ export function CaseWorkbench({
                                   }
                                 }}
                               >
+                                <IconX size={12} />
                                 {t(lang, "rejectFinding")}
                               </button>
                             )}
@@ -3803,27 +4125,30 @@ export function CaseWorkbench({
                         </h3>
                         <p style={{ margin: "6px 0" }}>
                           <strong>{t(lang, "labelTarget")}:</strong>{" "}
-                          <span className="mono">{f.target}</span>{" "}
-                          {f.cwe ? `· ${f.cwe}` : ""}
+                          <span className="mono">{f.target}</span> {f.cwe ? `· ${f.cwe}` : ""}
                         </p>
-                        <p style={{ margin: "6px 0", color: "var(--text-dim)" }}>{f.summary}</p>
+                        <p className="text-secondary" style={{ margin: "6px 0" }}>
+                          {f.summary}
+                        </p>
                         <p style={{ margin: "6px 0" }}>
                           <strong>{t(lang, "labelImpact")}:</strong> {f.impact}
                         </p>
                         {f.remediation && (
-                          <p style={{ margin: "6px 0", color: "var(--text-dim)" }}>
+                          <p className="text-secondary" style={{ margin: "6px 0" }}>
                             <strong>{lang === "zh" ? "修复建议" : "Remediation"}:</strong>{" "}
                             {f.remediation}
                           </p>
                         )}
                         {f.artifact_hashes.length > 0 && (
-                          <div className="row" style={{ marginTop: 6 }}>
+                          <div className="row" style={{ marginTop: 6, gap: 6 }}>
                             {f.artifact_hashes.map((h) => (
                               <button
                                 key={h}
-                                className="btn btn-sm"
+                                type="button"
+                                className="btn btn-sm mono"
                                 onClick={() => void openArtifact(h)}
                               >
+                                <IconFileText size={12} />
                                 Artifact {h.slice(0, 8)}
                               </button>
                             ))}
@@ -3865,7 +4190,9 @@ export function CaseWorkbench({
               <>
                 <div className="panel">
                   <h3>
-                    {t(lang, "approvalsTitle")} ({pendingApprovals.length})
+                    <span>
+                      {t(lang, "approvalsTitle")} ({pendingApprovals.length})
+                    </span>
                   </h3>
                   {pendingApprovals.length === 0 ? (
                     <div className="empty">{t(lang, "noPendingApprovals")}</div>
@@ -3883,8 +4210,9 @@ export function CaseWorkbench({
                               {req.summary}
                             </div>
                           </div>
-                          <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                          <div className="row" style={{ gap: 6 }}>
                             <button
+                              type="button"
                               className="btn btn-sm btn-ok"
                               disabled={Boolean(approvingIds[req.id])}
                               onClick={() => void handleApprove(req.id, "once", req.summary)}
@@ -3893,6 +4221,7 @@ export function CaseWorkbench({
                             </button>
                             {pat && (
                               <button
+                                type="button"
                                 className="btn btn-sm btn-primary"
                                 disabled={Boolean(approvingIds[req.id])}
                                 title={pat}
@@ -3902,6 +4231,7 @@ export function CaseWorkbench({
                               </button>
                             )}
                             <button
+                              type="button"
                               className="btn btn-sm btn-danger"
                               disabled={Boolean(approvingIds[req.id])}
                               onClick={() => void handleApprove(req.id, "deny", req.summary)}
@@ -3918,7 +4248,9 @@ export function CaseWorkbench({
                 {/* OSINT Discovered Assets & Scope Promotion */}
                 <div className="panel">
                   <h3>
-                    {t(lang, "discoveredAssetsTitle")} ({discoveredAssets.length})
+                    <span>
+                      {t(lang, "discoveredAssetsTitle")} ({discoveredAssets.length})
+                    </span>
                     {pendingAssets.length > 0 && (
                       <span className="badge b-amber">
                         {pendingAssets.length} {t(lang, "assetStatusPending")}
@@ -3938,7 +4270,7 @@ export function CaseWorkbench({
                               : "b-muted";
                         const stCls =
                           a.status === "promoted"
-                            ? "b-cyan"
+                            ? "b-green"
                             : a.status === "rejected"
                               ? "b-red"
                               : "b-amber";
@@ -3952,25 +4284,21 @@ export function CaseWorkbench({
                           <div
                             key={a.id}
                             className="policy-item"
-                            style={{ alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}
+                            style={{ alignItems: "flex-start", flexWrap: "wrap" }}
                           >
                             <div style={{ flex: "1 1 260px", minWidth: 0 }}>
                               <div className="row" style={{ gap: 6 }}>
                                 <span className={`badge ${stCls}`}>{stLabel}</span>
                                 <span className={`badge ${confCls}`}>{a.confidence}</span>
-                                <span className="badge b-violet mono">{a.source}</span>
-                                <span className="mono" style={{ color: "var(--cyan)", fontWeight: 600 }}>
-                                  {formatTargetLabel(a.target)}
-                                </span>
+                                <span className="badge mono">{a.source}</span>
+                                <strong className="mono">{formatTargetLabel(a.target)}</strong>
                               </div>
-                              <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 4 }}>
+                              <div className="text-secondary" style={{ fontSize: 12, marginTop: 4 }}>
                                 {a.attribution_evidence}
                               </div>
-                              <div
-                                className="mono"
-                                style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}
-                              >
-                                seed={a.source_target_key} · by {a.discovered_by} (r{a.discovered_at_revision})
+                              <div className="mono muted" style={{ fontSize: 11, marginTop: 3 }}>
+                                seed={a.source_target_key} · by {a.discovered_by} (r
+                                {a.discovered_at_revision})
                                 {a.decision_reason ? ` · ${a.decision_reason}` : ""}
                               </div>
                             </div>
@@ -3984,6 +4312,7 @@ export function CaseWorkbench({
                                   className="btn btn-sm btn-ok"
                                   onClick={() => void handleDecideAsset(a.id, true)}
                                 >
+                                  <IconCheck size={13} />
                                   {t(lang, "assetPromote")}
                                 </button>
                               )}
@@ -3993,6 +4322,7 @@ export function CaseWorkbench({
                                   className="btn btn-sm btn-danger"
                                   onClick={() => void handleDecideAsset(a.id, false)}
                                 >
+                                  <IconX size={13} />
                                   {t(lang, "assetReject")}
                                 </button>
                               )}
@@ -4007,21 +4337,24 @@ export function CaseWorkbench({
                 {/* Dynamic Target Scope Manager */}
                 <div className="panel">
                   <h3>
-                    {t(lang, "targetsManagerTitle")} ({Object.keys(snap.state.targets).length})
+                    <span>
+                      {t(lang, "targetsManagerTitle")} ({Object.keys(snap.state.targets).length})
+                    </span>
                   </h3>
                   <div className="row" style={{ marginBottom: 12, gap: 6 }}>
                     {Object.entries(snap.state.targets).map(([key, spec]) => (
                       <span key={key} className="target-pill mono">
-                        <span className="badge b-cyan">{spec.kind}</span>
+                        <span className="badge">{spec.kind}</span>
                         <span>{formatTargetLabel(spec)}</span>
                         {Object.keys(snap.state.targets).length > 1 && (
                           <button
                             type="button"
                             className="btn-ghost-xs"
                             title={t(lang, "remove")}
+                            aria-label={t(lang, "remove")}
                             onClick={() => void handleRemoveTarget(key)}
                           >
-                            ✕
+                            <IconX size={12} />
                           </button>
                         )}
                       </span>
@@ -4076,22 +4409,16 @@ export function CaseWorkbench({
                       }
                     />
                     <button
+                      type="button"
                       className="btn btn-primary td-nowrap"
-                      style={{ flex: "0 0 auto", height: 34 }}
                       onClick={() => void handleAddTarget()}
                     >
-                      + {t(lang, "add")}
+                      <IconPlus size={14} />
+                      {t(lang, "add")}
                     </button>
                   </div>
                   {addTargetKind === "organization" && (
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-                        gap: 8,
-                        marginTop: 8,
-                      }}
-                    >
+                    <div className="grid-auto" style={{ marginTop: 8 }}>
                       <input
                         className="input input-compact"
                         value={addOrgAliases}
@@ -4122,7 +4449,7 @@ export function CaseWorkbench({
                 {policyDraft && (
                   <div className="panel">
                     <h3>
-                      {t(lang, "policyEditorTitle")}
+                      <span>{t(lang, "policyEditorTitle")}</span>
                       <div className="row" style={{ gap: 6 }}>
                         <button
                           type="button"
@@ -4149,9 +4476,15 @@ export function CaseWorkbench({
                             );
                           }}
                         >
-                          ⚡ {lang === "zh" ? "实战顺畅预设 (放行 POST/凭证)" : "SRC Smooth Preset"}
+                          <IconSliders size={13} />
+                          {lang === "zh" ? "实战顺畅预设 (放行 POST/凭证)" : "SRC Smooth Preset"}
                         </button>
-                        <button className="btn btn-primary btn-sm" onClick={() => void handleSavePolicy()}>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void handleSavePolicy()}
+                        >
+                          <IconCheck size={13} />
                           {t(lang, "savePolicy")}
                         </button>
                       </div>
@@ -4165,7 +4498,10 @@ export function CaseWorkbench({
                           <select
                             className="select select-compact"
                             style={{ width: 120 }}
-                            value={policyDraft.risk_rules[cls] || (cls === "osint_query" ? "auto" : "approve")}
+                            value={
+                              policyDraft.risk_rules[cls] ||
+                              (cls === "osint_query" ? "auto" : "approve")
+                            }
                             onChange={(e) =>
                               updatePolicyDraft({
                                 ...policyDraft,
@@ -4185,23 +4521,16 @@ export function CaseWorkbench({
                     </div>
 
                     <div className="row" style={{ marginTop: 12 }}>
-                      <label
-                        className={`toggle-chip ${
-                          policyDraft.auto_promote_high_confidence_assets !== false ? "on" : ""
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={policyDraft.auto_promote_high_confidence_assets !== false}
-                          onChange={(e) =>
-                            updatePolicyDraft({
-                              ...policyDraft,
-                              auto_promote_high_confidence_assets: e.target.checked,
-                            })
-                          }
-                        />
-                        {t(lang, "autoPromoteAssetsLabel")}
-                      </label>
+                      <Switch
+                        checked={policyDraft.auto_promote_high_confidence_assets !== false}
+                        onChange={(checked) =>
+                          updatePolicyDraft({
+                            ...policyDraft,
+                            auto_promote_high_confidence_assets: checked,
+                          })
+                        }
+                        label={t(lang, "autoPromoteAssetsLabel")}
+                      />
                     </div>
 
                     <div className="form-field" style={{ marginTop: 10, marginBottom: 0 }}>
@@ -4224,14 +4553,7 @@ export function CaseWorkbench({
                       onChange={(web_intel) => updatePolicyDraft({ ...policyDraft, web_intel })}
                     />
 
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "1fr 1fr",
-                        gap: 12,
-                        marginTop: 12,
-                      }}
-                    >
+                    <div className="grid-2" style={{ marginTop: 12 }}>
                       <div className="form-field" style={{ marginBottom: 0 }}>
                         <label>{t(lang, "workersLabel")}</label>
                         <input
@@ -4243,7 +4565,10 @@ export function CaseWorkbench({
                           onChange={(e) =>
                             updatePolicyDraft({
                               ...policyDraft,
-                              max_concurrent_workers: Math.max(1, Math.min(8, Number(e.target.value) || 1)),
+                              max_concurrent_workers: Math.max(
+                                1,
+                                Math.min(8, Number(e.target.value) || 1)
+                              ),
                             })
                           }
                         />
@@ -4291,15 +4616,16 @@ export function CaseWorkbench({
                         <div className="stat-label" style={{ marginBottom: 6 }}>
                           {t(lang, "approvedPatterns")} ({policyDraft.approved_patterns.length})
                         </div>
-                        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                        <div className="row" style={{ gap: 6 }}>
                           {policyDraft.approved_patterns.map((pat) => (
                             <span key={pat} className="badge b-green mono">
                               {pat}
                               <button
                                 type="button"
                                 className="btn-ghost-xs"
-                                style={{ marginLeft: 6 }}
+                                style={{ padding: "0 2px" }}
                                 title={t(lang, "remove")}
+                                aria-label={t(lang, "remove")}
                                 onClick={() =>
                                   updatePolicyDraft(
                                     {
@@ -4312,7 +4638,7 @@ export function CaseWorkbench({
                                   )
                                 }
                               >
-                                ✕
+                                <IconX size={11} />
                               </button>
                             </span>
                           ))}
@@ -4326,9 +4652,9 @@ export function CaseWorkbench({
                         {t(lang, "activeBans")}
                       </div>
                       {(policyDraft.deny_rules ?? []).filter((r) => r.active).length === 0 && (
-                        <span className="badge b-muted">{t(lang, "noActiveBans")}</span>
+                        <span className="badge">{t(lang, "noActiveBans")}</span>
                       )}
-                      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <div className="row" style={{ gap: 6 }}>
                         {(policyDraft.deny_rules ?? [])
                           .filter((r) => r.active)
                           .map((r) => (
@@ -4337,7 +4663,7 @@ export function CaseWorkbench({
                               <button
                                 type="button"
                                 className="btn-ghost-xs"
-                                style={{ marginLeft: 6 }}
+                                style={{ padding: "0 4px" }}
                                 onClick={() => void handleLiftBan(r.id)}
                               >
                                 {t(lang, "liftBan")}
@@ -4348,6 +4674,7 @@ export function CaseWorkbench({
                       <div className="row" style={{ gap: 6, marginTop: 8 }}>
                         <input
                           className="input input-compact mono"
+                          style={{ maxWidth: 320 }}
                           value={banPathInput}
                           onChange={(e) => setBanPathInput(e.target.value)}
                           placeholder="/sso/sendSms or sso.example.com/*"
@@ -4358,10 +4685,11 @@ export function CaseWorkbench({
                           disabled={!parseBanSpec(banPathInput)}
                           onClick={() => void handleAddBan()}
                         >
+                          <IconPlus size={13} />
                           {t(lang, "addBan")}
                         </button>
                       </div>
-                      <div style={{ opacity: 0.7, fontSize: 12, marginTop: 6 }}>
+                      <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
                         {t(lang, "banHelp")}
                       </div>
                     </div>
