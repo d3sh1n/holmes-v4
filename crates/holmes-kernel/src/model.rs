@@ -2143,6 +2143,72 @@ pub struct ChatMessage {
     pub artifact_hashes: BTreeSet<String>,
 }
 
+/// Single HTTP step inside a 2..=4 step stateful `VerificationSpec::HttpSequence` (`#88`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct HttpSequenceStep {
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_status",
+        alias = "status"
+    )]
+    pub expect_status: Option<u16>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_body_contains",
+        alias = "body_contains"
+    )]
+    pub expect_body_contains: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_body_not_contains",
+        alias = "body_not_contains"
+    )]
+    pub expect_body_not_contains: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_header_contains",
+        alias = "header_contains"
+    )]
+    pub expect_header_contains: Option<String>,
+    /// Optional JSON pointers (`var_name -> "/id"`) extracted from this step's JSON response
+    /// and interpolated via `{{var_name}}` or `{{step0.var_name}}` in later steps (`#88`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extract_json_pointers: BTreeMap<String, String>,
+}
+
+/// Replace `{{var}}` placeholders in an `HttpSequence` step URL with a safe token for URL
+/// syntax and origin/host validation (`#88`).
+pub fn sanitize_sequence_template_url(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find("}}") {
+            out.push_str("placeholder");
+            rest = &after[close + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Multi-domain, reproducible verification contract required for Truth Gate #2.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2169,6 +2235,13 @@ pub enum VerificationSpec {
             alias = "body_contains"
         )]
         expect_body_contains: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_header_contains",
+            alias = "header_contains"
+        )]
+        expect_header_contains: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         negative_control_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2179,6 +2252,8 @@ pub enum VerificationSpec {
         negative_control_body: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         negative_control_must_not_contain: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_must_not_contain_header: Option<String>,
         /// Optional declaration of where the target object identifier lives in `url` (`#87`),
         /// e.g. `"path:2"`, `"path:-1"`, or `"query:orgId"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2187,6 +2262,9 @@ pub enum VerificationSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sentinel_object_id: Option<String>,
     },
+    /// Multi-step stateful HTTP sequence (`2..=4` steps, e.g. `Before -> Attack -> After`)
+    /// for deterministic write/delete/single-use access-control and state-machine verification (`#88`).
+    HttpSequence { steps: Vec<HttpSequenceStep> },
     /// Deterministic sandbox PoC script or command (binary, reverse, crypto, protocol, mobile, multi-step Web).
     #[serde(rename = "command_poc")]
     CommandPoC {
@@ -2227,6 +2305,10 @@ pub enum VerificationSpec {
         #[serde(alias = "expected_dom_or_cookie")]
         expect_dom_or_cookie: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_profile: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence_artifact_hash: Option<String>,
     },
     /// White-box static source code / dataflow proof (with optional test harness command).
@@ -2262,6 +2344,7 @@ impl VerificationSpec {
                 url,
                 expect_status,
                 expect_body_contains,
+                expect_header_contains,
                 object_id_location,
                 sentinel_object_id,
                 ..
@@ -2283,8 +2366,11 @@ impl VerificationSpec {
                     expect_status.is_some()
                         || expect_body_contains
                             .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        || expect_header_contains
+                            .as_deref()
                             .is_some_and(|s| !s.is_empty()),
-                    "http_replay must specify expect_status or expect_body_contains",
+                    "http_replay must specify expect_status, expect_body_contains, or expect_header_contains",
                 )?;
                 if let Some(loc) = object_id_location {
                     let t = loc.trim();
@@ -2300,6 +2386,64 @@ impl VerificationSpec {
                         "http_replay sentinel_object_id must be 1..=256 non-whitespace bytes when set",
                     )?;
                 }
+            }
+            Self::HttpSequence { steps } => {
+                ensure(
+                    (2..=4).contains(&steps.len()),
+                    "http_sequence requires between 2 and 4 steps",
+                )?;
+                for (idx, step) in steps.iter().enumerate() {
+                    ensure(
+                        matches!(
+                            step.method.as_str(),
+                            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+                        ),
+                        format!("http_sequence step {idx} method is unsupported"),
+                    )?;
+                    let sanitized_url = sanitize_sequence_template_url(&step.url);
+                    let parsed = Url::parse(&sanitized_url).map_err(|_| {
+                        crate::Error::Denied(format!("http_sequence step {idx} url is invalid"))
+                    })?;
+                    ensure(
+                        matches!(parsed.scheme(), "http" | "https"),
+                        format!("http_sequence step {idx} url must be http or https"),
+                    )?;
+                    for (var_name, ptr) in &step.extract_json_pointers {
+                        ensure(
+                            !var_name.is_empty()
+                                && var_name.len() <= 64
+                                && var_name
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                            format!(
+                                "http_sequence step {idx} extract_json_pointers variable '{var_name}' must be 1..=64 ASCII identifier chars"
+                            ),
+                        )?;
+                        ensure(
+                            !ptr.trim().is_empty() && ptr.len() <= 256,
+                            format!(
+                                "http_sequence step {idx} extract_json_pointers pointer for '{var_name}' must be 1..=256 bytes"
+                            ),
+                        )?;
+                    }
+                }
+                let last = steps.last().expect("2..=4 steps checked above");
+                ensure(
+                    last.expect_status.is_some()
+                        || last
+                            .expect_body_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        || last
+                            .expect_body_not_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        || last
+                            .expect_header_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty()),
+                    "http_sequence final step must specify at least one observable assertion (expect_status, expect_body_contains, expect_body_not_contains, or expect_header_contains)",
+                )?;
             }
             Self::CommandPoC {
                 command,
@@ -2337,6 +2481,7 @@ impl VerificationSpec {
                 steps,
                 expect_dom_or_cookie,
                 evidence_artifact_hash,
+                ..
             } => {
                 let parsed = Url::parse(start_url).map_err(|_| {
                     crate::Error::Denied("browser_check start_url is invalid".into())
@@ -2426,6 +2571,11 @@ pub enum VerificationOutcome {
     Verified,
     Falsified,
     Inconclusive,
+    /// Tier 2 blind judge found strong genuine vulnerability evidence in the original wire capture
+    /// while Tier 1 static replay failed (e.g. single-use token `409`/`404` or full-table leak);
+    /// preserves `Candidate` / `Unverified` status and routes `repair_hint` to `Curator`/Worker
+    /// to rewrite into a self-contained spec (`#88`).
+    NeedsRepair,
 }
 
 /// Independent verification receipt produced by `ActorRole::Verifier` (or `Operator`).
@@ -2442,6 +2592,8 @@ pub struct VerificationReceipt {
     pub verification_hash: Option<String>,
     pub outcome: VerificationOutcome,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_hint: Option<String>,
     pub artifact_hashes: BTreeSet<String>,
     pub verified_at_ms: u64,
 }
@@ -2526,6 +2678,7 @@ pub enum InstanceVerificationStatus {
     Unverified,
     Verified,
     Falsified,
+    NeedsRepair,
 }
 
 /// Affected symptom/route instance consolidated under a root-cause `Finding` (`#84`).
@@ -2827,8 +2980,15 @@ pub fn extract_finding_origins(f: &Finding) -> BTreeSet<String> {
 
     // Single bare `host` or `host:port` token: resolve scheme/origin from `f.verification` ONLY if
     // the verification URL's host and port match `tok` unambiguously.
+    let seq_first_sanitized = match &f.verification {
+        VerificationSpec::HttpSequence { steps } => steps
+            .first()
+            .map(|s| sanitize_sequence_template_url(&s.url)),
+        _ => None,
+    };
     let ver_url = match &f.verification {
         VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
+        VerificationSpec::HttpSequence { .. } => seq_first_sanitized.as_deref(),
         VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
         _ => None,
     };

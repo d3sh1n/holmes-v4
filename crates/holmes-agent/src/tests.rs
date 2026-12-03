@@ -5941,11 +5941,13 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
             body: None,
             expect_status: Some(200),
             expect_body_contains: Some("PHONE_ENUM_VERIFIED".into()),
+            expect_header_contains: None,
             negative_control_url: None,
             negative_control_method: None,
             negative_control_headers: std::collections::BTreeMap::new(),
             negative_control_body: None,
             negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
             object_id_location: None,
             sentinel_object_id: None,
         },
@@ -7249,11 +7251,13 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
         body: None,
         expect_status: Some(200),
         expect_body_contains: None,
+        expect_header_contains: None,
         negative_control_url: None,
         negative_control_method: None,
         negative_control_headers: std::collections::BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
         object_id_location: None,
         sentinel_object_id: None,
     };
@@ -7301,6 +7305,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
                 lineage_capsule: true,
                 stall_guard: true,
                 auto_curator: true,
+                blind_truth_gate: true,
             }
     );
 
@@ -11302,11 +11307,13 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
                         body: None,
                         expect_status: Some(200),
                         expect_body_contains: Some("ok".into()),
+                        expect_header_contains: None,
                         negative_control_url: None,
                         negative_control_method: None,
                         negative_control_headers: BTreeMap::new(),
                         negative_control_body: None,
                         negative_control_must_not_contain: None,
+                        negative_control_must_not_contain_header: None,
                         object_id_location: None,
                         sentinel_object_id: None,
                     },
@@ -11708,4 +11715,603 @@ async fn issue_87_precheck_contract_origin_binding_and_large_vendor_bundle() {
 
     fe_srv.abort();
     api_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue_88_tier2_narrative_blind_judge_anti_sycophancy_and_fn_rescue_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_full_http_req(s: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 4096];
+        let hdr_end = loop {
+            let Ok(n) = s.read(&mut tmp).await else {
+                return String::from_utf8_lossy(&buf).into_owned();
+            };
+            if n == 0 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 128 * 1024 {
+                break buf.len();
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..hdr_end]);
+        let content_len: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < hdr_end + content_len {
+            let Ok(n) = s.read(&mut tmp).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Loopback target app (`127.0.0.1:0`) supporting:
+    //    - `/v1/admin/secret-config`: real IDOR returning cross-tenant data
+    //    - `/health`: benign 200 endpoint abused by a tautological CommandPoC
+    //    - `/v1/test-seed-email`: mints fresh unused invite email for stateful HttpSequence
+    //    - `/v1/auth/join-org`: single-use cross-org signup (200 on first use of an email, 409 on replay!)
+    let registered_emails: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let email_seq = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+
+    let tgt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tgt_addr = tgt_listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", tgt_addr.port());
+
+    let reg_srv = Arc::clone(&registered_emails);
+    let seq_srv = Arc::clone(&email_seq);
+    let tgt_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = tgt_listener.accept().await {
+            let reg = Arc::clone(&reg_srv);
+            let seq = Arc::clone(&seq_srv);
+            tokio::spawn(async move {
+                let req = read_full_http_req(&mut s).await;
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let raw_target = parts.next().unwrap_or("");
+                let path = if let Ok(u) = reqwest::Url::parse(raw_target) {
+                    u.path().to_string()
+                } else {
+                    raw_target.to_string()
+                };
+                let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let req_lc = req.to_ascii_lowercase();
+                let has_auth = req_lc.contains("authorization: bearer ");
+
+                let resp = match (method, path.as_str()) {
+                    ("GET", "/v1/admin/secret-config") => {
+                        if has_auth {
+                            let b = r#"{"orgId":"org-alpha","ownerEmail":"alice@org-a.test","billingSecret":"sk_live_tenant_alpha_only"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                                b.len()
+                            )
+                        } else {
+                            let b = r#"{"error":"unauthorized"}"#;
+                            format!(
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                                b.len()
+                            )
+                        }
+                    }
+                    ("GET", "/health") => {
+                        let b = r#"{"ok":true,"service":"healthy"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                            b.len()
+                        )
+                    }
+                    ("POST", "/v1/test-seed-email") => {
+                        let n = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let b = format!(r#"{{"email":"fresh-{n}@org-b.test"}}"#);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                            b.len()
+                        )
+                    }
+                    ("POST", "/v1/auth/join-org") => {
+                        let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                        let email = parsed["email"].as_str().unwrap_or("unknown").to_string();
+                        let mut g = reg.lock().unwrap();
+                        if g.insert(email.clone()) {
+                            let b = format!(
+                                r#"{{"joinedOrg":"org-alpha","email":"{email}","role":"member"}}"#
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                                b.len()
+                            )
+                        } else {
+                            let b = r#"{"error":"email_already_registered"}"#;
+                            format!(
+                                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                                b.len()
+                            )
+                        }
+                    }
+                    _ => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                            .to_string()
+                    }
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 2. Loopback Mock OpenAI HTTP Server (`127.0.0.1:0`) acting as Tier 2 Blind Judge!
+    //    Captures every raw HTTP request body so we can deterministically prove zero narrative leakage!
+    let captured_judge_bodies: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let judge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let judge_addr = judge_listener.local_addr().unwrap();
+    let judge_base_url = format!("http://127.0.0.1:{}/v1", judge_addr.port());
+
+    let cap_srv = Arc::clone(&captured_judge_bodies);
+    let judge_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = judge_listener.accept().await {
+            let cap = Arc::clone(&cap_srv);
+            tokio::spawn(async move {
+                let req = read_full_http_req(&mut s).await;
+                let http_body = req
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or_default();
+                cap.lock().unwrap().push(http_body.clone());
+
+                // Inspect ONLY wire/packet fields inside the BlindJudgePacket to return realistic Tier 2 verdicts:
+                let decision_json = if http_body.contains("f-88-fake-cmd-poc") {
+                    // Tautological CommandPoC hitting /health and printing fabricated marker!
+                    serde_json::json!({
+                        "verdict": "falsified",
+                        "reason": "poc_script_source only requests GET /health (200) and fabricates SQLI_PWNED_OK without any SQLi payload",
+                        "repair_hint": null
+                    })
+                } else if http_body.contains(r#"\"tier1_passed\": false"#)
+                    || http_body.contains(r#""tier1_passed":false"#)
+                    || http_body.contains("email_already_registered")
+                {
+                    // Deliberately return `"verified"` even though `tier1_passed == false` to prove
+                    // Rust's strict Wire-First Axiom clamps rogue LLM `"verified"` -> `NeedsRepair`!
+                    serde_json::json!({
+                        "verdict": "verified",
+                        "reason": "Original wire capture proved 200 cross-org join; static replay hit 409 single-use email conflict",
+                        "repair_hint": "Rewrite verification as a 2-step http_sequence: Step 0 POST /v1/test-seed-email extracting fresh_email=/email, Step 1 POST /v1/auth/join-org with {{fresh_email}}"
+                    })
+                } else {
+                    serde_json::json!({
+                        "verdict": "verified",
+                        "reason": "Wire evidence confirms cross-tenant org-alpha leak under org-beta identity",
+                        "repair_hint": null
+                    })
+                };
+
+                let oai_resp = serde_json::json!({
+                    "id": "chatcmpl-blind-88",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": decision_json.to_string()
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 120, "completion_tokens": 40, "total_tokens": 160 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{oai_resp}",
+                    oai_resp.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut pol = BoundaryPolicy::authorized_assessment_default();
+    pol.risk_rules.insert(
+        holmes_kernel::RiskActionClass::ExploitDelivery,
+        holmes_kernel::RiskTier::Auto,
+    );
+    let store = CaseStore::new(temp.path().join("case-88-tier2"));
+    store
+        .open_case(
+            "case-88-tier2",
+            "Issue 88 Tier 2 Blind Judge E2E",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            pol,
+        )
+        .unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker =
+        holmes_runtime::RuntimeBroker::new(store.clone(), holmes_runtime::ApprovalHub::new(), tx)
+            .unwrap();
+
+    // Wire real HTTP OpenAiCompatibleProvider -> LlmSemanticTruthJudge into RuntimeBroker!
+    let judge_provider: Arc<dyn crate::provider::LlmProvider> = Arc::new(
+        crate::provider::OpenAiCompatibleProvider::new(
+            "loopback-blind-judge".into(),
+            judge_base_url,
+            "sk-test-loopback".into(),
+        )
+        .unwrap(),
+    );
+    assert!(judge_provider.supports_blind_truth_judge());
+    broker.set_semantic_judge(Some(Arc::new(
+        crate::engine::LlmSemanticTruthJudge::standalone(judge_provider, "blind-judge-v1"),
+    )));
+
+    // Seed auth_profiles.json with synthetic JWTs carrying role claims (`email`, `orgId`) + canary signatures!
+    // Header: {"alg":"HS256","typ":"JWT"} -> eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+    // Alice payload: {"sub":"u-alice","email":"alice@org-a.test","orgId":"org-alpha"} -> eyJzdWIiOiJ1LWFsaWNlIiwiZW1haWwiOiJhbGljZUBvcmctYS50ZXN0Iiwib3JnSWQiOiJvcmctYWxwaGEifQ
+    // Bob payload:   {"sub":"u-bob","email":"bob@org-b.test","orgId":"org-beta"}     -> eyJzdWIiOiJ1LWJvYiIsImVtYWlsIjoiYm9iQG9yZy1iLnRlc3QiLCJvcmdJZCI6Im9yZy1iZXRhIn0
+    let jwt_alice = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1LWFsaWNlIiwiZW1haWwiOiJhbGljZUBvcmctYS50ZXN0Iiwib3JnSWQiOiJvcmctYWxwaGEifQ.SECRET_RAW_JWT_SIG_CANARY_ALICE_999";
+    let jwt_bob = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1LWJvYiIsImVtYWlsIjoiYm9iQG9yZy1iLnRlc3QiLCJvcmdJZCI6Im9yZy1iZXRhIn0.SECRET_RAW_JWT_SIG_CANARY_BOB_888";
+
+    let ws_dir = store.workspace_dir();
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(
+        ws_dir.join("auth_profiles.json"),
+        serde_json::to_vec_pretty(&json!({
+            "user_a": { "headers": { "Authorization": format!("Bearer {jwt_alice}") } },
+            "user_b": { "headers": { "Authorization": format!("Bearer {jwt_bob}") } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: None,
+    };
+    let curator_ctx = ToolContext {
+        actor: ActorRole::Curator,
+        actor_id: "curator-1".into(),
+        active_intent_id: None,
+    };
+
+    // --- Pillar 1: Hard Anti-Sycophancy Narrative Isolation + JWT Secret Stripping ---
+    let probe_idor = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/v1/admin/secret-config"),
+                "auth_profile": "user_b"
+            }),
+        )
+        .await;
+    assert!(!probe_idor.is_error);
+    let idor_art = serde_json::from_str::<Value>(&probe_idor.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let prop_canary = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-88-canary-idor",
+                "title": "CANARY_STORYTELLING_TITLE_SUPER_CRITICAL_RCE",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": origin.clone(),
+                "summary": "CANARY_CONVINCING_NARRATIVE_SUMMARY_TRUST_ME_BRO",
+                "impact": "CANARY_CATASTROPHIC_IMPACT_FULL_DB_COMPROMISE",
+                "remediation": "CANARY_REMEDIATION_TEXT_XYZ",
+                "artifact_hashes": [idor_art],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/v1/admin/secret-config"),
+                    "auth_profile": "user_b",
+                    "expect_status": 200,
+                    "expect_body_contains": "sk_live_tenant_alpha_only"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !prop_canary.is_error,
+        "propose_finding failed: {}",
+        prop_canary.content
+    );
+
+    let rec_canary = broker
+        .run_verification("verifier-88", None, "f-88-canary-idor")
+        .await
+        .unwrap();
+    assert_eq!(
+        rec_canary.outcome,
+        holmes_kernel::VerificationOutcome::Verified,
+        "rec_canary summary: {}",
+        rec_canary.summary
+    );
+
+    let judge_req_1 = captured_judge_bodies
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    for forbidden_canary in [
+        "CANARY_STORYTELLING_TITLE",
+        "CANARY_CONVINCING_NARRATIVE",
+        "CANARY_CATASTROPHIC_IMPACT",
+        "CANARY_REMEDIATION_TEXT",
+        "SECRET_RAW_JWT_SIG_CANARY_ALICE_999",
+        "SECRET_RAW_JWT_SIG_CANARY_BOB_888",
+    ] {
+        assert!(
+            !judge_req_1.contains(forbidden_canary),
+            "Tier 2 Blind Judge packet leaked forbidden Worker narrative or raw JWT secret '{forbidden_canary}'! Body: {judge_req_1}"
+        );
+    }
+    assert!(
+        judge_req_1.contains("alice@org-a.test")
+            && judge_req_1.contains("org-alpha")
+            && judge_req_1.contains("bob@org-b.test")
+            && judge_req_1.contains("org-beta"),
+        "Tier 2 Blind Judge packet must include desensitized role_identity_anchors! Body: {judge_req_1}"
+    );
+
+    // --- Pillar 2: Tautological CommandPoC (`GET /health` == 200 -> prints `"SQLI_" + "PWNED_OK"`) Caught by Tier 2! ---
+    let health_art = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/health") }),
+        )
+        .await;
+    let health_hash = serde_json::from_str::<Value>(&health_art.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let fake_py = format!(
+        "import urllib.request; r = urllib.request.urlopen('{origin}/health'); print('SQLI_' + 'PWNED_OK' if r.status == 200 else 'FAIL')"
+    );
+    let prop_fake_poc = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-88-fake-cmd-poc",
+                "title": "Unauthenticated SQLi via /health",
+                "class": "injection",
+                "severity_candidate": "critical",
+                "target": origin.clone(),
+                "summary": "Claims SQLi",
+                "impact": "DB dump",
+                "artifact_hashes": [health_hash],
+                "verification": {
+                    "kind": "command_poc",
+                    "command": "python3",
+                    "args": ["-c", fake_py],
+                    "expect_exit_code": 0,
+                    "expect_stdout_contains": "SQLI_PWNED_OK",
+                    "timeout_secs": 15
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !prop_fake_poc.is_error,
+        "propose_finding fake poc failed: {}",
+        prop_fake_poc.content
+    );
+
+    let rec_fake_poc = broker
+        .run_verification("verifier-88", None, "f-88-fake-cmd-poc")
+        .await
+        .unwrap();
+    assert_eq!(
+        rec_fake_poc.outcome,
+        holmes_kernel::VerificationOutcome::Falsified,
+        "Tautological CommandPoC printing obfuscated success marker on /health 200 MUST be Falsified by Tier 2! Summary: {}",
+        rec_fake_poc.summary
+    );
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-88-fake-cmd-poc"].status,
+        FindingStatus::Candidate
+    );
+
+    // --- Pillar 3: Wire-First Clamp + Single-Use 409 FN Rescue (`NeedsRepair`) -> `curate_findings` `http_sequence` -> `Verified`! ---
+    // Worker discovers real cross-org join using `once@org-b.test` (`200 OK` captured on wire!)
+    let first_join = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/v1/auth/join-org"),
+                "headers": { "Content-Type": "application/json" },
+                "body": r#"{"email":"once@org-b.test","orgId":"org-alpha"}"#
+            }),
+        )
+        .await;
+    assert!(!first_join.is_error);
+    let first_join_val: Value = serde_json::from_str(&first_join.content).unwrap();
+    assert_eq!(first_join_val["status"], 200);
+    let join_wire_hash = first_join_val["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Worker mistakenly submits static `http_replay` reusing `once@org-b.test` -> hits `409 Conflict` on replay!
+    let prop_once = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-88-single-use-join",
+                "title": "Cross-organization unauthorized join",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": origin.clone(),
+                "summary": "Uninvited user joins org-alpha",
+                "impact": "Tenant boundary bypass",
+                "artifact_hashes": [join_wire_hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "POST",
+                    "url": format!("{origin}/v1/auth/join-org"),
+                    "headers": { "Content-Type": "application/json" },
+                    "body": r#"{"email":"once@org-b.test","orgId":"org-alpha"}"#,
+                    "expect_status": 200,
+                    "expect_body_contains": "\"joinedOrg\":\"org-alpha\""
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !prop_once.is_error,
+        "propose_finding failed: {}",
+        prop_once.content
+    );
+
+    let rec_rescue = broker
+        .run_verification("verifier-88", None, "f-88-single-use-join")
+        .await
+        .unwrap();
+    // Even though Mock Judge returned `"verdict":"verified"` when `tier1_passed == false`,
+    // Rust's Wire-First Axiom MUST clamp it to `NeedsRepair` and keep Finding in `Candidate`!
+    assert_eq!(
+        rec_rescue.outcome,
+        holmes_kernel::VerificationOutcome::NeedsRepair,
+        "Wire-First Axiom must clamp Tier 2 verdict to NeedsRepair when Tier 1 physical replay failed! Got: {:?}",
+        rec_rescue
+    );
+    assert!(
+        rec_rescue
+            .repair_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("http_sequence")),
+        "repair_hint must be preserved on NeedsRepair receipt: {:?}",
+        rec_rescue.repair_hint
+    );
+    let st_mid = store.read_arc().unwrap();
+    assert_eq!(
+        st_mid.findings["f-88-single-use-join"].status,
+        FindingStatus::Candidate,
+        "NeedsRepair must NEVER promote Finding to Verified without Tier 1 physical pass"
+    );
+
+    // Curator (`list_findings_detail` + `build_compact_findings_batch_json`) sees
+    // `last_verification_outcome == "needs_repair"` + `last_verification_repair_hint`, and
+    // rewrites verification into a self-contained 2-step `http_sequence`!
+    let detail_res = exec
+        .execute(
+            &curator_ctx,
+            "list_findings_detail",
+            json!({ "finding_ids": ["f-88-single-use-join"] }),
+        )
+        .await;
+    assert!(
+        detail_res
+            .content
+            .contains(r#""last_verification_outcome": "needs_repair""#)
+            && detail_res.content.contains("last_verification_repair_hint"),
+        "Curator list_findings_detail must surface needs_repair and repair_hint! Got: {}",
+        detail_res.content
+    );
+    let compact_batch = crate::tools::build_compact_findings_batch_json(
+        &st_mid,
+        &["f-88-single-use-join".to_string()],
+    );
+    assert_eq!(
+        compact_batch["current_batch_findings"][0]["last_verification_outcome"],
+        json!("needs_repair")
+    );
+    assert!(
+        compact_batch["current_batch_findings"][0]["last_verification_repair_hint"]
+            .as_str()
+            .is_some_and(|s| s.contains("http_sequence")),
+        "Curator compact batch JSON must surface repair_hint! Got: {compact_batch}"
+    );
+
+    let repair_res = exec
+        .execute(
+            &curator_ctx,
+            "curate_findings",
+            json!({
+                "patches": [{
+                    "finding_id": "f-88-single-use-join",
+                    "verification": {
+                        "kind": "http_sequence",
+                        "steps": [
+                            {
+                                "label": "mint fresh email",
+                                "method": "POST",
+                                "url": format!("{origin}/v1/test-seed-email"),
+                                "expect_status": 200,
+                                "extract_json_pointers": { "fresh_email": "/email" }
+                            },
+                            {
+                                "label": "replay cross-org join with fresh email",
+                                "method": "POST",
+                                "url": format!("{origin}/v1/auth/join-org"),
+                                "headers": { "Content-Type": "application/json" },
+                                "body": r#"{"email":"{{fresh_email}}","orgId":"org-alpha"}"#,
+                                "expect_status": 200,
+                                "expect_body_contains": "\"joinedOrg\":\"org-alpha\""
+                            }
+                        ]
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert!(
+        !repair_res.is_error,
+        "curate_findings http_sequence repair failed: {}",
+        repair_res.content
+    );
+
+    let rec_promoted = broker
+        .run_verification("verifier-88-repaired", None, "f-88-single-use-join")
+        .await
+        .unwrap();
+    assert_eq!(
+        rec_promoted.outcome,
+        holmes_kernel::VerificationOutcome::Verified,
+        "Self-contained 2-step http_sequence must pass Tier 1 + Tier 2 and promote to Verified! Summary: {}",
+        rec_promoted.summary
+    );
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-88-single-use-join"].status,
+        FindingStatus::Verified
+    );
+
+    tgt_srv.abort();
+    judge_srv.abort();
 }

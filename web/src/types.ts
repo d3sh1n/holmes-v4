@@ -254,7 +254,7 @@ export interface FindingInstance {
   symptom: string;
   artifact_hashes: string[];
   verification?: Record<string, unknown>;
-  status: "unverified" | "verified" | "falsified";
+  status: "unverified" | "verified" | "falsified" | "needs_repair";
   severity_candidate?: "critical" | "high" | "medium" | "low" | "info";
   proposed_by: string;
   proposed_at_revision: number;
@@ -283,8 +283,9 @@ export interface Finding {
     id: string;
     verifier_id: string;
     verifier_model?: string;
-    outcome: "verified" | "falsified" | "inconclusive";
+    outcome: "verified" | "falsified" | "inconclusive" | "needs_repair";
     summary: string;
+    repair_hint?: string;
     artifact_hashes: string[];
     verified_at_ms: number;
   }>;

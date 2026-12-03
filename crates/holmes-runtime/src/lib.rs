@@ -27,10 +27,11 @@ use serde::{Deserialize, Serialize};
 
 pub use approval::ApprovalHub;
 pub use broker::{
-    FileSearchHit, HttpBatchItemOutcome, HttpBatchResponse, HttpProbeRequest, HttpProbeResponse,
-    MAX_HTTP_BATCH_ITEMS, RuntimeBroker, SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV,
-    ShellExecRequest, ShellExecResponse, classify_http_action, endpoint_role,
-    is_forbidden_non_public_ip, normalize_workspace_rel_path,
+    BlindJudgeDecision, BlindJudgePacket, BlindJudgeVerdict, FileSearchHit, HttpBatchItemOutcome,
+    HttpBatchResponse, HttpProbeRequest, HttpProbeResponse, MAX_HTTP_BATCH_ITEMS, RuntimeBroker,
+    SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge, ShellExecRequest,
+    ShellExecResponse, classify_http_action, endpoint_role, is_forbidden_non_public_ip,
+    normalize_workspace_rel_path,
 };
 pub use browser_bundle::{
     BundledBrowserRuntime, discover_driver_python, ensure_bundled_browser_runtime,

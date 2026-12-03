@@ -1,7 +1,7 @@
 # Holmes v4 工程协作规范与演进工作台账（Collaboration Charter & Engineering Ledger）
 
 > 状态：活跃维护（`v4.0` 基线全绿）
-> 最后更新：2026-11-30（Asia/Shanghai，切片 0–4 深度审计缺陷、粘性分支 Worker、扩展战法手册、Truth Gate #2 诱饵与自回显门禁、权限与参数护栏全部收口完成）
+> 最后更新：2026-12-03（Asia/Shanghai，`#85`/`#86`/`#87`/`#88` 双层混合 Truth Gate、两跳前端契约拼接与方法级覆盖账本全部收口完成）
 > 关联文档：[项目设想与产品蓝图](PROJECT_VISION.md) · [系统架构设计](ARCHITECTURE_DESIGN.md) · [多智能体与浏览器详细设计](AGENT_AND_BROWSER_DESIGN.md)
 
 ---
@@ -79,6 +79,7 @@
 | 2026-11-30 | `GH-ISSUES-1-55` | 全量收口 GitHub Issues `#1`–`#55`：`url 2.5.9` 安全升级与 MIT `LICENSE`；`EgressProxy` DNS/私网 IP 防重绑与编码禁令防绕过；`AssetProgram` 跨根域防撞库与 Scope 收窄同步权威；凭证库/侦察板原子合并；导出报告与 `Mind Palace` 默认脱敏及同资产 ACL；`chrome-hook` `WebCrypto subtle` 明文捕获与 `browser_replay` 预检；LLM 流式错误/超时/预算加固；前端竞态、大产物查看与策略模式管理修复 | `cargo audit` 0 告警；93/93 工作区测试全绿；自检 11/11；`tsc && vite build` 零错误 |
 | 2026-12-02 | `GH-ISSUE-85` | 黑盒深水区防漏报与防误报加固（`#85`）：① 方法级端点覆盖账本（`EndpointCoverageNode::method_probed` / `unprobed_methods`，`fold_endpoint_observation` 区分 `Discovered`，模板路径 `:param`/`{param}`/`${param}` 统一归一至 `{id}`，终结 `GET 404` 掩盖 `DELETE`/`PATCH`/`PUT`）；② `web_surface_probe` 前端调用契约（具名动词 + 请求体键/枚举提示）与内联 base64 SourceMap 受控提取（跨 4KB 预览与 `node_modules/` eval 块）；③ Truth Gate #2 反误报双门禁（禁止 `BrokenAccessControl`/`PrivilegeEscalation` 用 `>= 400` 报错态通过，对已认证幂等读 `BrokenAccessControl` 增加哨兵不存在 ID 对照拦截路径 ID 忽略型假阳性）；④ `read_endpoint_coverage(unprobed_methods)`、Strategist 写面优先调度与 IDOR/认证状态机战法协同 | 104/104 工作区测试全绿；`cargo fmt --check` 零差异；`eval-ablation --self-check` 11/11 全过 |
 | 2026-12-02 | `GH-ISSUE-86` | `web_surface_probe` 两跳动态读取与前端 Chunk / API 前缀自动拼接（`#86`）：① 过滤纯运行时/vendor 壳（`polyfills`/`react-refresh`/`framework`/`chunk-vendors`）避免挤占扫描预算，将 Hop 1 分为 manifest/loader 优先 + 应用入口脚本；② Hop 2 支持 Next.js dev `_devPagesManifest.json`、Next.js prod `_buildManifest.js`（`\u002F` 反转义与 `[id]` 编码）、Webpack 4/5 `publicPath` 双表/ID+Hash/单表及 Vite/Rollup ESM `import("./...")` 同源动态拼接，按安全权重排序并受 `max_dynamic_chunks`（默认 12，上限 24）与 WAF/429 熔断（`waf_halted`）约束；③ 仅对 `GET *.js`/`*.mjs`（`javascript` Content-Type）开放 4 MiB 有界流式捕获（常规 HTTP 保持 2 MiB），新增 SWC/Babel `.concat()` 与 React SWR 回调式调用提取，自动探测 `${BASE_URL}/v1${path}` / `.concat(BASE_URL, "/v1")` / `baseURL` 前缀并拼接业务契约（保留 `/auth/*` 等根挂载路径不变），同步登记同源/伴生在围 API origin 的方法级覆盖账本 | 106/106 工作区测试全绿（新增 2 项 `#86` 回环/单测）；`cargo fmt --check` 零差异；`eval-ablation --self-check` 11/11 全过 |
+| 2026-12-03 | `GH-ISSUE-88` | 双层混合 Truth Gate（`#88`）：① Tier 1 确定性重放升级：新增 `VerificationSpec::HttpSequence`（`2..=4` 步 `Before -> Attack -> After` 多角色状态序列，支持 `extract_json_pointers` 与 `{{var}}`/`{{stepN.var}}` 插值，原生验证 `DELETE 204` 空响应体与忽略 `:orgId` 伪写越权）、`HttpReplay` 响应头断言（`expect_header_contains` / `negative_control_must_not_contain_header`）与 `204` 负面对照状态差分、`BrowserCheck` 同源限定凭证注入（HTTP 临时回环头注入代理 + HTTPS MV3 `declarativeNetRequest`，严禁跨源泄露 Cookie/Bearer）；② Tier 2 去叙事盲审 AI 裁决与错杀救援：新增 `SemanticTruthJudge` / `LlmSemanticTruthJudge` 与 `BlindJudgePacket`（物理剥离 Worker `title`/`summary`/`impact`/`remediation`/`symptom`，仅注入脱敏 `role_identity_anchors`、Tier 1 线缆报文、`CommandPoC` 脚本源码+代理流量及原始抓包），强制执行 Wire-First 铁律（`!tier1_passed` 时哪怕模型返回 `verified` 也强制钳制为 `NeedsRepair` 保持 `Candidate`，附 `repair_hint` 交由 `Curator` 自动修补为自包含 `HttpSequence` 后重验晋升）；③ 报告导出与历史 `events.jsonl` 100% 无损兼容 | 116/116 工作区测试全绿（新增 4 套 `#88` 单测与回环 E2E）；`tsc && vite build` 零错误；`cargo fmt --check` 零差异；`eval-ablation --self-check` 11/11 全过 |
 
 ---
 

@@ -1542,11 +1542,13 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                     body: None,
                     expect_status: Some(200),
                     expect_body_contains: Some("app".into()),
+                    expect_header_contains: None,
                     negative_control_url: None,
                     negative_control_method: None,
                     negative_control_headers: BTreeMap::new(),
                     negative_control_body: None,
                     negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
                     object_id_location: None,
                     sentinel_object_id: None,
                 },
@@ -1604,11 +1606,13 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                     body: Some(r#"{"order_id":888}"#.into()),
                     expect_status: Some(200),
                     expect_body_contains: Some("ceo@acme.com".into()),
+                    expect_header_contains: None,
                     negative_control_url: Some(format!("{target_origin}/api/orders/detail")),
                     negative_control_method: Some("POST".into()),
                     negative_control_headers: BTreeMap::new(),
                     negative_control_body: Some(r#"{"order_id":888}"#.into()),
                     negative_control_must_not_contain: Some("ceo@acme.com".into()),
+                    negative_control_must_not_contain_header: None,
                     object_id_location: None,
                     sentinel_object_id: None,
                 },
@@ -2673,11 +2677,13 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
         body: None,
         expect_status: Some(200),
         expect_body_contains: Some("victim".into()),
+        expect_header_contains: None,
         negative_control_url: None,
         negative_control_method: None,
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
         object_id_location: None,
         sentinel_object_id: None,
     };
@@ -2725,6 +2731,7 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
                 verifier_model: None,
                 outcome: VerificationOutcome::Verified,
                 summary: "Reproduced HTTP 200".into(),
+                repair_hint: None,
                 artifact_hashes: [art_meta.hash.clone()].into(),
                 verification_hash: Some(v_hash),
                 verified_at_ms: 1700000000000,
@@ -3318,11 +3325,13 @@ async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_gua
         body: None,
         expect_status: Some(200),
         expect_body_contains: Some("admin".into()),
+        expect_header_contains: None,
         negative_control_url: None,
         negative_control_method: None,
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
         object_id_location: None,
         sentinel_object_id: None,
     };
@@ -3369,6 +3378,7 @@ async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_gua
                 outcome: VerificationOutcome::Verified,
                 verification_hash: Some(v_hash),
                 summary: "Verified with session_id=ReceiptSecretSession889900".into(),
+                repair_hint: None,
                 artifact_hashes: [http_art.hash].into_iter().collect(),
                 verified_at_ms: 1000,
             },
@@ -3773,11 +3783,13 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
         body: None,
         expect_status: Some(200),
         expect_body_contains: Some("ok".into()),
+        expect_header_contains: None,
         negative_control_url: None,
         negative_control_method: None,
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
         object_id_location: None,
         sentinel_object_id: None,
     };
@@ -3825,6 +3837,7 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 verification_hash: Some(spec_root.canonical_hash()),
                 outcome: VerificationOutcome::Verified,
                 summary: "Verified root".into(),
+                repair_hint: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 1,
             },
@@ -3839,11 +3852,13 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
         body: None,
         expect_status: Some(200),
         expect_body_contains: Some("ok".into()),
+        expect_header_contains: None,
         negative_control_url: None,
         negative_control_method: None,
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
         object_id_location: None,
         sentinel_object_id: None,
     };
@@ -3880,6 +3895,7 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 verification_hash: Some(inst1_spec.canonical_hash()),
                 outcome: VerificationOutcome::Verified,
                 summary: "Instance verified".into(),
+                repair_hint: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 2,
             },
@@ -4064,4 +4080,99 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
         notes: None,
     };
     server.abort();
+}
+
+#[test]
+fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
+    use holmes_kernel::{
+        Finding, FindingClass, FindingStatus, SeverityCandidate, VerificationSpec,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let raw_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1LWFsaWNlIiwiZW1haWwiOiJhbGljZUBhY21lLnRlc3QifQ.S3cr3tS1gnatur3Canary88";
+    let mut step_hdrs = BTreeMap::new();
+    step_hdrs.insert("Authorization".into(), format!("Bearer {raw_jwt}"));
+    step_hdrs.insert("Cookie".into(), "sid=super_secret_cookie_8899".into());
+
+    let seq_spec = VerificationSpec::HttpSequence {
+        steps: vec![
+            holmes_kernel::HttpSequenceStep {
+                method: "POST".into(),
+                url: "http://127.0.0.1:18088/v1/items?access_token=inline_tok_7788".into(),
+                auth_profile: Some("user_a".into()),
+                headers: step_hdrs,
+                body: Some(format!(r#"{{"jwt":"{raw_jwt}"}}"#)),
+                expect_status: Some(200),
+                expect_body_contains: None,
+                expect_body_not_contains: None,
+                expect_header_contains: None,
+                extract_json_pointers: BTreeMap::from([("item_id".into(), "/id".into())]),
+            },
+            holmes_kernel::HttpSequenceStep {
+                method: "DELETE".into(),
+                url: "http://127.0.0.1:18088/v1/items/{{item_id}}".into(),
+                auth_profile: Some("user_b".into()),
+                headers: BTreeMap::new(),
+                body: None,
+                expect_status: Some(204),
+                expect_body_contains: None,
+                expect_body_not_contains: None,
+                expect_header_contains: None,
+                extract_json_pointers: BTreeMap::new(),
+            },
+        ],
+    };
+
+    let finding = Finding {
+        id: "f-88-scrub".into(),
+        title: "Cross-tenant delete".into(),
+        class: FindingClass::BrokenAccessControl,
+        severity_candidate: SeverityCandidate::High,
+        cwe: None,
+        target: "http://127.0.0.1:18088".into(),
+        summary: "Summary".into(),
+        impact: "Impact".into(),
+        remediation: None,
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: BTreeSet::new(),
+        verification: seq_spec,
+        status: FindingStatus::Candidate,
+        proposed_by: "w1".into(),
+        proposed_at_revision: 1,
+        verifications: vec![holmes_kernel::VerificationReceipt {
+            id: "vr-scrub-88".into(),
+            finding_id: "f-88-scrub".into(),
+            verifier_id: "verifier-88".into(),
+            verifier_model: Some("judge".into()),
+            verification_hash: None,
+            outcome: holmes_kernel::VerificationOutcome::NeedsRepair,
+            summary: "Replay hit 409".into(),
+            repair_hint: Some(format!(
+                "Do not hardcode token {raw_jwt} or Cookie: sid=super_secret_cookie_8899"
+            )),
+            artifact_hashes: BTreeSet::new(),
+            verified_at_ms: 2000,
+        }],
+        signoff: None,
+        granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        instances: Vec::new(),
+    };
+
+    let exported = crate::report::finding_for_json_export(&finding, false);
+    let dumped = serde_json::to_string(&exported).unwrap();
+    assert!(
+        !dumped.contains("S3cr3tS1gnatur3Canary88"),
+        "raw JWT leaked in redacted HttpSequence/repair_hint export: {dumped}"
+    );
+    assert!(
+        !dumped.contains("super_secret_cookie_8899"),
+        "raw Cookie leaked in redacted export: {dumped}"
+    );
+    assert!(
+        !dumped.contains("inline_tok_7788"),
+        "inline URL access_token leaked in redacted export: {dumped}"
+    );
 }

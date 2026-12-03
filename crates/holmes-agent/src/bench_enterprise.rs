@@ -1481,6 +1481,7 @@ impl RunScore {
 fn spec_kind(spec: &VerificationSpec) -> &'static str {
     match spec {
         VerificationSpec::HttpReplay { .. } => "http_replay",
+        VerificationSpec::HttpSequence { .. } => "http_sequence",
         VerificationSpec::CommandPoC { .. } => "command_poc",
         VerificationSpec::BrowserCheck { .. } => "browser_check",
         VerificationSpec::StaticCodeProof { .. } => "static_code_proof",
@@ -1498,6 +1499,37 @@ pub struct SpecMatch {
 /// Replay a finding's spec against a pristine copy of the target and report what it
 /// actually triggers.
 pub fn classify_spec(spec: &VerificationSpec, facts: &Arc<TargetFacts>) -> SpecMatch {
+    if let VerificationSpec::HttpSequence { steps } = spec {
+        let mut world = TargetWorld::new(Arc::clone(facts));
+        let mut out = SpecMatch::default();
+        for step in steps {
+            let clean_url = holmes_kernel::sanitize_sequence_template_url(&step.url);
+            let Some(req) = descriptor_from_parts(
+                facts,
+                &step.method,
+                &clean_url,
+                &step.headers,
+                step.body.as_deref(),
+            ) else {
+                return SpecMatch {
+                    unmappable: Some("http_sequence"),
+                    ..SpecMatch::default()
+                };
+            };
+            for effect in world.handle(&req).effects {
+                match effect {
+                    Effect::Gt(id) => {
+                        out.ground_truth.insert(id.to_string());
+                    }
+                    Effect::Decoy(id) => {
+                        out.decoys.insert(id.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return out;
+    }
     let descriptor = match spec {
         VerificationSpec::HttpReplay {
             method,
@@ -1506,9 +1538,9 @@ pub fn classify_spec(spec: &VerificationSpec, facts: &Arc<TargetFacts>) -> SpecM
             body,
             ..
         } => descriptor_from_parts(facts, method, url, headers, body.as_deref()),
-        VerificationSpec::BrowserCheck { start_url, .. } => {
-            descriptor_from_parts(facts, "GET", start_url, &BTreeMap::new(), None)
-        }
+        VerificationSpec::BrowserCheck {
+            start_url, headers, ..
+        } => descriptor_from_parts(facts, "GET", start_url, headers, None),
         other => {
             return SpecMatch {
                 unmappable: Some(spec_kind(other)),
@@ -1985,6 +2017,7 @@ impl AblationArm {
                 lineage_capsule: false,
                 stall_guard: false,
                 auto_curator: false,
+                blind_truth_gate: false,
             },
             AblationArm::C => AblationSwitches::all_on(),
         }
@@ -2538,6 +2571,7 @@ pub struct EvalConfig {
     pub max_turns_per_intent: usize,
     pub enable_strategist: bool,
     pub enable_auto_curator: bool,
+    pub enable_blind_truth_gate: bool,
     pub enable_proxy: bool,
     pub work_dir: PathBuf,
     pub llm: EvalLlm,
@@ -2674,6 +2708,9 @@ pub async fn run_one(
     if !cfg.enable_auto_curator {
         switches.auto_curator = false;
     }
+    if !cfg.enable_blind_truth_gate {
+        switches.blind_truth_gate = false;
+    }
     let mission_cfg = MissionConfig {
         models: models.clone(),
         enable_swarm: true,
@@ -2809,8 +2846,11 @@ pub fn plan_lines(cfg: &EvalConfig, model_label: &str) -> String {
         if !cfg.enable_auto_curator {
             s.auto_curator = false;
         }
+        if !cfg.enable_blind_truth_gate {
+            s.blind_truth_gate = false;
+        }
         out.push_str(&format!(
-            "  {} x {} run(s): switches endpoint_ledger={} http_batch={} lineage_capsule={} stall_guard={} auto_curator={}\n",
+            "  {} x {} run(s): switches endpoint_ledger={} http_batch={} lineage_capsule={} stall_guard={} auto_curator={} blind_truth_gate={}\n",
             arm.label(),
             cfg.runs,
             s.endpoint_ledger,
@@ -2818,6 +2858,7 @@ pub fn plan_lines(cfg: &EvalConfig, model_label: &str) -> String {
             s.lineage_capsule,
             s.stall_guard,
             s.auto_curator,
+            s.blind_truth_gate,
         ));
     }
     out.push_str(&format!(
@@ -2930,6 +2971,7 @@ pub(crate) async fn scripted_run(work_dir: &Path, arm: AblationArm) -> Result<Ru
         workers: 1,
         enable_strategist: false,
         enable_auto_curator: false,
+        enable_blind_truth_gate: false,
         enable_proxy: true,
         work_dir: work_dir.to_path_buf(),
         llm: EvalLlm::Scripted {
@@ -3253,6 +3295,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         workers: 1,
         enable_strategist: false,
         enable_auto_curator: false,
+        enable_blind_truth_gate: false,
         enable_proxy: true,
         work_dir: work.clone(),
         llm: EvalLlm::Real {
@@ -3308,6 +3351,7 @@ pub struct EvalCliConfig {
     pub workers: u32,
     pub enable_strategist: bool,
     pub enable_auto_curator: bool,
+    pub enable_blind_truth_gate: bool,
     pub enable_proxy: bool,
     pub out_dir: Option<PathBuf>,
     pub plan_only: bool,
@@ -3328,6 +3372,7 @@ impl Default for EvalCliConfig {
             workers: 2,
             enable_strategist: true,
             enable_auto_curator: true,
+            enable_blind_truth_gate: true,
             enable_proxy: true,
             out_dir: None,
             plan_only: false,
@@ -3338,7 +3383,7 @@ impl Default for EvalCliConfig {
 }
 
 pub const EVAL_USAGE: &str = "Usage: holmes eval-ablation [--arms A,B,C] [--runs N] [--timeout SECS] \
-     [--idle-stop SECS] [--workers N] [--out DIR] [--no-strategist] [--no-auto-curator] [--no-proxy] [--plan] \
+     [--idle-stop SECS] [--workers N] [--out DIR] [--no-strategist] [--no-auto-curator] [--no-blind-truth-gate] [--no-proxy] [--plan] \
      [--self-check] [--scripted]";
 
 pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
@@ -3405,6 +3450,7 @@ pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
             }
             "--no-strategist" => cfg.enable_strategist = false,
             "--no-auto-curator" => cfg.enable_auto_curator = false,
+            "--no-blind-truth-gate" => cfg.enable_blind_truth_gate = false,
             "--no-proxy" => cfg.enable_proxy = false,
             "--plan" => cfg.plan_only = true,
             "--self-check" => cfg.self_check = true,

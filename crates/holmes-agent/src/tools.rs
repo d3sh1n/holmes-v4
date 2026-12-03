@@ -833,23 +833,31 @@ impl ToolExecutor {
         if allow_propose {
             let verification_schema = json!({
                 "type": "object",
-                "description": "Required deterministic verification contract (`kind`: 'http_replay', 'command_poc', 'static_code_proof', 'crash_trace', or 'browser_check'). `http_replay` must target the same host/origin as `target` and include a victim-specific `expect_body_contains` value (e.g. victim's actual email/resource value, never a bare JSON key like `\"email\"`). For error-differential `broken_access_control` / `privilege_escalation` (`expect_status` in business 4xx), also supply `negative_control_url` returning 401/403.",
+                "description": "Required deterministic verification contract (`kind`: 'http_replay', 'http_sequence', 'command_poc', 'static_code_proof', 'crash_trace', or 'browser_check'). Prefer `http_sequence` (2..=4 steps `Before -> Attack -> After` with `extract_json_pointers` & `{{var}}`) for write/delete/single-use access-control bugs! `http_replay` must target the same host/origin as `target` and include a victim-specific `expect_body_contains` or `expect_header_contains` value (or `204` with `negative_control_url`).",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["http_replay", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
-                    "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (e.g. 'browser_a')" },
+                    "kind": { "type": "string", "enum": ["http_replay", "http_sequence", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
+                    "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (supported on `http_replay` and `browser_check`)" },
                     "method": { "type": "string" },
                     "url": { "type": "string" },
                     "headers": { "type": "object" },
                     "body": { "type": "string" },
                     "expect_status": { "type": "integer" },
                     "expect_body_contains": { "type": "string", "description": "Victim-specific value or business-error literal proving unauthorized reach/read (never a bare JSON key name)" },
+                    "expect_header_contains": { "type": "string", "description": "Optional header substring (e.g. 'Location: https://...' or 'Access-Control-Allow-Origin') for redirect/header vulnerabilities" },
                     "negative_control_url": { "type": "string" },
                     "negative_control_method": { "type": "string" },
                     "negative_control_headers": { "type": "object" },
                     "negative_control_body": { "type": "string" },
                     "negative_control_must_not_contain": { "type": "string" },
+                    "negative_control_must_not_contain_header": { "type": "string" },
                     "object_id_location": { "type": "string", "description": "Optional location of the target object ID in `url` for Gate B sentinel replay (e.g. 'path:2', 'path:-1', or 'query:orgId')" },
                     "sentinel_object_id": { "type": "string", "description": "Optional non-existent sentinel ID of the exact same shape as the original ID (if omitted, Verifier synthesizes a shape-matched random sentinel automatically)" },
+                    "steps": {
+                        "type": "array",
+                        "description": "For `http_sequence`: 2..=4 HTTP step objects `{ method, url, auth_profile?, headers?, body?, expect_status?, expect_body_contains?, expect_body_not_contains?, expect_header_contains?, extract_json_pointers? }`. For `browser_check`: 1..=32 action description strings."
+                    },
+                    "start_url": { "type": "string" },
+                    "expect_dom_or_cookie": { "type": "string" },
                     "command": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "cwd": { "type": "string" },
@@ -3892,8 +3900,16 @@ fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
 }
 
 fn instance_location_for_finding(f: &Finding) -> String {
+    let seq_sanitized = match &f.verification {
+        VerificationSpec::HttpSequence { steps } => steps
+            .get(1)
+            .or_else(|| steps.first())
+            .map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url)),
+        _ => None,
+    };
     let ver_url = match &f.verification {
         VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
+        VerificationSpec::HttpSequence { .. } => seq_sanitized.as_deref(),
         VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
         _ => None,
     };
@@ -4056,8 +4072,16 @@ fn extract_route_from_text(text: &str) -> Option<String> {
 
 fn extract_specific_finding_endpoint(f: &Finding) -> Option<(String, String)> {
     let origin = holmes_kernel::extract_single_finding_origin(f)?;
+    let seq_sanitized = match &f.verification {
+        VerificationSpec::HttpSequence { steps } => steps
+            .get(1)
+            .or_else(|| steps.first())
+            .map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url)),
+        _ => None,
+    };
     let raw_url = match &f.verification {
         VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
+        VerificationSpec::HttpSequence { .. } => seq_sanitized.as_deref(),
         VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
         _ => None,
     }
@@ -4262,8 +4286,13 @@ fn normalize_verification_spec_json(
                 .into(),
         );
     }
+    let has_object_steps = obj
+        .get("steps")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.first().is_some_and(Value::is_object));
     let inferred_kind = match obj.get("kind").and_then(Value::as_str).map(str::trim) {
         Some(k) if !k.is_empty() => k.to_string(),
+        _ if has_object_steps => "http_sequence".to_string(),
         _ if obj.contains_key("command") => "command_poc".to_string(),
         _ if obj.contains_key("start_url")
             || obj.contains_key("expect_dom_or_cookie")
@@ -4281,7 +4310,13 @@ fn normalize_verification_spec_json(
 
     match inferred_kind.as_str() {
         "http_replay" => {
-            if !obj.contains_key("method") {
+            if let Some(m) = obj
+                .get("method")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_uppercase())
+            {
+                obj.insert("method".into(), json!(m));
+            } else {
                 obj.insert("method".into(), json!("GET"));
             }
             if !obj.contains_key("url") {
@@ -4310,6 +4345,40 @@ fn normalize_verification_spec_json(
                 );
             }
         }
+        "http_sequence" => {
+            if let Some(arr) = obj.get_mut("steps").and_then(Value::as_array_mut) {
+                for step_val in arr {
+                    let Some(sobj) = step_val.as_object_mut() else {
+                        continue;
+                    };
+                    let method_up = sobj
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "GET".to_string());
+                    sobj.insert("method".into(), json!(method_up));
+                    if let Some(prof) = sobj
+                        .get("auth_profile")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                        .map(ToOwned::to_owned)
+                    {
+                        let mut hdrs: BTreeMap<String, String> = sobj
+                            .get("headers")
+                            .cloned()
+                            .and_then(|h| serde_json::from_value(h).ok())
+                            .unwrap_or_default();
+                        let _ = apply_auth_profile(broker, &prof, &mut hdrs);
+                        sobj.insert(
+                            "headers".into(),
+                            serde_json::to_value(hdrs).unwrap_or_else(|_| json!({})),
+                        );
+                    }
+                }
+            }
+        }
         "browser_check" => {
             if !obj.contains_key("start_url") {
                 let u = obj
@@ -4325,7 +4394,36 @@ fn normalize_verification_spec_json(
                 obj.insert("start_url".into(), json!(u));
             }
             if !obj.contains_key("steps") {
-                obj.insert("steps".into(), json!([]));
+                obj.insert("steps".into(), json!(["navigate_and_dump_dom"]));
+            } else if obj
+                .get("steps")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                obj.insert("steps".into(), json!(["navigate_and_dump_dom"]));
+            }
+            if let Some(prof) = obj
+                .get("auth_profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                .map(ToOwned::to_owned)
+            {
+                let mut hdrs: BTreeMap<String, String> = obj
+                    .get("headers")
+                    .cloned()
+                    .and_then(|h| serde_json::from_value(h).ok())
+                    .unwrap_or_default();
+                let _ = apply_auth_profile(broker, &prof, &mut hdrs);
+                obj.insert(
+                    "headers".into(),
+                    serde_json::to_value(hdrs).unwrap_or_else(|_| json!({})),
+                );
+            }
+            if !obj.contains_key("expect_dom_or_cookie")
+                && let Some(alias_val) = obj.remove("expect_dom_contains")
+            {
+                obj.insert("expect_dom_or_cookie".into(), alias_val);
             }
             if !obj.contains_key("expect_dom_or_cookie") {
                 // A generic marker such as `<html` holds on any page: not evidence.
@@ -4352,14 +4450,29 @@ fn validate_verification_target_binding(
     target_raw: &str,
     spec: &VerificationSpec,
 ) -> std::result::Result<(), String> {
-    let spec_url = match spec {
-        VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
-        VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
-        _ => None,
+    let urls_to_check: Vec<String> = match spec {
+        VerificationSpec::HttpReplay { url, .. } => vec![url.clone()],
+        VerificationSpec::HttpSequence { steps } => steps
+            .iter()
+            .map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url))
+            .collect(),
+        VerificationSpec::BrowserCheck { start_url, .. } => vec![start_url.clone()],
+        _ => Vec::new(),
     };
-    let Some(raw_u) = spec_url else {
+    if urls_to_check.is_empty() {
         return Ok(());
-    };
+    }
+    for raw_u in &urls_to_check {
+        validate_single_verification_url_binding(state, target_raw, raw_u)?;
+    }
+    Ok(())
+}
+
+fn validate_single_verification_url_binding(
+    state: &holmes_kernel::CaseState,
+    target_raw: &str,
+    raw_u: &str,
+) -> std::result::Result<(), String> {
     let parsed_spec = url::Url::parse(raw_u.trim())
         .map_err(|e| format!("verification URL '{raw_u}' is invalid: {e}"))?;
     let spec_host = parsed_spec
@@ -4595,6 +4708,23 @@ fn validate_http_replay_truth_gate_precheck(
     class: FindingClass,
     spec: &VerificationSpec,
 ) -> std::result::Result<(), String> {
+    if let VerificationSpec::HttpSequence { steps } = spec {
+        if matches!(
+            class,
+            FindingClass::BrokenAccessControl | FindingClass::PrivilegeEscalation
+        ) {
+            for (idx, step) in steps.iter().enumerate() {
+                if let Some(needle) = step.expect_body_contains.as_deref()
+                    && is_weak_structural_bac_needle(needle)
+                {
+                    return Err(format!(
+                        "Rejected by Truth Gate #2: `{class:?}` http_sequence step {idx} `expect_body_contains` ('{needle}') is a generic JSON key or structural token. Supply a victim-specific literal, `{{{{extracted_var}}}}`, or status transition (e.g. 200 -> 204 -> 404)."
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
     let VerificationSpec::HttpReplay {
         url,
         expect_status,
@@ -4682,11 +4812,13 @@ fn dedup_only_probe(target_raw: &str) -> VerificationSpec {
         body: None,
         expect_status: None,
         expect_body_contains: None,
+        expect_header_contains: None,
         negative_control_url: None,
         negative_control_method: None,
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
         object_id_location: None,
         sentinel_object_id: None,
     }
@@ -4740,7 +4872,7 @@ fn curate_findings_tool_def() -> ToolDefinition {
                             "add_primitive_ids": { "type": "array", "items": { "type": "string" } },
                             "verification": {
                                 "type": "object",
-                                "description": "Optional repaired VerificationSpec (`http_replay` / `command_poc` / `browser_check`); supports `auth_profile`."
+                                "description": "Optional repaired VerificationSpec (`http_replay` / `http_sequence` / `command_poc` / `browser_check`); supports `auth_profile`."
                             },
                             "granularity": {
                                 "type": "string",
@@ -4812,6 +4944,7 @@ pub(crate) fn build_findings_detail_json(
             "verifications_count": f.verifications.len(),
             "last_verification_outcome": last_rec.map(|r| r.outcome),
             "last_verification_summary": last_rec.map(|r| clip_utf8_bytes(&r.summary, 280)),
+            "last_verification_repair_hint": last_rec.and_then(|r| r.repair_hint.as_deref()).map(|h| clip_utf8_bytes(h, 320)),
             "granularity": f.granularity,
             "root_cause_key": f.root_cause_key,
             "appends_to": f.appends_to,
@@ -4876,6 +5009,7 @@ pub(crate) fn build_compact_findings_batch_json(
                 "verification": f.verification,
                 "last_verification_outcome": last_rec.map(|r| r.outcome),
                 "last_verification_summary": last_rec.map(|r| clip_utf8_bytes(&r.summary, 220)),
+                "last_verification_repair_hint": last_rec.and_then(|r| r.repair_hint.as_deref()).map(|h| clip_utf8_bytes(h, 240)),
             }));
         }
     }
@@ -4896,7 +5030,8 @@ fn finding_primary_rank(f: &Finding) -> (u8, u8, u8, usize, usize) {
         FindingStatus::Rejected => 0,
     };
     let ver_rank = match f.verifications.last().map(|r| r.outcome) {
-        Some(holmes_kernel::VerificationOutcome::Verified) => 2,
+        Some(holmes_kernel::VerificationOutcome::Verified) => 3,
+        Some(holmes_kernel::VerificationOutcome::NeedsRepair) => 2,
         Some(holmes_kernel::VerificationOutcome::Falsified) => 0,
         _ => 1,
     };
@@ -5455,11 +5590,29 @@ fn apply_auth_profile(
             return Ok(());
         }
         if let Some(sub) = val.as_object() {
+            if let (Some(hn), Some(hv)) = (
+                sub.get("header_name").and_then(Value::as_str),
+                sub.get("header_value").and_then(Value::as_str),
+            ) && !hn.trim().is_empty()
+                && !hv.trim().is_empty()
+            {
+                headers.insert(hn.to_string(), hv.to_string());
+            }
+            if let Some(hmap) = sub.get("headers").and_then(Value::as_object) {
+                for (hk, hv) in hmap {
+                    if let Some(s) = hv.as_str().filter(|s| !s.trim().is_empty()) {
+                        headers.insert(hk.clone(), s.to_string());
+                    }
+                }
+            }
             for (k, v) in sub {
                 if k.starts_with('_')
                     || k.eq_ignore_ascii_case("notes")
                     || k.eq_ignore_ascii_case("id")
                     || k.eq_ignore_ascii_case("role")
+                    || k.eq_ignore_ascii_case("headers")
+                    || k.eq_ignore_ascii_case("header_name")
+                    || k.eq_ignore_ascii_case("header_value")
                 {
                     continue;
                 }

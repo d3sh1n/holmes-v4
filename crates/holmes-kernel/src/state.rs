@@ -1481,7 +1481,7 @@ impl CaseState {
                                 finding.status = FindingStatus::Verified;
                             }
                         }
-                        VerificationOutcome::Falsified => {
+                        VerificationOutcome::Falsified | VerificationOutcome::NeedsRepair => {
                             if finding.status == FindingStatus::Verified {
                                 finding.status = FindingStatus::Candidate;
                             }
@@ -1649,6 +1649,9 @@ impl CaseState {
                         }
                         VerificationOutcome::Falsified => {
                             inst.status = InstanceVerificationStatus::Falsified;
+                        }
+                        VerificationOutcome::NeedsRepair => {
+                            inst.status = InstanceVerificationStatus::NeedsRepair;
                         }
                         VerificationOutcome::Inconclusive => {}
                     }

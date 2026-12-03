@@ -190,6 +190,61 @@ pub struct FileSearchHit {
     pub text: String,
 }
 
+/// Verdict returned by the Tier 2 narrative-blind semantic judge (`#88`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlindJudgeVerdict {
+    Verified,
+    Falsified,
+    NeedsRepair,
+}
+
+/// Structured decision emitted by [`SemanticTruthJudge`] (`#88`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlindJudgeDecision {
+    pub verdict: BlindJudgeVerdict,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_hint: Option<String>,
+}
+
+/// Strictly narrative-blind evidence bundle passed to [`SemanticTruthJudge`] (`#88`).
+///
+/// Anti-Sycophancy invariant: structurally omits Worker-authored `title`, `summary`,
+/// `impact`, `remediation`, `instance.symptom`, and chat history.
+#[derive(Clone, Debug, Serialize)]
+pub struct BlindJudgePacket {
+    pub finding_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    pub class: holmes_kernel::FindingClass,
+    pub severity_candidate: holmes_kernel::SeverityCandidate,
+    pub target: String,
+    pub spec_kind: String,
+    pub tier1_passed: bool,
+    pub tier1_summary: String,
+    /// Desensitized role -> observed identity fingerprints (`userId`, `orgId`, `email`, etc.; NEVER raw tokens).
+    pub role_identity_anchors: BTreeMap<String, BTreeSet<String>>,
+    /// Fresh wire exchanges captured during Tier 1 deterministic replay.
+    pub tier1_wire_evidence: Vec<serde_json::Value>,
+    /// Original on-wire HTTP/DOM/shell captures cited by the proposal (`finding.artifact_hashes`),
+    /// populated when `tier1_passed == false` for single-use / full-table FN rescue triage.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub original_wire_artifacts: Vec<serde_json::Value>,
+    /// For `CommandPoC`: full PoC script source + `EgressProxy` wire exchanges observed during replay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_poc_audit: Option<serde_json::Value>,
+}
+
+/// Pluggable Tier 2 narrative-blind semantic judge implemented by `holmes-agent` (`#88`).
+pub trait SemanticTruthJudge: Send + Sync {
+    fn judge_model_label(&self) -> String;
+    fn judge<'a>(
+        &'a self,
+        packet: &'a BlindJudgePacket,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BlindJudgeDecision>> + Send + 'a>>;
+}
+
 #[derive(Clone)]
 pub struct RuntimeBroker {
     store: CaseStore,
@@ -203,6 +258,7 @@ pub struct RuntimeBroker {
     dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
     fs_write_lock: Arc<Mutex<()>>,
     proxy: Arc<tokio::sync::Mutex<Option<EgressProxy>>>,
+    semantic_judge: Arc<std::sync::RwLock<Option<Arc<dyn SemanticTruthJudge>>>>,
     approval_timeout: Duration,
 }
 
@@ -239,8 +295,23 @@ impl RuntimeBroker {
             dns_overrides: Arc::new(Mutex::new(HashMap::new())),
             fs_write_lock: Arc::new(Mutex::new(())),
             proxy: Arc::new(tokio::sync::Mutex::new(None)),
+            semantic_judge: Arc::new(std::sync::RwLock::new(None)),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         })
+    }
+
+    /// Attach or clear the Tier 2 narrative-blind semantic judge (`#88`).
+    pub fn set_semantic_judge(&self, judge: Option<Arc<dyn SemanticTruthJudge>>) {
+        if let Ok(mut guard) = self.semantic_judge.write() {
+            *guard = judge;
+        }
+    }
+
+    pub fn semantic_judge(&self) -> Option<Arc<dyn SemanticTruthJudge>> {
+        self.semantic_judge
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
@@ -2704,7 +2775,7 @@ impl RuntimeBroker {
         let spec_hash = target_spec.canonical_hash();
         let finding_id: (&str, Option<&str>) = (raw_finding_id, instance_id);
 
-        let (mut outcome, mut summary, raw_report) = match &target_spec {
+        let (mut outcome, mut summary, mut raw_report) = match &target_spec {
             VerificationSpec::HttpReplay {
                 method,
                 url,
@@ -2712,11 +2783,13 @@ impl RuntimeBroker {
                 body,
                 expect_status,
                 expect_body_contains,
+                expect_header_contains,
                 negative_control_url,
                 negative_control_method,
                 negative_control_headers,
                 negative_control_body,
                 negative_control_must_not_contain,
+                negative_control_must_not_contain_header,
                 object_id_location,
                 sentinel_object_id,
             } => {
@@ -2871,6 +2944,14 @@ impl RuntimeBroker {
                     ok = false;
                     notes.push(format!("positive body missing '{needle}'"));
                 }
+                if let Some(h_needle) = expect_header_contains
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    && !response_headers_contain(&pos.headers, h_needle)
+                {
+                    ok = false;
+                    notes.push(format!("positive headers missing '{h_needle}'"));
+                }
                 if !ok && hit_expired_auth_wall {
                     notes.push(
                         "authentication session expired during replay (got login/401/403 wall); refresh `workspace/auth_profiles.json` and re-verify"
@@ -2892,17 +2973,29 @@ impl RuntimeBroker {
                 }
                 let has_positive_needle = expect_body_contains
                     .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || expect_header_contains
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                let is_empty_2xx_with_neg = (pos.status == 204
+                    || ((200..300).contains(&pos.status) && pos.body_len == 0))
+                    && negative_control_url
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
                 let has_negative_diff = negative_control_url
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty())
-                    && negative_control_must_not_contain
+                    && (negative_control_must_not_contain
                         .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty());
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || negative_control_must_not_contain_header
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        || is_empty_2xx_with_neg);
                 if ok && !has_positive_needle && !has_negative_diff {
                     ok = false;
                     notes.push(
-                        "falsified: vacuous status-only http_replay spec (must assert non-empty expect_body_contains or negative_control differential)"
+                        "falsified: vacuous status-only http_replay spec (must assert non-empty expect_body_contains, expect_header_contains, or negative_control differential)"
                             .into(),
                     );
                 }
@@ -3070,6 +3163,33 @@ impl RuntimeBroker {
                             "negative control unexpectedly contained '{forbidden}'"
                         ));
                     }
+                    if let Some(forbidden_hdr) = negative_control_must_not_contain_header
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        && response_headers_contain(&neg.headers, forbidden_hdr)
+                    {
+                        ok = false;
+                        notes.push(format!(
+                            "negative control headers unexpectedly contained '{forbidden_hdr}'"
+                        ));
+                    }
+                    if ok
+                        && is_empty_2xx_with_neg
+                        && !has_positive_needle
+                        && negative_control_must_not_contain
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                        && negative_control_must_not_contain_header
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                        && (neg.status < 400 || neg.status == pos.status)
+                    {
+                        ok = false;
+                        notes.push(format!(
+                            "falsified: empty-body {} status-differential requires negative_control error status >= 400 != {}, got {}",
+                            pos.status, pos.status, neg.status
+                        ));
+                    }
                     if ok && is_error_diff_mode {
                         if !matches!(neg.status, 401 | 403) || neg.status == pos.status {
                             ok = false;
@@ -3137,15 +3257,19 @@ impl RuntimeBroker {
                     let anon_body = self
                         .load_captured_json_str(&anon_resp.artifact_hash, "/response/body")
                         .unwrap_or_else(|| anon_resp.body_preview.clone());
-                    let same_as_pos = match expect_body_contains
+                    let same_as_pos = if let Some(n) = expect_body_contains
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                     {
-                        Some(n) => anon_body.contains(n),
-                        None => {
-                            anon_body == pos_full_body
-                                && anon_body.len().abs_diff(pos_full_body.len()) <= 16
-                        }
+                        anon_body.contains(n)
+                    } else if let Some(hn) = expect_header_contains
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        response_headers_contain(&anon_resp.headers, hn)
+                    } else {
+                        anon_body == pos_full_body
+                            && anon_body.len().abs_diff(pos_full_body.len()) <= 16
                     };
                     if (200..300).contains(&anon_resp.status) && same_as_pos {
                         ok = false;
@@ -3277,38 +3401,47 @@ impl RuntimeBroker {
                             "sentinel_control ({slot_label}={sentinel_id}) status={}",
                             sentinel_resp.status
                         ));
-                        match expect_body_contains
+                        if let Some(needle) = expect_body_contains
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                         {
-                            Some(needle) => {
-                                if sentinel_resp.status == pos.status
-                                    && sentinel_body.contains(needle)
-                                {
-                                    ok = false;
-                                    notes.push(format!(
-                                        "falsified: handler ignored {slot_label} object identifier (non-existent sentinel '{sentinel_id}' returned {} response still containing declared needle, len={})",
-                                        sentinel_resp.status,
-                                        sentinel_body.len()
-                                    ));
-                                }
+                            if sentinel_resp.status == pos.status && sentinel_body.contains(needle)
+                            {
+                                ok = false;
+                                notes.push(format!(
+                                    "falsified: handler ignored {slot_label} object identifier (non-existent sentinel '{sentinel_id}' returned {} response still containing declared needle, len={})",
+                                    sentinel_resp.status,
+                                    sentinel_body.len()
+                                ));
                             }
-                            None => {
-                                notes.push(
-                                    "hint: declare a victim-specific expect_body_contains needle instead of relying on body-length fallback"
-                                        .into(),
-                                );
-                                if sentinel_resp.status == pos.status
-                                    && sentinel_body == pos_full_body
-                                    && sentinel_body.len().abs_diff(pos_full_body.len()) <= 16
-                                {
-                                    ok = false;
-                                    notes.push(format!(
-                                        "falsified: handler ignored {slot_label} object identifier (non-existent sentinel '{sentinel_id}' returned identical {} response, len={})",
-                                        sentinel_resp.status,
-                                        sentinel_body.len()
-                                    ));
-                                }
+                        } else if let Some(h_needle) = expect_header_contains
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            if sentinel_resp.status == pos.status
+                                && response_headers_contain(&sentinel_resp.headers, h_needle)
+                            {
+                                ok = false;
+                                notes.push(format!(
+                                    "falsified: handler ignored {slot_label} object identifier (non-existent sentinel '{sentinel_id}' returned {} response still containing declared header needle)",
+                                    sentinel_resp.status
+                                ));
+                            }
+                        } else {
+                            notes.push(
+                                "hint: declare a victim-specific expect_body_contains needle instead of relying on body-length fallback"
+                                    .into(),
+                            );
+                            if sentinel_resp.status == pos.status
+                                && sentinel_body == pos_full_body
+                                && sentinel_body.len().abs_diff(pos_full_body.len()) <= 16
+                            {
+                                ok = false;
+                                notes.push(format!(
+                                    "falsified: handler ignored {slot_label} object identifier (non-existent sentinel '{sentinel_id}' returned identical {} response, len={})",
+                                    sentinel_resp.status,
+                                    sentinel_body.len()
+                                ));
                             }
                         }
                     }
@@ -3323,6 +3456,23 @@ impl RuntimeBroker {
                     notes.join("; "),
                     serde_json::json!({ "kind": "http_replay", "ok": ok, "notes": notes, "artifact": pos.artifact_hash }),
                 )
+            }
+
+            VerificationSpec::HttpSequence { steps } => {
+                match self
+                    .run_http_sequence_verification(
+                        verifier_id,
+                        &verifier_model,
+                        finding_id,
+                        &spec_hash,
+                        &finding,
+                        steps,
+                    )
+                    .await?
+                {
+                    std::ops::ControlFlow::Break(inconc_receipt) => return Ok(inconc_receipt),
+                    std::ops::ControlFlow::Continue(triple) => triple,
+                }
             }
 
             VerificationSpec::CommandPoC {
@@ -3495,6 +3645,7 @@ impl RuntimeBroker {
                     ok = false;
                     notes.push(format!("stderr missing '{needle}'"));
                 }
+                let proxy_wire_exchanges = self.collect_proxy_wire_summaries_since(poc_started_ms);
                 let verdict = if res.timed_out || script_invocation_broken {
                     VerificationOutcome::Inconclusive
                 } else if ok {
@@ -3505,7 +3656,14 @@ impl RuntimeBroker {
                 (
                     verdict,
                     notes.join("; "),
-                    serde_json::json!({ "kind": "command_poc", "ok": ok, "notes": notes, "artifact": res.artifact_hash }),
+                    serde_json::json!({
+                        "kind": "command_poc",
+                        "ok": ok,
+                        "notes": notes,
+                        "artifact": res.artifact_hash,
+                        "poc_script_source": clip_str_utf8(&full_inline, 6144),
+                        "proxy_wire_exchanges": proxy_wire_exchanges,
+                    }),
                 )
             }
 
@@ -3699,61 +3857,185 @@ impl RuntimeBroker {
             VerificationSpec::BrowserCheck {
                 start_url,
                 expect_dom_or_cookie,
+                auth_profile,
+                headers,
                 ..
-            } => match self
-                .browser_render(ActorRole::Verifier, verifier_id, start_url, 3500)
-                .await
-            {
-                Ok(dom_res) => {
-                    let full_dom = self
-                        .load_captured_json_str(&dom_res.artifact_hash, "/rendered_dom")
-                        .unwrap_or_else(|| dom_res.body_preview.clone());
-                    let matched = full_dom.contains(expect_dom_or_cookie);
-                    let verdict = if matched {
-                        VerificationOutcome::Verified
-                    } else {
-                        VerificationOutcome::Falsified
-                    };
-                    (
-                        verdict,
-                        format!(
-                            "headless browser DOM check matched={matched} ({} bytes)",
-                            dom_res.body_len
-                        ),
-                        serde_json::json!({
-                            "kind": "browser_check",
-                            "matched": matched,
-                            "artifact": dom_res.artifact_hash,
-                        }),
+            } => {
+                let merged_headers =
+                    self.resolve_verifier_headers(auth_profile.as_deref(), headers);
+                match self
+                    .browser_render_with_headers(
+                        ActorRole::Verifier,
+                        verifier_id,
+                        start_url,
+                        3500,
+                        &merged_headers,
                     )
-                }
-                Err(RuntimeError::Sandbox(msg)) if msg.contains("no headless browser binary") => (
-                    VerificationOutcome::Inconclusive,
-                    format!("headless browser binary not found on host for {start_url}"),
-                    serde_json::json!({ "kind": "browser_check", "status": "inconclusive" }),
-                ),
-                Err(err) => match verification_not_executed_reason(&err) {
-                    Some(why) => {
-                        return self.record_inconclusive_receipt(
-                            verifier_id,
-                            verifier_model,
-                            finding_id,
-                            Some(spec_hash),
-                            format!("browser_check was not executed: {why}"),
+                    .await
+                {
+                    Ok(dom_res) => {
+                        let full_dom = self
+                            .load_captured_json_str(&dom_res.artifact_hash, "/rendered_dom")
+                            .unwrap_or_else(|| dom_res.body_preview.clone());
+                        let matched = full_dom.contains(expect_dom_or_cookie);
+                        let verdict = if matched {
+                            VerificationOutcome::Verified
+                        } else {
+                            VerificationOutcome::Falsified
+                        };
+                        (
+                            verdict,
+                            format!(
+                                "headless browser DOM check matched={matched} ({} bytes)",
+                                dom_res.body_len
+                            ),
                             serde_json::json!({
                                 "kind": "browser_check",
-                                "status": "inconclusive_not_executed",
-                                "reason": why,
+                                "matched": matched,
+                                "artifact": dom_res.artifact_hash,
                             }),
-                        );
+                        )
                     }
-                    None => return Err(err),
-                },
-            },
+                    Err(RuntimeError::Sandbox(msg))
+                        if msg.contains("no headless browser binary") =>
+                    {
+                        (
+                            VerificationOutcome::Inconclusive,
+                            format!("headless browser binary not found on host for {start_url}"),
+                            serde_json::json!({ "kind": "browser_check", "status": "inconclusive" }),
+                        )
+                    }
+                    Err(err) => match verification_not_executed_reason(&err) {
+                        Some(why) => {
+                            return self.record_inconclusive_receipt(
+                                verifier_id,
+                                verifier_model,
+                                finding_id,
+                                Some(spec_hash),
+                                format!("browser_check was not executed: {why}"),
+                                serde_json::json!({
+                                    "kind": "browser_check",
+                                    "status": "inconclusive_not_executed",
+                                    "reason": why,
+                                }),
+                            );
+                        }
+                        None => return Err(err),
+                    },
+                }
+            }
         };
 
-        // Re-read current finding/instance spec before committing receipt (#47.1 race guard).
+        // Tier 2 (#88): Narrative-Blind Semantic Judge & Single-Use / Full-Table FN Rescue.
+        // Invariants:
+        // 1. Input packet NEVER includes Worker-authored `title`, `summary`, `impact`, or `remediation`.
+        // 2. Wire-First Axiom: when Tier 1 physical replay failed (`!tier1_passed`), Tier 2 can at
+        //    most rescue genuine wire-captured evidence to `NeedsRepair` (never `Verified`).
         let (finding_id, instance_id) = finding_id;
+        let mut verifier_model = verifier_model;
+        let mut repair_hint: Option<String> = None;
+        if outcome != VerificationOutcome::Inconclusive
+            && let Some(judge) = self.semantic_judge()
+        {
+            let tier1_passed = outcome == VerificationOutcome::Verified;
+            let packet = self.assemble_blind_judge_packet(
+                &finding,
+                instance_id,
+                &target_spec,
+                tier1_passed,
+                &summary,
+                &raw_report,
+            );
+            // Skip Tier 2 when Tier 1 failed and there are zero on-wire original captures to rescue.
+            let should_invoke_tier2 = tier1_passed || !packet.original_wire_artifacts.is_empty();
+            if should_invoke_tier2 {
+                match judge.judge(&packet).await {
+                    Ok(decision) => {
+                        let judge_label = judge.judge_model_label();
+                        if verifier_model.is_none() && !judge_label.is_empty() {
+                            verifier_model = Some(judge_label.clone());
+                        }
+                        let mut clamped_from_verified = false;
+                        match (tier1_passed, decision.verdict) {
+                            (true, BlindJudgeVerdict::Verified) => {
+                                outcome = VerificationOutcome::Verified;
+                                summary.push_str(&format!(
+                                    "; [tier2_blind_judge=verified] {}",
+                                    clip_str_utf8(&decision.reason, 320)
+                                ));
+                            }
+                            (_, BlindJudgeVerdict::Falsified) => {
+                                outcome = VerificationOutcome::Falsified;
+                                summary.push_str(&format!(
+                                    "; [tier2_blind_judge=falsified] {}",
+                                    clip_str_utf8(&decision.reason, 360)
+                                ));
+                            }
+                            (true, BlindJudgeVerdict::NeedsRepair) => {
+                                outcome = VerificationOutcome::NeedsRepair;
+                                let hint = decision
+                                    .repair_hint
+                                    .clone()
+                                    .filter(|h| !h.trim().is_empty())
+                                    .unwrap_or_else(|| decision.reason.clone());
+                                repair_hint = Some(clip_str_utf8(&hint, 512));
+                                summary.push_str(&format!(
+                                    "; [tier2_blind_judge=needs_repair] {}",
+                                    clip_str_utf8(&decision.reason, 320)
+                                ));
+                            }
+                            (
+                                false,
+                                BlindJudgeVerdict::NeedsRepair | BlindJudgeVerdict::Verified,
+                            ) => {
+                                // Enforce Wire-First Axiom: failed Tier 1 physical replay can NEVER
+                                // become `Verified` directly; clamp to `NeedsRepair` for spec rewrite.
+                                clamped_from_verified =
+                                    decision.verdict == BlindJudgeVerdict::Verified;
+                                outcome = VerificationOutcome::NeedsRepair;
+                                let hint = decision
+                                    .repair_hint
+                                    .clone()
+                                    .filter(|h| !h.trim().is_empty())
+                                    .unwrap_or_else(|| decision.reason.clone());
+                                repair_hint = Some(clip_str_utf8(&hint, 512));
+                                summary.push_str(&format!(
+                                    "; [tier2_blind_judge=needs_repair{}] {}",
+                                    if clamped_from_verified {
+                                        " (clamped: tier1 physical replay required before Verified)"
+                                    } else {
+                                        ""
+                                    },
+                                    clip_str_utf8(&decision.reason, 320)
+                                ));
+                            }
+                        }
+                        if let Some(obj) = raw_report.as_object_mut() {
+                            obj.insert(
+                                "tier2_blind_judge".into(),
+                                serde_json::json!({
+                                    "model": judge_label,
+                                    "raw_verdict": decision.verdict,
+                                    "clamped_from_verified": clamped_from_verified,
+                                    "final_outcome": outcome,
+                                    "reason": decision.reason,
+                                    "repair_hint": repair_hint,
+                                }),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        outcome = VerificationOutcome::Inconclusive;
+                        summary.push_str(&format!(
+                            " [inconclusive: tier2_blind_judge error: {}]",
+                            clip_str_utf8(&err.to_string(), 240)
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Re-read current finding/instance spec before committing receipt (#47.1 race guard).
         if outcome != VerificationOutcome::Inconclusive
             && let Ok(latest) = self.store.read_arc()
             && let Some(cur_finding) = latest.findings.get(finding_id)
@@ -3769,6 +4051,7 @@ impl RuntimeBroker {
             };
             if !latest_hash_matches {
                 outcome = VerificationOutcome::Inconclusive;
+                repair_hint = None;
                 summary.push_str(" [inconclusive: verification spec changed concurrently]");
             }
         }
@@ -3784,6 +4067,14 @@ impl RuntimeBroker {
             artifact_src,
             &serde_json::to_vec_pretty(&raw_report)?,
         )?;
+        let mut receipt_artifacts: BTreeSet<String> = [report_meta.hash].into();
+        if let Some(step_arr) = raw_report.get("step_artifacts").and_then(|v| v.as_array()) {
+            for h in step_arr.iter().filter_map(|v| v.as_str()) {
+                if receipt_artifacts.len() < 16 {
+                    receipt_artifacts.insert(h.to_string());
+                }
+            }
+        }
         let receipt = VerificationReceipt {
             id: format!("ver-{}", &Uuid::new_v4().simple().to_string()[..12]),
             finding_id: finding_id.to_string(),
@@ -3792,7 +4083,8 @@ impl RuntimeBroker {
             verification_hash: Some(spec_hash),
             outcome,
             summary,
-            artifact_hashes: [report_meta.hash].into(),
+            repair_hint,
+            artifact_hashes: receipt_artifacts,
             verified_at_ms: now_ms(),
         };
         let updated = match instance_id {
@@ -3888,6 +4180,7 @@ impl RuntimeBroker {
             verification_hash,
             outcome: VerificationOutcome::Inconclusive,
             summary,
+            repair_hint: None,
             artifact_hashes: [report_meta.hash].into(),
             verified_at_ms: now_ms(),
         };
@@ -3960,11 +4253,29 @@ impl RuntimeBroker {
                 if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
                     hdrs.insert("Cookie".into(), s.to_string());
                 } else if let Some(sub) = val.as_object() {
+                    if let (Some(hn), Some(hv)) = (
+                        sub.get("header_name").and_then(serde_json::Value::as_str),
+                        sub.get("header_value").and_then(serde_json::Value::as_str),
+                    ) && !hn.trim().is_empty()
+                        && !hv.trim().is_empty()
+                    {
+                        hdrs.insert(hn.to_string(), hv.to_string());
+                    }
+                    if let Some(hmap) = sub.get("headers").and_then(serde_json::Value::as_object) {
+                        for (hk, hv) in hmap {
+                            if let Some(s) = hv.as_str().filter(|s| !s.trim().is_empty()) {
+                                hdrs.insert(hk.clone(), s.to_string());
+                            }
+                        }
+                    }
                     for (k, v) in sub {
                         if k.starts_with('_')
                             || k.eq_ignore_ascii_case("notes")
                             || k.eq_ignore_ascii_case("id")
                             || k.eq_ignore_ascii_case("role")
+                            || k.eq_ignore_ascii_case("headers")
+                            || k.eq_ignore_ascii_case("header_name")
+                            || k.eq_ignore_ascii_case("header_value")
                         {
                             continue;
                         }
@@ -3992,6 +4303,21 @@ impl RuntimeBroker {
         actor_id: &str,
         url_str: &str,
         wait_ms: u64,
+    ) -> Result<HttpProbeResponse> {
+        self.browser_render_with_headers(actor, actor_id, url_str, wait_ms, &BTreeMap::new())
+            .await
+    }
+
+    /// Render a scope-validated Web/SPA page with optional origin-scoped request headers (`#88`
+    /// authenticated `BrowserCheck`), injecting credentials strictly for `url_str`'s origin while
+    /// routing every hop through the Case `EgressProxy`.
+    pub async fn browser_render_with_headers(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        url_str: &str,
+        wait_ms: u64,
+        extra_headers: &BTreeMap<String, String>,
     ) -> Result<HttpProbeResponse> {
         let state = self.ensure_runnable(actor)?;
         let parsed = Url::parse(url_str)
@@ -4110,6 +4436,42 @@ impl RuntimeBroker {
                 }
             };
 
+        let mut effective_proxy_url = egress_proxy_url.clone();
+        let mut auth_forwarder_task: Option<tokio::task::JoinHandle<()>> = None;
+        let mut auth_ext_dir: Option<std::path::PathBuf> = None;
+        let sanitized_extra: BTreeMap<String, String> = extra_headers
+            .iter()
+            .filter_map(|(k, v)| {
+                let ck: String = k
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                    .collect();
+                let cv: String = v
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                    .collect();
+                (!ck.trim().is_empty() && !cv.trim().is_empty()).then_some((ck, cv))
+            })
+            .collect();
+        if !sanitized_extra.is_empty() {
+            if let Ok((fwd_url, handle)) = spawn_ephemeral_origin_header_proxy(
+                &parsed,
+                sanitized_extra.clone(),
+                &egress_proxy_url,
+            )
+            .await
+            {
+                effective_proxy_url = fwd_url;
+                auth_forwarder_task = Some(handle);
+            }
+            if parsed.scheme() == "https"
+                && let Ok(ext_path) =
+                    write_ephemeral_mv3_header_extension(&profile_dir, &parsed, &sanitized_extra)
+            {
+                auth_ext_dir = Some(ext_path);
+            }
+        }
+
         let mut cmd = tokio::process::Command::new(&chrome_bin);
         cmd.env_clear()
             .env(
@@ -4129,12 +4491,18 @@ impl RuntimeBroker {
             "--no-first-run",
             "--no-default-browser-check",
             "--ignore-certificate-errors",
-            "--disable-extensions",
-            &format!("--proxy-server={egress_proxy_url}"),
+            &format!("--proxy-server={effective_proxy_url}"),
             "--proxy-bypass-list=<-loopback>",
             &format!("--virtual-time-budget={budget}"),
             &format!("--user-data-dir={}", profile_dir.display()),
         ]);
+        if let Some(ref ext) = auth_ext_dir {
+            let ext_str = ext.display().to_string();
+            cmd.arg(format!("--disable-extensions-except={ext_str}"));
+            cmd.arg(format!("--load-extension={ext_str}"));
+        } else {
+            cmd.arg("--disable-extensions");
+        }
         if no_sandbox_opted_in {
             cmd.arg("--no-sandbox");
         }
@@ -4144,6 +4512,9 @@ impl RuntimeBroker {
             .stderr(std::process::Stdio::piped());
 
         let out_res = tokio::time::timeout(Duration::from_secs(25), cmd.output()).await;
+        if let Some(h) = auth_forwarder_task {
+            h.abort();
+        }
         let _ = fs::remove_dir_all(&profile_dir);
 
         let output = out_res
@@ -5662,4 +6033,960 @@ impl RuntimeBroker {
             }
         }
     }
+
+    fn resolve_verifier_headers(
+        &self,
+        auth_profile: Option<&str>,
+        explicit_headers: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut merged = explicit_headers.clone();
+        if let Some(prof) = auth_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        {
+            for (name, hdrs) in self.load_workspace_auth_profile_headers() {
+                if name.eq_ignore_ascii_case(prof) {
+                    if merged.is_empty() {
+                        merged = hdrs;
+                    } else {
+                        merged = merge_refreshed_session_headers(&merged, &hdrs);
+                    }
+                    break;
+                }
+            }
+        }
+        merged
+    }
+
+    async fn run_http_sequence_verification(
+        &self,
+        verifier_id: &str,
+        verifier_model: &Option<String>,
+        finding_id: (&str, Option<&str>),
+        spec_hash: &str,
+        finding: &holmes_kernel::Finding,
+        steps: &[holmes_kernel::HttpSequenceStep],
+    ) -> Result<
+        std::ops::ControlFlow<
+            VerificationReceipt,
+            (VerificationOutcome, String, serde_json::Value),
+        >,
+    > {
+        let mut vars: BTreeMap<String, String> = BTreeMap::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut step_reports: Vec<serde_json::Value> = Vec::new();
+        let mut step_artifacts: Vec<String> = Vec::new();
+        let mut observed_statuses: Vec<u16> = Vec::new();
+        let mut has_strong_assertion = false;
+        let mut ok = true;
+
+        for (idx, step) in steps.iter().enumerate() {
+            let step_url = match interpolate_sequence_vars(&step.url, &vars) {
+                Ok(u) => u,
+                Err(missing) => {
+                    ok = false;
+                    notes.push(format!(
+                        "step {idx}: unresolved template variable '{{{{{missing}}}}}' in url"
+                    ));
+                    break;
+                }
+            };
+            let step_body = match step.body.as_deref() {
+                Some(b) => match interpolate_sequence_vars(b, &vars) {
+                    Ok(s) => Some(s),
+                    Err(missing) => {
+                        ok = false;
+                        notes.push(format!(
+                            "step {idx}: unresolved template variable '{{{{{missing}}}}}' in body"
+                        ));
+                        break;
+                    }
+                },
+                None => None,
+            };
+            let mut interpolated_hdrs = BTreeMap::new();
+            let mut hdr_err = None;
+            for (hk, hv) in &step.headers {
+                match interpolate_sequence_vars(hv, &vars) {
+                    Ok(sv) => {
+                        interpolated_hdrs.insert(hk.clone(), sv);
+                    }
+                    Err(missing) => {
+                        hdr_err = Some(missing);
+                        break;
+                    }
+                }
+            }
+            if let Some(missing) = hdr_err {
+                ok = false;
+                notes.push(format!(
+                    "step {idx}: unresolved template variable '{{{{{missing}}}}}' in headers"
+                ));
+                break;
+            }
+            let merged_headers =
+                self.resolve_verifier_headers(step.auth_profile.as_deref(), &interpolated_hdrs);
+
+            let resp = match self
+                .http_request(
+                    ActorRole::Verifier,
+                    verifier_id,
+                    HttpProbeRequest {
+                        method: step.method.clone(),
+                        url: step_url.clone(),
+                        headers: merged_headers,
+                        body: step_body,
+                        timeout_secs: Some(30),
+                        intent_id: None,
+                        session_slot: None,
+                        follow_redirects: false,
+                        auth_role: step.auth_profile.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(RuntimeError::Http(e)) => {
+                    let msg =
+                        format!("http_sequence step {idx} transport error for {step_url}: {e}");
+                    let rec = self.record_inconclusive_receipt(
+                        verifier_id,
+                        verifier_model.clone(),
+                        finding_id,
+                        Some(spec_hash.to_string()),
+                        msg.clone(),
+                        serde_json::json!({
+                            "kind": "http_sequence",
+                            "status": "inconclusive",
+                            "failed_step": idx,
+                            "error": msg,
+                            "step_artifacts": step_artifacts,
+                        }),
+                    )?;
+                    return Ok(std::ops::ControlFlow::Break(rec));
+                }
+                Err(RuntimeError::Io(e)) => {
+                    let msg =
+                        format!("http_sequence step {idx} DNS/transport error for {step_url}: {e}");
+                    let rec = self.record_inconclusive_receipt(
+                        verifier_id,
+                        verifier_model.clone(),
+                        finding_id,
+                        Some(spec_hash.to_string()),
+                        msg.clone(),
+                        serde_json::json!({
+                            "kind": "http_sequence",
+                            "status": "inconclusive",
+                            "failed_step": idx,
+                            "error": msg,
+                            "step_artifacts": step_artifacts,
+                        }),
+                    )?;
+                    return Ok(std::ops::ControlFlow::Break(rec));
+                }
+                Err(err) => match verification_not_executed_reason(&err) {
+                    Some(why) => {
+                        let rec = self.record_inconclusive_receipt(
+                            verifier_id,
+                            verifier_model.clone(),
+                            finding_id,
+                            Some(spec_hash.to_string()),
+                            format!("http_sequence step {idx} was not executed: {why}"),
+                            serde_json::json!({
+                                "kind": "http_sequence",
+                                "status": "inconclusive_not_executed",
+                                "failed_step": idx,
+                                "reason": why,
+                                "step_artifacts": step_artifacts,
+                            }),
+                        )?;
+                        return Ok(std::ops::ControlFlow::Break(rec));
+                    }
+                    None => return Err(err),
+                },
+            };
+
+            let full_body = self
+                .load_captured_json_str(&resp.artifact_hash, "/response/body")
+                .unwrap_or_else(|| resp.body_preview.clone());
+            step_artifacts.push(resp.artifact_hash.clone());
+            observed_statuses.push(resp.status);
+            notes.push(format!(
+                "step[{idx}] {} status={} len={}",
+                step.method, resp.status, resp.body_len
+            ));
+
+            if let Some(want) = step.expect_status
+                && resp.status != want
+            {
+                ok = false;
+                notes.push(format!(
+                    "step {idx}: expected status {want}, got {}",
+                    resp.status
+                ));
+            }
+            if ok
+                && let Some(raw_needle) = step
+                    .expect_body_contains
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            {
+                has_strong_assertion = true;
+                match interpolate_sequence_vars(raw_needle, &vars) {
+                    Ok(needle) => {
+                        if !full_body.contains(&needle) {
+                            ok = false;
+                            notes.push(format!("step {idx}: body missing '{needle}'"));
+                        }
+                    }
+                    Err(missing) => {
+                        ok = false;
+                        notes.push(format!(
+                            "step {idx}: unresolved template variable '{{{{{missing}}}}}' in expect_body_contains"
+                        ));
+                    }
+                }
+            }
+            if ok
+                && let Some(raw_not) = step
+                    .expect_body_not_contains
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            {
+                has_strong_assertion = true;
+                match interpolate_sequence_vars(raw_not, &vars) {
+                    Ok(forbidden) => {
+                        if full_body.contains(&forbidden) {
+                            ok = false;
+                            notes.push(format!(
+                                "step {idx}: body unexpectedly contained '{forbidden}'"
+                            ));
+                        }
+                    }
+                    Err(missing) => {
+                        ok = false;
+                        notes.push(format!(
+                            "step {idx}: unresolved template variable '{{{{{missing}}}}}' in expect_body_not_contains"
+                        ));
+                    }
+                }
+            }
+            if ok
+                && let Some(raw_hdr) = step
+                    .expect_header_contains
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            {
+                has_strong_assertion = true;
+                match interpolate_sequence_vars(raw_hdr, &vars) {
+                    Ok(h_needle) => {
+                        if !response_headers_contain(&resp.headers, &h_needle) {
+                            ok = false;
+                            notes.push(format!("step {idx}: headers missing '{h_needle}'"));
+                        }
+                    }
+                    Err(missing) => {
+                        ok = false;
+                        notes.push(format!(
+                            "step {idx}: unresolved template variable '{{{{{missing}}}}}' in expect_header_contains"
+                        ));
+                    }
+                }
+            }
+
+            // Guard against SPA Soft-404 catch-all on 2xx final step.
+            if ok
+                && idx + 1 == steps.len()
+                && (200..300).contains(&resp.status)
+                && finding.class != holmes_kernel::FindingClass::CrossSiteScripting
+                && let Ok(parsed_u) = Url::parse(&step_url)
+                && let Some(s404) = crate::telemetry::detect_spa_soft_404(
+                    resp.status,
+                    parsed_u.path(),
+                    &resp.headers,
+                    &full_body,
+                )
+            {
+                ok = false;
+                notes.push(format!(
+                    "step {idx}: falsified by SPA Soft-404 guard: {s404}"
+                ));
+            }
+
+            if ok && !step.extract_json_pointers.is_empty() {
+                match serde_json::from_str::<serde_json::Value>(&full_body) {
+                    Ok(jval) => {
+                        for (var_name, raw_ptr) in &step.extract_json_pointers {
+                            if let Some(extracted) = extract_json_scalar_by_pointer(&jval, raw_ptr)
+                            {
+                                vars.insert(var_name.clone(), extracted.clone());
+                                vars.insert(format!("step{idx}.{var_name}"), extracted);
+                            } else {
+                                ok = false;
+                                notes.push(format!(
+                                    "step {idx}: JSON pointer '{raw_ptr}' missing or non-scalar in response"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        notes.push(format!(
+                            "step {idx}: expected JSON response for extract_json_pointers"
+                        ));
+                    }
+                }
+            }
+
+            step_reports.push(serde_json::json!({
+                "step": idx,
+                "method": step.method,
+                "url": step_url,
+                "auth_profile": step.auth_profile,
+                "status": resp.status,
+                "body_len": resp.body_len,
+                "artifact": resp.artifact_hash,
+                "ok": ok,
+            }));
+            if !ok {
+                break;
+            }
+        }
+
+        // Anti-vacuous guard: if no content/header needle was asserted across any step, require
+        // a genuine state/role status differential across steps (e.g. `200 -> 204 -> 404` or
+        // `user_b 204` vs `user_a 404`), rejecting identical status-only GET repeats.
+        let has_distinct_statuses = observed_statuses
+            .first()
+            .is_some_and(|first| observed_statuses.iter().any(|s| s != first));
+        if ok && !has_strong_assertion && !has_distinct_statuses {
+            ok = false;
+            notes.push(
+                "falsified: vacuous status-only http_sequence without body/header assertion or cross-step status differential"
+                    .into(),
+            );
+        }
+
+        let verdict = if ok {
+            VerificationOutcome::Verified
+        } else {
+            VerificationOutcome::Falsified
+        };
+        let primary_artifact = step_artifacts.last().cloned().unwrap_or_default();
+        Ok(std::ops::ControlFlow::Continue((
+            verdict,
+            notes.join("; "),
+            serde_json::json!({
+                "kind": "http_sequence",
+                "ok": ok,
+                "notes": notes,
+                "steps": step_reports,
+                "step_artifacts": step_artifacts,
+                "artifact": primary_artifact,
+            }),
+        )))
+    }
+
+    fn collect_proxy_wire_summaries_since(&self, since_ms: u64) -> Vec<serde_json::Value> {
+        let Ok(st) = self.store.read_arc() else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for ex in st.executions.values() {
+            if ex.started_at_ms < since_ms
+                || !matches!(ex.tool.as_str(), "proxy_http" | "proxy_connect")
+            {
+                continue;
+            }
+            let mut entry = serde_json::json!({
+                "tool": ex.tool,
+                "status": ex.status,
+                "target": ex.target,
+                "args_preview": ex.args_preview,
+            });
+            if let Some(h) = ex.artifact_hashes.iter().next()
+                && let Ok(raw) = self.store.read_artifact(h)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+                && let Some(obj) = entry.as_object_mut()
+            {
+                if let Some(req_url) = val.pointer("/request/url").and_then(|v| v.as_str()) {
+                    obj.insert("url".into(), serde_json::json!(req_url));
+                }
+                if let Some(req_m) = val.pointer("/request/method").and_then(|v| v.as_str()) {
+                    obj.insert("method".into(), serde_json::json!(req_m));
+                }
+                if let Some(code) = val.pointer("/response/status").and_then(|v| v.as_u64()) {
+                    obj.insert("http_status".into(), serde_json::json!(code));
+                }
+                if let Some(body) = val.pointer("/response/body").and_then(|v| v.as_str()) {
+                    obj.insert(
+                        "response_body_excerpt".into(),
+                        serde_json::json!(clip_str_utf8(body, 1500)),
+                    );
+                }
+            }
+            items.push(entry);
+            if items.len() >= 6 {
+                break;
+            }
+        }
+        items
+    }
+
+    /// Build desensitized role -> identity fingerprint anchors (`userId`, `orgId`, `email`, etc.)
+    /// from `workspace/auth_profiles.json` metadata and JWT payload claims WITHOUT exposing raw
+    /// tokens, cookies, or passwords (`#88`).
+    pub fn build_sanitized_role_identity_anchors(&self) -> BTreeMap<String, BTreeSet<String>> {
+        fn inspect_profile_entry(
+            anchors: &mut BTreeMap<String, BTreeSet<String>>,
+            role_name: &str,
+            obj: &serde_json::Map<String, serde_json::Value>,
+        ) {
+            let set = anchors.entry(role_name.to_string()).or_default();
+            for safe_key in [
+                "email",
+                "username",
+                "account",
+                "user_id",
+                "userId",
+                "org_id",
+                "orgId",
+                "tenant_id",
+                "tenantId",
+                "name",
+            ] {
+                if let Some(v) = obj.get(safe_key).and_then(|x| x.as_str())
+                    && !v.trim().is_empty()
+                    && set.len() < 12
+                {
+                    set.insert(format!("{safe_key}={}", clip_str_utf8(v.trim(), 96)));
+                }
+            }
+            for (_, v) in obj {
+                if let Some(s) = v.as_str() {
+                    extract_jwt_identity_claims(s, set);
+                } else if let Some(sub) = v.as_object() {
+                    for (_, sv) in sub {
+                        if let Some(s) = sv.as_str() {
+                            extract_jwt_identity_claims(s, set);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut anchors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if let Ok(raw) = self.fs_read("auth_profiles.json", None, None)
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if let Some(arr) = parsed.as_array() {
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        let role = obj
+                            .get("role")
+                            .or_else(|| obj.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if !role.is_empty() {
+                            inspect_profile_entry(&mut anchors, role, obj);
+                        }
+                    }
+                }
+            } else if let Some(map) = parsed.as_object() {
+                for (role, val) in map {
+                    if role.trim().is_empty() || role.starts_with('_') {
+                        continue;
+                    }
+                    if let Some(s) = val.as_str() {
+                        extract_jwt_identity_claims(s, anchors.entry(role.clone()).or_default());
+                    } else if let Some(obj) = val.as_object() {
+                        inspect_profile_entry(&mut anchors, role, obj);
+                    }
+                }
+            }
+        }
+        anchors
+    }
+
+    fn summarize_wire_artifact_for_judge(&self, hash: &str) -> Option<serde_json::Value> {
+        let st = self.store.read_arc().ok()?;
+        let meta = st.artifacts.get(hash)?;
+        let mt = meta.media_type.as_str();
+        // Only surface runtime-captured wire/DOM/shell artifacts — NEVER self-authored plain-text notes!
+        if !matches!(
+            mt,
+            "application/vnd.holmes.http+json"
+                | "application/vnd.holmes.dom+json"
+                | "application/vnd.holmes.shell+json"
+        ) {
+            return None;
+        }
+        let raw = self.store.read_artifact(hash).ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        match mt {
+            "application/vnd.holmes.http+json" => {
+                let mut req_hdrs = serde_json::Map::new();
+                if let Some(hmap) = val.pointer("/request/headers").and_then(|v| v.as_object()) {
+                    for (k, v) in hmap {
+                        if is_credential_header_name(k) {
+                            let mut claims = BTreeSet::new();
+                            if let Some(s) = v.as_str() {
+                                extract_jwt_identity_claims(s, &mut claims);
+                            }
+                            let redacted = if claims.is_empty() {
+                                "[REDACTED_CREDENTIAL]".to_string()
+                            } else {
+                                format!(
+                                    "[REDACTED_CREDENTIAL claims={}]",
+                                    claims.into_iter().collect::<Vec<_>>().join(",")
+                                )
+                            };
+                            req_hdrs.insert(k.clone(), serde_json::json!(redacted));
+                        } else {
+                            req_hdrs.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Some(serde_json::json!({
+                    "artifact_hash": hash,
+                    "media_type": mt,
+                    "request": {
+                        "method": val.pointer("/request/method"),
+                        "url": val.pointer("/request/url"),
+                        "headers": req_hdrs,
+                        "body": val.pointer("/request/body").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 1200)),
+                    },
+                    "response": {
+                        "status": val.pointer("/response/status"),
+                        "headers": val.pointer("/response/headers"),
+                        "body": val.pointer("/response/body").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 3000)),
+                    }
+                }))
+            }
+            "application/vnd.holmes.dom+json" => Some(serde_json::json!({
+                "artifact_hash": hash,
+                "media_type": mt,
+                "url": val.get("url"),
+                "rendered_dom": val.get("rendered_dom").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 3000)),
+            })),
+            "application/vnd.holmes.shell+json" => Some(serde_json::json!({
+                "artifact_hash": hash,
+                "media_type": mt,
+                "command": val.get("command"),
+                "args": val.get("args"),
+                "exit_code": val.get("exit_code"),
+                "stdout": val.get("stdout").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 2400)),
+                "stderr": val.get("stderr").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 1000)),
+            })),
+            _ => None,
+        }
+    }
+
+    /// Assemble the strictly narrative-blind [`BlindJudgePacket`] (`#88`).
+    ///
+    /// Note: intentionally NEVER reads `finding.title`, `finding.summary`, `finding.impact`,
+    /// `finding.remediation`, or `instance.symptom`.
+    pub fn assemble_blind_judge_packet(
+        &self,
+        finding: &holmes_kernel::Finding,
+        instance_id: Option<&str>,
+        target_spec: &VerificationSpec,
+        tier1_passed: bool,
+        tier1_summary: &str,
+        raw_report: &serde_json::Value,
+    ) -> BlindJudgePacket {
+        let spec_kind = match target_spec {
+            VerificationSpec::HttpReplay { .. } => "http_replay",
+            VerificationSpec::HttpSequence { .. } => "http_sequence",
+            VerificationSpec::CommandPoC { .. } => "command_poc",
+            VerificationSpec::BrowserCheck { .. } => "browser_check",
+            VerificationSpec::StaticCodeProof { .. } => "static_code_proof",
+            VerificationSpec::CrashTrace { .. } => "crash_trace",
+        }
+        .to_string();
+
+        let mut tier1_wire_evidence = Vec::new();
+        let mut seen_hashes = BTreeSet::new();
+        if let Some(step_arr) = raw_report.get("step_artifacts").and_then(|v| v.as_array()) {
+            for h in step_arr.iter().filter_map(|v| v.as_str()) {
+                if seen_hashes.insert(h.to_string())
+                    && let Some(ev) = self.summarize_wire_artifact_for_judge(h)
+                {
+                    tier1_wire_evidence.push(ev);
+                }
+            }
+        }
+        if let Some(h) = raw_report.get("artifact").and_then(|v| v.as_str())
+            && !h.is_empty()
+            && seen_hashes.insert(h.to_string())
+            && let Some(ev) = self.summarize_wire_artifact_for_judge(h)
+        {
+            tier1_wire_evidence.push(ev);
+        }
+
+        let mut original_wire_artifacts = Vec::new();
+        if !tier1_passed {
+            let source_hashes: Vec<&String> =
+                match instance_id.and_then(|iid| finding.instances.iter().find(|i| i.id == iid)) {
+                    Some(inst) => inst.artifact_hashes.iter().collect(),
+                    None => finding.artifact_hashes.iter().collect(),
+                };
+            for h in source_hashes {
+                if original_wire_artifacts.len() >= 4 {
+                    break;
+                }
+                if seen_hashes.contains(h.as_str()) {
+                    continue;
+                }
+                if let Some(ev) = self.summarize_wire_artifact_for_judge(h) {
+                    original_wire_artifacts.push(ev);
+                }
+            }
+        }
+
+        let command_poc_audit = (spec_kind == "command_poc").then(|| {
+            serde_json::json!({
+                "poc_script_source": raw_report.get("poc_script_source"),
+                "proxy_wire_exchanges": raw_report.get("proxy_wire_exchanges"),
+            })
+        });
+
+        let eff_sev = instance_id
+            .and_then(|iid| finding.instances.iter().find(|i| i.id == iid))
+            .and_then(|i| i.severity_candidate)
+            .unwrap_or(finding.severity_candidate);
+        let eff_target = instance_id
+            .and_then(|iid| finding.instances.iter().find(|i| i.id == iid))
+            .map(|i| i.location.clone())
+            .unwrap_or_else(|| finding.target.clone());
+
+        BlindJudgePacket {
+            finding_id: finding.id.clone(),
+            instance_id: instance_id.map(ToOwned::to_owned),
+            class: finding.class,
+            severity_candidate: eff_sev,
+            target: eff_target,
+            spec_kind,
+            tier1_passed,
+            tier1_summary: clip_str_utf8(tier1_summary, 800),
+            role_identity_anchors: self.build_sanitized_role_identity_anchors(),
+            tier1_wire_evidence,
+            original_wire_artifacts,
+            command_poc_audit,
+        }
+    }
+}
+
+fn clip_str_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &raw[..end])
+}
+
+pub(crate) fn response_headers_contain(headers: &BTreeMap<String, String>, needle: &str) -> bool {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let needle_lc = trimmed.to_ascii_lowercase();
+    for (k, v) in headers {
+        let k_lc = k.to_ascii_lowercase();
+        for line in v.lines() {
+            let formatted = format!("{k_lc}: {}", line.to_ascii_lowercase());
+            if formatted.contains(&needle_lc) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn interpolate_sequence_vars(
+    raw: &str,
+    vars: &BTreeMap<String, String>,
+) -> std::result::Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            return Err("unclosed_placeholder".into());
+        };
+        let key = after[..close].trim();
+        let Some(val) = vars.get(key) else {
+            return Err(key.to_string());
+        };
+        out.push_str(val);
+        rest = &after[close + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn extract_json_scalar_by_pointer(val: &serde_json::Value, raw_ptr: &str) -> Option<String> {
+    let trimmed = raw_ptr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ptr = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let target = val.pointer(&ptr)?;
+    match target {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn decode_b64url_bytes(segment: &str) -> Option<Vec<u8>> {
+    if segment.len() > 4096 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(segment.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in segment.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn extract_jwt_identity_claims(raw: &str, out: &mut BTreeSet<String>) {
+    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '=' | '"')) {
+        let parts: Vec<&str> = tok.split('.').collect();
+        if parts.len() == 3 && parts[0].starts_with("eyJ") {
+            if let Some(decoded) = decode_b64url_bytes(parts[1])
+                && let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&decoded)
+                && let Some(obj) = claims.as_object()
+            {
+                for claim_key in [
+                    "sub",
+                    "id",
+                    "userId",
+                    "user_id",
+                    "orgId",
+                    "org_id",
+                    "tenantId",
+                    "tenant_id",
+                    "email",
+                    "username",
+                    "role",
+                ] {
+                    if out.len() >= 12 {
+                        break;
+                    }
+                    if let Some(val) = obj.get(claim_key) {
+                        let rendered = match val {
+                            serde_json::Value::String(s) if !s.trim().is_empty() => {
+                                Some(clip_str_utf8(s.trim(), 96))
+                            }
+                            serde_json::Value::Number(n) => Some(n.to_string()),
+                            _ => None,
+                        };
+                        if let Some(r) = rendered {
+                            out.insert(format!("{claim_key}={r}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Spawn an ephemeral loopback HTTP proxy wrapping `egress_proxy_url` that injects `extra_headers`
+/// ONLY onto plaintext HTTP requests targeting `target_url`'s exact `(host, port)`, while forwarding
+/// all cross-origin and `CONNECT` traffic untouched through `EgressProxy` (`#88`).
+pub(crate) async fn spawn_ephemeral_origin_header_proxy(
+    target_url: &Url,
+    extra_headers: BTreeMap<String, String>,
+    egress_proxy_url: &str,
+) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream_parsed = Url::parse(egress_proxy_url)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let upstream_addr = format!(
+        "{}:{}",
+        upstream_parsed.host_str().unwrap_or("127.0.0.1"),
+        upstream_parsed.port().unwrap_or(8080)
+    );
+    let target_host = target_url.host_str().unwrap_or("").to_ascii_lowercase();
+    let target_port = target_url.port_or_known_default();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listen_addr = listener.local_addr()?;
+    let proxy_url = format!("http://127.0.0.1:{}", listen_addr.port());
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let upstream_addr = upstream_addr.clone();
+            let target_host = target_host.clone();
+            let extra = extra_headers.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    if buf.len() > 64 * 1024 {
+                        return;
+                    }
+                    let Ok(n) = client.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(&upstream_addr).await else {
+                    return;
+                };
+
+                let head_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+                let mut lines = head_str.split("\r\n");
+                let first_line = lines.next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let req_target = parts.next().unwrap_or("");
+
+                let matches_origin = !method.eq_ignore_ascii_case("CONNECT")
+                    && Url::parse(req_target).ok().is_some_and(|u| {
+                        u.scheme() == "http"
+                            && u.host_str()
+                                .is_some_and(|h| h.eq_ignore_ascii_case(&target_host))
+                            && u.port_or_known_default() == target_port
+                    });
+
+                if matches_origin {
+                    let existing_lc: HashSet<String> =
+                        extra.keys().map(|k| k.to_ascii_lowercase()).collect();
+                    let mut rewritten = String::with_capacity(head_str.len() + 256);
+                    rewritten.push_str(first_line);
+                    rewritten.push_str("\r\n");
+                    for hdr_line in lines {
+                        if let Some((hk, _)) = hdr_line.split_once(':')
+                            && existing_lc.contains(&hk.trim().to_ascii_lowercase())
+                        {
+                            continue;
+                        }
+                        rewritten.push_str(hdr_line);
+                        rewritten.push_str("\r\n");
+                    }
+                    for (ek, ev) in &extra {
+                        rewritten.push_str(ek);
+                        rewritten.push_str(": ");
+                        rewritten.push_str(ev);
+                        rewritten.push_str("\r\n");
+                    }
+                    rewritten.push_str("\r\n");
+                    if upstream.write_all(rewritten.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if header_end < buf.len()
+                        && upstream.write_all(&buf[header_end..]).await.is_err()
+                    {
+                        return;
+                    }
+                } else if upstream.write_all(&buf).await.is_err() {
+                    return;
+                }
+
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    Ok((proxy_url, handle))
+}
+
+pub(crate) fn write_ephemeral_mv3_header_extension(
+    profile_dir: &Path,
+    target_url: &Url,
+    extra_headers: &BTreeMap<String, String>,
+) -> std::io::Result<std::path::PathBuf> {
+    let ext_dir = profile_dir.join("holmes_auth_ext");
+    fs::create_dir_all(&ext_dir)?;
+    let host = target_url.host_str().unwrap_or("");
+    let origin_pattern = match target_url.port() {
+        Some(p) => format!("{}://{host}:{p}/*", target_url.scheme()),
+        None => format!("{}://{host}/*", target_url.scheme()),
+    };
+    let manifest = serde_json::json!({
+        "manifest_version": 3,
+        "name": "Holmes Verifier Auth Scope",
+        "version": "1.0",
+        "permissions": ["declarativeNetRequest"],
+        "host_permissions": [origin_pattern],
+        "declarative_net_request": {
+            "rule_resources": [{
+                "id": "auth_rules",
+                "enabled": true,
+                "path": "rules.json"
+            }]
+        }
+    });
+    let req_headers: Vec<serde_json::Value> = extra_headers
+        .iter()
+        .map(|(k, v)| {
+            serde_json::json!({
+                "header": k,
+                "operation": "set",
+                "value": v
+            })
+        })
+        .collect();
+    let url_filter = match target_url.port() {
+        Some(p) => format!("{}://{host}:{p}/", target_url.scheme()),
+        None => format!("{}://{host}/", target_url.scheme()),
+    };
+    let rules = serde_json::json!([{
+        "id": 1,
+        "priority": 1,
+        "action": {
+            "type": "modifyHeaders",
+            "requestHeaders": req_headers
+        },
+        "condition": {
+            "urlFilter": url_filter,
+            "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest", "other"]
+        }
+    }]);
+    fs::write(
+        ext_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    fs::write(
+        ext_dir.join("rules.json"),
+        serde_json::to_vec_pretty(&rules)?,
+    )?;
+    Ok(ext_dir)
 }

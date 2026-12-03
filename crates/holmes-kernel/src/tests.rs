@@ -332,6 +332,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         verification_hash: None,
         outcome: VerificationOutcome::Verified,
         summary: "self check".into(),
+        repair_hint: None,
         artifact_hashes: [verify_art.hash.clone()].into(),
         verified_at_ms: unix_millis(),
     };
@@ -355,6 +356,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         verification_hash: None,
         outcome: VerificationOutcome::Verified,
         summary: "Fresh sandbox run reproduced DOUBLE_REFUND_CONFIRMED deterministically".into(),
+        repair_hint: None,
         artifact_hashes: [verify_art.hash.clone()].into(),
         verified_at_ms: unix_millis(),
     };
@@ -1056,11 +1058,13 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
             body: Some("{}".into()),
             expect_status: Some(200),
             expect_body_contains: None,
+            expect_header_contains: None,
             negative_control_url: None,
             negative_control_method: None,
             negative_control_headers: BTreeMap::new(),
             negative_control_body: None,
             negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
             object_id_location: None,
             sentinel_object_id: None,
         }
@@ -2571,11 +2575,13 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
             body: None,
             expect_status: Some(200),
             expect_body_contains: Some("body".into()),
+            expect_header_contains: None,
             negative_control_url: None,
             negative_control_method: None,
             negative_control_headers: BTreeMap::new(),
             negative_control_body: None,
             negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
             object_id_location: None,
             sentinel_object_id: None,
         },
@@ -2607,6 +2613,7 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
                 verification_hash: None,
                 outcome: VerificationOutcome::Verified,
                 summary: "replayed ok".into(),
+                repair_hint: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 1,
             },
@@ -2897,11 +2904,13 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
         body: None,
         expect_status: Some(200),
         expect_body_contains: Some("secret_1".into()),
+        expect_header_contains: None,
         negative_control_url: None,
         negative_control_method: None,
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
         object_id_location: None,
         sentinel_object_id: None,
     };
@@ -2982,6 +2991,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 verification_hash: Some(s1_hash),
                 outcome: VerificationOutcome::Verified,
                 summary: "replayed S1".into(),
+                repair_hint: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 2,
             },
@@ -3997,11 +4007,13 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
         body: None,
         expect_status: Some(200),
         expect_body_contains: Some("ok".into()),
+        expect_header_contains: None,
         negative_control_url: None,
         negative_control_method: None,
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
         object_id_location: None,
         sentinel_object_id: None,
     };
@@ -4137,6 +4149,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                 verification_hash: Some(f_3333_a.verification.canonical_hash()),
                 outcome: VerificationOutcome::Verified,
                 summary: "root verified".into(),
+                repair_hint: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 10,
             },
@@ -4200,6 +4213,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                     verification_hash: Some(inst_spec.canonical_hash()),
                     outcome: VerificationOutcome::Verified,
                     summary: "self".into(),
+                    repair_hint: None,
                     artifact_hashes: [ver_art.hash.clone()].into(),
                     verified_at_ms: 11,
                 },
@@ -4220,6 +4234,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                 verification_hash: Some(inst_spec.canonical_hash()),
                 outcome: VerificationOutcome::Verified,
                 summary: "instance verified".into(),
+                repair_hint: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 12,
             },
@@ -4611,5 +4626,209 @@ fn issue_87_object_id_slot_shape_and_cross_origin_coverage_aggregation() {
         !st2.endpoint_coverage_brief(Some(fe))
             .contains("/v1/projects/{id}"),
         "frontend-focused brief must not nag about ghost contract already probed on companion API"
+    );
+}
+
+#[test]
+fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_event_compat() {
+    use crate::{
+        FindingGranularity, FindingInstance, HttpSequenceStep, InstanceVerificationStatus,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let case_dir = dir.path().join("case-88-kernel");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-88-kernel",
+            "Issue 88 Kernel Spec",
+            vec![TargetSpec::WebOrigin {
+                origin: "http://127.0.0.1:18888".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // 1. HttpSequence step bounds (2..=4) + {{var}} template URL handling.
+    let step = |method: &str, url: &str| HttpSequenceStep {
+        method: method.into(),
+        url: url.into(),
+        auth_profile: Some("user_a".into()),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: None,
+        expect_body_not_contains: None,
+        expect_header_contains: None,
+        extract_json_pointers: BTreeMap::new(),
+    };
+    assert!(
+        VerificationSpec::HttpSequence {
+            steps: vec![step("GET", "http://127.0.0.1:18888/v1/a")],
+        }
+        .validate()
+        .is_err(),
+        "1-step HttpSequence must fail validation"
+    );
+    assert!(
+        VerificationSpec::HttpSequence {
+            steps: (0..5)
+                .map(|i| step("GET", &format!("http://127.0.0.1:18888/v1/{i}")))
+                .collect(),
+        }
+        .validate()
+        .is_err(),
+        "5-step HttpSequence must fail validation"
+    );
+
+    let mut s0 = step("POST", "http://127.0.0.1:18888/v1/projects");
+    s0.extract_json_pointers
+        .insert("proj_id".into(), "/id".into());
+    let mut s1 = step("DELETE", "http://127.0.0.1:18888/v1/projects/{{proj_id}}");
+    s1.auth_profile = Some("user_b".into());
+    s1.expect_status = Some(204);
+    let mut s2 = step(
+        "GET",
+        "http://127.0.0.1:18888/v1/projects/{{step0.proj_id}}",
+    );
+    s2.expect_status = Some(404);
+    let valid_seq = VerificationSpec::HttpSequence {
+        steps: vec![s0, s1, s2],
+    };
+    assert!(valid_seq.validate().is_ok());
+    assert_eq!(
+        crate::sanitize_sequence_template_url(
+            "http://127.0.0.1:18888/v1/projects/{{proj_id}}/items/{{step0.sub}}"
+        ),
+        "http://127.0.0.1:18888/v1/projects/placeholder/items/placeholder"
+    );
+
+    // 2. Legacy pre-#88 JSON deserialization without new fields (`repair_hint`, `expect_header_contains`, `auth_profile`).
+    let legacy_replay: VerificationSpec = serde_json::from_str(
+        r#"{"kind":"http_replay","method":"GET","url":"http://127.0.0.1:18888/v1/me","expect_status":200}"#,
+    )
+    .unwrap();
+    assert!(legacy_replay.validate().is_ok());
+
+    let legacy_browser: VerificationSpec = serde_json::from_str(
+        r#"{"kind":"browser_check","start_url":"http://127.0.0.1:18888/app","steps":["wait 200"],"expect_dom_or_cookie":"ADMIN_OK"}"#,
+    )
+    .unwrap();
+    assert!(legacy_browser.validate().is_ok());
+
+    let legacy_receipt: VerificationReceipt = serde_json::from_str(
+        r#"{"id":"vr-1","finding_id":"f-1","verifier_id":"v-legacy","outcome":"verified","summary":"ok","artifact_hashes":["0000000000000000000000000000000000000000000000000000000000000001"],"verified_at_ms":1000}"#,
+    )
+    .unwrap();
+    assert!(legacy_receipt.repair_hint.is_none());
+
+    // 3. NeedsRepair folding: Candidate stays Candidate; instance status becomes NeedsRepair; disk replay is lossless.
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/vnd.holmes.http-exchange+json",
+            "wire",
+            br#"{"request":{"method":"POST","url":"http://127.0.0.1:18888/v1/join"},"response":{"status":200,"body":"{}"}}"#,
+        )
+        .unwrap();
+    let spec_hash = valid_seq.canonical_hash();
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w1",
+            Finding {
+                id: "f-88-repair".into(),
+                title: "Single-use invite cross-org join".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-285".into()),
+                target: "http://127.0.0.1:18888".into(),
+                summary: "Join flow bypass".into(),
+                impact: "Unauthorized org access".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: valid_seq.clone(),
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: vec![FindingInstance {
+                    id: "inst-0".into(),
+                    location: "POST http://127.0.0.1:18888/v1/join".into(),
+                    symptom: "409 on static replay".into(),
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verification: Some(valid_seq),
+                    status: InstanceVerificationStatus::Unverified,
+                    severity_candidate: None,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+    let receipt = VerificationReceipt {
+        id: "vr-88-1".into(),
+        finding_id: "f-88-repair".into(),
+        verifier_id: "verifier-88".into(),
+        verifier_model: Some("blind-judge-test".into()),
+        verification_hash: Some(spec_hash),
+        outcome: VerificationOutcome::NeedsRepair,
+        summary: "Original wire capture proved 200 join; static replay hit 409".into(),
+        repair_hint: Some("Create fresh invite in Step 0 of http_sequence".into()),
+        artifact_hashes: [art.hash.clone()].into(),
+        verified_at_ms: unix_millis(),
+    };
+    store
+        .verify_finding(ActorRole::Verifier, "verifier-88", receipt.clone())
+        .unwrap();
+    let st_after_repair = store
+        .verify_finding_instance(
+            ActorRole::Verifier,
+            "verifier-88",
+            "f-88-repair",
+            "inst-0",
+            receipt,
+        )
+        .unwrap();
+    let f = &st_after_repair.findings["f-88-repair"];
+    assert_eq!(
+        f.status,
+        FindingStatus::Candidate,
+        "NeedsRepair must NEVER promote Candidate to Verified"
+    );
+    assert_eq!(
+        f.instances[0].status,
+        InstanceVerificationStatus::NeedsRepair
+    );
+    assert_eq!(
+        f.verifications.last().unwrap().repair_hint.as_deref(),
+        Some("Create fresh invite in Step 0 of http_sequence")
+    );
+
+    // Reload from events.jsonl to prove deterministic disk replay of HttpSequence + NeedsRepair!
+    let reopened = CaseStore::new(&case_dir);
+    let st_reopened = reopened.read_arc().unwrap();
+    assert_eq!(
+        st_reopened.findings["f-88-repair"].instances[0].status,
+        InstanceVerificationStatus::NeedsRepair
+    );
+    assert_eq!(
+        st_reopened.findings["f-88-repair"]
+            .verifications
+            .last()
+            .unwrap()
+            .repair_hint
+            .as_deref(),
+        Some("Create fresh invite in Step 0 of http_sequence")
     );
 }

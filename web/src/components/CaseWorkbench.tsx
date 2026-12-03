@@ -3652,12 +3652,21 @@ export function CaseWorkbench({
                                 <div key={v.id} style={{ marginTop: 6 }}>
                                   <span
                                     className={`badge ${
-                                      v.outcome === "verified" ? "b-green" : "b-red"
+                                      v.outcome === "verified"
+                                        ? "b-green"
+                                        : v.outcome === "falsified"
+                                          ? "b-red"
+                                          : "b-amber"
                                     }`}
                                   >
                                     {v.outcome}
                                   </span>{" "}
                                   <span className="mono">{v.verifier_id}</span>: {v.summary}
+                                  {v.repair_hint && (
+                                    <div style={{ color: "var(--amber)", marginTop: 2, marginLeft: 8 }}>
+                                      ↳ repair_hint: {v.repair_hint}
+                                    </div>
+                                  )}
                                 </div>
                               ))}
                             </div>
@@ -3828,7 +3837,11 @@ export function CaseWorkbench({
                               <div key={v.id} style={{ marginTop: 4 }}>
                                 <span
                                   className={`badge ${
-                                    v.outcome === "verified" ? "b-green" : "b-red"
+                                    v.outcome === "verified"
+                                      ? "b-green"
+                                      : v.outcome === "falsified"
+                                        ? "b-red"
+                                        : "b-amber"
                                   }`}
                                 >
                                   {v.outcome}

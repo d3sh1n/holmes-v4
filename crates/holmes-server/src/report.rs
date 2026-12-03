@@ -533,7 +533,9 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
             "body",
             "negative_control_body",
             "expect_body_contains",
+            "expect_header_contains",
             "negative_control_must_not_contain",
+            "negative_control_must_not_contain_header",
             "expect_dom_or_cookie",
             "expect_stdout_contains",
             "expect_stderr_contains",
@@ -558,6 +560,42 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
                 for elem in arr.iter_mut() {
                     if let Some(raw_s) = elem.as_str().map(ToOwned::to_owned) {
                         *elem = Value::String(redact_inline_credentials_in_text(&raw_s));
+                    } else if let Some(step_obj) = elem.as_object_mut() {
+                        if let Some(hmap) =
+                            step_obj.get_mut("headers").and_then(Value::as_object_mut)
+                        {
+                            let keys: Vec<String> = hmap.keys().cloned().collect();
+                            for k in keys {
+                                if let Some(raw_v) =
+                                    hmap.get(&k).and_then(Value::as_str).map(ToOwned::to_owned)
+                                {
+                                    let next_v = if is_sensitive_header_name(&k) {
+                                        mask_header_value(&k, &raw_v)
+                                    } else {
+                                        redact_inline_credentials_in_text(&raw_v)
+                                    };
+                                    hmap.insert(k.clone(), Value::String(next_v));
+                                }
+                            }
+                        }
+                        for step_txt in [
+                            "url",
+                            "body",
+                            "expect_body_contains",
+                            "expect_body_not_contains",
+                            "expect_header_contains",
+                        ] {
+                            if let Some(raw_s) = step_obj
+                                .get(step_txt)
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                            {
+                                step_obj.insert(
+                                    step_txt.into(),
+                                    Value::String(redact_inline_credentials_in_text(&raw_s)),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -578,6 +616,7 @@ fn instance_status_label(s: InstanceVerificationStatus) -> &'static str {
     match s {
         InstanceVerificationStatus::Verified => "VERIFIED",
         InstanceVerificationStatus::Unverified => "UNVERIFIED",
+        InstanceVerificationStatus::NeedsRepair => "NEEDS_REPAIR",
         InstanceVerificationStatus::Falsified => "FALSIFIED",
     }
 }
@@ -608,17 +647,20 @@ pub fn finding_for_json_export_with_store(
         }
         if let Some(verifs) = obj.get_mut("verifications").and_then(Value::as_array_mut) {
             for v in verifs.iter_mut() {
-                if let Some(vobj) = v.as_object_mut()
-                    && let Some(sum) = vobj
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                {
-                    let redacted = scrub_harvested_literals(
-                        redact_inline_credentials_in_text(&sum),
-                        &harvested,
-                    );
-                    vobj.insert("summary".into(), Value::String(redacted));
+                if let Some(vobj) = v.as_object_mut() {
+                    for vfield in ["summary", "repair_hint"] {
+                        if let Some(raw_v) = vobj
+                            .get(vfield)
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                        {
+                            let redacted = scrub_harvested_literals(
+                                redact_inline_credentials_in_text(&raw_v),
+                                &harvested,
+                            );
+                            vobj.insert(vfield.into(), Value::String(redacted));
+                        }
+                    }
                 }
             }
         }
@@ -656,17 +698,20 @@ pub fn finding_for_json_export_with_store(
                 }
                 if let Some(iverifs) = iobj.get_mut("verifications").and_then(Value::as_array_mut) {
                     for iv in iverifs.iter_mut() {
-                        if let Some(ivobj) = iv.as_object_mut()
-                            && let Some(sum) = ivobj
-                                .get("summary")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned)
-                        {
-                            let redacted = scrub_harvested_literals(
-                                redact_inline_credentials_in_text(&sum),
-                                &harvested,
-                            );
-                            ivobj.insert("summary".into(), Value::String(redacted));
+                        if let Some(ivobj) = iv.as_object_mut() {
+                            for ivfield in ["summary", "repair_hint"] {
+                                if let Some(raw_v) = ivobj
+                                    .get(ivfield)
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                {
+                                    let redacted = scrub_harvested_literals(
+                                        redact_inline_credentials_in_text(&raw_v),
+                                        &harvested,
+                                    );
+                                    ivobj.insert(ivfield.into(), Value::String(redacted));
+                                }
+                            }
                         }
                     }
                 }

@@ -462,6 +462,8 @@ pub struct AblationSwitches {
     pub stall_guard: bool,
     /// Managed background `Curator` pass when the active worker queue drains (`#84` Step 4).
     pub auto_curator: bool,
+    /// Tier 2 narrative-blind adversarial LLM judge + `NeedsRepair` FN rescue (`#88`).
+    pub blind_truth_gate: bool,
 }
 
 impl AblationSwitches {
@@ -473,6 +475,7 @@ impl AblationSwitches {
             lineage_capsule: true,
             stall_guard: true,
             auto_curator: true,
+            blind_truth_gate: true,
         }
     }
 
@@ -880,6 +883,18 @@ impl MissionEngine {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let cancel_guard = Arc::new(CancelOnDrop(cancel_tx));
         let usage = Arc::new(UsageTracker::default());
+        if config.ablation.blind_truth_gate
+            && config.models.strong_provider.supports_blind_truth_judge()
+        {
+            let judge = LlmSemanticTruthJudge::new(
+                Arc::clone(&config.models.strong_provider),
+                config.models.strong_model.clone(),
+                Some(Arc::clone(&usage)),
+            );
+            broker.set_semantic_judge(Some(Arc::new(judge)));
+        } else {
+            broker.set_semantic_judge(None);
+        }
         let lead_inflight = Arc::new(AtomicUsize::new(0));
         let strategist_inflight = Arc::new(AtomicUsize::new(0));
         let worker_inflight = Arc::new(AtomicUsize::new(0));
@@ -4287,9 +4302,19 @@ fn should_trigger_auto_curator(
             continue;
         }
         if f.status == holmes_kernel::FindingStatus::Candidate
-            && f.verifications
-                .last()
-                .is_some_and(|r| r.outcome == holmes_kernel::VerificationOutcome::Falsified)
+            && f.verifications.last().is_some_and(|r| {
+                matches!(
+                    r.outcome,
+                    holmes_kernel::VerificationOutcome::Falsified
+                        | holmes_kernel::VerificationOutcome::NeedsRepair
+                )
+            })
+        {
+            has_falsified_candidate = true;
+        }
+        if f.instances
+            .iter()
+            .any(|inst| inst.status == holmes_kernel::InstanceVerificationStatus::NeedsRepair)
         {
             has_falsified_candidate = true;
         }
@@ -4856,7 +4881,7 @@ async fn run_curator_pass_internal(
         核心职责与铁律：\n\
         1. 一处修复准则与同根因归并（`merged_into` / `root_cause_key`）：对比 `current_batch_findings` 与全局索引 `all_active_index`，凡修改同一处配置、同一中间件规则或同一次构建模式即可一并消除的多条症状（例如同一 Origin 端口的多路由 CORS 凭据反射、同一前端 `next dev`/调试模式引发的 manifest/sourcemap/堆栈泄露、同一路由前缀漏配认证过滤器），立即合并到唯一 `Candidate`/`Verified` 主漏洞（**优先选择 `verified` 条目作为 `merged_into` 目标；严禁将已 `verified` 条目并入 `candidate`；若目标已为 `signed`，改设 `appends_to` 供操作员确认，绝不改动 `signed` 条目**），并为保留的根因主漏洞补齐规范 `granularity` 与 `root_cause_key`。\n\
         2. 报告内容升级（SRC 交付标准）：使用专业中文精修本批保留漏洞的 `title`、`summary`（写明底层根因、请求路径与关键参数、响应特征及证据产物）、`impact`（真实业务危害，客观定级，严禁对已 `verified` 漏洞凭未验证实例抬高定级）及具体可落地的 `remediation` 修复建议。\n\
-        3. 修复失败的候选复现规约（`verification`）：对 `status == \"candidate\"` 且 `last_verification_outcome == \"falsified\"` 的条目（必要时最多调用 1~2 次 `fs_read(\"artifact:<hash>\")` 核对真实报文），修正写错的 `url`、`method`、`expect_body_contains` 或 `command_poc` 参数后通过 `curate_findings` 提交。\n\
+        3. 修复失败或待修补的候选复现规约（`verification`）：对 `status == \"candidate\"` 且 `last_verification_outcome` 为 `\"falsified\"` 或 `\"needs_repair\"` 的条目（优先阅读 `last_verification_repair_hint`，必要时最多调用 1~2 次 `fs_read(\"artifact:<hash>\")` 核对真实报文），修正写错的断言，或将一次性消费/跨角色写删漏洞升级为自包含多步 `http_sequence`（2~4 步 `Before -> Attack -> After`，支持 `extract_json_pointers` 与 `{{var}}` 变量插值）或自建对象的 `command_poc` 后通过 `curate_findings` 提交。\n\
         4. 极速直出纪律：内部思考不超过 300 字，**第 1 轮必须直接调用 `curate_findings` 一次性提交本批补丁**（单次 <= 10 条），严禁伪造不存在的 `artifact_hashes`！"
         .to_string();
 
@@ -5295,4 +5320,142 @@ impl CuratorFallbackTraceExt for (crate::provider::LlmResponse, String) {
         );
         self
     }
+}
+
+const BLIND_JUDGE_SYSTEM_PROMPT: &str = "\
+You are Holmes v4 Truth Gate Tier-2 Prosecutorial Blind Judge (`ActorRole::Verifier`).
+Your sole mandate is adversarial, narrative-blind verification of raw on-wire security evidence.
+Worker prose (`title`, `summary`, `impact`) has been deliberately stripped so you cannot be swayed by storytelling.
+
+Evaluate ONLY the objective JSON evidence packet and apply strict falsification-first rules:
+1. Ownership & Cross-Tenant Attribution (`broken_access_control` / `privilege_escalation`):
+   - Cross-check returned IDs/emails/orgIds against `role_identity_anchors` and redacted request `claims`.
+   - If a 2xx response merely returns the caller's OWN user/org record (e.g. handler ignored path `:id` and read caller session) or public unauthenticated config, emit `\"falsified\"`.
+2. `command_poc` Script & Wire Integrity:
+   - Inspect `command_poc_audit.poc_script_source` alongside `proxy_wire_exchanges`.
+   - If the script cheats or has a tautological assertion (e.g. sends a normal benign GET 200 and unconditionally prints a success marker or checks `status == 200` without proving an actual exploit/unauthorized leak on the wire), emit `\"falsified\"`.
+3. Error / Exposure Quality (`sensitive_data_exposure` / `injection`):
+   - Standard parameter validation messages (`invalid uuid`, `missing field`) are NOT vulnerabilities -> emit `\"falsified\"`. Real secrets, stack traces, SQL syntax trees, or cross-tenant PII -> `\"verified\"`.
+4. False-Negative Rescue (`tier1_passed == false`):
+   - Never emit `\"verified\"` when `tier1_passed == false`.
+   - Inspect `original_wire_artifacts`: if the original wire capture genuinely proves a real vulnerability that failed static replay only due to single-use state (`409 Already Exists` / `404` after deletion) or a `WHERE`-less full-table multi-tenant dump hitting sentinel equality, emit `\"needs_repair\"` with a concrete `\"repair_hint\"` (e.g. rewrite as a self-contained 2..4 step `http_sequence` creating a fresh object first). Otherwise emit `\"falsified\"`.
+
+Respond with ONLY a single JSON object (no markdown prose):
+{\"verdict\":\"verified\"|\"falsified\"|\"needs_repair\",\"reason\":\"concise technical proof or refutation\",\"repair_hint\":null|\"actionable spec rewrite instruction\"}";
+
+/// Tier 2 narrative-blind LLM judge implementing [`holmes_runtime::SemanticTruthJudge`] (`#88`).
+pub struct LlmSemanticTruthJudge {
+    provider: Arc<dyn LlmProvider>,
+    model: String,
+    usage: Option<Arc<UsageTracker>>,
+}
+
+impl LlmSemanticTruthJudge {
+    fn new(
+        provider: Arc<dyn LlmProvider>,
+        model: String,
+        usage_tracker: Option<Arc<UsageTracker>>,
+    ) -> Self {
+        Self {
+            provider,
+            model,
+            usage: usage_tracker,
+        }
+    }
+
+    pub fn standalone(provider: Arc<dyn LlmProvider>, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+            usage: None,
+        }
+    }
+}
+
+impl holmes_runtime::SemanticTruthJudge for LlmSemanticTruthJudge {
+    fn judge_model_label(&self) -> String {
+        self.model.clone()
+    }
+
+    fn judge<'a>(
+        &'a self,
+        packet: &'a holmes_runtime::BlindJudgePacket,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = holmes_runtime::Result<holmes_runtime::BlindJudgeDecision>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let user_json =
+                serde_json::to_string_pretty(packet).map_err(holmes_runtime::RuntimeError::Json)?;
+            let req = ChatRequest {
+                model: self.model.clone(),
+                system: BLIND_JUDGE_SYSTEM_PROMPT.to_string(),
+                messages: vec![LlmMessage::User { content: user_json }],
+                tools: Vec::new(),
+                temperature: Some(0.0),
+                max_tokens: Some(600),
+            };
+            let resp = self
+                .provider
+                .complete(req)
+                .await
+                .map_err(|e| holmes_runtime::RuntimeError::Sandbox(e.to_string()))?;
+            if let Some(ref tracker) = self.usage {
+                let _ = tracker.record(&resp.usage);
+            }
+            parse_blind_judge_json(&resp.text).ok_or_else(|| {
+                holmes_runtime::RuntimeError::Sandbox(format!(
+                    "blind judge returned malformed JSON: {}",
+                    preview_chars(resp.text.trim(), 180)
+                ))
+            })
+        })
+    }
+}
+
+/// Extract and parse a [`holmes_runtime::BlindJudgeDecision`] from raw LLM text (`#88`).
+pub fn parse_blind_judge_json(raw: &str) -> Option<holmes_runtime::BlindJudgeDecision> {
+    let trimmed = raw.trim();
+    if let Ok(d) = serde_json::from_str::<holmes_runtime::BlindJudgeDecision>(trimmed) {
+        return Some(d);
+    }
+    let start = trimmed.find('{')?;
+    let slice = &trimmed[start..];
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in slice.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let candidate = &slice[..=idx];
+                    if let Ok(d) =
+                        serde_json::from_str::<holmes_runtime::BlindJudgeDecision>(candidate)
+                    {
+                        return Some(d);
+                    }
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

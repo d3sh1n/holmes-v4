@@ -3321,6 +3321,25 @@ fn distill_desensitized_verification_hint(
                 neg
             )
         }
+        holmes_kernel::VerificationSpec::HttpSequence { steps } => {
+            let summary_steps: Vec<String> = steps
+                .iter()
+                .map(|s| {
+                    let clean_u = holmes_kernel::sanitize_sequence_template_url(&s.url);
+                    let path_tmpl = anonymize_url_path_template(&clean_u);
+                    format!(
+                        "{} <target-origin>{} -> {:?}",
+                        s.method.to_ascii_uppercase(),
+                        path_tmpl,
+                        s.expect_status
+                    )
+                })
+                .collect();
+            format!(
+                "http_sequence [{}] (credentials & bodies omitted)",
+                summary_steps.join(" ; ")
+            )
+        }
         holmes_kernel::VerificationSpec::CommandPoC {
             command,
             expect_exit_code,

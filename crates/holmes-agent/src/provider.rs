@@ -187,6 +187,13 @@ pub trait LlmProvider: Send + Sync {
     fn provider_name(&self) -> &str;
     async fn complete(&self, request: ChatRequest) -> Result<LlmResponse>;
 
+    /// Whether this provider supports autonomous Tier 2 narrative-blind Truth Gate calls (`#88`).
+    /// Real HTTP providers return `true`; deterministic `ScriptedProvider` test queues default to `false`
+    /// so scripted turn indices are never shifted unexpectedly unless opted in.
+    fn supports_blind_truth_judge(&self) -> bool {
+        false
+    }
+
     /// Streaming variant: pushes text chunks to `on_delta` as they arrive.
     /// Providers that don't override this fall back cleanly to `complete()`.
     async fn complete_streaming(
@@ -855,6 +862,10 @@ impl LlmProvider for OpenAiCompatibleProvider {
         &self.name
     }
 
+    fn supports_blind_truth_judge(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: ChatRequest) -> Result<LlmResponse> {
         let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
             .acquire()
@@ -1334,6 +1345,10 @@ impl LlmProvider for AnthropicProvider {
         &self.name
     }
 
+    fn supports_blind_truth_judge(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: ChatRequest) -> Result<LlmResponse> {
         let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
             .acquire()
@@ -1785,6 +1800,10 @@ impl GeminiProvider {
 impl LlmProvider for GeminiProvider {
     fn provider_name(&self) -> &str {
         &self.name
+    }
+
+    fn supports_blind_truth_judge(&self) -> bool {
+        true
     }
 
     async fn complete(&self, request: ChatRequest) -> Result<LlmResponse> {
