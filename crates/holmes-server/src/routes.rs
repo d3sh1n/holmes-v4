@@ -806,6 +806,7 @@ async fn write_program_shared_file(
                         reusable_tool_id: None,
                         verified: true,
                         recorded_at_revision: 0,
+                        ..holmes_kernel::Primitive::default()
                     },
                 ) {
                     let _ = broker.events().send(RuntimeEvent::CaseUpdated {
@@ -1810,6 +1811,7 @@ async fn write_workspace_file(
                     reusable_tool_id: None,
                     verified: true,
                     recorded_at_revision: 0,
+                    ..holmes_kernel::Primitive::default()
                 },
             );
         }
@@ -2332,7 +2334,7 @@ async fn start_mission(
         enable_swarm: req.enable_swarm,
         enable_strategist: req.enable_strategist,
         enable_proxy: req.enable_proxy,
-        strategist_cadence_revisions: 18,
+        strategist_cadence_revisions: 36,
         max_lead_turns_per_message: 40,
         max_worker_turns_per_intent: 20,
         auto_verify_findings: true,
@@ -2770,6 +2772,7 @@ async fn patch_policy(
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..holmes_kernel::Primitive::default()
             },
         );
         // Automatically trigger independent verification for any existing Candidate findings!
@@ -4004,6 +4007,9 @@ async fn save_provider(
     Json(raw): Json<Value>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let has_web_intel_field = raw.as_object().is_some_and(|m| m.contains_key("web_intel"));
+    let has_max_tokens_field = raw
+        .as_object()
+        .is_some_and(|m| m.contains_key("max_output_tokens") || m.contains_key("max_tokens"));
     let mut cfg: ProviderConfig = serde_json::from_value(raw).map_err(|e| {
         api_err(
             StatusCode::BAD_REQUEST,
@@ -4028,6 +4034,9 @@ async fn save_provider(
         }
         if !has_web_intel_field {
             cfg.web_intel = existing.web_intel;
+        }
+        if !has_max_tokens_field {
+            cfg.max_output_tokens = existing.max_output_tokens;
         }
         *existing = cfg;
     } else {
@@ -4071,6 +4080,7 @@ async fn test_provider(
         default_model: req.default_model,
         fast_model: req.fast_model,
         web_intel: None,
+        max_output_tokens: None,
     };
     {
         let list = state.providers.lock().await;

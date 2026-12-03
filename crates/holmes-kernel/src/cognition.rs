@@ -411,6 +411,9 @@ pub struct Intent {
     /// never by incidental `PrimitiveRecorded` events or model-authored summary prefixes).
     #[serde(default)]
     pub parked_by_guard: bool,
+    /// Optional Goal ID this Intent was explicitly scheduled to advance (`#91`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
     pub updated_at_revision: u64,
 }
 
@@ -441,6 +444,7 @@ impl Default for Intent {
             attempt_count: 0,
             escalation_tier: 0,
             parked_by_guard: false,
+            goal_id: None,
             updated_at_revision: 0,
         }
     }
@@ -585,9 +589,18 @@ pub fn capability_matches(provided: &str, required: &str) -> bool {
     }
 }
 
+/// True when `kind_or_cap` belongs to a host/origin-scoped capability family (`auth_session`,
+/// `admin_privilege`, `request_signer`) that must NEVER blindly bridge a Gap on an unrelated
+/// host (`#91`).
+pub fn is_target_scoped_capability(kind_or_cap: &str) -> bool {
+    capability_matches(kind_or_cap, "auth_session")
+        || capability_matches(kind_or_cap, "admin_privilege")
+        || capability_matches(kind_or_cap, "request_signer")
+}
+
 /// Gen-4 Forward capability primitive discovered during exploration (e.g.
 /// arbitrary file read, internal SSRF, heap leak, signed token forgery).
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct Primitive {
     pub id: String,
     pub kind: String,
@@ -600,6 +613,10 @@ pub struct Primitive {
     pub reusable_tool_id: Option<String>,
     #[serde(default)]
     pub verified: bool,
+    #[serde(default)]
+    pub invalidated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_reason: Option<String>,
     pub recorded_at_revision: u64,
 }
 

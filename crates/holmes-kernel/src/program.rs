@@ -152,7 +152,7 @@ impl AssetProgram {
             pending_assets_count,
             product_models_count: self.product_models.len(),
             invariants_count: self.invariants.len(),
-            primitives_count: self.primitives.len(),
+            primitives_count: self.primitives.values().filter(|p| !p.invalidated).count(),
             dead_ends_count: self.dead_ends.len(),
             cases_count: child_cases.len(),
             active_missions_count,
@@ -226,9 +226,19 @@ impl AssetProgram {
                 }
             }
         }
-        if !self.primitives.is_empty() {
+        let mut active_prims: Vec<&Primitive> = self
+            .primitives
+            .values()
+            .filter(|p| !p.invalidated)
+            .collect();
+        active_prims.sort_by(|a, b| {
+            b.verified
+                .cmp(&a.verified)
+                .then_with(|| b.recorded_at_revision.cmp(&a.recorded_at_revision))
+        });
+        if !active_prims.is_empty() {
             lines.push("Shared Asset Attack Primitives (reusable across Cases):".into());
-            for p in self.primitives.values().take(20) {
+            for p in active_prims.into_iter().take(20) {
                 lines.push(format!(
                     "- [{}] {} on `{}`: {}",
                     p.kind, p.id, p.target, p.summary
@@ -236,9 +246,11 @@ impl AssetProgram {
             }
         }
         if !self.dead_ends.is_empty() {
+            let mut sorted_de: Vec<&DeadEnd> = self.dead_ends.values().collect();
+            sorted_de.sort_by(|a, b| b.recorded_at_revision.cmp(&a.recorded_at_revision));
             lines
                 .push("Shared Asset Verified Dead-Ends (DO NOT repeat these across Cases):".into());
-            for d in self.dead_ends.values().take(20) {
+            for d in sorted_de.into_iter().take(20) {
                 lines.push(format!(
                     "- `{}` on `{}`: {}",
                     d.fingerprint, d.target, d.reason
@@ -1030,7 +1042,11 @@ impl AssetProgramStore {
             }
         }
         for (pid, prim) in &state.primitives {
-            if !prog.primitives.contains_key(pid) {
+            if prim.invalidated {
+                if prog.primitives.remove(pid).is_some() {
+                    changed = true;
+                }
+            } else if !prog.primitives.contains_key(pid) {
                 prog.primitives.insert(pid.clone(), prim.clone());
                 changed = true;
             }

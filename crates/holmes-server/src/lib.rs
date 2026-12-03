@@ -686,6 +686,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             default_model: std::env::var("HOLMES_MODEL").unwrap_or_else(|_| "gpt-4.1".into()),
             fast_model: Some("gpt-4.1-mini".into()),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     if let Ok(key) = std::env::var("BIGMODEL_API_KEY")
@@ -705,6 +706,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
                 std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "glm-4-air".into()),
             ),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
@@ -719,6 +721,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             default_model: "claude-sonnet-4-20250514".into(),
             fast_model: Some("claude-3-5-haiku-latest".into()),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     if let Ok(key) = std::env::var("GEMINI_API_KEY")
@@ -736,6 +739,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             default_model: "gemini-2.5-pro".into(),
             fast_model: Some("gemini-2.5-flash".into()),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     append_search_provider(&mut seeded, xai_search_provider_from_env());
@@ -766,6 +770,7 @@ pub(crate) fn xai_search_provider(
         default_model: model.unwrap_or_else(|| DEFAULT_XAI_SEARCH_MODEL.into()),
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
+        max_output_tokens: None,
     }
 }
 

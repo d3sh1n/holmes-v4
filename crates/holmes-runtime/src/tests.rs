@@ -7150,3 +7150,144 @@ async fn issue_90_review_fixes_padded_credentials_github_rest_schema_and_concurr
     );
     slow_srv.abort();
 }
+
+#[test]
+fn issue_91_telemetry_rejects_failed_jira_login_and_flask_itsdangerous_csrf_cookies() {
+    use crate::telemetry::harvest_http_telemetry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-91-telem"));
+    store
+        .open_case(
+            "case-91-telem",
+            "Telemetry false-positive auth primitive regression (#91 Item 1 & Item 3)",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://jira.corp.test".into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://58.34.165.76".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let art = store
+        .store_artifact(ActorRole::Runtime, "telemetry", "text/plain", "resp", b"ok")
+        .unwrap();
+
+    // 1a. Jira failed password enumeration (`POST /rest/auth/1/session` or `POST /login.jsp`)
+    //     returning `200 OK` + `x-ausername: anonymous` + `Set-Cookie: JSESSIONID=...` MUST NOT mint!
+    let mut jira_hdrs = BTreeMap::new();
+    jira_hdrs.insert("X-AUSERNAME".into(), "anonymous".into());
+    jira_hdrs.insert("X-Seraph-LoginReason".into(), "AUTHENTICATED_FAILED".into());
+    harvest_http_telemetry(
+        &store,
+        ActorRole::Worker,
+        "worker-1",
+        "POST",
+        "https://jira.corp.test/rest/auth/1/session",
+        200,
+        &jira_hdrs,
+        &["JSESSIONID=00112233445566778899AABB; Path=/; HttpOnly".into()],
+        r#"{"errorMessages":["Login failed"]}"#,
+        Some(&art.hash),
+    );
+    // 1b. Re-rendered HTML login page (`200 OK` containing `<input type="password">`) MUST NOT mint!
+    harvest_http_telemetry(
+        &store,
+        ActorRole::Worker,
+        "worker-1",
+        "POST",
+        "https://jira.corp.test/login.jsp",
+        200,
+        &BTreeMap::new(),
+        &["JSESSIONID=FFEEDDCCBBAA9988; Path=/; HttpOnly".into()],
+        r#"<html><body><form><input name="os_username"><input type="password" name="os_password"></form></body></html>"#,
+        Some(&art.hash),
+    );
+    assert!(
+        store.read_arc().unwrap().primitives.is_empty(),
+        "failed Jira logins with anonymous JSESSIONID or password form must never mint auto-prim-auth-*"
+    );
+
+    // 2. Apache Superset / Flask-AppBuilder `GET /login/` issuing `itsdangerous` signed CSRF cookie
+    //    (`eyJjc3JmX3Rva2VuIjoi...` . 6-byte timestamp . HMAC) MUST NOT trigger `has_jwt_cookie`!
+    let flask_csrf_cookie = "session=eyJjc3JmX3Rva2VuIjoiNTRhYmNkZWYxMjM0NTY3ODkwYWJjZGVmIn0.Z0xY2Q.9vK8rP2mX1nQ4tW7yZ0aBcDeFgH; HttpOnly; Path=/";
+    harvest_http_telemetry(
+        &store,
+        ActorRole::Worker,
+        "worker-1",
+        "GET",
+        "https://58.34.165.76/login/",
+        200,
+        &BTreeMap::new(),
+        &[flask_csrf_cookie.into()],
+        "<html><title>Superset</title></html>",
+        Some(&art.hash),
+    );
+    assert!(
+        store.read_arc().unwrap().primitives.is_empty(),
+        "Flask itsdangerous eyJ... CSRF cookie on GET /login/ must never be mistaken for an auth JWT"
+    );
+
+    // 3. Genuine login (`POST /api/v1/security/login` -> `200 {"access_token":"..."}` + real JWT cookie)
+    //    DOES mint `auto-prim-auth-*` with `verified: false` (#91 Item 1), and once invalidated (#91 Item 3),
+    //    subsequent traffic to the same host NEVER re-mints it!
+    let real_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZG1pbiIsImV4cCI6MTkwMDAwMDAwMH0.signature_bytes_123456";
+    harvest_http_telemetry(
+        &store,
+        ActorRole::Worker,
+        "worker-1",
+        "POST",
+        "https://58.34.165.76/api/v1/security/login",
+        200,
+        &BTreeMap::new(),
+        &[format!("access_token={real_jwt}; HttpOnly; Path=/")],
+        r#"{"access_token":"ok"}"#,
+        Some(&art.hash),
+    );
+    let st_minted = store.read_arc().unwrap();
+    let minted = &st_minted.primitives["auto-prim-auth-58-34-165-76"];
+    assert!(
+        !minted.verified && !minted.invalidated,
+        "passive telemetry auth_session must default to verified=false (#91 Item 1)"
+    );
+    drop(st_minted);
+
+    store
+        .invalidate_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            "auto-prim-auth-58-34-165-76",
+            "Revoked test session",
+            [art.hash.clone()].into(),
+        )
+        .unwrap();
+    let rev_after_invalidate = store.read_arc().unwrap().revision;
+    harvest_http_telemetry(
+        &store,
+        ActorRole::Worker,
+        "worker-1",
+        "POST",
+        "https://58.34.165.76/api/v1/security/login",
+        200,
+        &BTreeMap::new(),
+        &[format!("access_token={real_jwt}; HttpOnly; Path=/")],
+        r#"{"access_token":"ok"}"#,
+        Some(&art.hash),
+    );
+    let st_after_retry = store.read_arc().unwrap();
+    assert_eq!(
+        st_after_retry.revision,
+        rev_after_retry_expected(rev_after_invalidate),
+        "invalidated auto-prim-auth-* must never be re-minted by subsequent telemetry (#91 Item 3)"
+    );
+    assert!(st_after_retry.primitives["auto-prim-auth-58-34-165-76"].invalidated);
+}
+
+fn rev_after_retry_expected(r: u64) -> u64 {
+    r
+}

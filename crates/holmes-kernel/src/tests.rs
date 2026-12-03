@@ -655,6 +655,8 @@ fn dual_frequency_blackboard_sticky_affinity_primitive_gap_and_scoped_lens() {
                     created_by: "worker-re".into(),
                     created_at_ms: unix_millis(),
                     verified: false,
+                    source_intent_id: None,
+                    usage_count: 0,
                 },
             )
             .is_err()
@@ -674,6 +676,8 @@ fn dual_frequency_blackboard_sticky_affinity_primitive_gap_and_scoped_lens() {
                 created_by: "worker-re".into(),
                 created_at_ms: unix_millis(),
                 verified: true,
+                source_intent_id: None,
+                usage_count: 0,
             },
         )
         .unwrap();
@@ -693,6 +697,7 @@ fn dual_frequency_blackboard_sticky_affinity_primitive_gap_and_scoped_lens() {
                 reusable_tool_id: Some("tool-signer".into()),
                 verified: true,
                 recorded_at_revision: 0,
+                ..Primitive::default()
             },
         )
         .unwrap();
@@ -1622,6 +1627,7 @@ fn reactive_dag_gating_auto_gap_bridging_parked_wakeup_and_best_first_scoring() 
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..Primitive::default()
             },
         )
         .unwrap();
@@ -2826,6 +2832,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 reusable_tool_id: None,
                 verified: false,
                 recorded_at_revision: 0,
+                ..Primitive::default()
             },
         )
         .unwrap();
@@ -2856,6 +2863,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..Primitive::default()
             },
         )
         .unwrap();
@@ -3476,6 +3484,7 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
                     verified: true,
                     recorded_at_revision: 0,
                     artifact_hashes: [auth_art.hash].into(),
+                    ..Primitive::default()
                 },
             },
         )
@@ -5886,4 +5895,281 @@ fn issue_90_web_intel_policy_fold_provenance_and_risk_fallback() {
     whitebox
         .propose_finding(ActorRole::Worker, "worker-1", finding)
         .unwrap_or_else(|e| panic!("local analysis is evidence on a white-box Case: {e}"));
+}
+
+#[test]
+fn issue_91_cross_origin_gap_isolation_reverse_unbridging_program_cleanup_and_tool_usage_ranking() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-91"));
+    store
+        .open_case(
+            "case-91",
+            "Issue #91 kernel invariants",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://58.34.165.76".into(),
+                    notes: Some("Superset".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://58.34.165.74:9443".into(),
+                    notes: Some("FortiGate SSL-VPN".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://jira.corp.test".into(),
+                    notes: Some("Jira".into()),
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "telemetry",
+            "application/json",
+            "login",
+            br#"{"status":200}"#,
+        )
+        .unwrap();
+
+    // Register Open Gaps on BOTH unrelated hosts (`58.34.165.74:9443` & `jira.corp.test`)
+    // AND on the matching host (`https://58.34.165.76`).
+    for (gid, tgt) in [
+        ("gap-forti-vpn", "https://58.34.165.74:9443"),
+        ("gap-jira-admin", "https://jira.corp.test"),
+        ("gap-superset-api", "https://58.34.165.76"),
+    ] {
+        store
+            .upsert_gap(
+                ActorRole::Strategist,
+                "strategist-1",
+                Gap {
+                    id: gid.into(),
+                    target: tgt.into(),
+                    target_invariant_id: None,
+                    description: format!("Protected API on {tgt}"),
+                    required_capability: "auth_session".into(),
+                    status: GapStatus::Open,
+                    bridged_by_primitive_ids: BTreeSet::new(),
+                    updated_at_revision: 0,
+                },
+            )
+            .unwrap();
+    }
+
+    // Item 2: Recording an `auth_session` primitive on `https://58.34.165.76` MUST ONLY bridge
+    // `gap-superset-api` and MUST NEVER cross-bridge `gap-forti-vpn` or `gap-jira-admin`!
+    let st_after_prim = store
+        .record_primitive(
+            ActorRole::Runtime,
+            "telemetry",
+            Primitive {
+                id: "auto-prim-auth-58-34-165-76".into(),
+                kind: "auth_session".into(),
+                target: "https://58.34.165.76".into(),
+                summary: "Passive cookie on 58.34.165.76".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                reusable_tool_id: None,
+                verified: false,
+                recorded_at_revision: 0,
+                ..Primitive::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        st_after_prim.gaps["gap-forti-vpn"].status,
+        GapStatus::Open,
+        "unrelated host Gap must remain Open (#91 Item 2)"
+    );
+    assert_eq!(
+        st_after_prim.gaps["gap-jira-admin"].status,
+        GapStatus::Open,
+        "unrelated domain Gap must remain Open (#91 Item 2)"
+    );
+    assert_eq!(
+        st_after_prim.gaps["gap-superset-api"].status,
+        GapStatus::Bridged,
+        "same-origin Gap must still bridge cleanly"
+    );
+    let autochains: Vec<&Intent> = st_after_prim
+        .intents
+        .values()
+        .filter(|i| i.id.starts_with("int-autochain-"))
+        .collect();
+    assert_eq!(
+        autochains.len(),
+        1,
+        "only the same-origin bridged Gap may spawn an int-autochain-* intent"
+    );
+    let chain_id = autochains[0].id.clone();
+    assert_eq!(
+        autochains[0].target.as_deref(),
+        Some("https://58.34.165.76")
+    );
+
+    // Sync into an AssetProgram while a verified primitive also exists, then invalidate!
+    store
+        .record_primitive(
+            ActorRole::Operator,
+            "operator",
+            Primitive {
+                id: "prim-bogus-sync".into(),
+                kind: "auth_session".into(),
+                target: "https://58.34.165.76".into(),
+                summary: "Temporarily synced session".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                reusable_tool_id: None,
+                verified: true,
+                recorded_at_revision: 0,
+                ..Primitive::default()
+            },
+        )
+        .unwrap();
+    let pstore = crate::AssetProgramStore::new(dir.path().join("programs"));
+    let prog = pstore
+        .sync_from_case("prog-91", &store.read_arc().unwrap())
+        .unwrap();
+    assert!(prog.primitives.contains_key("prim-bogus-sync"));
+
+    // Item 3: Invalidating both primitives reopens `gap-superset-api` (`Bridged -> Open`),
+    // auto-prunes the unstarted `int-autochain-*`, hides invalidated primitives from `scoped_lens`,
+    // and purges `prim-bogus-sync` from `AssetProgram` on sync!
+    let falsify_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "text/plain",
+            "401 proof",
+            b"HTTP/1.1 401 Unauthorized",
+        )
+        .unwrap();
+    store
+        .invalidate_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            "prim-bogus-sync",
+            "Cookie rejected on authenticated /api/v1/me",
+            [falsify_art.hash.clone()].into(),
+        )
+        .unwrap();
+    let st_revoked = store
+        .invalidate_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            "auto-prim-auth-58-34-165-76",
+            "Anonymous CSRF session cookie",
+            [falsify_art.hash.clone()].into(),
+        )
+        .unwrap();
+
+    assert!(st_revoked.primitives["auto-prim-auth-58-34-165-76"].invalidated);
+    assert!(!st_revoked.primitives["auto-prim-auth-58-34-165-76"].verified);
+    assert_eq!(
+        st_revoked.gaps["gap-superset-api"].status,
+        GapStatus::Open,
+        "Gap must revert from Bridged to Open once all supporting primitives are invalidated (#91 Item 3)"
+    );
+    assert!(
+        st_revoked.gaps["gap-superset-api"]
+            .bridged_by_primitive_ids
+            .is_empty()
+    );
+    assert_eq!(
+        st_revoked.intents[&chain_id].status,
+        IntentStatus::Pruned,
+        "unstarted int-autochain-* derived from invalidated primitive must be auto-pruned (#91 Item 3)"
+    );
+    let lens = st_revoked.scoped_lens("https://58.34.165.76");
+    assert!(
+        lens.relevant_primitives.is_empty(),
+        "invalidated primitives must not appear in scoped_lens"
+    );
+    let prog_after = pstore.sync_from_case("prog-91", &st_revoked).unwrap();
+    assert!(
+        !prog_after.primitives.contains_key("prim-bogus-sync"),
+        "sync_from_case must evict invalidated primitives from AssetProgram (#91 Item 3)"
+    );
+
+    // Item 8: Cross-Intent `usage_count` folds automatically and keeps heavily reused foundational
+    // tools ranked ahead of newer 0-reuse one-off scripts in `scoped_lens`!
+    store
+        .register_crystallized_tool(
+            ActorRole::Worker,
+            "worker-1",
+            CrystallizedTool {
+                id: "sni-probe".into(),
+                name: "sni_probe".into(),
+                description: "Foundational SNI mapper".into(),
+                target: None,
+                entrypoint: "sni_probe.py".into(),
+                content_hash: art.hash.clone(),
+                usage: "python3 tools/sni_probe.py".into(),
+                created_by: "worker-1".into(),
+                created_at_ms: 1_000,
+                verified: false,
+                source_intent_id: Some("int-seed-1".into()),
+                usage_count: 0,
+            },
+        )
+        .unwrap();
+    for idx in 0..10 {
+        store
+            .register_crystallized_tool(
+                ActorRole::Worker,
+                "worker-2",
+                CrystallizedTool {
+                    id: format!("oneoff-{idx}"),
+                    name: format!("oneoff_{idx}"),
+                    description: "Newer zero-reuse script".into(),
+                    target: None,
+                    entrypoint: format!("oneoff_{idx}.py"),
+                    content_hash: art.hash.clone(),
+                    usage: "python3".into(),
+                    created_by: "worker-2".into(),
+                    created_at_ms: 50_000 + idx,
+                    verified: false,
+                    source_intent_id: Some("int-other".into()),
+                    usage_count: 0,
+                },
+            )
+            .unwrap();
+    }
+    // Same-intent run (`int-seed-1`) does NOT inflate cross-intent reuse, whereas downstream
+    // `int-downstream-2` increments `usage_count`!
+    for (eid, iid) in [
+        ("exec-same", "int-seed-1"),
+        ("exec-reuse", "int-downstream-2"),
+    ] {
+        store
+            .record_execution(ExecutionRecord {
+                id: eid.into(),
+                actor: ActorRole::Worker,
+                actor_id: "worker-3".into(),
+                tool: "shell_exec".into(),
+                target: None,
+                args_preview: "python3 tools/sni_probe.py --host 58.34.165.76".into(),
+                status: ExecutionStatus::Succeeded,
+                exit_code: Some(0),
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: 60_000,
+                finished_at_ms: Some(60_010),
+                intent_id: Some(iid.into()),
+                error: None,
+                endpoint: None,
+                intel_usage: None,
+            })
+            .unwrap();
+    }
+    let st_tools = store.read_arc().unwrap();
+    assert_eq!(st_tools.crystallized_tools["sni-probe"].usage_count, 1);
+    let lens_tools = st_tools.scoped_lens("https://58.34.165.76").available_tools;
+    assert_eq!(
+        lens_tools.first().map(|t| t.id.as_str()),
+        Some("sni-probe"),
+        "reused foundational tool must rank #1 ahead of newer 0-reuse scripts (#91 Item 8)"
+    );
 }

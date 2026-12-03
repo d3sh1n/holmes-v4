@@ -410,6 +410,18 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
                 format!("[{}] {}", primitive.kind, primitive.summary),
             )
         }
+        Event::PrimitiveInvalidated {
+            primitive_id,
+            reason,
+            artifact_hashes,
+        } => {
+            artifacts.extend(artifact_hashes.iter().cloned());
+            (
+                primitive_id.clone(),
+                None,
+                format!("[invalidated] {reason}"),
+            )
+        }
         Event::GapUpserted { gap } => (
             gap.id.clone(),
             Some(gap.target.clone()),
@@ -716,7 +728,7 @@ pub(crate) fn build_case_overview(
         hypotheses_count: state.hypotheses.len(),
         goals_count: state.goals.len(),
         open_intents_count: state.open_intents_count(),
-        primitives_count: state.primitives.len(),
+        primitives_count: state.primitives.values().filter(|p| !p.invalidated).count(),
         open_gaps_count,
         dead_ends_count: state.dead_ends.len(),
         stale_references_count: state.stale_references().len(),
@@ -1042,7 +1054,7 @@ impl CaseState {
         let mut relevant_primitives: Vec<Primitive> = self
             .primitives
             .values()
-            .filter(|p| matches_focus(&p.target) || p.verified)
+            .filter(|p| !p.invalidated && (matches_focus(&p.target) || p.verified))
             .cloned()
             .collect();
         relevant_primitives.sort_by(|a, b| {
@@ -1076,7 +1088,12 @@ impl CaseState {
             .filter(|t| t.target.as_deref().is_none_or(matches_focus))
             .cloned()
             .collect();
-        available_tools.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        available_tools.sort_by(|a, b| {
+            b.usage_count
+                .cmp(&a.usage_count)
+                .then_with(|| b.verified.cmp(&a.verified))
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+        });
         available_tools.truncate(MAX_BB_TOOLS);
 
         let mut operator_hints: Vec<CognitionNote> = self
@@ -1253,7 +1270,7 @@ impl CaseState {
                 });
             }
         }
-        for prim in self.primitives.values() {
+        for prim in self.primitives.values().filter(|p| !p.invalidated) {
             let nid = format!("prim:{}", prim.id);
             push_node(
                 nid.clone(),

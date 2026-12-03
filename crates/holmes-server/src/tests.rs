@@ -1223,6 +1223,7 @@ async fn asset_program_mounts_multiple_cases_and_shares_scope_vault_and_cognitio
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..Primitive::default()
             },
         )
         .unwrap();
@@ -4209,6 +4210,7 @@ async fn issue_90_search_provider_appends_at_end_and_web_intel_policy_round_trip
         default_model: "m".into(),
         fast_model: None,
         web_intel: None,
+        max_output_tokens: None,
     };
     let ids = |providers: &[ProviderConfig]| -> Vec<String> {
         providers.iter().map(|p| p.id.clone()).collect()

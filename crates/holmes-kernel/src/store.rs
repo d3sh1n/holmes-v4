@@ -7,6 +7,7 @@
 //! - Content-addressed immutable `artifacts/<blake3>` store with integrity verification
 //! - O(1) cached projections (`read_arc`, `overview`, `query_events`, `blackboard`, `scoped_lens`, `attack_graph`)
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -982,6 +983,25 @@ impl CaseStore {
         primitive: Primitive,
     ) -> Result<Arc<CaseState>> {
         self.append_latest(actor, actor_id, Event::PrimitiveRecorded { primitive })
+    }
+
+    pub fn invalidate_primitive(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        primitive_id: impl Into<String>,
+        reason: impl Into<String>,
+        artifact_hashes: BTreeSet<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::PrimitiveInvalidated {
+                primitive_id: primitive_id.into(),
+                reason: reason.into(),
+                artifact_hashes,
+            },
+        )
     }
 
     pub fn upsert_gap(

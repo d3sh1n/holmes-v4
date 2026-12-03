@@ -1,5 +1,7 @@
 //! Compact, high-cohesion event set and hash-chained ledger framing for Holmes v4.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::cognition::{
@@ -213,6 +215,12 @@ pub enum Event {
     PrimitiveRecorded {
         primitive: Primitive,
     },
+    PrimitiveInvalidated {
+        primitive_id: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        artifact_hashes: BTreeSet<String>,
+    },
     GapUpserted {
         gap: Gap,
     },
@@ -296,6 +304,7 @@ impl Event {
             Self::IntentUpserted { .. } => "intent_upserted",
             Self::IntentClaimed { .. } => "intent_claimed",
             Self::PrimitiveRecorded { .. } => "primitive_recorded",
+            Self::PrimitiveInvalidated { .. } => "primitive_invalidated",
             Self::GapUpserted { .. } => "gap_upserted",
             Self::DeadEndRecorded { .. } => "dead_end_recorded",
             Self::FindingProposed { .. } => "finding_proposed",

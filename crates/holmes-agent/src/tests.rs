@@ -3680,6 +3680,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..holmes_kernel::Primitive::default()
             },
         )
         .unwrap();
@@ -4375,6 +4376,7 @@ async fn exhausted_dag_capability_unlock_shell_pipeline_autowrap_and_cwd_workspa
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..holmes_kernel::Primitive::default()
             },
         )
         .unwrap();
@@ -5040,6 +5042,7 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..holmes_kernel::Primitive::default()
             },
         )
         .unwrap();
@@ -5075,6 +5078,7 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..holmes_kernel::Primitive::default()
             },
         )
         .unwrap();
@@ -5092,6 +5096,7 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
                 reusable_tool_id: None,
                 verified: true,
                 recorded_at_revision: 0,
+                ..holmes_kernel::Primitive::default()
             },
         )
         .unwrap();
@@ -9022,6 +9027,7 @@ async fn sse_error_truncation_utf8_mask_capsule_budget_and_eval_flags_regression
         default_model: "m".into(),
         fast_model: None,
         web_intel: None,
+        max_output_tokens: None,
     };
     assert_eq!(cfg.masked().api_key, "密钥前缀...后缀测试");
 
@@ -13127,6 +13133,7 @@ async fn issue_90_web_intel_tools_follow_policy_switch_guard_and_wrap_results() 
         default_model: "grok-test".into(),
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
+        max_output_tokens: None,
     };
     let executor = executor.with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
     assert_eq!(
@@ -13555,6 +13562,7 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
         default_model: "grok-4.7".into(),
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
+        max_output_tokens: None,
     };
     let executor = ToolExecutor::new(broker.clone(), McpRegistry::new())
         .with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
@@ -13663,4 +13671,509 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
 
     free_srv.abort();
     prov_srv.abort();
+}
+
+#[tokio::test]
+async fn issue_91_end_to_end_digest_seed_guard_truncation_strategist_and_crystallize_quota() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-91-agent"));
+    store
+        .open_case(
+            "case-91-agent",
+            "Issue #91 agent & scheduler regression suite",
+            vec![
+                TargetSpec::Cidr {
+                    cidr: "58.34.165.76/31".into(),
+                    notes: Some("PwC ASM /31 block".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://jira.corp.test".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    crate::engine::run_tier0_seed(&broker).unwrap();
+    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new());
+
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+    };
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-seed-1".into()),
+    };
+
+    // --- Item 5: Zero-Touch Seed Guard (`58.34.165.76/31`) ---
+    // Probing ONLY neighbor `.77` MUST NOT allow Strategist to prune `int-seed-1` (`58.34.165.76/31`)!
+    store
+        .record_dead_end(
+            ActorRole::Worker,
+            "worker-2",
+            holmes_kernel::DeadEnd {
+                fingerprint: "58.34.165.77:filtered".into(),
+                target: "58.34.165.77".into(),
+                reason: "All ports filtered on .77".into(),
+                artifact_hashes: BTreeSet::new(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let prune_blocked = executor
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-seed-1",
+                "status": "pruned",
+                "prune_reason": "Neighbor .77 was filtered"
+            }),
+        )
+        .await;
+    assert!(
+        prune_blocked.is_error
+            && prune_blocked.content.contains("Zero-Touch Seed Guard")
+            && prune_blocked.content.contains("58.34.165.76"),
+        "Strategist must be blocked from pruning 58.34.165.76/31 when only .77 was touched: {}",
+        prune_blocked.content
+    );
+    // Once `.76` also has first-touch evidence, partial `upsert_intent` (WITHOUT `title`/`description` — Item 7.4!) succeeds!
+    store
+        .record_dead_end(
+            ActorRole::Worker,
+            "worker-2",
+            holmes_kernel::DeadEnd {
+                fingerprint: "58.34.165.76:probed".into(),
+                target: "58.34.165.76".into(),
+                reason: "Initial SYN/HTTPS probe completed".into(),
+                artifact_hashes: BTreeSet::new(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let prune_ok = executor
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-seed-1",
+                "status": "pruned",
+                "prune_reason": "Both .76 and .77 probed"
+            }),
+        )
+        .await;
+    assert!(
+        !prune_ok.is_error,
+        "Partial upsert_intent prune without title/description must succeed after first touch: {}",
+        prune_ok.content
+    );
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-seed-1"].status,
+        IntentStatus::Pruned
+    );
+
+    // --- Item 7.4: Active `Claimed` lease preserved when Strategist passes `status: "open"` ---
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .claim_intent(rev, "int-seed-2", "worker-1", 120_000)
+        .unwrap();
+    let boost_claimed = executor
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-seed-2",
+                "status": "open",
+                "priority": 95,
+                "goal_id": "goal-jira"
+            }),
+        )
+        .await;
+    assert!(
+        !boost_claimed.is_error,
+        "Strategist updating priority with stale status='open' must preserve Claimed lease instead of erroring: {}",
+        boost_claimed.content
+    );
+    let claimed_after = store.read_arc().unwrap().intents["int-seed-2"].clone();
+    assert_eq!(claimed_after.status, IntentStatus::Claimed);
+    assert_eq!(claimed_after.claimed_by.as_deref(), Some("worker-1"));
+    assert_eq!(claimed_after.priority, 95);
+    assert_eq!(claimed_after.goal_id.as_deref(), Some("goal-jira"));
+
+    // --- Item 4: Strategist Digest retains newest alphabetic `dead_ends` over 20 older numeric IP keys ---
+    for i in 0..20 {
+        store
+            .record_dead_end(
+                ActorRole::Worker,
+                "worker-1",
+                holmes_kernel::DeadEnd {
+                    fingerprint: format!("112.64.10.{i}:filtered"),
+                    target: "https://jira.corp.test".into(),
+                    reason: "old numeric dead end".into(),
+                    artifact_hashes: BTreeSet::new(),
+                    recorded_at_revision: 0,
+                },
+            )
+            .unwrap();
+    }
+    store
+        .record_dead_end(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_kernel::DeadEnd {
+                fingerprint: "z_auth_primitives_all_anonymous".into(),
+                target: "https://jira.corp.test".into(),
+                reason: "All passive cookies verified anonymous".into(),
+                artifact_hashes: BTreeSet::new(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let digest_raw =
+        crate::engine::build_strategist_compact_digest(&store.read_arc().unwrap(), true, true);
+    assert!(
+        digest_raw.contains("z_auth_primitives_all_anonymous"),
+        "Newest alphabetic DeadEnd must not be evicted by 20 older numeric IP keys (#91 Item 4): {digest_raw}"
+    );
+
+    // --- Item 3: `invalidate_primitive` tool exposed to Worker/Strategist/Lead & enforces >=1 artifact ---
+    let art = store
+        .store_artifact(ActorRole::Worker, "worker-1", "text/plain", "ev", b"401")
+        .unwrap();
+    store
+        .upsert_gap(
+            ActorRole::Strategist,
+            "strategist-1",
+            holmes_kernel::Gap {
+                id: "gap-jira-1".into(),
+                target: "https://jira.corp.test".into(),
+                target_invariant_id: None,
+                description: "Jira admin wall".into(),
+                required_capability: "auth_session".into(),
+                status: holmes_kernel::GapStatus::Open,
+                bridged_by_primitive_ids: BTreeSet::new(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_primitive(
+            ActorRole::Runtime,
+            "telemetry",
+            holmes_kernel::Primitive {
+                id: "auto-prim-auth-jira".into(),
+                kind: "auth_session".into(),
+                target: "https://jira.corp.test".into(),
+                summary: "Bogus JSESSIONID".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                reusable_tool_id: None,
+                verified: false,
+                recorded_at_revision: 0,
+                ..holmes_kernel::Primitive::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().gaps["gap-jira-1"].status,
+        holmes_kernel::GapStatus::Bridged
+    );
+    let inv_no_art = executor
+        .execute(
+            &worker_ctx,
+            "invalidate_primitive",
+            json!({ "primitive_id": "auto-prim-auth-jira", "reason": "anon", "artifact_hashes": [] }),
+        )
+        .await;
+    assert!(
+        inv_no_art.is_error,
+        "invalidate_primitive must require >=1 valid artifact_hash"
+    );
+    let inv_ok = executor
+        .execute(
+            &worker_ctx,
+            "invalidate_primitive",
+            json!({
+                "primitive_id": "auto-prim-auth-jira",
+                "reason": "x-ausername: anonymous",
+                "artifact_hashes": [art.hash]
+            }),
+        )
+        .await;
+    assert!(!inv_ok.is_error, "{}", inv_ok.content);
+    assert_eq!(
+        store.read_arc().unwrap().gaps["gap-jira-1"].status,
+        holmes_kernel::GapStatus::Open
+    );
+
+    // --- Item 7.1 & 7.2: `should_suppress_strategist_wakeup` single-consumption Operator cursor & Goal backpressure ---
+    store
+        .upsert_goal(
+            ActorRole::Lead,
+            "lead-1",
+            holmes_kernel::Goal {
+                id: "goal-2".into(),
+                parent_id: None,
+                title: "Audit Jira surface".into(),
+                target: Some("https://jira.corp.test".into()),
+                assigned_to: None,
+                status: holmes_kernel::GoalStatus::Open,
+                priority: 80,
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::ChatMessage {
+                id: "msg-op-1".into(),
+                role: holmes_kernel::ChatRole::Operator,
+                content: "Focus on Jira".into(),
+                timestamp_ms: 1,
+                steering: false,
+                artifact_hashes: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+    store
+        .record_chat(
+            ActorRole::Lead,
+            "lead-1",
+            holmes_kernel::ChatMessage {
+                id: "msg-lead-1".into(),
+                role: holmes_kernel::ChatRole::Lead,
+                content: "Acknowledged".into(),
+                timestamp_ms: 2,
+                steering: false,
+                artifact_hashes: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+    // Fill queue to `2 * max_concurrent_workers` ready Open intents without literal `"goal-2"` in description!
+    let wcap = store.read_arc().unwrap().policy.max_concurrent_workers as usize;
+    for idx in 0..(wcap * 2) {
+        store
+            .upsert_intent(
+                ActorRole::Strategist,
+                "strategist-1",
+                Intent {
+                    id: format!("int-q-{idx}"),
+                    title: format!("Ready task {idx}"),
+                    description: "Self-contained handoff packet".into(),
+                    target: Some("https://jira.corp.test".into()),
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+    let st_bp = store.read_arc().unwrap();
+    let prim_cnt = st_bp.primitives.values().filter(|p| !p.invalidated).count();
+    assert!(
+        !crate::engine::should_suppress_strategist_wakeup(&st_bp, true, 0, 0, prim_cnt),
+        "Unconsumed operator message (0 < 1) must wake Strategist once"
+    );
+    assert!(
+        crate::engine::should_suppress_strategist_wakeup(&st_bp, true, 1, st_bp.revision, prim_cnt),
+        "Once Operator message & Goal revision are consumed, ARTEX backpressure must suppress Strategist wakeup (#91 Item 7)"
+    );
+
+    // --- Item 8 & Item 6: One-shot `fs_write(..., run_now_args)` + `crystallize_tool(source_path=...)` + quota <= 2 ---
+    let one_shot = executor
+        .execute(
+            &worker_ctx,
+            "fs_write",
+            json!({
+                "path": "quick_diff.py",
+                "content": "import sys\nprint('ONESHOT_OK:' + ','.join(sys.argv[1:]))\n",
+                "run_now_args": ["alpha", "beta"]
+            }),
+        )
+        .await;
+    assert!(!one_shot.is_error, "{}", one_shot.content);
+    let one_shot_json: Value = serde_json::from_str(&one_shot.content).unwrap();
+    assert_eq!(one_shot_json["executed"], json!(true));
+    assert!(
+        one_shot_json["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("ONESHOT_OK:alpha,beta")
+    );
+    assert!(
+        store.read_arc().unwrap().crystallized_tools.is_empty(),
+        "fs_write(..., run_now_args) must NOT pollute global crystallized_tools (#91 Item 8)"
+    );
+
+    // Promote `quick_diff.py` via `source_path` (no inline `script` needed — `#91` Item 6)!
+    for idx in 1..=2 {
+        let cry = executor
+            .execute(
+                &worker_ctx,
+                "crystallize_tool",
+                json!({
+                    "id": format!("reusable-tool-{idx}"),
+                    "name": format!("reusable_{idx}"),
+                    "description": "Promoted via source_path",
+                    "entrypoint": format!("reusable_{idx}.py"),
+                    "source_path": "quick_diff.py",
+                    "usage": format!("python3 tools/reusable_{idx}.py")
+                }),
+            )
+            .await;
+        assert!(
+            !cry.is_error,
+            "tool #{idx} via source_path failed: {}",
+            cry.content
+        );
+    }
+    // 3rd distinct tool in the SAME Worker Intent (`int-seed-1`) MUST be rejected by quota (`<= 2`),
+    // while updating `reusable-tool-1` in-place remains allowed!
+    let cry_3rd = executor
+        .execute(
+            &worker_ctx,
+            "crystallize_tool",
+            json!({
+                "id": "reusable-tool-3",
+                "name": "reusable_3",
+                "description": "Exceeds quota",
+                "entrypoint": "reusable_3.py",
+                "source_path": "quick_diff.py",
+                "usage": "python3 tools/reusable_3.py"
+            }),
+        )
+        .await;
+    assert!(
+        cry_3rd.is_error && cry_3rd.content.contains("quota reached (2/2"),
+        "3rd distinct crystallized tool in same Intent must be blocked: {}",
+        cry_3rd.content
+    );
+    let cry_update = executor
+        .execute(
+            &worker_ctx,
+            "crystallize_tool",
+            json!({
+                "id": "reusable-tool-1",
+                "name": "reusable_1_v2",
+                "description": "In-place update allowed",
+                "entrypoint": "reusable_1.py",
+                "source_path": "quick_diff.py",
+                "usage": "python3 tools/reusable_1.py"
+            }),
+        )
+        .await;
+    assert!(
+        !cry_update.is_error,
+        "in-place update of existing tool ID must succeed: {}",
+        cry_update.content
+    );
+
+    // --- Item 6: `finish_reason == "length"` truncation hint + OpenAI `400 max_tokens` auto-fallback to 8192 ---
+    let trunc_resp = OpenAiCompatibleProvider::parse_response(&json!({
+        "choices": [{
+            "finish_reason": "length",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_trunc",
+                    "type": "function",
+                    "function": {
+                        "name": "crystallize_tool",
+                        "arguments": "{\"id\":\"big-script\",\"script\":\"import requests\\n"
+                    }
+                }]
+            }
+        }],
+        "usage": { "prompt_tokens": 1000, "completion_tokens": 16384 }
+    }))
+    .unwrap();
+    let trunc_err = executor
+        .execute(
+            &worker_ctx,
+            &trunc_resp.tool_calls[0].name,
+            trunc_resp.tool_calls[0].arguments.clone(),
+        )
+        .await;
+    assert!(
+        trunc_err.is_error
+            && trunc_err.content.contains("truncated_by_max_tokens\":true")
+            && trunc_err.content.contains("source_path"),
+        "Truncated tool call must explicitly report max_tokens truncation and suggest source_path: {}",
+        trunc_err.content
+    );
+
+    // Verify `OpenAiCompatibleProvider::complete` automatically retries `16384 -> 8192` on HTTP 400 `max_tokens`!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_max_tokens = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen_srv = Arc::clone(&seen_max_tokens);
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hit_count);
+    let gw = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_srv = Arc::clone(&seen_srv);
+            let hits_srv = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+                let mt = parsed["max_tokens"].as_u64().unwrap_or(0);
+                seen_srv.lock().unwrap().push(mt);
+                let idx = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let (status_line, resp_body) = if idx == 0 && mt > 8192 {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"max_tokens must be <= 8192 for this model"}}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fallback_ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+                    )
+                };
+                let http = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+    let prov =
+        OpenAiCompatibleProvider::new("legacy-gw".into(), format!("http://{addr}/v1"), "k".into())
+            .unwrap();
+    let ok_resp = prov
+        .complete(ChatRequest {
+            model: "deepseek-chat".into(),
+            system: String::new(),
+            messages: vec![LlmMessage::User {
+                content: "ping".into(),
+            }],
+            tools: Vec::new(),
+            temperature: Some(0.1),
+            max_tokens: Some(16384),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.text, "fallback_ok");
+    assert_eq!(*seen_max_tokens.lock().unwrap(), vec![16384, 8192]);
+    gw.abort();
 }

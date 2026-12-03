@@ -2397,6 +2397,28 @@ impl RuntimeBroker {
         Ok(primary)
     }
 
+    pub fn fs_read_bytes(&self, path_spec: &str) -> Result<Vec<u8>> {
+        let state = self.store.read_arc()?;
+        let path = self.resolve_readable_path(&state, path_spec)?;
+        let file = open_nofollow_read(&path)?;
+        let declared_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        if declared_len > 512 * 1024 {
+            return Err(RuntimeError::Denied(format!(
+                "script '{}' exceeds 512 KB crystallization limit ({declared_len} bytes)",
+                path_spec
+            )));
+        }
+        let mut bytes = Vec::with_capacity(declared_len.min(512 * 1024 + 1).max(256));
+        file.take(512 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 512 * 1024 {
+            return Err(RuntimeError::Denied(format!(
+                "script '{}' exceeds 512 KB crystallization limit",
+                path_spec
+            )));
+        }
+        Ok(bytes)
+    }
+
     pub fn fs_read(
         &self,
         path_spec: &str,
@@ -2707,6 +2729,34 @@ impl RuntimeBroker {
         script_bytes: &[u8],
         usage: impl Into<String>,
     ) -> Result<CrystallizedTool> {
+        self.crystallize_tool_with_intent(
+            actor,
+            actor_id,
+            id,
+            name,
+            description,
+            target,
+            rel_entrypoint,
+            script_bytes,
+            usage,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn crystallize_tool_with_intent(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        id: impl Into<String>,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        target: Option<String>,
+        rel_entrypoint: &str,
+        script_bytes: &[u8],
+        usage: impl Into<String>,
+        source_intent_id: Option<String>,
+    ) -> Result<CrystallizedTool> {
         let tool_name = name.into();
         // #90: a newly crystallized script runs through `exec_shell`, so it faces the same gate.
         let gate_state = self.store.read_arc()?;
@@ -2723,7 +2773,7 @@ impl RuntimeBroker {
                 artifact_hashes: BTreeSet::new(),
                 started_at_ms: now_ms(),
                 finished_at_ms: Some(now_ms()),
-                intent_id: None,
+                intent_id: source_intent_id,
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
@@ -2746,8 +2796,10 @@ impl RuntimeBroker {
             format!("tool:{rel_entrypoint}"),
             script_bytes,
         )?;
+        let tool_id = id.into();
+        let existing_tool = gate_state.crystallized_tools.get(&tool_id);
         let tool = CrystallizedTool {
-            id: id.into(),
+            id: tool_id,
             name: tool_name,
             description: description.into(),
             target,
@@ -2757,6 +2809,9 @@ impl RuntimeBroker {
             created_by: actor_id.to_string(),
             created_at_ms: now_ms(),
             verified: false,
+            source_intent_id: source_intent_id
+                .or_else(|| existing_tool.and_then(|t| t.source_intent_id.clone())),
+            usage_count: existing_tool.map(|t| t.usage_count).unwrap_or(0),
         };
         let state = self
             .store

@@ -137,6 +137,7 @@ impl ToolExecutor {
                     d.name.as_str(),
                     "propose_finding"
                         | "record_primitive"
+                        | "invalidate_primitive"
                         | "discover_asset"
                         | "record_dead_end"
                         | "fs_write"
@@ -159,12 +160,14 @@ impl ToolExecutor {
             name,
             "propose_finding"
                 | "record_primitive"
+                | "invalidate_primitive"
                 | "discover_asset"
                 | "record_dead_end"
                 | "fs_write"
                 | "fs_read"
                 | "complete_intent"
-        ) {
+        ) || (name == "fs_write" && args.get("run_now_args").is_some())
+        {
             return ToolExecutionOutput {
                 content: "{\"error\":\"Probing and execution tools are disabled during Mandatory Settlement Phase. Immediately persist confirmed findings via `propose_finding`, capabilities via `record_primitive`, and takeaways via `fs_write(path=\\\"RECON_STATE.md\\\", mode=\\\"append\\\")`, then call `complete_intent`.\"}"
                     .into(),
@@ -298,6 +301,7 @@ impl ToolExecutor {
                     | "read_endpoint_coverage"
                     | "discover_asset"
                     | "record_primitive"
+                    | "invalidate_primitive"
                     | "record_dead_end"
                     | "upsert_intent"
                     | "upsert_goal"
@@ -326,6 +330,7 @@ impl ToolExecutor {
                     | "discover_asset"
                     | "complete_intent"
                     | "record_primitive"
+                    | "invalidate_primitive"
                     | "record_dead_end"
                     | "save_auth_profile"
                     | "search_mind_palace"
@@ -486,13 +491,15 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "fs_write".into(),
-                    description: "Write or append to a script, PoC, harness, or shared state file in the Case workspace. Use `mode=\"append\"` for `RECON_STATE.md` (structured 1-line bullets only; never dump raw HTML/JS).".into(),
+                    description: "Write or append to a script, PoC, harness, or shared state file in the Case workspace. Use `mode=\"append\"` for `RECON_STATE.md` (structured 1-line bullets only; never dump raw HTML/JS). For one-off task-specific `.py`/`.sh`/`.js` probes or debugging iterations, pass `run_now_args` here to write + execute in 1 turn inside your `intents/<id>/` workspace WITHOUT polluting global `crystallized_tools`!".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
                             "content": { "type": "string" },
-                            "mode": { "type": "string", "enum": ["overwrite", "append"], "description": "Default 'overwrite'. Use 'append' for shared notes like RECON_STATE.md." }
+                            "mode": { "type": "string", "enum": ["overwrite", "append"], "description": "Default 'overwrite'. Use 'append' for shared notes like RECON_STATE.md." },
+                            "run_now_args": { "type": "array", "items": { "type": "string" }, "description": "Optional CLI args: immediately executes the written `.py`/`.sh`/`.js` script inside your Intent sandbox and returns `stdout` + `artifact_hash` without registering in `crystallized_tools`." },
+                            "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 }
                         },
                         "required": ["path", "content"]
                     }),
@@ -522,7 +529,7 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "crystallize_tool".into(),
-                    description: "Write & register a target-tailored automated tool / concurrent enumerator / custom crypto signer / fuzz script into `workspace/tools/` (e.g. `kk_enum.py`). Pass `run_now_args` to execute it immediately in the SAME turn! ALWAYS build an automated tool here instead of sending >4 repetitive `http_request` calls by hand.".into(),
+                    description: "Promote a general-purpose, cross-Intent reusable tool (e.g. surface mapper, custom crypto signer, protocol client) into `workspace/tools/` (quota: max 2 distinct tools per Worker Intent). Prefer passing `source_path` to promote an already-tested script from your `intents/<id>/` workspace without resending inline source; for one-off probes or debugging iterations, use `fs_write(..., run_now_args=[...])` instead!".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -531,12 +538,13 @@ impl ToolExecutor {
                             "description": { "type": "string" },
                             "target": { "type": "string" },
                             "entrypoint": { "type": "string", "description": "Filename under workspace/tools/ (e.g. 'kk_route_enum.py')" },
-                            "script": { "type": "string", "description": "Full Python/Bash/Node script source code" },
+                            "script": { "type": "string", "description": "Inline Python/Bash/Node script source (optional when `source_path` is provided)" },
+                            "source_path": { "type": "string", "description": "Workspace-relative path of an already-written script (e.g. 'probe.py' in your Intent workspace) to promote without resending inline `script`." },
                             "usage": { "type": "string" },
                             "run_now_args": { "type": "array", "items": { "type": "string" }, "description": "Optional CLI arguments — when provided, executes the crystallized tool immediately and returns stdout + artifact_hash in one call!" },
                             "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 }
                         },
-                        "required": ["id", "name", "description", "entrypoint", "script", "usage"]
+                        "required": ["id", "name", "description", "entrypoint", "usage"]
                     }),
                 },
                 ToolDefinition {
@@ -656,6 +664,19 @@ impl ToolExecutor {
                     }),
                 },
                 ToolDefinition {
+                    name: "invalidate_primitive".into(),
+                    description: "Revoke a falsified or bogus capability Primitive (such as a false-positive `auto-prim-auth-*` cookie) citing >= 1 64-char hex `artifact_hashes` proving the failure. Automatically unbridges dependent Gaps (`Bridged -> Open`) and prunes unstarted `int-autochain-*` intents.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "primitive_id": { "type": "string", "description": "ID of the primitive to revoke (e.g. 'auto-prim-auth-58-34-165-76')" },
+                            "reason": { "type": "string", "description": "Concrete falsification reason" },
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "At least one 64-char BLAKE3 artifact hash proving the primitive is invalid" }
+                        },
+                        "required": ["primitive_id", "reason", "artifact_hashes"]
+                    }),
+                },
+                ToolDefinition {
                     name: "record_dead_end".into(),
                     description: "Broadcast a negative-feedback DeadEnd fingerprint to prevent sibling workers from repeating a falsified path or WAF block.".into(),
                     parameters: json!({
@@ -701,7 +722,7 @@ impl ToolExecutor {
             defs.extend([
                 ToolDefinition {
                     name: "upsert_intent".into(),
-                    description: "Single-Planner Authority: publish, re-prioritize, park, merge, prune, or chain an Intent on the shared Attack Graph (Lead-created Open intents are automatically promoted to P0 priority >= 400). `description` SHOULD carry a compact 4-part Handoff Packet: `[Known Facts] ... | [Single Mandate & Do-Not-Repeat] ... | [Scope] ... | [Deliverable] ...`. NEVER schedule statistical census/population sweeps on already-confirmed findings or ask Workers to promote existing Candidate findings.".into(),
+                    description: "Single-Planner Authority: publish, re-prioritize, park, merge, prune, or chain an Intent on the shared Attack Graph (`title` and `description` are optional when updating an existing Intent; Lead-created Open intents are automatically promoted to P0 priority >= 400). `description` SHOULD carry a compact 4-part Handoff Packet: `[Known Facts] ... | [Single Mandate & Do-Not-Repeat] ... | [Scope] ... | [Deliverable] ...`. NEVER prune untouched initial `int-seed-*` targets without first-touch evidence, and NEVER schedule statistical census/population sweeps on already-confirmed findings.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -710,6 +731,7 @@ impl ToolExecutor {
                             "description": { "type": "string" },
                             "kind": { "type": "string", "enum": ["explore", "deep_dive", "chain", "probe_synthesis", "verify"] },
                             "target": { "type": "string" },
+                            "goal_id": { "type": "string", "description": "Optional Goal ID that this Intent advances (e.g. 'goal-1')" },
                             "priority": { "type": "integer" },
                             "status": { "type": "string", "enum": ["open", "claimed", "parked", "exhausted", "completed", "pruned", "merged"] },
                             "depends_on_intent_ids": { "type": "array", "items": { "type": "string" } },
@@ -721,7 +743,7 @@ impl ToolExecutor {
                             "merged_into": { "type": "string" },
                             "prune_reason": { "type": "string" }
                         },
-                        "required": ["id", "title", "description"]
+                        "required": ["id"]
                     }),
                 },
                 ToolDefinition {
@@ -996,11 +1018,23 @@ impl ToolExecutor {
                 .get("__parse_error")
                 .and_then(Value::as_str)
                 .unwrap_or("invalid JSON");
+            let hit_max_tokens = args
+                .get("__truncated_by_max_tokens")
+                .and_then(Value::as_bool)
+                == Some(true);
+            let err_msg = if hit_max_tokens {
+                format!(
+                    "Tool '{tool_name}' JSON arguments were truncated because generation hit the `max_tokens` output limit (`finish_reason=\"length\"`: {parse_err}). 因输出超限被截断，请勿原样重发超大参数：请拆小 `http_batch`，或先用 `fs_write` 将脚本落盘（一次性运行直接传 `fs_write(..., run_now_args=[...])`，通用工具再用 `crystallize_tool(source_path=...)` 注册）。"
+                )
+            } else {
+                format!(
+                    "Malformed or truncated JSON arguments for tool '{tool_name}': {parse_err}. Re-invoke with valid JSON arguments."
+                )
+            };
             return ToolExecutionOutput {
                 content: json!({
-                    "error": format!(
-                        "Malformed or truncated JSON arguments for tool '{tool_name}': {parse_err}. Re-invoke with valid JSON arguments."
-                    ),
+                    "error": err_msg,
+                    "truncated_by_max_tokens": hit_max_tokens,
                     "raw_arguments_preview": raw_bad,
                 })
                 .to_string(),
@@ -2734,6 +2768,71 @@ impl ToolExecutor {
                         )
                         .map_err(|e| e.to_string())?
                 };
+                if args.get("run_now_args").is_some() {
+                    let run_args = opt_str_vec(&args, "run_now_args");
+                    let timeout_secs = args
+                        .get("timeout_secs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(60)
+                        .clamp(5, 300);
+                    let lower = effective_write_path.to_ascii_lowercase();
+                    let (command, mut cmd_args) = if lower.ends_with(".py") {
+                        ("python3".to_string(), vec![effective_write_path.clone()])
+                    } else if lower.ends_with(".sh") {
+                        ("bash".to_string(), vec![effective_write_path.clone()])
+                    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+                        ("node".to_string(), vec![effective_write_path.clone()])
+                    } else {
+                        return Err(format!(
+                            "`fs_write` with `run_now_args` requires a `.py`, `.sh`, `.js`, or `.mjs` script path (got '{effective_write_path}')."
+                        ));
+                    };
+                    cmd_args.extend(run_args);
+                    let inferred_target = opt_str(&args, "target").or_else(|| {
+                        ctx.active_intent_id.as_deref().and_then(|iid| {
+                            store
+                                .read_arc()
+                                .ok()
+                                .and_then(|st| st.intents.get(iid).and_then(|i| i.target.clone()))
+                        })
+                    });
+                    let run_res = self
+                        .broker
+                        .exec_shell(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            holmes_runtime::ShellExecRequest {
+                                command,
+                                args: cmd_args,
+                                cwd: None,
+                                env: BTreeMap::new(),
+                                stdin: None,
+                                timeout_secs,
+                                action_class: RiskActionClass::NetworkRead,
+                                target: inferred_target,
+                                intent_id: ctx.active_intent_id.clone(),
+                                session_slot: None,
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok((
+                        json!({
+                            "path": effective_write_path,
+                            "mode": if append { "append" } else { "overwrite" },
+                            "file_artifact_hash": meta.hash,
+                            "bytes": meta.byte_len,
+                            "executed": true,
+                            "exit_code": run_res.exit_code,
+                            "timed_out": run_res.timed_out,
+                            "stdout": run_res.stdout_preview,
+                            "stderr": run_res.stderr_preview,
+                            "artifact_hash": run_res.artifact_hash,
+                            "duration_ms": run_res.duration_ms,
+                        }),
+                        None,
+                    ));
+                }
                 Ok((
                     json!({
                         "path": effective_write_path,
@@ -2801,6 +2900,7 @@ impl ToolExecutor {
                         reusable_tool_id: None,
                         verified: true,
                         recorded_at_revision: 0,
+                        ..Primitive::default()
                     };
                     let _ = store.record_primitive(ctx.actor, &ctx.actor_id, prim);
                 }
@@ -2911,11 +3011,73 @@ impl ToolExecutor {
                     .trim_start_matches("workspace/")
                     .trim_start_matches("tools/")
                     .to_string();
-                let script = req_str(&args, "script")?;
                 let usage = clip_utf8_bytes(&req_str(&args, "usage")?, 3800);
+                // Enforce per-Intent crystallization quota (`<= 2` distinct tools per Worker Intent — `#91` Item 8).
+                if ctx.actor == ActorRole::Worker
+                    && let Some(ref active_iid) = ctx.active_intent_id
+                {
+                    let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                    if !cur_state.crystallized_tools.contains_key(&id) {
+                        let registered_in_intent = cur_state
+                            .crystallized_tools
+                            .values()
+                            .filter(|t| t.source_intent_id.as_deref() == Some(active_iid.as_str()))
+                            .count();
+                        if registered_in_intent >= 2 {
+                            return Err(format!(
+                                "Per-Intent crystallization quota reached (2/2 tools already registered in `{active_iid}`). Update one of your existing tool IDs in place, or run task-specific scripts directly via `fs_write(path=..., content=..., run_now_args=[...])` without polluting global `crystallized_tools`!"
+                            ));
+                        }
+                    }
+                }
+                let script_bytes = if let Some(inline) =
+                    opt_str(&args, "script").filter(|s| !s.trim().is_empty())
+                {
+                    inline.into_bytes()
+                } else if let Some(src_raw) =
+                    opt_str(&args, "source_path").filter(|s| !s.trim().is_empty())
+                {
+                    let norm_src = holmes_runtime::normalize_workspace_rel_path(&src_raw);
+                    if norm_src.is_empty() {
+                        return Err("`source_path` cannot be empty".into());
+                    }
+                    if ctx.actor == ActorRole::Worker {
+                        let owner_key = ctx
+                            .active_intent_id
+                            .as_deref()
+                            .unwrap_or(ctx.actor_id.as_str());
+                        let intent_dir = self.broker.ensure_intent_workspace(owner_key);
+                        let intent_prefix = format!("{intent_dir}/");
+                        let candidate = if norm_src == intent_dir
+                            || norm_src.starts_with(&intent_prefix)
+                            || norm_src.starts_with("tools/")
+                        {
+                            norm_src.to_string()
+                        } else if norm_src.starts_with("intents/") {
+                            return Err(format!(
+                                "Worker `crystallize_tool(source_path=...)` cannot read another Intent's private directory ('{src_raw}')."
+                            ));
+                        } else {
+                            format!("{intent_dir}/{norm_src}")
+                        };
+                        self.broker
+                            .fs_read_bytes(&candidate)
+                            .or_else(|_| self.broker.fs_read_bytes(&norm_src))
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        self.broker
+                            .fs_read_bytes(&norm_src)
+                            .map_err(|e| e.to_string())?
+                    }
+                } else {
+                    return Err(
+                        "missing `script` or `source_path` — provide inline `script` or write the file via `fs_write` first and pass `source_path`."
+                            .into(),
+                    );
+                };
                 let tool = self
                     .broker
-                    .crystallize_tool(
+                    .crystallize_tool_with_intent(
                         ctx.actor,
                         &ctx.actor_id,
                         id.clone(),
@@ -2923,8 +3085,9 @@ impl ToolExecutor {
                         description,
                         opt_str(&args, "target"),
                         &entrypoint,
-                        script.as_bytes(),
+                        &script_bytes,
                         usage,
+                        ctx.active_intent_id.clone(),
                     )
                     .map_err(|e| e.to_string())?;
                 if args.get("run_now_args").is_some() {
@@ -3371,19 +3534,31 @@ impl ToolExecutor {
                     .cloned()
                     .and_then(|v| serde_json::from_value::<IntentStatus>(v).ok());
                 let intent_id = req_str(&args, "id")?;
-                let title = req_str(&args, "title")?;
-                let description = req_str(&args, "description")?;
                 let cur_state_opt = store.read_arc().ok();
                 let existing = cur_state_opt
                     .as_ref()
                     .and_then(|s| s.intents.get(&intent_id).cloned());
+                let title = opt_str(&args, "title")
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| existing.as_ref().map(|e| e.title.clone()))
+                    .ok_or_else(|| {
+                        "missing required string field 'title' when creating a new Intent"
+                            .to_string()
+                    })?;
+                let description = opt_str(&args, "description")
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| existing.as_ref().map(|e| e.description.clone()))
+                    .ok_or_else(|| {
+                        "missing required string field 'description' when creating a new Intent"
+                            .to_string()
+                    })?;
                 let kind = args
                     .get("kind")
                     .cloned()
                     .and_then(|v| serde_json::from_value::<IntentKind>(v).ok())
                     .or_else(|| existing.as_ref().map(|e| e.kind.clone()))
                     .unwrap_or(IntentKind::Explore);
-                let status = explicit_status
+                let mut status = explicit_status
                     .clone()
                     .or_else(|| existing.as_ref().map(|e| e.status.clone()))
                     .unwrap_or(IntentStatus::Open);
@@ -3391,9 +3566,15 @@ impl ToolExecutor {
                     .as_ref()
                     .map(|e| e.affinity.clone())
                     .unwrap_or(IntentAffinity::Stateless);
+                let resolved_target = opt_str(&args, "target")
+                    .or_else(|| existing.as_ref().and_then(|e| e.target.clone()));
 
+                let text_mutated = existing.is_none()
+                    || args.get("title").is_some()
+                    || args.get("description").is_some();
                 if status == IntentStatus::Open {
                     if ctx.actor == ActorRole::Strategist
+                        && text_mutated
                         && let Some(reason) =
                             detect_census_or_retest_churn_intent(&intent_id, &title, &description)
                     {
@@ -3408,13 +3589,31 @@ impl ToolExecutor {
                                         st,
                                         &format!(
                                             "{intent_id} {title} {}",
-                                            opt_str(&args, "target").unwrap_or_default()
+                                            resolved_target.clone().unwrap_or_default()
                                         ),
                                     )
                                 })
                     {
                         return Err(ban_reason);
                     }
+                }
+
+                // Zero-Touch Seed Guard (`#91` Item 5): non-Operator actors cannot prune an untouched
+                // initial seed or root `Explore` intent before any on-wire execution or same-target
+                // DeadEnd evidence exists (unless explicitly covered by an Operator hard ban).
+                if status == IntentStatus::Pruned
+                    && ctx.actor != ActorRole::Operator
+                    && let Some(ref st) = cur_state_opt
+                    && let Some(ref ex) = existing
+                    && let Some(refuse_msg) = zero_touch_seed_prune_violation(
+                        st,
+                        ex,
+                        &title,
+                        &description,
+                        resolved_target.as_deref(),
+                    )
+                {
+                    return Err(refuse_msg);
                 }
 
                 let parent_intent_id = if self.ablation.lineage_capsule {
@@ -3446,15 +3645,20 @@ impl ToolExecutor {
                     && ex.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
                     && ex.lease_expires_at_ms.unwrap_or(0) > now_ms()
                     && ctx.actor != ActorRole::Operator
-                    && !matches!(
+                {
+                    if status == IntentStatus::Open {
+                        // Conservatively preserve the active Worker's `Claimed` lease when Strategist/Lead
+                        // updates priority/description while still passing `status: "open"` (`#91` Item 7.4).
+                        status = IntentStatus::Claimed;
+                    } else if !matches!(
                         status,
                         IntentStatus::Claimed | IntentStatus::Pruned | IntentStatus::Merged
-                    )
-                {
-                    return Err(format!(
-                        "intent '{intent_id}' is actively claimed by '{}' — cannot revoke active lease via `upsert_intent` (omit `status` to update priority/description in place).",
-                        ex.claimed_by.as_deref().unwrap_or("worker")
-                    ));
+                    ) {
+                        return Err(format!(
+                            "intent '{intent_id}' is actively claimed by '{}' — cannot revoke active lease via `upsert_intent` (omit `status` to update priority/description in place).",
+                            ex.claimed_by.as_deref().unwrap_or("worker")
+                        ));
+                    }
                 }
                 let (claimed_by, lease_expires_at_ms) = if status == IntentStatus::Claimed {
                     existing
@@ -3485,8 +3689,9 @@ impl ToolExecutor {
                     description,
                     kind,
                     affinity,
-                    target: opt_str(&args, "target")
-                        .or_else(|| existing.as_ref().and_then(|e| e.target.clone())),
+                    target: resolved_target,
+                    goal_id: opt_str(&args, "goal_id")
+                        .or_else(|| existing.as_ref().and_then(|e| e.goal_id.clone())),
                     priority: effective_prio,
                     status: status.clone(),
                     depends_on_intent_ids: if args.get("depends_on_intent_ids").is_some() {
@@ -3785,11 +3990,82 @@ impl ToolExecutor {
                     reusable_tool_id: opt_str(&args, "reusable_tool_id"),
                     verified,
                     recorded_at_revision: 0,
+                    ..Primitive::default()
                 };
                 let state = store
                     .record_primitive(ctx.actor, &ctx.actor_id, prim)
                     .map_err(|e| e.to_string())?;
                 Ok((json!({ "revision": state.revision }), None))
+            }
+
+            "invalidate_primitive" => {
+                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                let primitive_id = opt_str(&args, "primitive_id")
+                    .or_else(|| opt_str(&args, "id"))
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "missing required string field 'primitive_id'".to_string())?;
+                let reason = clip_utf8_bytes(&req_str(&args, "reason")?, 500);
+                let resolved_hashes =
+                    resolve_artifact_hashes(&cur_state, opt_str_set(&args, "artifact_hashes"));
+                if resolved_hashes.is_empty() {
+                    return Err(
+                        "`invalidate_primitive` requires at least one valid 64-char Case `artifact_hashes` entry proving the primitive is falsified."
+                            .into(),
+                    );
+                }
+                let pre_bridged: BTreeSet<String> = cur_state
+                    .gaps
+                    .values()
+                    .filter(|g| g.status == GapStatus::Bridged)
+                    .map(|g| g.id.clone())
+                    .collect();
+                let pre_open_autochains: BTreeSet<String> = cur_state
+                    .intents
+                    .values()
+                    .filter(|i| i.id.starts_with("int-autochain-") && i.status == IntentStatus::Open)
+                    .map(|i| i.id.clone())
+                    .collect();
+                let state = store
+                    .invalidate_primitive(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        &primitive_id,
+                        reason,
+                        resolved_hashes,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let reopened_gaps: Vec<String> = pre_bridged
+                    .into_iter()
+                    .filter(|gid| {
+                        state
+                            .gaps
+                            .get(gid)
+                            .is_some_and(|g| g.status == GapStatus::Open)
+                    })
+                    .collect();
+                let pruned_autochains: Vec<String> = pre_open_autochains
+                    .into_iter()
+                    .filter(|iid| {
+                        state
+                            .intents
+                            .get(iid)
+                            .is_some_and(|i| i.status == IntentStatus::Pruned)
+                    })
+                    .collect();
+                let _ = self.broker.events().send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                    case_id: state.case_id.clone(),
+                    revision: state.revision,
+                });
+                Ok((
+                    json!({
+                        "revision": state.revision,
+                        "primitive_id": primitive_id,
+                        "invalidated": true,
+                        "reopened_gaps": reopened_gaps,
+                        "pruned_autochains": pruned_autochains,
+                    }),
+                    None,
+                ))
             }
 
             "upsert_gap" => {
@@ -7309,6 +7585,7 @@ fn sync_chrome_hook_session_to_case(
                     reusable_tool_id: None,
                     verified: true,
                     recorded_at_revision: 0,
+                    ..Primitive::default()
                 },
             );
         }
@@ -9586,6 +9863,7 @@ async fn execute_oob_probe(
                                         reusable_tool_id: None,
                                         verified: true,
                                         recorded_at_revision: 0,
+                                        ..Primitive::default()
                                     },
                                 );
                             }
@@ -9694,4 +9972,238 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn contains_exact_host_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let hay = haystack.to_ascii_lowercase();
+    let ndl = needle.to_ascii_lowercase();
+    let hb = hay.as_bytes();
+    let nb = ndl.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let is_host_char = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
+    let mut pos = 0usize;
+    while let Some(rel) = hay[pos..].find(&ndl) {
+        let idx = pos + rel;
+        let end = idx + nb.len();
+        let left_ok = idx == 0 || !is_host_char(hb[idx - 1]);
+        let right_ok = end == hb.len() || !is_host_char(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+fn parse_ipv4_cidr_spec(raw: &str) -> Option<(u32, u8)> {
+    let trimmed = raw.trim().strip_prefix("cidr:").unwrap_or(raw.trim());
+    let (ip_str, pref_str) = trimmed.split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_str.trim().parse().ok()?;
+    let prefix: u8 = pref_str.trim().parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    Some((u32::from(ip) & mask, prefix))
+}
+
+fn extract_ipv4_tokens(text: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    for tok in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let trimmed = tok.trim_matches('.');
+        if trimmed.matches('.').count() == 3
+            && let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>()
+        {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+fn state_has_host_touch(st: &holmes_kernel::CaseState, host_or_ip: &str) -> bool {
+    st.executions.values().any(|r| {
+        matches!(
+            r.status,
+            holmes_kernel::ExecutionStatus::Succeeded | holmes_kernel::ExecutionStatus::Failed
+        ) && (r
+            .target
+            .as_deref()
+            .is_some_and(|t| contains_exact_host_token(t, host_or_ip))
+            || contains_exact_host_token(&r.args_preview, host_or_ip))
+    }) || st.endpoints.values().any(|n| {
+        n.methods.values().any(|m| m.request_count > 0)
+            && contains_exact_host_token(&n.origin, host_or_ip)
+    }) || st
+        .dead_ends
+        .values()
+        .any(|d| contains_exact_host_token(&d.target, host_or_ip))
+}
+
+/// Enforce `#91` Item 5: refuse non-Operator `status="pruned"` on an untouched initial seed
+/// (`int-seed-*` / `int-origin-baseline-*`) or zero-attempt root `Explore` intent when no
+/// on-wire execution, endpoint observation, or same-target `DeadEnd` exists yet.
+fn zero_touch_seed_prune_violation(
+    st: &holmes_kernel::CaseState,
+    ex: &Intent,
+    title: &str,
+    description: &str,
+    target_opt: Option<&str>,
+) -> Option<String> {
+    let is_protected_seed = ex.id.starts_with("int-seed-")
+        || ex.id.starts_with("int-origin-baseline-")
+        || (ex.attempt_count == 0
+            && ex.kind == IntentKind::Explore
+            && ex.parent_intent_id.is_none());
+    if !is_protected_seed {
+        return None;
+    }
+    let tgt_key = target_opt.map(str::trim).filter(|s| !s.is_empty())?;
+    // Operator hard bans are always allowed to prune immediately.
+    if violates_operator_ban_directives(st, &ex.id, title, description).is_some()
+        || hard_ban_reason_in_text(st, &format!("{} {title} {tgt_key}", ex.id)).is_some()
+    {
+        return None;
+    }
+    if ex.attempt_count > 0 || !ex.evidence_artifact_hashes.is_empty() {
+        return None;
+    }
+    if st.executions.values().any(|r| {
+        matches!(
+            r.status,
+            holmes_kernel::ExecutionStatus::Succeeded | holmes_kernel::ExecutionStatus::Failed
+        ) && r.intent_id.as_deref() == Some(ex.id.as_str())
+    }) {
+        return None;
+    }
+    if st
+        .dead_ends
+        .values()
+        .any(|d| d.target.eq_ignore_ascii_case(tgt_key))
+    {
+        return None;
+    }
+
+    let cidr_str_opt = match st.targets.get(tgt_key) {
+        Some(TargetSpec::Cidr { cidr, .. }) => Some(cidr.as_str()),
+        _ => None,
+    }
+    .or(Some(tgt_key));
+
+    if let Some((net_base, prefix)) = cidr_str_opt.and_then(parse_ipv4_cidr_spec) {
+        if prefix >= 31 {
+            // Small `/31` or `/32` CIDR (`#91` Item 5 `58.34.165.76/31`): neighbor `.77` alone
+            // must NEVER justify pruning `.76` without touching `.76`!
+            let count = 1u32 << (32 - prefix);
+            let mut untouched_ips = Vec::new();
+            for offset in 0..count {
+                let ip = std::net::Ipv4Addr::from(net_base.wrapping_add(offset)).to_string();
+                if !state_has_host_touch(st, &ip) {
+                    untouched_ips.push(ip);
+                }
+            }
+            if untouched_ips.is_empty() {
+                return None;
+            }
+            return Some(format!(
+                "Zero-Touch Seed Guard: refusing to prune authorized seed '{}' (`{tgt_key}`) because host(s) [{}] have ZERO on-wire probes or DeadEnd evidence yet (neighbor host inference is prohibited — complete a minimal first-touch probe first).",
+                ex.id,
+                untouched_ips.join(", ")
+            ));
+        }
+        let mask = if prefix == 0 {
+            0u32
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        let in_cidr = |text: &str| -> bool {
+            extract_ipv4_tokens(text)
+                .into_iter()
+                .any(|ip| (u32::from(ip) & mask) == net_base)
+        };
+        let touched = st.executions.values().any(|r| {
+            matches!(
+                r.status,
+                holmes_kernel::ExecutionStatus::Succeeded | holmes_kernel::ExecutionStatus::Failed
+            ) && (r.target.as_deref().is_some_and(&in_cidr) || in_cidr(&r.args_preview))
+        }) || st
+            .endpoints
+            .values()
+            .any(|n| n.methods.values().any(|m| m.request_count > 0) && in_cidr(&n.origin))
+            || st.dead_ends.values().any(|d| in_cidr(&d.target));
+        if touched {
+            return None;
+        }
+        return Some(format!(
+            "Zero-Touch Seed Guard: refusing to prune authorized CIDR seed '{}' (`{tgt_key}`) with zero on-wire probes or DeadEnds inside `{tgt_key}`.",
+            ex.id
+        ));
+    }
+
+    let mut host_tokens: Vec<String> = Vec::new();
+    match st.targets.get(tgt_key) {
+        Some(TargetSpec::WebOrigin { origin, .. }) => {
+            if let Ok(u) = reqwest::Url::parse(origin)
+                && let Some(h) = u.host_str()
+            {
+                host_tokens.push(h.to_string());
+            }
+        }
+        Some(TargetSpec::HostPort { host, .. }) => host_tokens.push(host.clone()),
+        Some(TargetSpec::DomainWildcard { pattern, .. }) => {
+            let root = pattern.trim_start_matches("*.");
+            if !root.is_empty() {
+                host_tokens.push(root.to_string());
+            }
+        }
+        Some(TargetSpec::Organization { name, .. }) => {
+            if st
+                .discovered_assets
+                .values()
+                .any(|a| a.source_target_key.eq_ignore_ascii_case(tgt_key))
+            {
+                return None;
+            }
+            host_tokens.push(name.clone());
+        }
+        Some(TargetSpec::RepoPath { id, .. })
+        | Some(TargetSpec::BinaryFile { id, .. })
+        | Some(TargetSpec::ContainerLab { id, .. }) => {
+            host_tokens.push(id.clone());
+        }
+        _ => {}
+    }
+    if host_tokens.is_empty() {
+        if let Ok(u) = reqwest::Url::parse(tgt_key)
+            && let Some(h) = u.host_str()
+        {
+            host_tokens.push(h.to_string());
+        } else {
+            let stripped = tgt_key
+                .strip_prefix("host:")
+                .or_else(|| tgt_key.strip_prefix("web:"))
+                .unwrap_or(tgt_key);
+            let host_only = stripped.split(':').next().unwrap_or(stripped).trim();
+            if !host_only.is_empty() {
+                host_tokens.push(host_only.to_string());
+            }
+        }
+    }
+
+    if host_tokens.iter().any(|tok| state_has_host_touch(st, tok)) {
+        return None;
+    }
+
+    Some(format!(
+        "Zero-Touch Seed Guard: refusing to prune authorized seed '{}' (`{tgt_key}`) before any minimal first-touch probe, EndpointObservation, or same-target DeadEnd is recorded in the Case ledger.",
+        ex.id
+    ))
 }

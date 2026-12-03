@@ -793,6 +793,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             default_model,
             fast_model,
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
@@ -810,6 +811,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     if let Ok(key) = std::env::var("BIGMODEL_API_KEY")
@@ -829,6 +831,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
                 std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "glm-4-air".into()),
             ),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     if let Ok(key) = std::env::var("OPENAI_API_KEY")
@@ -846,6 +849,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
                 std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "gpt-4.1-mini".into()),
             ),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
@@ -865,6 +869,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
                     .unwrap_or_else(|_| "claude-3-5-haiku-latest".into()),
             ),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     if let Ok(key) = std::env::var("GEMINI_API_KEY")
@@ -885,6 +890,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
                 std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".into()),
             ),
             web_intel: None,
+            max_output_tokens: None,
         });
     }
     // Fall back to saved Web Console provider configuration (`platform/providers.json`)

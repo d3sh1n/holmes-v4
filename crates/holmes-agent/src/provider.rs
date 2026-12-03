@@ -99,6 +99,9 @@ pub struct ProviderConfig {
     /// the provider entry; the chat provider itself is unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_intel: Option<crate::web_intel::WebIntelBackendKind>,
+    /// Optional per-provider output token budget override (`#91` Item 6).
+    #[serde(default, alias = "max_tokens", skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
 }
 
 impl ProviderConfig {
@@ -217,22 +220,73 @@ pub trait LlmProvider: Send + Sync {
 
 pub fn build_provider(cfg: &ProviderConfig) -> Result<Arc<dyn LlmProvider>> {
     match cfg.kind {
-        ProviderKind::OpenAiCompatible => Ok(Arc::new(OpenAiCompatibleProvider::new(
-            cfg.name.clone(),
-            cfg.base_url.clone(),
-            cfg.api_key.clone(),
-        )?)),
-        ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::new(
-            cfg.name.clone(),
-            cfg.base_url.clone(),
-            cfg.api_key.clone(),
-        )?)),
-        ProviderKind::Gemini => Ok(Arc::new(GeminiProvider::new(
-            cfg.name.clone(),
-            cfg.base_url.clone(),
-            cfg.api_key.clone(),
-        )?)),
+        ProviderKind::OpenAiCompatible => Ok(Arc::new(
+            OpenAiCompatibleProvider::new(
+                cfg.name.clone(),
+                cfg.base_url.clone(),
+                cfg.api_key.clone(),
+            )?
+            .with_max_output_tokens(cfg.max_output_tokens),
+        )),
+        ProviderKind::Anthropic => Ok(Arc::new(
+            AnthropicProvider::new(cfg.name.clone(), cfg.base_url.clone(), cfg.api_key.clone())?
+                .with_max_output_tokens(cfg.max_output_tokens),
+        )),
+        ProviderKind::Gemini => Ok(Arc::new(
+            GeminiProvider::new(cfg.name.clone(), cfg.base_url.clone(), cfg.api_key.clone())?
+                .with_max_output_tokens(cfg.max_output_tokens),
+        )),
     }
+}
+
+pub(crate) fn effective_max_tokens(
+    req_max: Option<u32>,
+    provider_override: Option<u32>,
+) -> Option<u32> {
+    let Some(ovr) = provider_override.filter(|&n| n >= 64) else {
+        return req_max;
+    };
+    match req_max {
+        None => Some(ovr),
+        Some(req) if req <= 512 => Some(req.min(ovr)),
+        Some(req) if req < 16384 => Some(req.min(ovr)),
+        Some(_) => Some(ovr),
+    }
+}
+
+pub(crate) fn fallback_max_tokens_on_400(
+    status: reqwest::StatusCode,
+    body_text: &str,
+    current_max: Option<u32>,
+) -> Option<u32> {
+    if status != reqwest::StatusCode::BAD_REQUEST {
+        return None;
+    }
+    let lc = body_text.to_ascii_lowercase();
+    let mentions_token_limit = lc.contains("max_tokens")
+        || lc.contains("max_completion_tokens")
+        || lc.contains("completion_tokens")
+        || lc.contains("max_output_tokens");
+    if !mentions_token_limit {
+        return None;
+    }
+    let cur = current_max.unwrap_or(0);
+    if cur > 8192 {
+        Some(8192)
+    } else if cur > 4096 {
+        Some(4096)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_length_truncation_reason(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| {
+        matches!(
+            r.trim().to_ascii_lowercase().as_str(),
+            "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded"
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -362,17 +416,38 @@ fn wrap_delta_tracker(
 }
 
 /// Parse tool-call JSON arguments without silently swallowing truncation/syntax errors.
-fn parse_tool_args_json(raw: &str) -> Value {
+pub(crate) fn parse_tool_args_json_with_reason(raw: &str, finish_reason: Option<&str>) -> Value {
     let trimmed = raw.trim();
+    let truncated_by_length = is_length_truncation_reason(finish_reason);
     if trimmed.is_empty() {
+        if truncated_by_length {
+            let mut obj = json!({
+                "__malformed_json_args": "",
+                "__parse_error": "EOF while parsing tool arguments (empty arguments due to max_tokens limit)",
+                "__truncated_by_max_tokens": true,
+            });
+            if let Some(r) = finish_reason {
+                obj["__finish_reason"] = Value::String(r.to_string());
+            }
+            return obj;
+        }
         return json!({});
     }
     match serde_json::from_str::<Value>(trimmed) {
         Ok(val) => val,
-        Err(err) => json!({
-            "__malformed_json_args": trimmed.chars().take(500).collect::<String>(),
-            "__parse_error": err.to_string(),
-        }),
+        Err(err) => {
+            let mut obj = json!({
+                "__malformed_json_args": trimmed.chars().take(500).collect::<String>(),
+                "__parse_error": err.to_string(),
+            });
+            if truncated_by_length {
+                obj["__truncated_by_max_tokens"] = Value::Bool(true);
+                if let Some(r) = finish_reason {
+                    obj["__finish_reason"] = Value::String(r.to_string());
+                }
+            }
+            obj
+        }
     }
 }
 
@@ -560,6 +635,7 @@ pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     semaphore: Arc<Semaphore>,
     vip_semaphore: Arc<Semaphore>,
+    max_output_tokens: Option<u32>,
 }
 
 #[derive(Default)]
@@ -568,6 +644,7 @@ pub struct OpenAiStreamAccumulator {
     tool_calls: BTreeMap<usize, (String, String, String)>,
     usage: TokenUsage,
     saw_finish: bool,
+    finish_reason: Option<String>,
     stream_error: Option<String>,
 }
 
@@ -585,11 +662,14 @@ impl OpenAiStreamAccumulator {
                 self.usage.output_tokens = o;
             }
         }
-        if val
+        if let Some(fr) = val
             .pointer("/choices/0/finish_reason")
-            .is_some_and(|v| !v.is_null())
+            .filter(|v| !v.is_null())
         {
             self.saw_finish = true;
+            if let Some(s) = fr.as_str().filter(|s| !s.is_empty()) {
+                self.finish_reason = Some(s.to_string());
+            }
         }
         let Some(delta) = val.pointer("/choices/0/delta") else {
             return;
@@ -659,6 +739,7 @@ impl OpenAiStreamAccumulator {
     }
 
     pub fn finish(self) -> LlmResponse {
+        let finish_reason = self.finish_reason;
         let tool_calls = self
             .tool_calls
             .into_values()
@@ -666,7 +747,7 @@ impl OpenAiStreamAccumulator {
             .map(|(id, name, args_raw)| ToolCall {
                 id,
                 name,
-                arguments: parse_tool_args_json(&args_raw),
+                arguments: parse_tool_args_json_with_reason(&args_raw, finish_reason.as_deref()),
             })
             .collect();
         LlmResponse {
@@ -708,7 +789,13 @@ impl OpenAiCompatibleProvider {
             client,
             semaphore,
             vip_semaphore,
+            max_output_tokens: None,
         })
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
     }
 
     pub fn build_payload(request: &ChatRequest) -> Value {
@@ -810,6 +897,9 @@ impl OpenAiCompatibleProvider {
         let msg = val
             .pointer("/choices/0/message")
             .ok_or_else(|| AgentError::Provider(format!("missing choices[0].message: {val}")))?;
+        let finish_reason = val
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str);
         let text = msg
             .get("content")
             .and_then(Value::as_str)
@@ -829,9 +919,9 @@ impl OpenAiCompatibleProvider {
                     .unwrap_or_default()
                     .to_string();
                 let arguments = match item.pointer("/function/arguments") {
-                    Some(Value::String(s)) => parse_tool_args_json(s),
+                    Some(Value::String(s)) => parse_tool_args_json_with_reason(s, finish_reason),
                     Some(obj @ (Value::Object(_) | Value::Array(_))) => obj.clone(),
-                    _ => json!({}),
+                    _ => parse_tool_args_json_with_reason("", finish_reason),
                 };
                 if !name.is_empty() {
                     tool_calls.push(ToolCall {
@@ -870,41 +960,56 @@ impl LlmProvider for OpenAiCompatibleProvider {
         true
     }
 
-    async fn complete(&self, request: ChatRequest) -> Result<LlmResponse> {
+    async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {
         let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
         let url = format!("{}/chat/completions", self.base_url);
-        let payload = Self::build_payload(&request);
-        let (status, text) = send_and_read_text_with_retry(&self.name, || {
-            let mut r = self.client.post(&url).json(&payload);
-            if !self.api_key.is_empty() {
-                r = r.bearer_auth(&self.api_key);
+        request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
+        loop {
+            let payload = Self::build_payload(&request);
+            let (status, text) = send_and_read_text_with_retry(&self.name, || {
+                let mut r = self.client.post(&url).json(&payload);
+                if !self.api_key.is_empty() {
+                    r = r.bearer_auth(&self.api_key);
+                }
+                r
+            })
+            .await?;
+            if !status.is_success() {
+                if let Some(fallback_tok) =
+                    fallback_max_tokens_on_400(status, &text, request.max_tokens)
+                {
+                    tracing::warn!(
+                        provider = %self.name,
+                        previous_max_tokens = ?request.max_tokens,
+                        fallback_max_tokens = fallback_tok,
+                        "OpenAI-compatible gateway rejected max_tokens with HTTP 400; retrying with lower limit"
+                    );
+                    request.max_tokens = Some(fallback_tok);
+                    continue;
+                }
+                let preview: String = text.chars().take(600).collect();
+                return Err(AgentError::Provider(format!(
+                    "{} returned HTTP {status}: {preview}",
+                    self.name
+                )));
             }
-            r
-        })
-        .await?;
-        if !status.is_success() {
-            let preview: String = text.chars().take(600).collect();
-            return Err(AgentError::Provider(format!(
-                "{} returned HTTP {status}: {preview}",
-                self.name
-            )));
+            let body: Value = serde_json::from_str(&text).map_err(|e| {
+                let preview: String = text.chars().take(300).collect();
+                AgentError::Provider(format!(
+                    "invalid JSON from {} ({status}): {e} | body={preview}",
+                    self.name
+                ))
+            })?;
+            return Self::parse_response(&body);
         }
-        let body: Value = serde_json::from_str(&text).map_err(|e| {
-            let preview: String = text.chars().take(300).collect();
-            AgentError::Provider(format!(
-                "invalid JSON from {} ({status}): {e} | body={preview}",
-                self.name
-            ))
-        })?;
-        Self::parse_response(&body)
     }
 
     async fn complete_streaming(
         &self,
-        request: ChatRequest,
+        mut request: ChatRequest,
         on_delta: Option<DeltaCallback>,
     ) -> Result<LlmResponse> {
         if on_delta.is_none() {
@@ -915,6 +1020,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
         let url = format!("{}/chat/completions", self.base_url);
+        request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let mut payload = Self::build_payload(&request);
         payload["stream"] = json!(true);
         payload["stream_options"] = json!({ "include_usage": true });
@@ -922,7 +1028,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let emitted = Arc::new(AtomicBool::new(false));
         let tracked_cb = wrap_delta_tracker(on_delta.as_ref(), &emitted);
 
-        for stream_attempt in 0..=3usize {
+        let mut max_tok_downgrades = 0u8;
+        let mut stream_attempt = 0usize;
+        while stream_attempt <= 3 {
             emitted.store(false, Ordering::Relaxed);
             let resp = send_with_retry(&self.name, || {
                 let mut r = self.client.post(&url).json(&payload);
@@ -935,6 +1043,23 @@ impl LlmProvider for OpenAiCompatibleProvider {
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                if max_tok_downgrades < 2
+                    && let Some(fallback_tok) =
+                        fallback_max_tokens_on_400(status, &text, request.max_tokens)
+                {
+                    max_tok_downgrades += 1;
+                    tracing::warn!(
+                        provider = %self.name,
+                        previous_max_tokens = ?request.max_tokens,
+                        fallback_max_tokens = fallback_tok,
+                        "OpenAI-compatible streaming gateway rejected max_tokens with HTTP 400; retrying with lower limit"
+                    );
+                    request.max_tokens = Some(fallback_tok);
+                    payload = Self::build_payload(&request);
+                    payload["stream"] = json!(true);
+                    payload["stream_options"] = json!({ "include_usage": true });
+                    continue;
+                }
                 let preview: String = text.chars().take(600).collect();
                 return Err(AgentError::Provider(format!(
                     "{} returned HTTP {status}: {preview}",
@@ -1018,6 +1143,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         "SSE stream failed before any delta; retrying"
                     );
                     tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    stream_attempt += 1;
                 }
                 Err(err) => return Err(err),
             }
@@ -1037,6 +1163,7 @@ pub struct AnthropicProvider {
     client: reqwest::Client,
     semaphore: Arc<Semaphore>,
     vip_semaphore: Arc<Semaphore>,
+    max_output_tokens: Option<u32>,
 }
 
 #[derive(Default)]
@@ -1045,6 +1172,7 @@ pub struct AnthropicStreamAccumulator {
     blocks: BTreeMap<usize, (String, String, String)>,
     usage: TokenUsage,
     saw_finish: bool,
+    stop_reason: Option<String>,
     stream_error: Option<String>,
 }
 
@@ -1117,11 +1245,11 @@ impl AnthropicStreamAccumulator {
                 if let Some(o) = val.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                     self.usage.output_tokens = o;
                 }
-                if val
-                    .pointer("/delta/stop_reason")
-                    .is_some_and(|v| !v.is_null())
-                {
+                if let Some(sr) = val.pointer("/delta/stop_reason").filter(|v| !v.is_null()) {
                     self.saw_finish = true;
+                    if let Some(s) = sr.as_str().filter(|s| !s.is_empty()) {
+                        self.stop_reason = Some(s.to_string());
+                    }
                 }
             }
             Some("message_stop") => {
@@ -1151,6 +1279,7 @@ impl AnthropicStreamAccumulator {
     }
 
     pub fn finish(self) -> LlmResponse {
+        let stop_reason = self.stop_reason;
         let tool_calls = self
             .blocks
             .into_values()
@@ -1158,7 +1287,7 @@ impl AnthropicStreamAccumulator {
             .map(|(id, name, raw)| ToolCall {
                 id,
                 name,
-                arguments: parse_tool_args_json(&raw),
+                arguments: parse_tool_args_json_with_reason(&raw, stop_reason.as_deref()),
             })
             .collect();
         LlmResponse {
@@ -1200,7 +1329,13 @@ impl AnthropicProvider {
             client,
             semaphore,
             vip_semaphore,
+            max_output_tokens: None,
         })
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
     }
 
     pub fn build_payload(request: &ChatRequest) -> Value {
@@ -1353,12 +1488,13 @@ impl LlmProvider for AnthropicProvider {
         true
     }
 
-    async fn complete(&self, request: ChatRequest) -> Result<LlmResponse> {
+    async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {
         let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
         let url = format!("{}/v1/messages", self.base_url);
+        request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
         let (status, text) = send_and_read_text_with_retry(&self.name, || {
             self.client
@@ -1387,7 +1523,7 @@ impl LlmProvider for AnthropicProvider {
 
     async fn complete_streaming(
         &self,
-        request: ChatRequest,
+        mut request: ChatRequest,
         on_delta: Option<DeltaCallback>,
     ) -> Result<LlmResponse> {
         if on_delta.is_none() {
@@ -1398,6 +1534,7 @@ impl LlmProvider for AnthropicProvider {
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
         let url = format!("{}/v1/messages", self.base_url);
+        request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let mut payload = Self::build_payload(&request);
         payload["stream"] = json!(true);
 
@@ -1502,6 +1639,7 @@ pub struct GeminiProvider {
     client: reqwest::Client,
     semaphore: Arc<Semaphore>,
     vip_semaphore: Arc<Semaphore>,
+    max_output_tokens: Option<u32>,
 }
 
 #[derive(Default)]
@@ -1654,7 +1792,13 @@ impl GeminiProvider {
             client,
             semaphore,
             vip_semaphore,
+            max_output_tokens: None,
         })
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
     }
 
     pub fn build_payload(request: &ChatRequest) -> Value {
@@ -1810,12 +1954,13 @@ impl LlmProvider for GeminiProvider {
         true
     }
 
-    async fn complete(&self, request: ChatRequest) -> Result<LlmResponse> {
+    async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {
         let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
         let url = format!("{}/models/{}:generateContent", self.base_url, request.model);
+        request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
         let (status, text) = send_and_read_text_with_retry(&self.name, || {
             let mut r = self.client.post(&url).json(&payload);
@@ -1844,7 +1989,7 @@ impl LlmProvider for GeminiProvider {
 
     async fn complete_streaming(
         &self,
-        request: ChatRequest,
+        mut request: ChatRequest,
         on_delta: Option<DeltaCallback>,
     ) -> Result<LlmResponse> {
         if on_delta.is_none() {
@@ -1858,6 +2003,7 @@ impl LlmProvider for GeminiProvider {
             "{}/models/{}:streamGenerateContent?alt=sse",
             self.base_url, request.model
         );
+        request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
 
         let emitted = Arc::new(AtomicBool::new(false));

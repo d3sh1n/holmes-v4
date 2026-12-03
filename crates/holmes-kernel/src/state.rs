@@ -577,6 +577,22 @@ impl CaseState {
                 }
                 self.executions.insert(record.id.clone(), record.clone());
                 self.fold_intel_execution(record, entry.actor);
+                if record.status == ExecutionStatus::Succeeded {
+                    // #91 Item 8: fold cross-Intent reuse count (`usage_count`) on crystallized tools.
+                    for tool in self.crystallized_tools.values_mut() {
+                        let rel = format!("tools/{}", tool.entrypoint.trim_start_matches('/'));
+                        if record.args_preview.contains(&rel) {
+                            let is_cross_intent = match (&record.intent_id, &tool.source_intent_id)
+                            {
+                                (Some(exec_int), Some(src_int)) => exec_int != src_int,
+                                _ => true,
+                            };
+                            if is_cross_intent {
+                                tool.usage_count = tool.usage_count.saturating_add(1);
+                            }
+                        }
+                    }
+                }
                 if let Some(observation) = &record.endpoint {
                     // Proxied script traffic is on the wire too, but under its own label.
                     let provenance = if record.tool.starts_with("proxy") {
@@ -688,8 +704,14 @@ impl CaseState {
                     self.artifacts.contains_key(&tool.content_hash),
                     "crystallized tool content_hash must be a registered artifact",
                 )?;
-                self.crystallized_tools
-                    .insert(tool.id.clone(), tool.clone());
+                let mut stored = tool.clone();
+                if let Some(prev) = self.crystallized_tools.get(&stored.id) {
+                    stored.usage_count = stored.usage_count.max(prev.usage_count);
+                    if stored.source_intent_id.is_none() {
+                        stored.source_intent_id = prev.source_intent_id.clone();
+                    }
+                }
+                self.crystallized_tools.insert(stored.id.clone(), stored);
             }
 
             Event::ChatMessageRecorded { message } => {
@@ -1060,12 +1082,20 @@ impl CaseState {
                 let prim_target = primitive.target.clone();
                 let mut stored = primitive.clone();
                 stored.recorded_at_revision = entry.revision;
+                if stored.invalidated {
+                    stored.verified = false;
+                }
+                let is_invalidated = stored.invalidated;
+                let is_verified = stored.verified;
                 self.primitives.insert(prim_id.clone(), stored);
+                if is_invalidated {
+                    return Ok(());
+                }
 
                 // --- REACTIVE GRAPH PROPAGATION (Gated Forward Message Passing) ---
                 // 1. Auto-bridge ONLY genuinely `Open` Gaps whose `required_capability` causally matches
-                //    `prim_kind` (only fall back to `prim_summary` when `prim_kind` is generic `custom`/`capability`
-                //    so unrelated primitives mentioning "ssoSessionId" or "proxy" in prose never re-trigger bridged gaps!).
+                //    `prim_kind` AND (for session/privilege/signer or unverified primitives) whose
+                //    target matches `prim_target` (`#91` Item 2).
                 let allow_summary_match =
                     matches!(prim_kind.as_str(), "custom" | "capability" | "general");
                 let consolidated = self.consolidated_host_set();
@@ -1075,6 +1105,22 @@ impl CaseState {
                         || (allow_summary_match
                             && capability_matches(&prim_summary, &gap.required_capability));
                     if !matched {
+                        continue;
+                    }
+                    let requires_target_match =
+                        crate::cognition::is_target_scoped_capability(&prim_kind)
+                            || crate::cognition::is_target_scoped_capability(
+                                &gap.required_capability,
+                            )
+                            || !is_verified;
+                    if requires_target_match
+                        && !crate::projection::primitive_matches_intent_target(
+                            &prim_target,
+                            &gap.target,
+                            &self.targets,
+                            &consolidated,
+                        )
+                    {
                         continue;
                     }
                     if gap.status == GapStatus::Open {
@@ -1169,6 +1215,82 @@ impl CaseState {
                                 },
                             );
                         }
+                    }
+                }
+            }
+
+            Event::PrimitiveInvalidated {
+                primitive_id,
+                reason,
+                artifact_hashes,
+            } => {
+                ensure(valid_id(primitive_id), "primitive_id is invalid")?;
+                ensure(
+                    valid_text(reason, MAX_SUMMARY_BYTES),
+                    "invalidation reason is invalid",
+                )?;
+                if !is_replay {
+                    ensure(
+                        !artifact_hashes.is_empty()
+                            && artifact_hashes.len() <= crate::MAX_ARTIFACT_REFS,
+                        "invalidate_primitive requires at least 1 evidence artifact_hash",
+                    )?;
+                    for h in artifact_hashes {
+                        ensure(valid_hash(h), "invalidation artifact hash is malformed")?;
+                        ensure(
+                            self.artifacts.contains_key(h),
+                            format!("invalidation cites unregistered artifact '{h}'"),
+                        )?;
+                    }
+                    ensure(
+                        self.primitives.contains_key(primitive_id),
+                        format!("unknown primitive '{primitive_id}'"),
+                    )?;
+                }
+                if let Some(prim) = self.primitives.get_mut(primitive_id) {
+                    prim.invalidated = true;
+                    prim.verified = false;
+                    prim.invalidated_reason = Some(reason.clone());
+                }
+                // Reverse Unbridging (#91 Item 3): detach `primitive_id` from every Gap; if a
+                // Bridged Gap has no remaining valid (`!invalidated`) primitive, reopen it!
+                let valid_prims: BTreeSet<String> = self
+                    .primitives
+                    .iter()
+                    .filter(|(_, p)| !p.invalidated)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for gap in self.gaps.values_mut() {
+                    if gap.bridged_by_primitive_ids.remove(primitive_id) {
+                        let still_supported = gap
+                            .bridged_by_primitive_ids
+                            .iter()
+                            .any(|pid| valid_prims.contains(pid));
+                        if !still_supported && gap.status == GapStatus::Bridged {
+                            gap.status = GapStatus::Open;
+                            gap.updated_at_revision = entry.revision;
+                        }
+                    }
+                }
+                // Auto-prune still-Open `int-autochain-*` intents synthesized solely from this
+                // invalidated primitive so Swarm Workers never burn tokens chasing ghosts.
+                for intent in self.intents.values_mut() {
+                    if intent.id.starts_with("int-autochain-")
+                        && intent.status == IntentStatus::Open
+                        && intent.source_primitive_ids.contains(primitive_id)
+                        && !intent
+                            .source_primitive_ids
+                            .iter()
+                            .any(|pid| pid != primitive_id && valid_prims.contains(pid))
+                    {
+                        intent.status = IntentStatus::Pruned;
+                        intent.prune_reason = Some(clip_utf8_state(
+                            &format!(
+                                "Auto-pruned: source primitive '{primitive_id}' invalidated ({reason})"
+                            ),
+                            MAX_SUMMARY_BYTES,
+                        ));
+                        intent.updated_at_revision = entry.revision;
                     }
                 }
             }
@@ -2427,6 +2549,9 @@ impl CaseState {
         }
         for req_cap in &intent.required_capabilities {
             let satisfied = self.primitives.values().any(|p| {
+                if p.invalidated {
+                    return false;
+                }
                 let allow_summary = matches!(p.kind.as_str(), "custom" | "capability" | "general");
                 let target_ok = intent.target.as_deref().is_none_or(|it| {
                     crate::projection::primitive_matches_intent_target(
@@ -2456,7 +2581,9 @@ impl CaseState {
 
         // 1. Forward Capability Message Passing from upstream Primitives.
         for pid in &intent.source_primitive_ids {
-            if let Some(prim) = self.primitives.get(pid) {
+            if let Some(prim) = self.primitives.get(pid)
+                && !prim.invalidated
+            {
                 score += if prim.verified { 24 } else { 14 };
             }
         }

@@ -527,7 +527,7 @@ impl MissionConfig {
             enable_swarm: true,
             enable_strategist: true,
             enable_proxy: false,
-            strategist_cadence_revisions: 18,
+            strategist_cadence_revisions: 36,
             max_lead_turns_per_message: 40,
             max_worker_turns_per_intent: 20,
             auto_verify_findings: true,
@@ -1062,7 +1062,7 @@ impl MissionEngine {
 /// Multiple `HostPort` targets on the same host are consolidated into a single
 /// unified host-level intent so multi-service targets (e.g. AD domain controllers)
 /// share one coherent `ScopedContextLens` instead of fragmenting by port.
-fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
+pub(crate) fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
     let state = broker.store().read_arc()?;
     if !state.intents.is_empty() {
         return Ok(());
@@ -1707,7 +1707,7 @@ async fn run_lead_loop(
                 messages: history.clone(),
                 tools: tools.clone(),
                 temperature: Some(0.2),
-                max_tokens: Some(8192),
+                max_tokens: Some(16384),
             };
             let _vip_guard = VipInflightGuard::new();
             let resp = match crate::provider::with_vip_llm_priority(
@@ -1952,7 +1952,7 @@ async fn run_lead_loop(
                     messages: history.clone(),
                     tools: Vec::new(),
                     temperature: Some(0.2),
-                    max_tokens: Some(4096),
+                    max_tokens: Some(8192),
                 };
                 let _vip = VipInflightGuard::new();
                 if let Ok(Ok(settle_resp)) = tokio::time::timeout(
@@ -2654,7 +2654,7 @@ async fn run_swarm_worker(
                     messages: messages.clone(),
                     tools: tools.clone(),
                     temperature: Some(0.2),
-                    max_tokens: Some(8192),
+                    max_tokens: Some(16384),
                 })
                 .await
             {
@@ -2924,7 +2924,7 @@ async fn run_swarm_worker(
                         messages: messages.clone(),
                         tools: settle_tools.clone(),
                         temperature: Some(0.1),
-                        max_tokens: Some(4096),
+                        max_tokens: Some(8192),
                     })
                     .await
                 {
@@ -3443,6 +3443,8 @@ pub(crate) fn strategist_cognitive_signature(state: &holmes_kernel::CaseState) -
         id.hash(&mut h);
         prim.kind.hash(&mut h);
         prim.target.hash(&mut h);
+        prim.verified.hash(&mut h);
+        prim.invalidated.hash(&mut h);
     }
     for (id, gap) in &state.gaps {
         id.hash(&mut h);
@@ -3730,38 +3732,70 @@ pub(crate) fn build_strategist_compact_digest(
             })
         })
         .collect();
-    let prims: Vec<serde_json::Value> = state
+    let mut active_prims: Vec<&holmes_kernel::Primitive> = state
         .primitives
         .values()
-        .rev()
-        .take(32)
-        .collect::<Vec<_>>()
+        .filter(|p| !p.invalidated)
+        .collect();
+    active_prims.sort_by(|a, b| {
+        b.verified
+            .cmp(&a.verified)
+            .then_with(|| b.recorded_at_revision.cmp(&a.recorded_at_revision))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let prims: Vec<serde_json::Value> = active_prims
         .into_iter()
-        .rev()
+        .take(32)
         .map(|p| {
             json!({
                 "id": p.id,
                 "kind": p.kind,
                 "target": p.target,
+                "verified": p.verified,
                 "summary": preview_chars(&p.summary, 140),
             })
         })
         .collect();
-    let tools: Vec<String> = state
-        .crystallized_tools
-        .values()
+    let mut sorted_tools: Vec<&holmes_kernel::CrystallizedTool> =
+        state.crystallized_tools.values().collect();
+    sorted_tools.sort_by(|a, b| {
+        b.usage_count
+            .cmp(&a.usage_count)
+            .then_with(|| b.verified.cmp(&a.verified))
+            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let tools: Vec<String> = sorted_tools
+        .into_iter()
         .take(24)
-        .map(|t| format!("{} ({})", t.id, t.entrypoint))
+        .map(|t| {
+            if t.usage_count > 0 {
+                format!("{} ({}, reused={}x)", t.id, t.entrypoint, t.usage_count)
+            } else {
+                format!("{} ({})", t.id, t.entrypoint)
+            }
+        })
         .collect();
-    let dead_ends: Vec<String> = state
-        .dead_ends
-        .values()
+    let mut sorted_dead_ends: Vec<&holmes_kernel::DeadEnd> = state.dead_ends.values().collect();
+    sorted_dead_ends.sort_by(|a, b| {
+        b.recorded_at_revision
+            .cmp(&a.recorded_at_revision)
+            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+    let dead_ends: Vec<String> = sorted_dead_ends
+        .into_iter()
         .take(16)
         .map(|d| format!("{}: {}", d.fingerprint, preview_chars(&d.reason, 90)))
         .collect();
-    let assets: Vec<String> = state
-        .discovered_assets
-        .values()
+    let mut sorted_assets: Vec<&holmes_kernel::DiscoveredAsset> =
+        state.discovered_assets.values().collect();
+    sorted_assets.sort_by(|a, b| {
+        b.discovered_at_revision
+            .cmp(&a.discovered_at_revision)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let assets: Vec<String> = sorted_assets
+        .into_iter()
         .take(16)
         .map(|a| format!("{} [{:?}]", a.id, a.status))
         .collect();
@@ -3784,7 +3818,7 @@ pub(crate) fn build_strategist_compact_digest(
         let auth_roles_count = state
             .primitives
             .values()
-            .filter(|p| p.kind.eq_ignore_ascii_case("auth_session"))
+            .filter(|p| !p.invalidated && p.kind.eq_ignore_ascii_case("auth_session"))
             .count();
         digest["cognition_models"] = json!({
             "product_models": state.product_models.len(),
@@ -3801,6 +3835,65 @@ pub(crate) fn build_strategist_compact_digest(
     digest.to_string()
 }
 
+fn active_primitive_count(state: &holmes_kernel::CaseState) -> usize {
+    state.primitives.values().filter(|p| !p.invalidated).count()
+}
+
+fn operator_chat_cursor(state: &holmes_kernel::CaseState) -> usize {
+    state
+        .chat_messages
+        .iter()
+        .filter(|m| m.role == ChatRole::Operator)
+        .count()
+}
+
+/// Pure gating helper for Strategist queue backpressure & StallGuard quiescence (`#91` Item 7).
+pub(crate) fn should_suppress_strategist_wakeup(
+    state: &holmes_kernel::CaseState,
+    stall_guard_enabled: bool,
+    seen_operator_msg_count: usize,
+    last_goal_scheduled_rev: u64,
+    last_prim_count: usize,
+) -> bool {
+    let worker_cap = state.policy.max_concurrent_workers.clamp(1, 16);
+    let open_ready_count = state
+        .intents
+        .values()
+        .filter(|i| i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
+        .count();
+    let new_prim_hit = active_primitive_count(state) > last_prim_count;
+    let new_op_directive = operator_chat_cursor(state) > seen_operator_msg_count;
+    let has_unscheduled_goal = state.goals.values().any(|g| {
+        matches!(
+            g.status,
+            holmes_kernel::GoalStatus::Open | holmes_kernel::GoalStatus::InProgress
+        ) && (g.updated_at_revision > last_goal_scheduled_rev || open_ready_count == 0)
+            && !state.intents.values().any(|i| {
+                matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                    && (i.goal_id.as_deref() == Some(g.id.as_str())
+                        || i.description.contains(&g.id)
+                        || i.title.contains(&g.id))
+            })
+    });
+    if open_ready_count >= (worker_cap as usize).saturating_mul(2)
+        && !has_unscheduled_goal
+        && !new_prim_hit
+        && !new_op_directive
+    {
+        return true;
+    }
+    if stall_guard_enabled
+        && state
+            .intents
+            .values()
+            .any(crate::stall_guard::is_guard_parked)
+        && !new_op_directive
+    {
+        return true;
+    }
+    false
+}
+
 async fn run_async_strategist(
     executor: ToolExecutor,
     config: MissionConfig,
@@ -3812,9 +3905,14 @@ async fn run_async_strategist(
     let broker = executor.broker().clone();
     let initial_state = broker.store().read_arc().ok();
     let mut last_reviewed_rev = initial_state.as_ref().map(|s| s.revision).unwrap_or(0);
+    let mut last_goal_scheduled_rev = last_reviewed_rev;
     let mut last_prim_count = initial_state
         .as_ref()
-        .map(|s| s.primitives.len())
+        .map(|s| active_primitive_count(s))
+        .unwrap_or(0);
+    let mut seen_operator_msg_count = initial_state
+        .as_ref()
+        .map(|s| operator_chat_cursor(s))
         .unwrap_or(0);
     let mut last_cog_sig = initial_state
         .as_ref()
@@ -3825,7 +3923,7 @@ async fn run_async_strategist(
         .map(|s| s.len())
         .unwrap_or(0);
     drop(initial_state);
-    let mut last_run_at = Instant::now() - Duration::from_secs(30);
+    let mut last_run_at = Instant::now() - Duration::from_secs(60);
     let mut consecutive_strat_errors = 0u32;
     let cadence = config.strategist_cadence_revisions.max(1);
     let ctx = ToolContext {
@@ -3858,8 +3956,9 @@ async fn run_async_strategist(
             last_reviewed_rev = state.revision;
             continue;
         }
+        let cur_active_prims = active_primitive_count(&state);
         let graph_non_trivial = cur_recon_len > 0
-            || !state.primitives.is_empty()
+            || cur_active_prims > 0
             || !state.gaps.is_empty()
             || !state.discovered_assets.is_empty()
             || !state.dead_ends.is_empty()
@@ -3878,8 +3977,11 @@ async fn run_async_strategist(
             continue;
         }
 
-        let cadence_hit = state.revision >= last_reviewed_rev.saturating_add(cadence);
-        let new_prim_hit = state.primitives.len() > last_prim_count;
+        let cur_op_cursor = operator_chat_cursor(&state);
+        let new_op_directive = cur_op_cursor > seen_operator_msg_count;
+        let cadence_hit = state.revision >= last_reviewed_rev.saturating_add(cadence)
+            && (new_op_directive || last_run_at.elapsed() >= Duration::from_secs(30));
+        let new_prim_hit = cur_active_prims > last_prim_count;
         let ready_count = state
             .next_claimable_intents("strategist-probe", now_ms(), 1)
             .len();
@@ -3907,58 +4009,29 @@ async fn run_async_strategist(
                 .values()
                 .any(|g| g.status == holmes_kernel::GapStatus::Open);
         // Immediate Anti-Stall wakeup on frontier starvation (`active_or_claimed == 0` while
-        // Exhausted intents or unmet Goals remain), Parked harvest, OR new capability breakthrough!
+        // Exhausted intents or unmet Goals remain), new Operator directive, Parked harvest,
+        // OR new capability breakthrough!
+        let min_reactive_cooldown = if new_op_directive {
+            Duration::from_secs(1)
+        } else if active_or_claimed == 0 {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(30)
+        };
         let reactive_wakeup = state.revision > last_reviewed_rev
-            && last_run_at.elapsed() >= Duration::from_secs(8)
-            && (new_prim_hit
+            && last_run_at.elapsed() >= min_reactive_cooldown
+            && (new_op_directive
+                || new_prim_hit
                 || (ready_count == 0 && has_unresolved_graph)
                 || (active_or_claimed == 0 && has_exhausted_or_unmet_goals));
 
-        let worker_cap = state.policy.max_concurrent_workers.clamp(1, 16);
-        let open_ready_count = state
-            .intents
-            .values()
-            .filter(|i| i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
-            .count();
-        let has_unscheduled_goal = state.goals.values().any(|g| {
-            matches!(
-                g.status,
-                holmes_kernel::GoalStatus::Open | holmes_kernel::GoalStatus::InProgress
-            ) && !state.intents.values().any(|i| {
-                matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
-                    && (i.description.contains(&g.id) || i.title.contains(&g.id))
-            })
-        });
-        let new_op_directive = state
-            .chat_messages
-            .iter()
-            .rev()
-            .take(2)
-            .any(|m| m.role == ChatRole::Operator);
-
-        // ARTEX Queue Backpressure Law: when ready `Open` intents already saturate `2 * worker_cap`
-        // (and no unmet Operator Goal or new capability breakthrough requires immediate scheduling),
-        // let the Swarm Worker pool drain the existing queue instead of bloating to 60+ intents!
-        if open_ready_count >= (worker_cap as usize).saturating_mul(2)
-            && !has_unscheduled_goal
-            && !new_prim_hit
-            && !new_op_directive
-        {
-            last_reviewed_rev = state.revision;
-            last_cog_sig = cur_cog_sig;
-            last_recon_len = cur_recon_len;
-            continue;
-        }
-
-        // Zero-token StallGuard quiescence: while the queue is parked by StallGuard and no new
-        // Operator directive has arrived, do not wake Strategist to burn strong-model tokens.
-        if config.ablation.stall_guard
-            && state
-                .intents
-                .values()
-                .any(crate::stall_guard::is_guard_parked)
-            && !new_op_directive
-        {
+        if should_suppress_strategist_wakeup(
+            &state,
+            config.ablation.stall_guard,
+            seen_operator_msg_count,
+            last_goal_scheduled_rev,
+            last_prim_count,
+        ) {
             last_reviewed_rev = state.revision;
             last_cog_sig = cur_cog_sig;
             last_recon_len = cur_recon_len;
@@ -3970,8 +4043,6 @@ async fn run_async_strategist(
         }
         strategist_inflight.fetch_add(1, Ordering::SeqCst);
         let _strat_guard = InFlightGuard(Arc::clone(&strategist_inflight));
-        let candidate_rev = state.revision;
-        let candidate_prim_count = state.primitives.len();
         last_run_at = Instant::now();
 
         let compact_digest = build_strategist_compact_digest(
@@ -4212,10 +4283,17 @@ async fn run_async_strategist(
             }
         }
         if strat_call_succeeded {
-            last_reviewed_rev = candidate_rev;
-            last_prim_count = candidate_prim_count;
-            last_cog_sig = cur_cog_sig;
-            last_recon_len = cur_recon_len;
+            let post_state = broker.store().read_arc().unwrap_or(state);
+            last_reviewed_rev = post_state.revision;
+            last_goal_scheduled_rev = post_state.revision;
+            last_prim_count = active_primitive_count(&post_state);
+            seen_operator_msg_count = operator_chat_cursor(&post_state);
+            last_cog_sig = strategist_cognitive_signature(&post_state);
+            last_recon_len = broker
+                .fs_read("RECON_STATE.md", None, None)
+                .map(|s| s.len())
+                .unwrap_or(cur_recon_len);
+            last_run_at = Instant::now();
         } else {
             // Keep `last_reviewed_rev` / `last_cog_sig` at their prior baseline so a transient
             // timeout or 429/5xx is retried with bounded exponential backoff instead of leaving
@@ -5007,7 +5085,7 @@ async fn run_curator_pass_internal(
                 messages: messages.clone(),
                 tools: tools.clone(),
                 temperature: Some(0.2),
-                max_tokens: Some(8192),
+                max_tokens: Some(16384),
             };
 
             let primary_res = {
@@ -5063,7 +5141,7 @@ async fn run_curator_pass_internal(
                             messages: messages.clone(),
                             tools: tools.clone(),
                             temperature: Some(0.2),
-                            max_tokens: Some(8192),
+                            max_tokens: Some(16384),
                         };
                         let fb_res = {
                             let _vip = VipInflightGuard::new();

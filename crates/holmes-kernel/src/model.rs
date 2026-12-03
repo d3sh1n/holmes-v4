@@ -2283,6 +2283,12 @@ pub struct CrystallizedTool {
     pub created_at_ms: u64,
     #[serde(default)]
     pub verified: bool,
+    /// Optional Intent ID where this tool was originally crystallized (`#91` quota & reuse tracking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_intent_id: Option<String>,
+    /// Number of cross-Intent reuses folded from the execution ledger (`#91`).
+    #[serde(default)]
+    pub usage_count: u32,
 }
 
 impl CrystallizedTool {

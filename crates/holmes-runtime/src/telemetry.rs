@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::Engine as _;
 use holmes_kernel::{ActorRole, CaseStore, DeadEnd, Gap, GapStatus, Primitive};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -259,9 +260,11 @@ pub fn harvest_http_telemetry(
     }
 
     // Gate 1: Forward `auth_session` Primitive ONLY on genuine authentication / token-issuance
-    // exchanges (never on anonymous homepage `GET /`, `GET /login` form renders, or CSRF/locale cookies).
+    // exchanges (never on anonymous homepage `GET /`, `GET /login` form renders, failed login
+    // password enumerations, or Flask `itsdangerous` `eyJ...` CSRF cookies — `#91` Item 1).
     if (200..400).contains(&status)
         && !set_cookies.is_empty()
+        && !is_anonymous_or_failed_auth_response(status, headers, body_preview)
         && let Some(art_hash) = artifact_hash.filter(|h| h.len() == 64)
     {
         let method_upper = method.trim().to_ascii_uppercase();
@@ -310,7 +313,7 @@ pub fn harvest_http_telemetry(
                 {
                     return None;
                 }
-                if val.starts_with("eyJ") && val.matches('.').count() == 2 && val.len() >= 32 {
+                if is_genuine_auth_jwt(val) {
                     has_jwt_cookie = true;
                 }
                 if ["sess", "sid", "token", "jwt", "sso", "auth"]
@@ -325,6 +328,8 @@ pub fn harvest_http_telemetry(
             .collect();
         if !auth_cookies.is_empty() && (is_mutating_auth || is_sso_callback_get || has_jwt_cookie) {
             let prim_id = format!("auto-prim-auth-{host_slug}");
+            // Keep `contains_key` even on invalidated primitives so revoked `auto-prim-auth-*`
+            // are NEVER re-minted on subsequent traffic to the same host (`#91` Item 3).
             if !state.primitives.contains_key(&prim_id) {
                 let _ = store.record_primitive(
                     actor,
@@ -342,7 +347,11 @@ pub fn harvest_http_telemetry(
                         conditions: Vec::new(),
                         artifact_hashes: [art_hash.to_string()].into(),
                         reusable_tool_id: None,
-                        verified: true,
+                        // Passive telemetry stays unverified (`verified: false`) so it scopes
+                        // strictly to its own origin until proven (`#91` Item 1).
+                        verified: false,
+                        invalidated: false,
+                        invalidated_reason: None,
                         recorded_at_revision: 0,
                     },
                 );
@@ -369,7 +378,8 @@ pub fn harvest_http_telemetry(
         .any(|p| path_lc.contains(p));
         if is_interesting {
             let has_auth_prim = state.primitives.values().any(|p| {
-                p.target.eq_ignore_ascii_case(&origin)
+                !p.invalidated
+                    && p.target.eq_ignore_ascii_case(&origin)
                     && holmes_kernel::capability_matches(&p.kind, "auth_session")
             });
             if !has_auth_prim {
@@ -407,4 +417,195 @@ pub fn harvest_http_telemetry(
         waf_warning,
         soft_404_hint,
     }
+}
+
+fn decode_b64_segment(seg: &str) -> Option<Vec<u8>> {
+    let trimmed = seg.trim().trim_end_matches('=');
+    if trimmed.is_empty() {
+        return None;
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .ok()
+}
+
+/// Verify that a cookie value is a genuine signed JWT carrying identity/session/expiry claims,
+/// rejecting Flask `itsdangerous` signed CSRF cookies (`eyJ... . timestamp . sig`) and anonymous
+/// visitor tokens (`#91` Item 1).
+pub(crate) fn is_genuine_auth_jwt(token: &str) -> bool {
+    if token.len() < 32 {
+        return false;
+    }
+    let mut parts = token.split('.');
+    let (Some(h_b64), Some(p_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if h_b64.is_empty() || p_b64.is_empty() || sig_b64.is_empty() {
+        return false;
+    }
+    let Some(hdr_bytes) = decode_b64_segment(h_b64) else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(hdr)) =
+        serde_json::from_slice::<serde_json::Value>(&hdr_bytes)
+    else {
+        return false;
+    };
+    let Some(alg) = hdr.get("alg").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if alg.trim().is_empty() || alg.trim().eq_ignore_ascii_case("none") {
+        return false;
+    }
+
+    let Some(payload_bytes) = decode_b64_segment(p_b64) else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(claims)) =
+        serde_json::from_slice::<serde_json::Value>(&payload_bytes)
+    else {
+        return false;
+    };
+
+    for id_key in ["sub", "user", "username", "preferred_username", "role"] {
+        if let Some(v) = claims.get(id_key).and_then(serde_json::Value::as_str) {
+            let lc = v.trim().to_ascii_lowercase();
+            if lc.is_empty() || matches!(lc.as_str(), "anonymous" | "anon" | "guest" | "none") {
+                return false;
+            }
+        }
+    }
+
+    let has_identity_claim = [
+        "sub",
+        "uid",
+        "user",
+        "user_id",
+        "userid",
+        "username",
+        "email",
+        "preferred_username",
+        "account",
+        "tenant",
+        "role",
+        "roles",
+        "scope",
+        "scp",
+        "sid",
+        "session_id",
+        "jti",
+    ]
+    .iter()
+    .any(|k| match claims.get(*k) {
+        Some(serde_json::Value::Null) | None => false,
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
+        Some(_) => true,
+    });
+    if claims.get("_fresh") == Some(&serde_json::Value::Bool(false)) && !has_identity_claim {
+        return false;
+    }
+    let has_only_csrf = !has_identity_claim
+        && (claims.contains_key("csrf_token")
+            || claims.contains_key("_csrf")
+            || claims.contains_key("csrf"));
+    if has_only_csrf {
+        return false;
+    }
+
+    has_identity_claim
+        || claims
+            .get("exp")
+            .and_then(serde_json::Value::as_i64)
+            .is_some()
+}
+
+/// Filter out HTTP responses that explicitly indicate an unauthenticated / failed login state
+/// even when the server returns `200 OK` or `302` alongside a container `Set-Cookie: JSESSIONID=...`
+/// (`#91` Item 1).
+pub(crate) fn is_anonymous_or_failed_auth_response(
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    body_preview: &str,
+) -> bool {
+    for (k, v) in headers {
+        let kl = k.trim().to_ascii_lowercase();
+        let vt = v.trim();
+        match kl.as_str() {
+            "x-ausername" => {
+                let vl = vt.to_ascii_lowercase();
+                if matches!(vl.as_str(), "anonymous" | "anon" | "guest" | "") {
+                    return true;
+                }
+            }
+            "x-seraph-loginreason" => {
+                let vu = vt.to_ascii_uppercase();
+                if vu.contains("AUTHENTICATED_FAILED")
+                    || vu.contains("AUTHENTICATION_DENIED")
+                    || vu == "OUT"
+                {
+                    return true;
+                }
+            }
+            "www-authenticate" if !vt.is_empty() => {
+                return true;
+            }
+            "location" if (300..400).contains(&status) => {
+                let vl = vt.to_ascii_lowercase();
+                let is_login_redir = vl.contains("/login") || vl.contains("/signin");
+                let has_err_marker = vl.contains("error")
+                    || vl.contains("fail")
+                    || vl.contains("invalid")
+                    || vl.contains("denied")
+                    || vl.contains("violation");
+                if is_login_redir && has_err_marker {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if (200..300).contains(&status) {
+        let body_lc = body_preview.to_ascii_lowercase();
+        if body_lc.contains("<input")
+            && (body_lc.contains("type=\"password\"")
+                || body_lc.contains("type='password'")
+                || body_lc.contains("type=password"))
+        {
+            return true;
+        }
+        let trimmed = body_preview.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(serde_json::Value::Object(obj)) =
+                serde_json::from_str::<serde_json::Value>(trimmed)
+            {
+                let has_token = ["token", "access_token", "id_token", "session", "jwt"]
+                    .iter()
+                    .any(|k| match obj.get(*k) {
+                        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                        Some(serde_json::Value::Object(m)) => !m.is_empty(),
+                        _ => false,
+                    });
+                if !has_token {
+                    if obj.get("authenticated") == Some(&serde_json::Value::Bool(false))
+                        || obj.get("isAuthenticated") == Some(&serde_json::Value::Bool(false))
+                        || obj.get("loginFailed") == Some(&serde_json::Value::Bool(true))
+                        || obj.get("success") == Some(&serde_json::Value::Bool(false))
+                        || obj
+                            .get("errorMessages")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|a| !a.is_empty())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
 }

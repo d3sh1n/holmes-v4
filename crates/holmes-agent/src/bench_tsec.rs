@@ -883,7 +883,7 @@ impl TsecRunnerConfig {
             workers_per_challenge: 2,
             max_lead_turns_per_message: 60,
             max_worker_turns_per_intent: 25,
-            strategist_cadence_revisions: 18,
+            strategist_cadence_revisions: 36,
             enable_swarm: true,
             enable_strategist: true,
             enable_proxy: true,

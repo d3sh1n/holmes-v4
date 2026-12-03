@@ -2727,7 +2727,7 @@ pub async fn run_one(
         enable_swarm: true,
         enable_strategist: cfg.enable_strategist,
         enable_proxy: cfg.enable_proxy,
-        strategist_cadence_revisions: 18,
+        strategist_cadence_revisions: 36,
         max_lead_turns_per_message: 12,
         max_worker_turns_per_intent: cfg.max_turns_per_intent.max(1),
         auto_verify_findings: true,
@@ -3307,6 +3307,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         default_model: "scripted-model".into(),
         fast_model: None,
         web_intel: None,
+        max_output_tokens: None,
     };
     let work = self_check_dir("wire");
     let cfg = EvalConfig {

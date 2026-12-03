@@ -38,6 +38,7 @@ pub use cognition::{
     HypothesisStatus, ImplementationAssumption, Intent, IntentAffinity, IntentKind, IntentStatus,
     Invariant, NoteKind, Primitive, ProductModel, ProductModelEntry, ProductModelEntryKind,
     RequirementSource, StaleReference, VersionedObject, VersionedObjectRef, capability_matches,
+    is_target_scoped_capability,
 };
 pub use events::{Event, LedgerEntry};
 pub use mind_palace::{
