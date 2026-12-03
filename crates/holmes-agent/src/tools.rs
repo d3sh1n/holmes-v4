@@ -4664,44 +4664,7 @@ fn compact_coverage_node(node: &EndpointCoverageNode) -> Value {
 }
 
 fn is_weak_structural_bac_needle(raw: &str) -> bool {
-    let t = raw.trim();
-    if t.is_empty() {
-        return false;
-    }
-    if t.len() < 3 || matches!(t, "{}" | "[]" | "true" | "false" | "null") {
-        return true;
-    }
-    let no_colon = t.trim_end_matches(':').trim();
-    if let Some(inner) = no_colon.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-        && !inner.is_empty()
-        && inner.len() <= 24
-        && inner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && matches!(
-            inner.to_ascii_lowercase().as_str(),
-            "id" | "email"
-                | "name"
-                | "data"
-                | "user"
-                | "users"
-                | "org"
-                | "orgid"
-                | "org_id"
-                | "project"
-                | "projects"
-                | "status"
-                | "ok"
-                | "success"
-                | "items"
-                | "result"
-                | "error"
-                | "message"
-        )
-    {
-        return true;
-    }
-    false
+    holmes_kernel::is_weak_structural_bac_needle(raw)
 }
 
 fn validate_http_replay_truth_gate_precheck(
@@ -7237,7 +7200,8 @@ async fn execute_web_surface_probe(
     )
     .unwrap();
 
-    const MAX_BUNDLE_SCAN_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_BUNDLE_SCAN_BYTES: usize = 5 * 1024 * 1024;
+    const MAX_TOTAL_CORPUS_BYTES: usize = 6 * 1024 * 1024;
     const MAX_INLINE_SOURCEMAP_BUDGET: usize = 512 * 1024;
 
     let mut combined_corpus =
@@ -7330,8 +7294,11 @@ async fn execute_web_surface_probe(
                     load_http_artifact_body(broker, &js_res.artifact_hash, MAX_BUNDLE_SCAN_BYTES)
                         .unwrap_or_else(|| js_res.body_preview.clone());
                 let non_vendor_js = strip_webpack_vendor_eval_lines(&js_body);
-                combined_corpus.push('\n');
-                combined_corpus.push_str(&non_vendor_js);
+                if combined_corpus.len() < MAX_TOTAL_CORPUS_BYTES {
+                    let remain = MAX_TOTAL_CORPUS_BYTES - combined_corpus.len();
+                    combined_corpus.push('\n');
+                    combined_corpus.push_str(&clip_utf8_bytes(&non_vendor_js, remain));
+                }
 
                 if inline_sourcemap_budget > 0 {
                     let inline_maps =
@@ -7468,8 +7435,11 @@ async fn execute_web_surface_probe(
                     load_http_artifact_body(broker, &ch_res.artifact_hash, MAX_BUNDLE_SCAN_BYTES)
                         .unwrap_or_else(|| ch_res.body_preview.clone());
                 let non_vendor_ch = strip_webpack_vendor_eval_lines(&ch_body);
-                combined_corpus.push('\n');
-                combined_corpus.push_str(&non_vendor_ch);
+                if combined_corpus.len() < MAX_TOTAL_CORPUS_BYTES {
+                    let remain = MAX_TOTAL_CORPUS_BYTES - combined_corpus.len();
+                    combined_corpus.push('\n');
+                    combined_corpus.push_str(&clip_utf8_bytes(&non_vendor_ch, remain));
+                }
                 if inline_sourcemap_budget > 0 {
                     let inline_maps =
                         extract_inline_sourcemap_sources(&ch_body, &mut inline_sourcemap_budget);
@@ -7501,29 +7471,25 @@ async fn execute_web_surface_probe(
     }
 
     // Harvest concrete HTTP verb + route + body parameter / enum hints + call-site target origin
-    // from JS & SourceMap call sites, and join detected frontend API base prefixes (`#85`, `#86`, `#87`).
+    // from JS & SourceMap call sites, and append detected frontend API base prefixes (`#85`, `#86`, `#87`, `#89`).
     let detected_api_prefixes = extract_api_base_prefixes(&combined_corpus);
     let (_, declared_base_origins) = extract_declared_api_base_origins(&combined_corpus);
     let raw_contracts = extract_frontend_api_contracts(&combined_corpus);
-    let raw_unprefixed_templates: BTreeSet<String> = if detected_api_prefixes.is_empty() {
-        BTreeSet::new()
-    } else {
-        raw_contracts
-            .iter()
-            .filter(|c| !is_already_api_prefixed_route(&c.path))
-            .map(|c| endpoint_path_template(&c.path))
-            .collect()
-    };
     let api_contracts = expand_contracts_with_api_prefixes(raw_contracts, &detected_api_prefixes);
-    let contract_templates: BTreeSet<String> = api_contracts
-        .iter()
-        .map(|c| endpoint_path_template(&c.path))
-        .collect();
-    if !raw_unprefixed_templates.is_empty() {
-        api_routes.retain(|r| !raw_unprefixed_templates.contains(&endpoint_path_template(r)));
+    if !detected_api_prefixes.is_empty() {
+        let base_routes: Vec<String> = api_routes.iter().cloned().collect();
+        for r in base_routes {
+            if !is_already_api_prefixed_route(&r) {
+                for prefix in &detected_api_prefixes {
+                    if api_routes.len() < 192 {
+                        api_routes.insert(format!("{prefix}{r}"));
+                    }
+                }
+            }
+        }
     }
     for c in &api_contracts {
-        if api_routes.len() < 160 {
+        if api_routes.len() < 192 {
             api_routes.insert(c.path.clone());
         }
     }
@@ -7644,33 +7610,40 @@ async fn execute_web_surface_probe(
         }
     };
 
-    // Declaration-first origin binding (`#87` Item 4.1):
-    // - Contracts bound via explicit URL or `baseURL` / `BASE_URL` register ONLY to that target origin
-    //   (when in scope), never creating ghost `unprobed` duplicates on the static frontend origin;
-    // - Unbound relative contracts register ONLY to `origin_str` (never bulk-fanned out across all
-    //   companion origins).
-    let default_route_origin = if in_scope_declared_bases.len() == 1 {
-        in_scope_declared_bases[0].as_str()
-    } else {
-        origin_str.as_str()
-    };
+    // Declaration-first origin binding (`#87` Item 4.1, `#89.5d`):
+    // - Contracts bound via explicit URL, `${BASE_URL}`, or HTTP client wrapper (`axios`/`fetcher`/`apiFetch`)
+    //   register ONLY to that target origin (when in scope);
+    // - Bare browser `fetch("/...")` and frontend-local routes (`target_origin == None`) stay on `origin_str`
+    //   instead of being hijacked onto an external API host!
+    let contract_templates: BTreeSet<String> = api_contracts
+        .iter()
+        .map(|c| endpoint_path_template(&c.path))
+        .collect();
     for contract in &api_contracts {
         let dest_orig = contract
             .target_origin
             .as_deref()
             .filter(|o| is_in_scope_origin(o))
-            .unwrap_or(default_route_origin);
+            .unwrap_or(origin_str.as_str());
         push_discovered(dest_orig, &contract.method, &contract.path);
     }
     for route in &api_routes {
-        if contract_templates.contains(&endpoint_path_template(route)) {
+        let tmpl = endpoint_path_template(route);
+        if contract_templates.contains(&tmpl) {
             continue;
         }
-        push_discovered(
-            default_route_origin,
-            EndpointCoverageNode::DISCOVERED_METHOD,
-            route,
-        );
+        let is_fe_local = route.starts_with("/_next/") || route.starts_with("/__nextjs");
+        let matches_api_prefix = !is_fe_local
+            && !detected_api_prefixes.is_empty()
+            && detected_api_prefixes
+                .iter()
+                .any(|p| route == p || route.starts_with(&format!("{p}/")));
+        let route_dest = if matches_api_prefix && in_scope_declared_bases.len() == 1 {
+            in_scope_declared_bases[0].as_str()
+        } else {
+            origin_str.as_str()
+        };
+        push_discovered(route_dest, EndpointCoverageNode::DISCOVERED_METHOD, route);
     }
     if !discovered.is_empty() {
         let _ = broker.store().append_latest(
@@ -7705,7 +7678,7 @@ async fn execute_web_surface_probe(
                 .target_origin
                 .as_deref()
                 .filter(|o| is_in_scope_origin(o))
-                .unwrap_or(default_route_origin);
+                .unwrap_or(origin_str.as_str());
             json!({
                 "method": c.method,
                 "path": c.path,
@@ -8326,7 +8299,7 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
     .unwrap();
     // 2. `fetch/fetcher/apiFetch/request("/route", { ... method: "POST" ... })`
     let fetch_re = regex::Regex::new(
-        r#"(?i)\b(?:fetch|fetcher|apiFetch|request)\s*\(\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`]\s*,\s*\{"#,
+        r#"(?i)\b(fetch|fetcher|apiFetch|request)\s*\(\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#]{1,180})["'`]\s*,\s*\{"#,
     )
     .unwrap();
     let method_prop_re =
@@ -8346,7 +8319,11 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
     )
     .unwrap();
 
-    let infer_origin = |match_start: usize, route_raw: &str| -> Option<String> {
+    let infer_origin = |match_start: usize,
+                        route_raw: &str,
+                        norm_path: &str,
+                        uses_client_wrapper: bool|
+     -> Option<String> {
         let trimmed = route_raw.trim();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             return holmes_kernel::normalize_web_origin_url(trimmed);
@@ -8359,6 +8336,12 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
             if let Some(orig) = var_origins.get(ident) {
                 return Some(orig.clone());
             }
+        }
+        if norm_path.starts_with("/_next/") || norm_path.starts_with("/__nextjs") {
+            return None;
+        }
+        if !uses_client_wrapper {
+            return None;
         }
         let mut ctx_start = match_start.saturating_sub(320);
         while ctx_start > 0 && !corpus.is_char_boundary(ctx_start) {
@@ -8382,7 +8365,11 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
 
     let mut merged: BTreeMap<(String, String, Option<String>), FrontendApiContract> =
         BTreeMap::new();
-    let mut record = |match_start: usize, method_raw: &str, route_raw: &str, tail_window: &str| {
+    let mut record = |match_start: usize,
+                      method_raw: &str,
+                      route_raw: &str,
+                      tail_window: &str,
+                      uses_client_wrapper: bool| {
         let method = method_raw.to_ascii_uppercase();
         if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
             return;
@@ -8390,7 +8377,7 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
         let Some(path) = normalize_discovered_route(route_raw) else {
             return;
         };
-        let target_origin = infer_origin(match_start, route_raw);
+        let target_origin = infer_origin(match_start, route_raw, &path, uses_client_wrapper);
         let template = endpoint_path_template(&path);
         let key = (method.clone(), template, target_origin.clone());
         if merged.len() >= 128 && !merged.contains_key(&key) {
@@ -8424,16 +8411,25 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
             } else {
                 r.as_str().to_string()
             };
-            record(full.start(), m.as_str(), &route, safe_tail(full.end(), 360));
+            record(
+                full.start(),
+                m.as_str(),
+                &route,
+                safe_tail(full.end(), 360),
+                true,
+            );
         }
     }
     for cap in fetch_re.captures_iter(corpus) {
-        if let (Some(full), Some(r)) = (cap.get(0), cap.get(1)) {
+        if let (Some(full), Some(callee), Some(r)) = (cap.get(0), cap.get(1), cap.get(2)) {
             let opt_window = safe_tail(full.end().saturating_sub(1), 420);
             if let Some(mcap) = method_prop_re.captures(opt_window)
                 && let Some(m) = mcap.get(1)
             {
-                record(full.start(), m.as_str(), r.as_str(), opt_window);
+                // Native `fetch("/...")` hits same-origin in the browser; `fetcher`/`apiFetch`/`request`
+                // are configured HTTP client wrappers (`#89.5d`).
+                let is_wrapper = !callee.as_str().eq_ignore_ascii_case("fetch");
+                record(full.start(), m.as_str(), r.as_str(), opt_window, is_wrapper);
             }
         }
     }
@@ -8444,6 +8440,7 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
                 m.as_str(),
                 r.as_str(),
                 safe_tail(full.start(), 360),
+                true,
             );
         }
     }
@@ -8454,6 +8451,7 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
                 m.as_str(),
                 r.as_str(),
                 safe_tail(full.start(), 360),
+                true,
             );
         }
     }
@@ -8464,7 +8462,13 @@ pub(crate) fn extract_frontend_api_contracts(corpus: &str) -> Vec<FrontendApiCon
             } else {
                 r.as_str().to_string()
             };
-            record(full.start(), m.as_str(), &route, safe_tail(full.end(), 240));
+            record(
+                full.start(),
+                m.as_str(),
+                &route,
+                safe_tail(full.end(), 240),
+                true,
+            );
         }
     }
 
@@ -8872,8 +8876,8 @@ fn is_already_api_prefixed_route(path: &str) -> bool {
 }
 
 /// Expand prefix-less frontend business contracts (e.g. `DELETE /projects/{id}`) with detected
-/// frontend API base prefixes (e.g. `/v1` -> `DELETE /v1/projects/{id}`), replacing unprefixed
-/// wrapper fragments while preserving root-mounted auth/webhook paths untouched (`#86`, `#87`).
+/// frontend API base prefixes (e.g. `/v1` -> `DELETE /v1/projects/{id}`), **appending** prefixed
+/// variants while retaining original root-mounted routes such as `/graphql`, `/ws`, `/rpc` (`#86`, `#89`).
 pub(crate) fn expand_contracts_with_api_prefixes(
     contracts: Vec<FrontendApiContract>,
     prefixes: &[String],
@@ -8884,20 +8888,28 @@ pub(crate) fn expand_contracts_with_api_prefixes(
     let mut merged: BTreeMap<(String, String, Option<String>), FrontendApiContract> =
         BTreeMap::new();
     for c in &contracts {
+        let orig_key = (
+            c.method.clone(),
+            endpoint_path_template(&c.path),
+            c.target_origin.clone(),
+        );
+        if merged.len() < 192 || merged.contains_key(&orig_key) {
+            let entry = merged.entry(orig_key).or_insert_with(|| c.clone());
+            for k in &c.body_keys {
+                entry.body_keys.insert(k.clone());
+            }
+            for h in &c.enum_hints {
+                entry.enum_hints.insert(h.clone());
+            }
+        }
         if is_already_api_prefixed_route(&c.path) {
-            let key = (
-                c.method.clone(),
-                endpoint_path_template(&c.path),
-                c.target_origin.clone(),
-            );
-            merged.insert(key, c.clone());
             continue;
         }
         for prefix in prefixes {
             let joined = format!("{prefix}{}", c.path);
             let tmpl = endpoint_path_template(&joined);
             let key = (c.method.clone(), tmpl, c.target_origin.clone());
-            if merged.len() >= 160 && !merged.contains_key(&key) {
+            if merged.len() >= 192 && !merged.contains_key(&key) {
                 continue;
             }
             let entry = merged.entry(key).or_insert_with(|| FrontendApiContract {

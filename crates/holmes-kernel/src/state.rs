@@ -1886,6 +1886,7 @@ impl CaseState {
                     methods: BTreeMap::new(),
                     provenance: BTreeSet::new(),
                     intent_ids: BTreeSet::new(),
+                    discovery_revisions: BTreeSet::new(),
                     denied_attempts: 0,
                 },
             );
@@ -1897,6 +1898,9 @@ impl CaseState {
         };
         node.last_seen_revision = revision;
         node.provenance.insert(provenance.to_string());
+        if discovered && node.discovery_revisions.len() < 16 {
+            node.discovery_revisions.insert(revision);
+        }
         if let Some(intent) = obs.intent_id.as_deref()
             && node.intent_ids.len() < crate::model::MAX_ENDPOINT_INTENTS
         {

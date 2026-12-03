@@ -1714,6 +1714,11 @@ pub struct EndpointCoverageNode {
     pub provenance: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub intent_ids: BTreeSet<String>,
+    /// Ledger revisions of `EndpointsObserved` discovery batches that registered `Discovered`
+    /// entries on this node (`#89`). Companion aggregation only pairs nodes sharing a discovery
+    /// batch on a compatible host family, never collapsing unrelated hosts across a Case.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub discovery_revisions: BTreeSet<u64>,
     pub denied_attempts: u32,
 }
 
@@ -1736,6 +1741,36 @@ impl EndpointCoverageNode {
                 })
             })
         })
+    }
+
+    /// True once a real request left for `method` and received a substantive (non-`Soft404`,
+    /// non-`TransportError`) response (`#89`). An SPA `Soft404` fallback on a frontend origin
+    /// must never clear `Discovered` endpoints on a companion API origin.
+    pub fn method_probed_substantively(&self, method: &str) -> bool {
+        if method == Self::DISCOVERED_METHOD {
+            return false;
+        }
+        self.methods.get(method).is_some_and(|coverage| {
+            coverage.vectors.values().any(|vector| {
+                vector.roles.values().any(|outcome| {
+                    !matches!(
+                        outcome.signal,
+                        EndpointSignal::Denied
+                            | EndpointSignal::Discovered
+                            | EndpointSignal::Soft404
+                            | EndpointSignal::TransportError
+                    )
+                })
+            })
+        })
+    }
+
+    /// True once any method on this node has received a substantive (non-`Soft404`,
+    /// non-`TransportError`) response (`#89`).
+    pub fn probed_substantively(&self) -> bool {
+        self.methods
+            .keys()
+            .any(|method| self.method_probed_substantively(method))
     }
 
     /// Concrete HTTP methods known from frontend bundles / contracts that have never
@@ -3630,13 +3665,75 @@ pub fn synthesize_sentinel_for_id(original: &str, entropy: &[u8; 16]) -> String 
     out
 }
 
-/// Rewrite the resolved object-ID slot inside `raw_url` with `new_id` (`#87`).
+/// Minimal RFC 3986 percent-encoding for a replaced query parameter value so unreserved
+/// characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) remain literal (`#89`).
+fn encode_query_param_value_minimal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// True if `raw` is a generic structural JSON key or literal (`"email"`, `email`, `"id"`, `{}` ...)
+/// rather than a victim-specific record value (`#87`, `#89`).
+pub fn is_weak_structural_bac_needle(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.len() < 3 || matches!(t, "{}" | "[]" | "true" | "false" | "null") {
+        return true;
+    }
+    let no_colon = t.trim_end_matches(':').trim();
+    let candidate = no_colon
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(no_colon)
+        .trim();
+    if !candidate.is_empty()
+        && candidate.len() <= 24
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && matches!(
+            candidate.to_ascii_lowercase().as_str(),
+            "id" | "email"
+                | "name"
+                | "data"
+                | "user"
+                | "users"
+                | "org"
+                | "orgid"
+                | "org_id"
+                | "project"
+                | "projects"
+                | "status"
+                | "ok"
+                | "success"
+                | "items"
+                | "result"
+                | "error"
+                | "message"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Rewrite the resolved object-ID slot inside `raw_url` with `new_id` (`#87`, `#89`).
 pub fn rewrite_url_object_id(
     raw_url: &str,
     slot: &ResolvedObjectIdSlot,
     new_id: &str,
 ) -> Option<String> {
-    let mut parsed = Url::parse(raw_url.trim()).ok()?;
+    let trimmed = raw_url.trim();
+    let mut parsed = Url::parse(trimmed).ok()?;
     match slot {
         ResolvedObjectIdSlot::PathSegment(idx) => {
             let trailing_slash = parsed.path().len() > 1 && parsed.path().ends_with('/');
@@ -3654,32 +3751,61 @@ pub fn rewrite_url_object_id(
                 new_path.push('/');
             }
             parsed.set_path(&new_path);
+            let out = parsed.to_string();
+            (out != trimmed).then_some(out)
         }
         ResolvedObjectIdSlot::QueryParam(key) => {
-            let pairs: Vec<(String, String)> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            let mut replaced = false;
-            {
-                let mut serializer = parsed.query_pairs_mut();
-                serializer.clear();
-                for (k, v) in pairs {
-                    if k == *key && !replaced {
-                        serializer.append_pair(&k, new_id);
-                        replaced = true;
-                    } else {
-                        serializer.append_pair(&k, &v);
+            // Splice ONLY the target parameter's raw value byte range so all sibling query
+            // parameters retain their exact original byte encoding (`%20`, `~`, `%2F`, `&e=`) (`#89`).
+            let q_pos = trimmed.find('?')?;
+            let after_q = &trimmed[q_pos + 1..];
+            let (raw_query, raw_frag) = match after_q.find('#') {
+                Some(f) => (&after_q[..f], &after_q[f..]),
+                None => (after_q, ""),
+            };
+            let encoded_val = encode_query_param_value_minimal(new_id);
+            let mut cursor = 0usize;
+            while cursor <= raw_query.len() {
+                let seg_end = raw_query[cursor..]
+                    .find('&')
+                    .map(|rel| cursor + rel)
+                    .unwrap_or(raw_query.len());
+                let seg = &raw_query[cursor..seg_end];
+                let (raw_k, val_range) = match seg.find('=') {
+                    Some(eq_rel) => (&seg[..eq_rel], Some((cursor + eq_rel + 1)..seg_end)),
+                    None => (seg, None),
+                };
+                let decoded_k = url::form_urlencoded::parse(raw_k.as_bytes())
+                    .next()
+                    .map(|(k, _)| k.into_owned())
+                    .unwrap_or_default();
+                if decoded_k == *key {
+                    let mut out = String::with_capacity(trimmed.len() + encoded_val.len() + 2);
+                    out.push_str(&trimmed[..=q_pos]);
+                    match val_range {
+                        Some(vr) => {
+                            out.push_str(&raw_query[..vr.start]);
+                            out.push_str(&encoded_val);
+                            out.push_str(&raw_query[vr.end..]);
+                        }
+                        None => {
+                            out.push_str(&raw_query[..seg_end]);
+                            out.push('=');
+                            out.push_str(&encoded_val);
+                            out.push_str(&raw_query[seg_end..]);
+                        }
                     }
+                    out.push_str(raw_frag);
+                    return (out != trimmed && Url::parse(&out).is_ok()).then_some(out);
                 }
+                if seg_end == raw_query.len() {
+                    break;
+                }
+                cursor = seg_end + 1;
             }
-            if !replaced {
-                return None;
-            }
+            None
         }
     }
-    let out = parsed.to_string();
-    (out != raw_url).then_some(out)
 }
 
 /// Fallback when `object_id_location` is omitted: replace the last UUID or pure-numeric

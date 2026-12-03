@@ -1498,24 +1498,41 @@ impl CaseState {
         merged
     }
 
+    /// True when two origins belong to the same host or same registrable domain family (`#89`).
+    fn origins_can_pair_as_companion(orig_a: &str, orig_b: &str) -> bool {
+        if orig_a.eq_ignore_ascii_case(orig_b) {
+            return true;
+        }
+        let (Ok(ua), Ok(ub)) = (url::Url::parse(orig_a), url::Url::parse(orig_b)) else {
+            return false;
+        };
+        let (Some(ha), Some(hb)) = (ua.host_str(), ub.host_str()) else {
+            return false;
+        };
+        if ha.eq_ignore_ascii_case(hb) {
+            return true;
+        }
+        if ha.parse::<std::net::IpAddr>().is_ok() || hb.parse::<std::net::IpAddr>().is_ok() {
+            return false;
+        }
+        let apex_a = crate::program::extract_apex_domain(ha);
+        let apex_b = crate::program::extract_apex_domain(hb);
+        !apex_a.is_empty() && apex_a == apex_b
+    }
+
+    /// Two `EndpointCoverageNode`s only pair as frontend+API companions when they share the exact
+    /// same `path_template`, were registered in the same discovery batch (`discovery_revisions`),
+    /// and belong to a compatible host family (`#89`). Unrelated hosts in a multi-app Case never
+    /// hide or merge each other's unprobed endpoints.
+    fn nodes_share_companion_discovery(a: &EndpointCoverageNode, b: &EndpointCoverageNode) -> bool {
+        a.key != b.key
+            && a.path_template == b.path_template
+            && !a.discovery_revisions.is_disjoint(&b.discovery_revisions)
+            && Self::origins_can_pair_as_companion(&a.origin, &b.origin)
+    }
+
     fn effective_endpoint_nodes(&self, focus: Option<&str>) -> Vec<EndpointCoverageNode> {
         let consolidated = self.consolidated_host_set();
-        let globally_probed_templates: BTreeSet<&str> = self
-            .endpoints
-            .values()
-            .filter(|n| n.probed())
-            .map(|n| n.path_template.as_str())
-            .collect();
-        let globally_probed_methods: BTreeSet<(&str, &str)> = self
-            .endpoints
-            .values()
-            .flat_map(|n| {
-                n.methods.keys().filter_map(move |m| {
-                    n.method_probed(m)
-                        .then_some((n.path_template.as_str(), m.as_str()))
-                })
-            })
-            .collect();
 
         if let Some(f) = focus {
             let mut matched: Vec<EndpointCoverageNode> = Vec::new();
@@ -1524,19 +1541,27 @@ impl CaseState {
                 .values()
                 .filter(|n| targets_match(&n.origin, f, &consolidated))
             {
+                let peers: Vec<&EndpointCoverageNode> = self
+                    .endpoints
+                    .values()
+                    .filter(|other| Self::nodes_share_companion_discovery(node, other))
+                    .collect();
+                let companion_probed_any = peers.iter().any(|p| p.probed_substantively());
+                let companion_probed_method =
+                    |m: &str| -> bool { peers.iter().any(|p| p.method_probed_substantively(m)) };
+
                 let mut copy = node.clone();
                 if copy.origins.is_empty() {
                     copy.origins.push(copy.origin.clone());
                 }
-                // Strip static `Discovered`-only methods that were already probed on a companion
-                // in-scope origin so single-origin focus never nags about ghost SPA duplicates (`#87`).
+                // Strip static `Discovered`-only methods ONLY when substantively probed (never `Soft404`!)
+                // on a companion origin from the same discovery batch (`#87`, `#89`).
                 if !node.probed() {
                     copy.methods.retain(|m, _| {
                         if m == EndpointCoverageNode::DISCOVERED_METHOD {
-                            !globally_probed_templates.contains(node.path_template.as_str())
+                            !companion_probed_any
                         } else {
-                            !globally_probed_methods
-                                .contains(&(node.path_template.as_str(), m.as_str()))
+                            !companion_probed_method(m)
                         }
                     });
                     if copy.methods.is_empty() && copy.denied_attempts == 0 {
@@ -1546,25 +1571,59 @@ impl CaseState {
                     copy.methods.retain(|m, _| {
                         node.method_probed(m)
                             || (m != EndpointCoverageNode::DISCOVERED_METHOD
-                                && !globally_probed_methods
-                                    .contains(&(node.path_template.as_str(), m.as_str())))
+                                && !companion_probed_method(m))
                     });
                 }
                 matched.push(copy);
             }
             matched
         } else {
-            let mut groups: BTreeMap<&str, Vec<&EndpointCoverageNode>> = BTreeMap::new();
-            for node in self.endpoints.values() {
-                groups
-                    .entry(node.path_template.as_str())
-                    .or_default()
-                    .push(node);
+            let all_nodes: Vec<&EndpointCoverageNode> = self.endpoints.values().collect();
+            let mut visited = vec![false; all_nodes.len()];
+            let mut out = Vec::with_capacity(all_nodes.len());
+
+            for i in 0..all_nodes.len() {
+                if visited[i] {
+                    continue;
+                }
+                visited[i] = true;
+                let mut component = vec![all_nodes[i]];
+                let mut idx = 0usize;
+                while idx < component.len() {
+                    let cur = component[idx];
+                    for j in (i + 1)..all_nodes.len() {
+                        if !visited[j] && Self::nodes_share_companion_discovery(cur, all_nodes[j]) {
+                            visited[j] = true;
+                            component.push(all_nodes[j]);
+                        }
+                    }
+                    idx += 1;
+                }
+                if component.len() == 1 {
+                    out.push(component[0].clone());
+                    continue;
+                }
+                // Never let a `Soft404`-only probe on one companion origin collapse and hide
+                // unprobed `Discovered` siblings when no origin has substantively probed it (`#89`)!
+                let any_substantive = component.iter().any(|n| n.probed_substantively());
+                let any_soft404_only = component
+                    .iter()
+                    .any(|n| n.probed() && !n.probed_substantively());
+                let any_unprobed = component.iter().any(|n| !n.probed());
+                if !any_substantive && any_soft404_only && any_unprobed {
+                    for n in component {
+                        out.push(n.clone());
+                    }
+                } else {
+                    let primary_substantive =
+                        component.iter().copied().find(|n| n.probed_substantively());
+                    if let Some(prim) = primary_substantive {
+                        component.sort_by_key(|n| !std::ptr::eq(*n, prim));
+                    }
+                    out.push(Self::merge_endpoint_group(&component));
+                }
             }
-            groups
-                .into_values()
-                .map(|g| Self::merge_endpoint_group(&g))
-                .collect()
+            out
         }
     }
 

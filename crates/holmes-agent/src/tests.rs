@@ -12315,3 +12315,178 @@ async fn issue_88_tier2_narrative_blind_judge_anti_sycophancy_and_fn_rescue_e2e(
     tgt_srv.abort();
     judge_srv.abort();
 }
+
+#[tokio::test]
+async fn issue_89_graphql_prefix_append_and_same_origin_bare_fetch_preservation_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_origin = format!("http://127.0.0.1:{api_port}");
+    let api_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = api_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let app_js = format!(
+        r#"
+        const API_BASE = "{api_origin}";
+        export function apiUrl(p) {{ return `${{API_BASE}}/v1${{p}}`; }}
+        export function runQuery(q) {{
+            return fetcher.post("/graphql", {{ query: q }});
+        }}
+        export function localBffLogout() {{
+            return fetch("/api/local-bff-session", {{ method: "DELETE" }});
+        }}
+        "#
+    );
+
+    let fe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fe_port = fe_listener.local_addr().unwrap().port();
+    let fe_origin = format!("http://127.0.0.1:{fe_port}");
+    let js_srv = app_js.clone();
+    let fe_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = fe_listener.accept().await {
+            let js = js_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body): (&str, String) = match path {
+                    "/" => (
+                        "text/html",
+                        r#"<html><head><script src="/app.js"></script></head><body>ok</body></html>"#
+                            .into(),
+                    ),
+                    "/app.js" => ("application/javascript", js),
+                    _ => ("text/html", "<html><body>spa fallback</body></html>".into()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-89-agent"));
+    store
+        .open_case(
+            "case-89-agent",
+            "Issue 89 prefix append & same-origin bare fetch test",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: fe_origin.clone(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: api_origin.clone(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-89".into()),
+    };
+
+    let probe_res = exec
+        .execute(
+            &worker_ctx,
+            "web_surface_probe",
+            json!({ "origin": fe_origin }),
+        )
+        .await;
+    assert!(!probe_res.is_error, "probe failed: {}", probe_res.content);
+    let parsed: Value = serde_json::from_str(&probe_res.content).unwrap();
+    assert_eq!(parsed["detected_api_prefixes"], json!(["/v1"]));
+
+    // 1. #89 Acceptance #4: BOTH `/graphql` AND `/v1/graphql` are registered simultaneously!
+    let contracts = parsed["extracted_api_contracts"].as_array().unwrap();
+    assert!(
+        contracts
+            .iter()
+            .any(|c| c["method"] == "POST" && c["path_template"] == "/graphql")
+            && contracts
+                .iter()
+                .any(|c| c["method"] == "POST" && c["path_template"] == "/v1/graphql"),
+        "Both root-mounted /graphql and prefixed /v1/graphql must be registered! Got: {contracts:?}"
+    );
+    let st = store.read_arc().unwrap();
+    assert!(
+        st.endpoints
+            .values()
+            .any(|n| n.origin == api_origin && n.path_template == "/graphql")
+            && st
+                .endpoints
+                .values()
+                .any(|n| n.origin == api_origin && n.path_template == "/v1/graphql"),
+        "Ledger must record both /graphql and /v1/graphql on api_origin!"
+    );
+
+    // 2. #89.5d: Bare browser `fetch("/api/local-bff-session", { method: "DELETE" })` stays bound to `fe_origin`!
+    assert!(
+        st.endpoints
+            .values()
+            .any(|n| n.origin == fe_origin && n.path_template == "/api/local-bff-session"),
+        "Bare same-origin fetch('/api/local-bff-session') must remain registered on fe_origin!"
+    );
+
+    // 3. #89.5b: Unquoted bare `"email"` needle is rejected at `propose_finding` pre-check!
+    let art = store
+        .store_artifact(ActorRole::Worker, "worker-1", "text/plain", "ev", b"ok")
+        .unwrap();
+    let bare_email = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-89-bare-email",
+                "title": "IDOR with unquoted email needle",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": api_origin,
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{api_origin}/v1/users/37ca6f98-90b9-47d9-86c4-4a49c3da1c32"),
+                    "expect_status": 200,
+                    "expect_body_contains": "email"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        bare_email.is_error && bare_email.content.contains("victim-specific value"),
+        "Unquoted generic 'email' needle must be rejected at propose_finding pre-check! Got: {}",
+        bare_email.content
+    );
+
+    fe_srv.abort();
+    api_srv.abort();
+}

@@ -59,10 +59,10 @@ pub use model::{
     extract_single_finding_origin, extract_target_web_origins,
     finding_classes_compatible_for_consolidation, graphql_root_field,
     is_non_concrete_origin_target, is_static_asset_path, is_synthetic_role,
-    matches_same_root_cause, normalize_deny_rule, normalize_web_origin_url,
-    resolve_url_object_id_slot, rewrite_url_object_id, sanitize_sequence_template_url,
-    sentinel_matches_id_shape, substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
-    validate_root_cause_key,
+    is_weak_structural_bac_needle, matches_same_root_cause, normalize_deny_rule,
+    normalize_web_origin_url, resolve_url_object_id_slot, rewrite_url_object_id,
+    sanitize_sequence_template_url, sentinel_matches_id_shape,
+    substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id, validate_root_cause_key,
 };
 pub use program::{
     AssetProgram, AssetProgramOverview, AssetProgramStore, derive_program_seed_from_case,

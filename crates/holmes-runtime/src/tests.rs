@@ -4985,3 +4985,326 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
     srv_app.abort();
     srv_other.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue_89_error_diff_gate_b_no_conflict_wire_query_bytes_oob_inconclusive_and_weak_needle()
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let seen_request_lines: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_request_lines);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let victim_uuid = "37ca6f98-90b9-47d9-86c4-4a49c3da1c32";
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let seen_c = Arc::clone(&seen_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen_c.lock().unwrap().push(first_line.clone());
+
+                let mut parts = first_line.split_whitespace();
+                let _method = parts.next().unwrap_or("");
+                let raw_target = parts.next().unwrap_or("");
+                let req_lc = req.to_ascii_lowercase();
+                let has_auth = req_lc.contains("authorization: bearer low_priv_tok");
+
+                let (status_line, body): (&str, String) = if raw_target.starts_with("/v1/orgs/")
+                    && raw_target.ends_with("/audit-export")
+                {
+                    // #89.2: Handler checks auth (401 when unauth), then validates query/body params BEFORE
+                    // querying `:orgId`, returning `400 {"errors":[{"field":"name"}]}` for BOTH real and sentinel UUIDs!
+                    if !has_auth {
+                        ("401 Unauthorized", r#"{"error":"unauthorized"}"#.into())
+                    } else {
+                        (
+                            "400 Bad Request",
+                            r#"{"errors":[{"field":"name","reason":"required"}]}"#.into(),
+                        )
+                    }
+                } else if raw_target.starts_with("/v1/signed-lookup?") {
+                    // #89.4: Strict query signature check — requires exact literal `sig=a%20b%2Fc~d&e=` on the wire!
+                    if !raw_target.contains("&sig=a%20b%2Fc~d&e=") {
+                        (
+                            "403 Forbidden",
+                            r#"{"error":"signature_encoding_corrupted"}"#.into(),
+                        )
+                    } else if raw_target.contains(victim_uuid) {
+                        (
+                                "200 OK",
+                                r#"{"id":"37ca6f98-90b9-47d9-86c4-4a49c3da1c32","email":"ceo-signed@acme.test"}"#
+                                    .into(),
+                            )
+                    } else {
+                        ("404 Not Found", r#"{"error":"not_found"}"#.into())
+                    }
+                } else if raw_target.starts_with("/v1/skeleton-users/") {
+                    // #89.5b: Real IDOR that returns `200 {"id":null,"email":""}` skeleton for unknown IDs!
+                    if !has_auth {
+                        ("401 Unauthorized", r#"{"error":"unauthorized"}"#.into())
+                    } else if raw_target.ends_with(victim_uuid) {
+                        (
+                            "200 OK",
+                            r#"{"id":"u-victim","email":"ceo-skeleton@acme.test"}"#.into(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"id":null,"email":""}"#.into())
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not_found"}"#.into())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut pol = BoundaryPolicy::authorized_assessment_default();
+    pol.risk_rules.insert(
+        RiskActionClass::ExploitDelivery,
+        holmes_kernel::RiskTier::Auto,
+    );
+    let broker = setup_broker(
+        &temp.path().join("case-89-runtime"),
+        vec![TargetSpec::WebOrigin {
+            origin: origin.clone(),
+            notes: None,
+        }],
+        pol,
+    );
+    let seed_art = broker
+        .store()
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "seed", b"ok")
+        .unwrap()
+        .hash;
+    let auth_hdrs = BTreeMap::from([("Authorization".into(), "Bearer low_priv_tok".into())]);
+
+    let propose = |id: &str, class: FindingClass, spec: VerificationSpec| {
+        broker
+            .store()
+            .propose_finding(
+                ActorRole::Worker,
+                "w1",
+                Finding {
+                    id: id.into(),
+                    title: format!("Test {id}"),
+                    class,
+                    severity_candidate: SeverityCandidate::High,
+                    cwe: None,
+                    target: origin.clone(),
+                    summary: "s".into(),
+                    impact: "i".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [seed_art.clone()].into(),
+                    verification: spec,
+                    status: FindingStatus::Candidate,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
+                },
+            )
+            .unwrap();
+    };
+
+    // 1. #89 Acceptance #3: `GET` pos=400 (validates params before object lookup) vs neg=401 MUST NOT be killed by Gate B!
+    propose(
+        "f-89-400-diff-vs-401",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/orgs/{victim_uuid}/audit-export"),
+            headers: auth_hdrs.clone(),
+            body: None,
+            expect_status: Some(400),
+            expect_body_contains: Some(r#""field":"name""#.into()),
+            expect_header_contains: None,
+            negative_control_url: Some(format!("{origin}/v1/orgs/{victim_uuid}/audit-export")),
+            negative_control_method: Some("GET".into()),
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
+            object_id_location: Some("path:2".into()),
+            sentinel_object_id: None,
+        },
+    );
+    let r_400_diff = broker
+        .run_verification("verifier-1", None, "f-89-400-diff-vs-401")
+        .await
+        .unwrap();
+    assert_eq!(
+        r_400_diff.outcome,
+        VerificationOutcome::Verified,
+        "400 parameter-first handler vs 401 negative control must NOT be killed by Gate B! Summary: {}",
+        r_400_diff.summary
+    );
+
+    // 2. #89 Acceptance #5: Query-param sentinel request on the wire preserves exact bytes (`sig=a%20b%2Fc~d&e=`)!
+    seen_request_lines.lock().unwrap().clear();
+    propose(
+        "f-89-query-byte-exact",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/signed-lookup?orgId={victim_uuid}&sig=a%20b%2Fc~d&e="),
+            headers: auth_hdrs.clone(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("ceo-signed@acme.test".into()),
+            expect_header_contains: None,
+            negative_control_url: Some(format!(
+                "{origin}/v1/signed-lookup?orgId=00000000-0000-4000-8000-000000000000&sig=a%20b%2Fc~d&e="
+            )),
+            negative_control_method: Some("GET".into()),
+            negative_control_headers: auth_hdrs.clone(),
+            negative_control_body: None,
+            negative_control_must_not_contain: Some("ceo-signed@acme.test".into()),
+            negative_control_must_not_contain_header: None,
+            object_id_location: Some("query:orgId".into()),
+            sentinel_object_id: Some("11111111-2222-4333-8444-555555555555".into()),
+        },
+    );
+    let r_q_bytes = broker
+        .run_verification("verifier-1", None, "f-89-query-byte-exact")
+        .await
+        .unwrap();
+    assert_eq!(r_q_bytes.outcome, VerificationOutcome::Verified);
+    let wire_lines = seen_request_lines.lock().unwrap().clone();
+    let sentinel_line = wire_lines
+        .iter()
+        .find(|l| l.contains("11111111-2222-4333-8444-555555555555"))
+        .expect("sentinel request must be sent on the wire");
+    assert!(
+        sentinel_line.contains("orgId=11111111-2222-4333-8444-555555555555&sig=a%20b%2Fc~d&e="),
+        "Other query params on the wire must match positive request byte-for-byte! Got: {sentinel_line}"
+    );
+
+    // 3. #89 Acceptance #6: Out-of-bounds `object_id_location: "path:7"` returns `Inconclusive` with reason!
+    propose(
+        "f-89-oob-slot",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/skeleton-users/{victim_uuid}"),
+            headers: auth_hdrs.clone(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("ceo-skeleton@acme.test".into()),
+            expect_header_contains: None,
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
+            object_id_location: Some("path:7".into()),
+            sentinel_object_id: None,
+        },
+    );
+    let r_oob = broker
+        .run_verification("verifier-1", None, "f-89-oob-slot")
+        .await
+        .unwrap();
+    assert_eq!(
+        r_oob.outcome,
+        VerificationOutcome::Inconclusive,
+        "Out-of-bounds object_id_location must return Inconclusive, not Falsified! Summary: {}",
+        r_oob.summary
+    );
+    assert!(
+        r_oob.summary.contains("object_id_location") && r_oob.summary.contains("path:7"),
+        "Inconclusive summary must state invalid object_id_location reason! Got: {}",
+        r_oob.summary
+    );
+
+    // 4. #89.5b: Legacy ledger entry with generic `"email"` needle hitting `200 {"id":null,"email":""}` skeleton
+    //    returns `Inconclusive` (never falsely `Falsified`), and verifies once updated to victim-specific needle!
+    propose(
+        "f-89-legacy-weak-needle",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/skeleton-users/{victim_uuid}"),
+            headers: auth_hdrs.clone(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("email".into()),
+            expect_header_contains: None,
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
+            object_id_location: Some("path:2".into()),
+            sentinel_object_id: None,
+        },
+    );
+    let r_weak = broker
+        .run_verification("verifier-1", None, "f-89-legacy-weak-needle")
+        .await
+        .unwrap();
+    assert_eq!(
+        r_weak.outcome,
+        VerificationOutcome::Inconclusive,
+        "Legacy generic 'email' needle on real IDOR with 200 skeleton must be Inconclusive, not Falsified! Summary: {}",
+        r_weak.summary
+    );
+
+    let rev = broker.store().read_arc().unwrap().revision;
+    broker
+        .store()
+        .curate_finding_cas(
+            rev,
+            ActorRole::Curator,
+            "curator-1",
+            holmes_kernel::FindingCurationPatch {
+                finding_id: "f-89-legacy-weak-needle".into(),
+                verification: Some(VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/v1/skeleton-users/{victim_uuid}"),
+                    headers: auth_hdrs,
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("ceo-skeleton@acme.test".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: Some("path:2".into()),
+                    sentinel_object_id: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let r_repaired = broker
+        .run_verification("verifier-1", None, "f-89-legacy-weak-needle")
+        .await
+        .unwrap();
+    assert_eq!(r_repaired.outcome, VerificationOutcome::Verified);
+
+    srv.abort();
+}

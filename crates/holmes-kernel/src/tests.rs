@@ -4832,3 +4832,265 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
         Some("Create fresh invite in Step 0 of http_sequence")
     );
 }
+
+#[test]
+fn issue_89_multi_host_discovery_isolation_soft404_guard_and_raw_query_rewrite() {
+    use crate::projection::EndpointCoverageFilter;
+    use crate::{
+        EndpointCoverageNode, EndpointObservation, EndpointSignal, ResolvedObjectIdSlot,
+        endpoint_path_template, is_weak_structural_bac_needle, resolve_url_object_id_slot,
+        rewrite_url_object_id,
+    };
+
+    // 1. Raw query byte preservation (`#89.4`): `%20`, `~`, `%2F`, and trailing empty `&e=` stay byte-identical!
+    let raw_u = "https://api.acme.test/v1/items?orgId=37ca6f98-90b9-47d9-86c4-4a49c3da1c32&sig=a%20b%2Fc~d&e=#frag";
+    let (slot, orig_id) = resolve_url_object_id_slot(raw_u, "query:orgId").unwrap();
+    assert_eq!(slot, ResolvedObjectIdSlot::QueryParam("orgId".into()));
+    assert_eq!(orig_id, "37ca6f98-90b9-47d9-86c4-4a49c3da1c32");
+    let rewritten =
+        rewrite_url_object_id(raw_u, &slot, "11111111-2222-4333-8444-555555555555").unwrap();
+    assert_eq!(
+        rewritten,
+        "https://api.acme.test/v1/items?orgId=11111111-2222-4333-8444-555555555555&sig=a%20b%2Fc~d&e=#frag"
+    );
+
+    // Unquoted bare generic keys (`"email"`, `"id"`) AND quoted (`"\"email\""`) are flagged as weak BAC needles (`#89.5b`).
+    assert!(is_weak_structural_bac_needle("email"));
+    assert!(is_weak_structural_bac_needle("\"email\""));
+    assert!(!is_weak_structural_bac_needle("ceo@acme.test"));
+
+    // 2. Unrelated hosts (`app1` & `app2`) never hide each other's unprobed `Discovered` endpoints,
+    //    and a `Soft404` SPA fallback never clears another origin's `Discovered` node (`#89.1`).
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-89-kernel"));
+    let app1 = "https://app1.alpha.test";
+    let app2 = "https://app2.bravo.test";
+    let comp_fe = "http://127.0.0.1:13000";
+    let comp_api = "http://127.0.0.1:13333";
+    store
+        .open_case(
+            "case-89-kernel",
+            "Issue 89 Multi-host isolation & Soft404 guard",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: app1.into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: app2.into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: comp_fe.into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: comp_api.into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+
+    let mk_obs = |orig: &str,
+                  method: &str,
+                  path: &str,
+                  status: Option<u16>,
+                  sig: EndpointSignal,
+                  on_wire: bool| {
+        EndpointObservation {
+            method: method.into(),
+            origin: orig.into(),
+            path: path.into(),
+            path_template: endpoint_path_template(path),
+            role: if on_wire {
+                "user_a".into()
+            } else {
+                "none".into()
+            },
+            vector: String::new(),
+            status,
+            signal: sig,
+            content_type: None,
+            body_len: 0,
+            actor: ActorRole::Worker,
+            execution_id: None,
+            artifact_hash: None,
+            intent_id: None,
+            on_wire,
+            observed_at_ms: 1,
+        }
+    };
+
+    // Separate discovery batches for `app1` and `app2`
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![
+                    mk_obs(
+                        app1,
+                        EndpointCoverageNode::DISCOVERED_METHOD,
+                        "/api/me",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                    mk_obs(
+                        app1,
+                        EndpointCoverageNode::DISCOVERED_METHOD,
+                        "/api/orders/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                ],
+                source: "discovered".into(),
+            },
+        )
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![
+                    mk_obs(
+                        app2,
+                        EndpointCoverageNode::DISCOVERED_METHOD,
+                        "/api/me",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                    mk_obs(
+                        app2,
+                        EndpointCoverageNode::DISCOVERED_METHOD,
+                        "/api/orders/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                ],
+                source: "discovered".into(),
+            },
+        )
+        .unwrap();
+
+    // Also register a shared companion discovery batch across `comp_fe` + `comp_api`
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![
+                    mk_obs(
+                        comp_fe,
+                        "DELETE",
+                        "/v1/items/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                    mk_obs(
+                        comp_api,
+                        "DELETE",
+                        "/v1/items/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                ],
+                source: "discovered".into(),
+            },
+        )
+        .unwrap();
+
+    // Probe `app1 /api/me` (200 Allowed), `app1 /api/orders/1` (200 Soft404), AND `comp_fe /v1/items/1` (200 Soft404)!
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![
+                    mk_obs(
+                        app1,
+                        "GET",
+                        "/api/me",
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                    ),
+                    mk_obs(
+                        app1,
+                        "GET",
+                        "/api/orders/1",
+                        Some(200),
+                        EndpointSignal::Soft404,
+                        true,
+                    ),
+                    mk_obs(
+                        comp_fe,
+                        "DELETE",
+                        "/v1/items/1",
+                        Some(200),
+                        EndpointSignal::Soft404,
+                        true,
+                    ),
+                ],
+                source: "runtime".into(),
+            },
+        )
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+
+    // (a) `app2` still surfaces BOTH `/api/me` and `/api/orders/{id}` as unprobed in `focus=app2` AND global unprobed filter!
+    let view_app2 = st.endpoint_coverage_view(&EndpointCoverageFilter {
+        origin: Some(app2.into()),
+        unprobed_only: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        view_app2.endpoints.len(),
+        2,
+        "Unrelated host app2 must retain both unprobed Discovered endpoints after probing app1! Got: {:?}",
+        view_app2.endpoints
+    );
+    let brief_app2 = st.endpoint_coverage_brief(Some(app2));
+    assert!(
+        brief_app2.contains("/api/me") && brief_app2.contains("/api/orders/{id}"),
+        "app2 coverage brief must still list /api/me and /api/orders/{{id}}! Brief: {brief_app2}"
+    );
+
+    // (b) `Soft404` on `comp_fe` MUST NOT clear `comp_api`'s `DELETE /v1/items/{id}`!
+    let view_comp_api = st.endpoint_coverage_view(&EndpointCoverageFilter {
+        origin: Some(comp_api.into()),
+        unprobed_methods_only: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        view_comp_api.endpoints.len(),
+        1,
+        "Soft404 on companion FE must NOT clear companion API's Discovered DELETE method! Got: {:?}",
+        view_comp_api.endpoints
+    );
+    let global_unprobed = st.endpoint_coverage_view(&EndpointCoverageFilter {
+        unprobed_only: true,
+        ..Default::default()
+    });
+    assert!(
+        global_unprobed
+            .endpoints
+            .iter()
+            .any(|e| e.origin == app2 && e.path_template == "/api/me")
+            && global_unprobed
+                .endpoints
+                .iter()
+                .any(|e| e.origin == comp_api && e.path_template == "/v1/items/{id}"),
+        "Global unprobed view must retain both app2 /api/me and comp_api /v1/items/{{id}}! Got: {:?}",
+        global_unprobed.endpoints
+    );
+}

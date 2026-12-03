@@ -40,8 +40,8 @@ const MAX_READ_BYTES: usize = 512 * 1024;
 const MAX_HTTP_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 /// Bounded streaming capture allowance for `GET *.js`/`*.mjs` frontend bundles so modern
 /// Webpack/Next.js dev bundles (where `node_modules/` precedes app modules) are not truncated
-/// right before `./pages/` and `./utils/` (`#86`, `#87`), while all other HTTP responses stay at 2 MiB.
-const MAX_JS_BUNDLE_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+/// right before `./pages/` and `./utils/` (`#86`, `#87`, `#89`), while all other HTTP responses stay at 2 MiB.
+const MAX_JS_BUNDLE_CAPTURE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_SEARCH_HITS_PER_LINE: usize = 6;
@@ -3280,19 +3280,20 @@ impl RuntimeBroker {
                         ));
                     }
                 }
-                // Truth Gate #2 (#85 / #87): Gate B ignored-object-ID sentinel control for
-                // idempotent GET/HEAD BrokenAccessControl (and object-scoped PrivilegeEscalation)
-                // claims. Declaration-first: uses `object_id_location` + shape-validated/random
-                // `sentinel_object_id` and `expect_body_contains` needle without length-diff bypass;
-                // never swallows transport/policy errors as Verified.
+                // Truth Gate #2 (#85 / #87 / #89): Gate B ignored-object-ID sentinel control for
+                // idempotent 2xx GET/HEAD BrokenAccessControl (and object-scoped PrivilegeEscalation)
+                // claims. Note (#89.2): 4xx error-differential claims (`is_error_diff_mode`) already
+                // exclude router misses via 401/403 negative control, and handlers that validate
+                // request parameters before querying objects legitimately return the same 400 for
+                // non-existent IDs — so Gate B runs strictly on 2xx positive responses.
                 let has_declared_id_slot = object_id_location
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty());
                 let gate_b_class_eligible = finding.class
                     == holmes_kernel::FindingClass::BrokenAccessControl
                     || (finding.class == holmes_kernel::FindingClass::PrivilegeEscalation
-                        && (is_error_diff_mode || has_declared_id_slot));
-                let gate_b_status_eligible = (200..300).contains(&pos.status) || is_error_diff_mode;
+                        && has_declared_id_slot);
+                let gate_b_status_eligible = (200..300).contains(&pos.status);
                 if ok
                     && gate_b_class_eligible
                     && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
@@ -3338,15 +3339,48 @@ impl RuntimeBroker {
                                     holmes_kernel::ResolvedObjectIdSlot::PathSegment(_) => "path",
                                     holmes_kernel::ResolvedObjectIdSlot::QueryParam(_) => "query",
                                 };
-                                holmes_kernel::rewrite_url_object_id(url, &slot, &chosen_id)
-                                    .map(|u| (u, chosen_id, slot_label))
+                                match holmes_kernel::rewrite_url_object_id(url, &slot, &chosen_id) {
+                                    Some(u) => Some((u, chosen_id, slot_label)),
+                                    None => {
+                                        let msg = format!(
+                                            "declared object_id_location '{loc}' could not rewrite URL '{url}'"
+                                        );
+                                        return self.record_inconclusive_receipt(
+                                            verifier_id,
+                                            verifier_model,
+                                            finding_id,
+                                            Some(spec_hash),
+                                            msg.clone(),
+                                            serde_json::json!({
+                                                "kind": "http_replay",
+                                                "status": "inconclusive_invalid_spec",
+                                                "sentinel_status": "not_executed",
+                                                "object_id_location": loc,
+                                                "reason": msg,
+                                                "notes": notes,
+                                            }),
+                                        );
+                                    }
+                                }
                             }
                             Err(err) => {
-                                ok = false;
-                                notes.push(format!(
-                                    "falsified: invalid declared object_id_location: {err}"
-                                ));
-                                None
+                                let msg =
+                                    format!("invalid declared object_id_location '{loc}': {err}");
+                                return self.record_inconclusive_receipt(
+                                    verifier_id,
+                                    verifier_model,
+                                    finding_id,
+                                    Some(spec_hash),
+                                    msg.clone(),
+                                    serde_json::json!({
+                                        "kind": "http_replay",
+                                        "status": "inconclusive_invalid_spec",
+                                        "sentinel_status": "not_executed",
+                                        "object_id_location": loc,
+                                        "reason": msg,
+                                        "notes": notes,
+                                    }),
+                                );
                             }
                         }
                     } else {
@@ -3407,6 +3441,32 @@ impl RuntimeBroker {
                         {
                             if sentinel_resp.status == pos.status && sentinel_body.contains(needle)
                             {
+                                if holmes_kernel::is_weak_structural_bac_needle(needle)
+                                    && sentinel_body != pos_full_body
+                                {
+                                    let msg = format!(
+                                        "Gate B inconclusive: expect_body_contains '{needle}' is a generic structural token also present in sentinel {} skeleton (sentinel len={} vs positive len={}); update expect_body_contains to a victim-specific value",
+                                        sentinel_resp.status,
+                                        sentinel_body.len(),
+                                        pos_full_body.len()
+                                    );
+                                    return self.record_inconclusive_receipt(
+                                        verifier_id,
+                                        verifier_model,
+                                        finding_id,
+                                        Some(spec_hash),
+                                        msg.clone(),
+                                        serde_json::json!({
+                                            "kind": "http_replay",
+                                            "status": "inconclusive_weak_needle",
+                                            "sentinel_status": sentinel_resp.status,
+                                            "sentinel_url": sentinel_url,
+                                            "needle": needle,
+                                            "reason": msg,
+                                            "notes": notes,
+                                        }),
+                                    );
+                                }
                                 ok = false;
                                 notes.push(format!(
                                     "falsified: handler ignored {slot_label} object identifier (non-existent sentinel '{sentinel_id}' returned {} response still containing declared needle, len={})",
