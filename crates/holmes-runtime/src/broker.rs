@@ -33,6 +33,8 @@ use crate::sandbox::{
     CommandSpec, DockerSandbox, LocalWorkspaceSandbox, open_nofollow_read, resolve_jailed_path,
     write_nofollow_file,
 };
+use crate::web_fetch::CachedWebFetch;
+use crate::web_intel::{IntelGuard, IntelGuardCacheKey};
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
 
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -260,6 +262,16 @@ pub struct RuntimeBroker {
     proxy: Arc<tokio::sync::Mutex<Option<EgressProxy>>>,
     semantic_judge: Arc<std::sync::RwLock<Option<Arc<dyn SemanticTruthJudge>>>>,
     approval_timeout: Duration,
+    /// `#90` outbound guard terms, rebuilt only when the Case data feeding them changes.
+    intel_guard_cache: Arc<Mutex<Option<(IntelGuardCacheKey, IntelGuard)>>>,
+    /// `#90` `web_fetch` page cache (Case-scoped, TTL-bounded).
+    web_fetch_cache: Arc<tokio::sync::Mutex<Vec<CachedWebFetch>>>,
+    /// Compile-time test seams for the `#90` strict-public transport. They do not exist in
+    /// release builds, so no runtime input can open a private-address or plain-HTTP path.
+    #[cfg(any(test, feature = "test-hooks"))]
+    web_intel_test_dns: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    web_intel_test_endpoints: Arc<Mutex<HashMap<String, Url>>>,
 }
 
 impl RuntimeBroker {
@@ -297,6 +309,12 @@ impl RuntimeBroker {
             proxy: Arc::new(tokio::sync::Mutex::new(None)),
             semantic_judge: Arc::new(std::sync::RwLock::new(None)),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            intel_guard_cache: Arc::new(Mutex::new(None)),
+            web_fetch_cache: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            #[cfg(any(test, feature = "test-hooks"))]
+            web_intel_test_dns: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(any(test, feature = "test-hooks"))]
+            web_intel_test_endpoints: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -327,6 +345,56 @@ impl RuntimeBroker {
                 ips,
             );
         }
+    }
+
+    pub(crate) fn intel_guard_cache(
+        &self,
+    ) -> &Arc<Mutex<Option<(IntelGuardCacheKey, IntelGuard)>>> {
+        &self.intel_guard_cache
+    }
+
+    pub(crate) fn web_fetch_cache(&self) -> &Arc<tokio::sync::Mutex<Vec<CachedWebFetch>>> {
+        &self.web_fetch_cache
+    }
+
+    /// Test-only: the addresses the strict-public resolver answers for `host`. They still go
+    /// through the public-address check; once it passes, the connection is made to a loopback
+    /// stand-in on the same port (and the host may keep plain `http`). Not compiled into
+    /// release builds.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_web_intel_test_dns(&self, host: &str, ips: Vec<IpAddr>) {
+        self.web_intel_test_dns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                host.trim().trim_matches(['[', ']']).to_ascii_lowercase(),
+                ips,
+            );
+    }
+
+    /// Test-only: route `host` to a loopback endpoint (`scheme://host:port`), keeping the
+    /// path and query of the original URL. Not compiled into release builds.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_web_intel_test_endpoint(&self, host: &str, base_url: &str) {
+        if let Ok(url) = Url::parse(base_url.trim()) {
+            self.web_intel_test_endpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    host.trim().trim_matches(['[', ']']).to_ascii_lowercase(),
+                    url,
+                );
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn web_intel_test_dns(&self) -> &Arc<Mutex<HashMap<String, Vec<IpAddr>>>> {
+        &self.web_intel_test_dns
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn web_intel_test_endpoints(&self) -> &Arc<Mutex<HashMap<String, Url>>> {
+        &self.web_intel_test_endpoints
     }
 
     /// Validate an effective HTTP/HTTPS URL against Case Scope, operator bans, and DNS/private-IP
@@ -545,7 +613,7 @@ impl RuntimeBroker {
     // Guardrails: operational state, budget, slot lock, rate limit, risk gate
     // -----------------------------------------------------------------------
 
-    fn ensure_runnable(&self, actor: ActorRole) -> Result<Arc<CaseState>> {
+    pub(crate) fn ensure_runnable(&self, actor: ActorRole) -> Result<Arc<CaseState>> {
         let state = self.store.read_arc()?;
         let allowed_state =
             actor == ActorRole::Verifier || state.operational_state == CaseOperationalState::Active;
@@ -643,7 +711,7 @@ impl RuntimeBroker {
         summary: &str,
         verifier_bypass_allowed: bool,
     ) -> Result<()> {
-        match state.policy.evaluate_risk(action_class, Some(pattern_key)) {
+        match state.evaluate_risk(action_class, Some(pattern_key)) {
             RiskTier::Auto => Ok(()),
             RiskTier::Deny => Err(RuntimeError::Denied(format!(
                 "action [{action_class:?}] '{summary}' is denied by BoundaryPolicy"
@@ -704,6 +772,29 @@ impl RuntimeBroker {
             .take(400)
             .collect::<String>();
 
+        // #90: after external intel has been ingested, PoC-shaped code may be untrusted, so a
+        // sandbox that can reach the network from this host stops running it (Operator exempt).
+        if let Some(reason) = self.web_intel_exec_gate_reason(&state, actor) {
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: exec_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "shell_exec".into(),
+                target: req.target.clone(),
+                args_preview,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id: req.intent_id.clone(),
+                error: Some(reason.clone()),
+                endpoint: None,
+                intel_usage: None,
+            });
+            return Err(RuntimeError::Denied(reason));
+        }
+
         let _slot_guard = if let Some(slot) = &req.session_slot {
             let lock = self.slot_mutex(&format!(
                 "{}:{slot}",
@@ -750,6 +841,7 @@ impl RuntimeBroker {
                 intent_id: req.intent_id,
                 error: Some(err.to_string()),
                 endpoint: None,
+                intel_usage: None,
             });
             return Err(err);
         }
@@ -758,6 +850,9 @@ impl RuntimeBroker {
         let state = match self.ensure_runnable(actor).and_then(|fresh| {
             if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&full_command_text) {
                 Err(operator_ban_error(rule))
+            } else if let Some(reason) = self.web_intel_exec_gate_reason(&fresh, actor) {
+                // Intel may have been ingested while an approval was pending.
+                Err(RuntimeError::Denied(reason))
             } else {
                 Ok(fresh)
             }
@@ -779,6 +874,7 @@ impl RuntimeBroker {
                     intent_id: req.intent_id,
                     error: Some(err.to_string()),
                     endpoint: None,
+                    intel_usage: None,
                 });
                 return Err(err);
             }
@@ -931,6 +1027,7 @@ impl RuntimeBroker {
             intent_id: req.intent_id,
             error: output.timed_out.then(|| "command timed out".to_string()),
             endpoint: None,
+            intel_usage: None,
         })?;
 
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
@@ -1016,6 +1113,7 @@ impl RuntimeBroker {
                 intent_id: req.intent_id,
                 error: Some(err.to_string()),
                 endpoint,
+                intel_usage: None,
             });
             return Err(err);
         }
@@ -1095,6 +1193,7 @@ impl RuntimeBroker {
                 intent_id: req.intent_id,
                 error: Some(err.to_string()),
                 endpoint,
+                intel_usage: None,
             });
             return Err(err);
         }
@@ -1137,6 +1236,7 @@ impl RuntimeBroker {
                     intent_id: req.intent_id,
                     error: Some(err.to_string()),
                     endpoint,
+                    intel_usage: None,
                 });
                 return Err(err);
             }
@@ -1187,6 +1287,7 @@ impl RuntimeBroker {
                     intent_id: req.intent_id,
                     error: Some(err.to_string()),
                     endpoint,
+                    intel_usage: None,
                 });
                 return Err(err);
             }
@@ -1215,6 +1316,7 @@ impl RuntimeBroker {
                     intent_id: req.intent_id,
                     error: Some(err.to_string()),
                     endpoint,
+                    intel_usage: None,
                 });
                 return Err(err);
             }
@@ -1371,6 +1473,7 @@ impl RuntimeBroker {
                         intent_id: req.intent_id,
                         error: Some(e.to_string()),
                         endpoint,
+                        intel_usage: None,
                     });
                     return Err(RuntimeError::Http(e));
                 }
@@ -1443,6 +1546,7 @@ impl RuntimeBroker {
                         intent_id: req.intent_id,
                         error: Some(err.to_string()),
                         endpoint,
+                        intel_usage: None,
                     });
                     return Err(err);
                 }
@@ -1531,6 +1635,7 @@ impl RuntimeBroker {
                             intent_id: req.intent_id.clone(),
                             error: Some(err_msg),
                             endpoint,
+                            intel_usage: None,
                         });
                     };
 
@@ -1678,6 +1783,7 @@ impl RuntimeBroker {
                             intent_id: req.intent_id,
                             error: Some(e.to_string()),
                             endpoint,
+                            intel_usage: None,
                         });
                         return Err(RuntimeError::Http(e));
                     }
@@ -1803,6 +1909,7 @@ impl RuntimeBroker {
             intent_id: req.intent_id,
             error: None,
             endpoint,
+            intel_usage: None,
         })?;
 
         let _ = self.events.send(RuntimeEvent::TrafficCaptured {
@@ -1923,6 +2030,7 @@ impl RuntimeBroker {
                     intent_id: item.intent_id,
                     error: Some(err.to_string()),
                     endpoint,
+                    intel_usage: None,
                 });
                 return Err(err);
             }
@@ -1935,7 +2043,7 @@ impl RuntimeBroker {
                 &method_upper,
             );
             let pattern_key = format!("{method_upper} {}", parsed.as_str());
-            match state.policy.evaluate_risk(class, Some(&pattern_key)) {
+            match state.evaluate_risk(class, Some(&pattern_key)) {
                 RiskTier::Auto => {}
                 RiskTier::Deny => {
                     return Err(RuntimeError::Denied(format!(
@@ -2591,6 +2699,29 @@ impl RuntimeBroker {
         script_bytes: &[u8],
         usage: impl Into<String>,
     ) -> Result<CrystallizedTool> {
+        let tool_name = name.into();
+        // #90: a newly crystallized script runs through `exec_shell`, so it faces the same gate.
+        let gate_state = self.store.read_arc()?;
+        if let Some(reason) = self.web_intel_exec_gate_reason(&gate_state, actor) {
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "crystallize_tool".into(),
+                target: target.clone(),
+                args_preview: tool_name.chars().take(400).collect(),
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id: None,
+                error: Some(reason.clone()),
+                endpoint: None,
+                intel_usage: None,
+            });
+            return Err(RuntimeError::Denied(reason));
+        }
         let sandbox = LocalWorkspaceSandbox::new(self.store.workspace_dir());
         sandbox.prepare()?;
         let ws_root = sandbox.workspace_dir();
@@ -2609,7 +2740,7 @@ impl RuntimeBroker {
         )?;
         let tool = CrystallizedTool {
             id: id.into(),
-            name: name.into(),
+            name: tool_name,
             description: description.into(),
             target,
             entrypoint: rel_entrypoint.to_string(),
@@ -4413,6 +4544,7 @@ impl RuntimeBroker {
                 intent_id: None,
                 error: Some(err.to_string()),
                 endpoint,
+                intel_usage: None,
             });
             return Err(err);
         }
@@ -4600,6 +4732,7 @@ impl RuntimeBroker {
                 intent_id: None,
                 error: Some(err.to_string()),
                 endpoint: None,
+                intel_usage: None,
             });
             return Err(err);
         }
@@ -4633,6 +4766,7 @@ impl RuntimeBroker {
             intent_id: None,
             error: None,
             endpoint: None,
+            intel_usage: None,
         })?;
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
             case_id: updated.case_id.clone(),

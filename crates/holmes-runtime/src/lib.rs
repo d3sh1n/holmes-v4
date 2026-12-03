@@ -17,8 +17,11 @@ pub mod approval;
 pub mod broker;
 pub mod browser_bundle;
 pub mod proxy;
+pub mod redaction;
 pub mod sandbox;
 pub mod telemetry;
+pub mod web_fetch;
+pub mod web_intel;
 
 #[cfg(test)]
 mod tests;
@@ -45,6 +48,10 @@ pub use sandbox::{
 pub use telemetry::{
     HttpTelemetryOutcome, detect_spa_soft_404, detect_waf_or_ratelimit, harvest_http_telemetry,
 };
+pub use web_fetch::{
+    CrossHostRedirect, WebFetchRequest, WebFetchResponse, html_to_markdown, normalize_intel_url,
+};
+pub use web_intel::{IntelGuard, StructuredIntelQuery, cve_id_in};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {

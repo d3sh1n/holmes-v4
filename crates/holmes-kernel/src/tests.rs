@@ -12,8 +12,10 @@ use crate::mind_palace::{EpisodicCard, MindPalaceKind, MindPalaceSearchQuery, Mi
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, BoundaryPolicy,
     CaseOperationalState, CrystallizedTool, DenyRule, ExecutionRecord, ExecutionStatus, Finding,
-    FindingClass, FindingStatus, RiskActionClass, RiskTier, SandboxMode, SeverityCandidate,
-    TargetSpec, VerificationOutcome, VerificationReceipt, VerificationSpec,
+    FindingClass, FindingCurationPatch, FindingGranularity, FindingInstance, FindingStatus,
+    InstanceVerificationStatus, RiskActionClass, RiskTier, SandboxMode, SeverityCandidate,
+    TargetSpec, VerificationOutcome, VerificationReceipt, VerificationSpec, WebIntelPolicy,
+    WebIntelUsage,
 };
 use crate::program::AssetProgramStore;
 use crate::projection::EventQuery;
@@ -957,6 +959,7 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
             intent_id: None,
             error: None,
             endpoint: None,
+            intel_usage: None,
         })
         .unwrap();
 
@@ -1022,6 +1025,7 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
                 intent_id: None,
                 error: None,
                 endpoint: None,
+                intel_usage: None,
             })
             .is_err()
     );
@@ -1990,6 +1994,7 @@ fn ledger_exec(store: &CaseStore, id: u32, observation: EndpointObservation) {
             intent_id: None,
             error: None,
             endpoint: Some(observation),
+            intel_usage: None,
         })
         .unwrap();
 }
@@ -3096,11 +3101,20 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
             vec![t_https.clone(), t_beta.clone()],
             None,
             None,
+            None,
         )
         .unwrap();
     assert!(
         prog_store
-            .create_new("acme-prog", "Other", "", vec![t_https.clone()], None, None)
+            .create_new(
+                "acme-prog",
+                "Other",
+                "",
+                vec![t_https.clone()],
+                None,
+                None,
+                None,
+            )
             .is_err()
     );
     prog_store
@@ -3237,6 +3251,7 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
                     }],
                     policy: BoundaryPolicy::default(),
                     program_id: None,
+                    program_name: None,
                     focus_targets: Vec::new(),
                 },
             ),
@@ -3265,6 +3280,7 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
                 }],
                 policy: BoundaryPolicy::default(),
                 program_id: None,
+                program_name: None,
                 focus_targets: Vec::new(),
             },
         )],
@@ -3284,6 +3300,7 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
             }],
             policy: BoundaryPolicy::default(),
             program_id: None,
+            program_name: None,
             focus_targets: Vec::new(),
         };
         let ts1 = 1_700_000_001_000u64;
@@ -3486,7 +3503,7 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
     let pstore = AssetProgramStore::new(temp.path().join("programs"));
     assert!(
         pstore
-            .create_new("bad-prog", "Bad", "", Vec::new(), None, None)
+            .create_new("bad-prog", "Bad", "", Vec::new(), None, None, None)
             .is_err()
     );
     assert!(
@@ -5092,5 +5109,706 @@ fn issue_89_multi_host_discovery_isolation_soft404_guard_and_raw_query_rewrite()
                 .any(|e| e.origin == comp_api && e.path_template == "/v1/items/{id}"),
         "Global unprobed view must retain both app2 /api/me and comp_api /v1/items/{{id}}! Got: {:?}",
         global_unprobed.endpoints
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #90: native web vulnerability-intel retrieval
+// ---------------------------------------------------------------------------
+
+/// `#90`: the linked AssetProgram's display names are ledger state, so the web-intel leak
+/// guard can refuse them without reading the program store.
+#[test]
+fn issue_90_program_display_names_travel_with_the_case() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("case");
+    let store = CaseStore::new(&dir);
+    let target = TargetSpec::WebOrigin {
+        origin: "https://app.acme-bank.test".into(),
+        notes: None,
+    };
+    store
+        .open_case_in_program(
+            "names-90",
+            "o",
+            vec![target.clone()],
+            BoundaryPolicy::default(),
+            Some("acme-bank".into()),
+            Some("  Acme Bank 外网  ".into()),
+            vec!["app.acme-bank.test".into()],
+        )
+        .unwrap();
+    let state = store.read_arc().unwrap();
+    assert_eq!(state.program_id.as_deref(), Some("acme-bank"));
+    assert_eq!(state.program_names, ["Acme Bank 外网".into()].into());
+
+    // A name without a program is refused.
+    let other = temp.path().join("other");
+    assert!(
+        CaseStore::new(&other)
+            .open_case_in_program(
+                "orphan-90",
+                "o",
+                vec![target.clone()],
+                BoundaryPolicy::default(),
+                None,
+                Some("Acme".into()),
+                Vec::new(),
+            )
+            .is_err()
+    );
+    drop(state);
+
+    // A rename is linked again under the same id: the new name is added and the old one
+    // stays refused. The focus targets of the Case are left alone.
+    store
+        .link_program(
+            ActorRole::Runtime,
+            "program-sync",
+            "acme-bank",
+            Some("ACME Bank 2027".into()),
+            Vec::new(),
+        )
+        .unwrap();
+    let state = store.read_arc().unwrap();
+    assert_eq!(state.program_id.as_deref(), Some("acme-bank"));
+    assert_eq!(
+        state.program_names,
+        ["ACME Bank 2027".into(), "Acme Bank 外网".into()].into()
+    );
+    assert_eq!(state.focus_targets, vec!["app.acme-bank.test".to_string()]);
+    drop(state);
+
+    // It reaches a stopped Case as well, and a blank name records nothing.
+    store
+        .append_latest(
+            ActorRole::Operator,
+            "operator",
+            Event::CaseStopped {
+                reason: "done for now".into(),
+            },
+        )
+        .unwrap();
+    store
+        .link_program(
+            ActorRole::Runtime,
+            "program-sync",
+            "acme-bank",
+            Some("   ".into()),
+            Vec::new(),
+        )
+        .unwrap();
+    store
+        .link_program(
+            ActorRole::Operator,
+            "operator",
+            "acme-bank",
+            Some("ACME Bank 2028".into()),
+            Vec::new(),
+        )
+        .unwrap();
+    let state = store.read_arc().unwrap();
+    assert_eq!(state.operational_state, CaseOperationalState::Stopped);
+    assert_eq!(state.program_names.len(), 3);
+    drop(state);
+
+    // The names survive a restart, and an older ledger (no `program_names` key) opens empty.
+    let reopened = CaseStore::new(&dir).read_arc().unwrap();
+    assert_eq!(reopened.program_names.len(), 3);
+    let legacy = open_intel_case(&temp.path().join("legacy"))
+        .read_arc()
+        .unwrap();
+    assert!(legacy.program_names.is_empty());
+    let mut json = serde_json::to_value(legacy.as_ref()).unwrap();
+    json.as_object_mut().unwrap().remove("program_names");
+    let parsed: crate::CaseState = serde_json::from_value(json).unwrap();
+    assert!(parsed.program_names.is_empty());
+}
+
+/// Web-only Case (no white-box targets, so the provenance guard is exercised strictly).
+fn open_intel_case(dir: &std::path::Path) -> CaseStore {
+    let store = CaseStore::new(dir);
+    store
+        .open_case(
+            "case-v4",
+            "Known-component assessment with external intel",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://app.example.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    store
+}
+
+fn intel_record(
+    id: &str,
+    actor: ActorRole,
+    tool: &str,
+    target: Option<&str>,
+    status: ExecutionStatus,
+    artifacts: &[&crate::ArtifactMeta],
+    usage: Option<WebIntelUsage>,
+) -> ExecutionRecord {
+    ExecutionRecord {
+        id: id.into(),
+        actor,
+        actor_id: match actor {
+            ActorRole::Verifier => "verifier-1",
+            _ => "worker-1",
+        }
+        .into(),
+        tool: tool.into(),
+        target: target.map(str::to_string),
+        args_preview: format!("{tool} probe"),
+        status,
+        exit_code: None,
+        artifact_hashes: artifacts.iter().map(|a| a.hash.clone()).collect(),
+        started_at_ms: 0,
+        finished_at_ms: Some(1),
+        intent_id: None,
+        error: None,
+        endpoint: None,
+        intel_usage: usage,
+    }
+}
+
+fn intel_finding(id: &str, hashes: &[String], script_hash: &str) -> Finding {
+    Finding {
+        id: id.into(),
+        title: format!("Finding {id}"),
+        class: FindingClass::BusinessLogicFlaw,
+        severity_candidate: SeverityCandidate::High,
+        cwe: Some("CWE-284".into()),
+        target: "https://app.example.test".into(),
+        summary: "summary".into(),
+        impact: "impact".into(),
+        remediation: None,
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: hashes.iter().cloned().collect(),
+        verification: VerificationSpec::CommandPoC {
+            command: "python3".into(),
+            args: vec!["poc.py".into()],
+            cwd: None,
+            expect_exit_code: Some(0),
+            expect_stdout_contains: Some("CONFIRMED".into()),
+            expect_stderr_contains: None,
+            script_artifact_hash: Some(script_hash.into()),
+            timeout_secs: 30,
+        },
+        status: FindingStatus::Candidate,
+        proposed_by: "worker-1".into(),
+        proposed_at_revision: 0,
+        verifications: Vec::new(),
+        signoff: None,
+        granularity: FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        instances: Vec::new(),
+    }
+}
+
+#[test]
+fn issue_90_web_intel_policy_fold_provenance_and_risk_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_intel_case(&temp.path().join("case"));
+
+    // 1. Defaults are the closed position; malformed domain lists are rejected; a ledger
+    //    written before the field existed deserializes to the same closed defaults.
+    {
+        let state = store.read_arc().unwrap();
+        assert!(!state.policy.web_intel.enabled);
+        assert!(!state.policy.web_intel.allow_local_exec_after_intel);
+        assert!(!state.policy.web_intel.allow_auto_write_after_intel);
+        assert!(!state.has_ingested_external_intel);
+        assert_eq!((state.web_searches_used, state.web_fetches_used), (0, 0));
+        assert!(
+            state
+                .policy
+                .web_intel
+                .fetch_host_allowed("github.com", false)
+        );
+        assert!(
+            !state
+                .policy
+                .web_intel
+                .fetch_host_allowed("webhook.site", false)
+        );
+    }
+    // Citations: a domain entry covers its subdomains; the fetch allowlist stays exact.
+    let citing = WebIntelPolicy {
+        allowed_domains: vec!["github.com".into()],
+        excluded_domains: vec!["reddit.com".into()],
+        fetch_allowed_hosts: vec!["github.com".into()],
+        ..Default::default()
+    };
+    for (host, allowed) in [
+        ("github.com", true),
+        ("gist.github.com", true),
+        ("raw.githubusercontent.com", false),
+        ("reddit.com", false),
+        ("www.reddit.com", false),
+    ] {
+        assert_eq!(citing.citation_domain_allowed(host), allowed, "{host}");
+    }
+    // A block is a domain boundary, not a string suffix.
+    let blocking = WebIntelPolicy {
+        excluded_domains: vec!["reddit.com".into()],
+        ..Default::default()
+    };
+    assert!(blocking.citation_domain_allowed("notreddit.com"));
+    assert!(!blocking.citation_domain_allowed("old.reddit.com"));
+    assert!(citing.fetch_host_allowed("github.com", false));
+    assert!(!citing.fetch_host_allowed("gist.github.com", false));
+    assert!(!citing.fetch_host_allowed("github.com", true));
+    assert!(WebIntelPolicy::valid_domain_entry("nvd.nist.gov"));
+    for bad in [
+        "*.x.ai",
+        "https://nvd.nist.gov",
+        "nvd.nist.gov/x",
+        "localhost",
+    ] {
+        assert!(!WebIntelPolicy::valid_domain_entry(bad), "{bad}");
+    }
+    assert!(
+        WebIntelPolicy {
+            allowed_domains: vec!["not a domain".into()],
+            ..WebIntelPolicy::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        WebIntelPolicy {
+            fetch_allowed_hosts: (0..101).map(|i| format!("h{i}.test")).collect(),
+            ..WebIntelPolicy::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        WebIntelPolicy {
+            max_searches_per_case: 0,
+            ..WebIntelPolicy::default()
+        }
+        .validate()
+        .is_err()
+    );
+    // A ledger written before the field existed (no `web_intel` key) keeps the closed defaults.
+    let mut legacy_json =
+        serde_json::to_value(BoundaryPolicy::authorized_assessment_default()).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("web_intel");
+    let legacy: BoundaryPolicy = serde_json::from_value(legacy_json).unwrap();
+    assert!(!legacy.web_intel.enabled);
+    assert_eq!(legacy.web_intel.max_searches_per_case, 32);
+
+    let intel_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "web_search",
+            crate::WEB_INTEL_SEARCH_MEDIA_TYPE,
+            "web_search CVE-2021-41773",
+            br#"{"citations":["https://nvd.nist.gov/vuln/detail/CVE-2021-41773"]}"#,
+        )
+        .unwrap();
+    let fetch_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "web_fetch",
+            crate::WEB_INTEL_FETCH_MEDIA_TYPE,
+            "web_fetch https://nvd.nist.gov/vuln/detail/CVE-2021-41773",
+            b"# CVE-2021-41773",
+        )
+        .unwrap();
+    let probe_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/json",
+            format!(
+                "{}https://app.example.test",
+                crate::WEB_SURFACE_PROBE_LABEL_PREFIX
+            ),
+            b"{\"soft_404\":true}",
+        )
+        .unwrap();
+    let oob_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            crate::OOB_LISTENER_ACTOR_ID,
+            "application/json",
+            "OOB hit abc123",
+            b"{\"oob\":\"dns\"}",
+        )
+        .unwrap();
+    let note_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/octet-stream",
+            "workspace:notes/advisory.md",
+            b"pasted advisory text",
+        )
+        .unwrap();
+    let mcp_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "mcp-bridge",
+            "application/json",
+            "mcp:fetch:web",
+            b"{\"mcp\":true}",
+        )
+        .unwrap();
+    let shell_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.shell+json",
+            "shell_exec",
+            b"{\"exit_code\":0}",
+        )
+        .unwrap();
+    let script_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "text/plain",
+            "script",
+            b"n/a",
+        )
+        .unwrap();
+    let mk = |hashes: &[&crate::ArtifactMeta], id: &str| {
+        let owned: Vec<String> = hashes.iter().map(|a| a.hash.clone()).collect();
+        (id.to_string(), intel_finding(id, &owned, &script_art.hash))
+    };
+
+    // 2. Before any intel is ingested the provenance guard is inert.
+    let (_, finding) = mk(&[&note_art], "f-pre-intel");
+    store
+        .propose_finding(ActorRole::Worker, "worker-1", finding)
+        .unwrap();
+    // ...but citing an intel artifact switches it on immediately.
+    let (id, finding) = mk(&[&intel_art], "f-intel-without-ingestion");
+    assert!(
+        store
+            .propose_finding(ActorRole::Worker, "worker-1", finding)
+            .is_err(),
+        "{id}: an intel artifact alone is never evidence"
+    );
+
+    // 3. A successful `web_search` folds the budget counter, the ingestion flag and citations.
+    store
+        .record_execution(intel_record(
+            "exec-s1",
+            ActorRole::Worker,
+            crate::WEB_SEARCH_TOOL,
+            Some("api.x.ai"),
+            ExecutionStatus::Succeeded,
+            &[&intel_art],
+            Some(WebIntelUsage {
+                prompt_tokens: 120,
+                completion_tokens: 40,
+                search_calls: 1,
+                derived_allowed_urls: vec![
+                    "https://nvd.nist.gov/vuln/detail/CVE-2021-41773".into(),
+                ],
+            }),
+        ))
+        .unwrap();
+    // Denied / failed intel calls never count and never flip the flag off again.
+    store
+        .record_execution(intel_record(
+            "exec-s2",
+            ActorRole::Worker,
+            crate::WEB_SEARCH_TOOL,
+            None,
+            ExecutionStatus::Denied,
+            &[],
+            None,
+        ))
+        .unwrap();
+    {
+        let state = store.read_arc().unwrap();
+        assert_eq!(state.web_searches_used, 1);
+        assert!(state.has_ingested_external_intel);
+        assert!(
+            state
+                .allowed_intel_fetch_urls
+                .contains("https://nvd.nist.gov/vuln/detail/CVE-2021-41773")
+        );
+        assert!(
+            !state.is_derived_intel_url("https://nvd.nist.gov/vuln/detail/CVE-2021-41773"),
+            "a citation is not a redirect-derived URL"
+        );
+    }
+
+    // 4. Provenance guard in force: intel, MCP output, workspace notes and target-less shell
+    //    output are rejected on their own; every legitimate target-measured source passes.
+    for (label, art) in [
+        ("intel", &intel_art),
+        ("workspace note", &note_art),
+        ("mcp output", &mcp_art),
+        ("target-less shell output", &shell_art),
+    ] {
+        let slug = label.replace(' ', "-");
+        let (id, finding) = mk(&[art], &format!("f-bad-{slug}"));
+        assert!(
+            store
+                .propose_finding(ActorRole::Worker, "worker-1", finding)
+                .is_err(),
+            "{id} must be rejected: {label} is not target-measured evidence"
+        );
+    }
+    let http_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET https://app.example.test/api/me",
+            b"{\"status\":200,\"case\":\"http\"}",
+        )
+        .unwrap();
+    store
+        .record_execution(intel_record(
+            "exec-h1",
+            ActorRole::Worker,
+            "http_request",
+            Some("app.example.test"),
+            ExecutionStatus::Succeeded,
+            &[&http_art],
+            None,
+        ))
+        .unwrap();
+    let proxy_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "egress-proxy",
+            "application/vnd.holmes.http+json",
+            "GET http://app.example.test/admin",
+            b"{\"status\":200,\"case\":\"proxy\"}",
+        )
+        .unwrap();
+    store
+        .record_execution(intel_record(
+            "exec-p1",
+            ActorRole::Worker,
+            "proxy_http",
+            Some("app.example.test:443"),
+            ExecutionStatus::Succeeded,
+            &[&proxy_art],
+            None,
+        ))
+        .unwrap();
+    let out_of_scope_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET https://other.example.net/x",
+            b"{\"status\":200,\"case\":\"out-of-scope\"}",
+        )
+        .unwrap();
+    store
+        .record_execution(intel_record(
+            "exec-o1",
+            ActorRole::Worker,
+            "http_request",
+            Some("other.example.net"),
+            ExecutionStatus::Succeeded,
+            &[&out_of_scope_art],
+            None,
+        ))
+        .unwrap();
+    let denied_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET https://app.example.test/denied",
+            b"{\"status\":0,\"case\":\"denied\"}",
+        )
+        .unwrap();
+    store
+        .record_execution(intel_record(
+            "exec-d1",
+            ActorRole::Worker,
+            "http_request",
+            Some("app.example.test"),
+            ExecutionStatus::Denied,
+            &[&denied_art],
+            None,
+        ))
+        .unwrap();
+    for (label, art) in [
+        ("out-of-scope target", &out_of_scope_art),
+        ("denied request", &denied_art),
+    ] {
+        let slug = label.replace(' ', "-");
+        let (id, finding) = mk(&[art], &format!("f-bad-{slug}"));
+        assert!(
+            store
+                .propose_finding(ActorRole::Worker, "worker-1", finding)
+                .is_err(),
+            "{id} must be rejected: {label}"
+        );
+    }
+    for (label, arts) in [
+        ("http", vec![&http_art]),
+        ("proxy", vec![&proxy_art]),
+        ("probe", vec![&probe_art]),
+        ("oob", vec![&oob_art]),
+        ("mixed", vec![&intel_art, &http_art]),
+    ] {
+        let (id, finding) = mk(&arts, &format!("f-ok-{label}"));
+        store
+            .propose_finding(ActorRole::Worker, "worker-1", finding)
+            .unwrap_or_else(|e| panic!("{id} must be accepted: {e}"));
+    }
+
+    // 5. Instances and curation follow the same rule.
+    let instance = |id: &str, art: &crate::ArtifactMeta| FindingInstance {
+        id: id.into(),
+        location: "https://app.example.test/api/me".into(),
+        symptom: "same root cause".into(),
+        artifact_hashes: [art.hash.clone()].into(),
+        verification: None,
+        status: InstanceVerificationStatus::Unverified,
+        severity_candidate: Some(SeverityCandidate::High),
+        proposed_by: "worker-2".into(),
+        proposed_at_revision: 0,
+        verifications: Vec::new(),
+    };
+    assert!(
+        store
+            .append_finding_instance(
+                ActorRole::Worker,
+                "worker-2",
+                "f-ok-http",
+                instance("inst-intel", &intel_art),
+            )
+            .is_err()
+    );
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "worker-2",
+            "f-ok-http",
+            instance("inst-http", &proxy_art),
+        )
+        .unwrap();
+    // Curator attaching the advisory to a finding that never had target evidence: rejected.
+    // Attaching it to a finding that does: accepted (intel stays supplementary).
+    let patch = |finding_id: &str| FindingCurationPatch {
+        finding_id: finding_id.into(),
+        add_artifact_hashes: [fetch_art.hash.clone()].into(),
+        ..Default::default()
+    };
+    assert!(
+        store
+            .curate_finding(ActorRole::Curator, "curator-1", patch("f-pre-intel"))
+            .is_err()
+    );
+    store
+        .curate_finding(ActorRole::Curator, "curator-1", patch("f-ok-http"))
+        .unwrap();
+
+    // 6. Risk Gate #1 fallback and the host-side execution gate.
+    let mut policy = store.read_arc().unwrap().policy.clone();
+    {
+        let state = store.read_arc().unwrap();
+        assert_eq!(
+            state.evaluate_risk(RiskActionClass::NetworkRead, None),
+            RiskTier::Auto
+        );
+        assert_eq!(
+            state.evaluate_risk(RiskActionClass::NetworkWrite, None),
+            RiskTier::Approve
+        );
+        assert_eq!(
+            state.evaluate_risk(RiskActionClass::CredentialUse, None),
+            RiskTier::Approve
+        );
+        assert!(state.web_intel_exec_gate_active());
+    }
+    policy.web_intel.allow_auto_write_after_intel = true;
+    policy.web_intel.allow_local_exec_after_intel = true;
+    let state = store
+        .update_policy(
+            store.read_arc().unwrap().revision,
+            policy.clone(),
+            "risk accepted",
+        )
+        .unwrap();
+    assert_eq!(
+        state.evaluate_risk(RiskActionClass::NetworkWrite, None),
+        RiskTier::Auto
+    );
+    assert!(!state.web_intel_exec_gate_active());
+    policy.web_intel.allow_local_exec_after_intel = false;
+    policy.sandbox = SandboxMode::Docker {
+        image: "holmes-sandbox:latest".into(),
+        network_enabled: false,
+    };
+    let state = store
+        .update_policy(state.revision, policy.clone(), "offline docker")
+        .unwrap();
+    assert!(
+        !state.web_intel_exec_gate_active(),
+        "an offline Docker sandbox cannot exfiltrate or pivot, so PoC analysis is allowed"
+    );
+    policy.sandbox = SandboxMode::Docker {
+        image: "holmes-sandbox:latest".into(),
+        network_enabled: true,
+    };
+    let state = store
+        .update_policy(state.revision, policy, "networked docker")
+        .unwrap();
+    assert!(
+        state.web_intel_exec_gate_active(),
+        "a networked Docker sandbox reaches the LAN from raw sockets"
+    );
+
+    // 7. Replaying the ledger restores every folded value; a `web_fetch` redirect target is
+    //    granted as a derived URL.
+    store
+        .record_execution(intel_record(
+            "exec-f1",
+            ActorRole::Worker,
+            crate::WEB_FETCH_TOOL,
+            Some("nvd.nist.gov"),
+            ExecutionStatus::Succeeded,
+            &[&fetch_art],
+            Some(WebIntelUsage {
+                derived_allowed_urls: vec!["https://vendor.example.org/patch".into()],
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+    let reopened = CaseStore::new(temp.path().join("case"));
+    let state = reopened.read_arc().unwrap();
+    assert_eq!(state.web_searches_used, 1);
+    assert_eq!(state.web_fetches_used, 1);
+    assert!(state.has_ingested_external_intel);
+    assert!(
+        state
+            .allowed_intel_fetch_urls
+            .contains("https://vendor.example.org/patch")
+    );
+    assert!(state.is_derived_intel_url("https://vendor.example.org/patch"));
+    assert!(state.target_measured_artifacts.contains(&http_art.hash));
+    assert!(state.target_measured_artifacts.contains(&proxy_art.hash));
+    assert!(
+        !state
+            .target_measured_artifacts
+            .contains(&out_of_scope_art.hash)
+    );
+    // The guard still bites on the replayed state.
+    let (_, finding) = mk(&[&intel_art], "f-after-replay");
+    assert!(
+        reopened
+            .propose_finding(ActorRole::Worker, "worker-1", finding)
+            .is_err()
     );
 }

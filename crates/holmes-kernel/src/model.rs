@@ -1091,6 +1091,11 @@ pub struct BoundaryPolicy {
     /// existed (`serde(default)`), so historical `events.jsonl` replays unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_rules: Vec<DenyRule>,
+    /// External vulnerability-intelligence retrieval (`#90`): `web_search` / `web_fetch` plus
+    /// the guards that keep third-party content from becoming evidence or instructions.
+    /// Off unless the Operator opts in; missing on ledgers written before it existed.
+    #[serde(default)]
+    pub web_intel: WebIntelPolicy,
 }
 
 fn default_max_workers() -> u32 {
@@ -1148,6 +1153,163 @@ pub fn default_risk_rules() -> BTreeMap<RiskActionClass, RiskTier> {
     .collect()
 }
 
+/// Public technical / vulnerability sources `web_fetch` may retrieve by default (`#90`).
+/// Deliberately excludes the OAST / webhook hosts from `default_osint_allowed_hosts`: those let
+/// any URL path carry data out, so they are never valid intel sources.
+pub fn default_intel_fetch_allowed_hosts() -> Vec<String> {
+    [
+        "github.com",
+        "raw.githubusercontent.com",
+        "osv.dev",
+        "nvd.nist.gov",
+        "cve.org",
+        "cveawg.mitre.org",
+        "services.nvd.nist.gov",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_intel_max_searches() -> u32 {
+    32
+}
+
+fn default_intel_max_fetches() -> u32 {
+    48
+}
+
+/// External vulnerability-intelligence retrieval policy (`#90`).
+///
+/// Every knob here is Operator-only (agents have no tool that edits Case policy). The defaults
+/// are the closed position: nothing leaves the host until `enabled` is set, and once external
+/// intel has been ingested the two risk-acceptance switches stay off unless the Operator
+/// turns them on knowingly.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(default)]
+pub struct WebIntelPolicy {
+    /// Opt-in switch for `web_search` / `web_fetch` (default off).
+    pub enabled: bool,
+    /// Also mount xAI `x_search` (billed per fetched post; no domain filtering).
+    pub enable_x_search: bool,
+    /// Risk acceptance: keep non-Operator command execution available in a host-side sandbox
+    /// after external intel has been ingested.
+    pub allow_local_exec_after_intel: bool,
+    /// Risk acceptance: keep `NetworkWrite` / `CredentialUse` on `Auto` after ingestion.
+    pub allow_auto_write_after_intel: bool,
+    /// Search-side model override for providers that expose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_model: Option<String>,
+    /// Authoritative domain allowlist for search results (policy wins over per-call arguments).
+    pub allowed_domains: Vec<String>,
+    /// Authoritative domain blocklist for search results.
+    pub excluded_domains: Vec<String>,
+    /// Hosts `web_fetch` may retrieve without a prior search citation (exact host or `*.domain`).
+    pub fetch_allowed_hosts: Vec<String>,
+    /// Per-Case budget of successful `web_search` calls (folded from the ledger).
+    pub max_searches_per_case: u32,
+    /// Per-Case budget of successful `web_fetch` calls (folded from the ledger).
+    pub max_fetches_per_case: u32,
+}
+
+impl Default for WebIntelPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enable_x_search: false,
+            allow_local_exec_after_intel: false,
+            allow_auto_write_after_intel: false,
+            search_model: None,
+            allowed_domains: Vec::new(),
+            excluded_domains: Vec::new(),
+            fetch_allowed_hosts: default_intel_fetch_allowed_hosts(),
+            max_searches_per_case: default_intel_max_searches(),
+            max_fetches_per_case: default_intel_max_fetches(),
+        }
+    }
+}
+
+impl WebIntelPolicy {
+    /// Format and bound checks shared by every search channel. Channel-specific limits (xAI
+    /// accepts at most 5 domains and forbids combining both lists) live in that adapter.
+    pub fn validate(&self) -> Result<()> {
+        for (name, list) in [
+            ("allowed_domains", &self.allowed_domains),
+            ("excluded_domains", &self.excluded_domains),
+            ("fetch_allowed_hosts", &self.fetch_allowed_hosts),
+        ] {
+            ensure(
+                list.len() <= 100,
+                format!("web_intel.{name} exceeds 100 limit"),
+            )?;
+            for rule in list {
+                let norm = rule.trim().to_ascii_lowercase();
+                let check = norm.strip_prefix("*.").unwrap_or(&norm);
+                ensure(
+                    !check.is_empty() && is_valid_domain_label_sequence(check),
+                    format!("web_intel.{name} entry must be a valid hostname or *.domain"),
+                )?;
+            }
+        }
+        ensure(
+            (1..=10_000).contains(&self.max_searches_per_case),
+            "web_intel.max_searches_per_case must be in 1..=10000",
+        )?;
+        ensure(
+            (1..=10_000).contains(&self.max_fetches_per_case),
+            "web_intel.max_fetches_per_case must be in 1..=10000",
+        )?;
+        if let Some(model) = &self.search_model {
+            ensure(
+                valid_text(model, 128) && !model.chars().any(char::is_whitespace),
+                "web_intel.search_model is invalid",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// True for a plain host name (no wildcard, scheme, port or path): what a per-call
+    /// `allowed_domains` entry must look like.
+    pub fn valid_domain_entry(rule: &str) -> bool {
+        let norm = rule.trim().to_ascii_lowercase();
+        norm.contains('.') && is_valid_domain_label_sequence(&norm)
+    }
+
+    /// True when `host` may be fetched without a prior citation (allowlist hit, not excluded).
+    pub fn fetch_host_allowed(&self, host: &str, excluded_by_deny_rules: bool) -> bool {
+        if excluded_by_deny_rules {
+            return false;
+        }
+        let host_lc = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        if self
+            .excluded_domains
+            .iter()
+            .any(|rule| host_matches_domain_rule(&host_lc, rule))
+        {
+            return false;
+        }
+        self.fetch_allowed_hosts
+            .iter()
+            .any(|rule| host_matches_domain_rule(&host_lc, rule))
+    }
+
+    /// True when a search citation from `host` survives the policy domain lists. A plain
+    /// domain entry covers its subdomains too (`github.com` behaves like `*.github.com`): this
+    /// only decides which results are shown, whereas [`Self::fetch_host_allowed`] decides where
+    /// a connection is made and stays exact.
+    pub fn citation_domain_allowed(&self, host: &str) -> bool {
+        let host_lc = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        let covers = |rule: &str| {
+            let norm = rule.trim().trim_start_matches("*.").to_ascii_lowercase();
+            !norm.is_empty() && (host_lc == norm || host_lc.ends_with(&format!(".{norm}")))
+        };
+        if self.excluded_domains.iter().any(|rule| covers(rule)) {
+            return false;
+        }
+        self.allowed_domains.is_empty() || self.allowed_domains.iter().any(|rule| covers(rule))
+    }
+}
+
 impl Default for BoundaryPolicy {
     fn default() -> Self {
         Self {
@@ -1161,6 +1323,7 @@ impl Default for BoundaryPolicy {
             osint_allowed_hosts: default_osint_allowed_hosts(),
             upstream_proxy: None,
             deny_rules: Vec::new(),
+            web_intel: WebIntelPolicy::default(),
         }
     }
 }
@@ -1285,6 +1448,7 @@ impl BoundaryPolicy {
                 "deny rule path_pattern may only end with a single '*' glob",
             )?;
         }
+        self.web_intel.validate()?;
         Ok(())
     }
 
@@ -1514,6 +1678,38 @@ pub struct ExecutionRecord {
     /// write per request. Missing on ledgers written before endpoint coverage existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<EndpointObservation>,
+    /// Search/fetch accounting for `web_search` / `web_fetch` executions (`#90`): token and
+    /// tool-call usage billed by the provider plus the URLs this execution authorizes for
+    /// later `web_fetch` calls (search citations, validated cross-host redirect targets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intel_usage: Option<WebIntelUsage>,
+}
+
+/// Usage and derived permissions of one `web_search` / `web_fetch` execution (`#90`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(default)]
+pub struct WebIntelUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub search_calls: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub derived_allowed_urls: Vec<String>,
+}
+
+impl WebIntelUsage {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.derived_allowed_urls.len() <= crate::MAX_INTEL_ALLOWED_URLS_PER_EXECUTION,
+            "intel_usage.derived_allowed_urls exceeds limit",
+        )?;
+        for url in &self.derived_allowed_urls {
+            ensure(
+                crate::canonical_intel_url(url).is_some(),
+                "intel_usage.derived_allowed_urls entries must be plain http(s) URLs without credentials",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Coarse outcome of one request to an endpoint, as the runtime saw it.

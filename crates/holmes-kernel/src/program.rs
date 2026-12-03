@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cognition::{DeadEnd, Invariant, Primitive, ProductModel, VersionedObject};
 use crate::model::{
-    AssetPromotionStatus, DiscoveredAsset, TargetSpec, default_osint_allowed_hosts,
+    AssetPromotionStatus, DiscoveredAsset, TargetSpec, WebIntelPolicy, default_osint_allowed_hosts,
     host_matches_domain_rule,
 };
 use crate::projection::CaseOverview;
@@ -80,6 +80,10 @@ pub struct AssetProgram {
     pub auto_promote_high_confidence_assets: bool,
     #[serde(default = "default_osint_allowed_hosts")]
     pub osint_allowed_hosts: Vec<String>,
+    /// Default web-intel policy for Cases created under this program (`#90`); a Case's own
+    /// policy is authoritative once it exists.
+    #[serde(default)]
+    pub web_intel: WebIntelPolicy,
     #[serde(default)]
     pub discovered_assets: BTreeMap<String, DiscoveredAsset>,
     #[serde(default)]
@@ -627,6 +631,7 @@ impl AssetProgramStore {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_new(
         &self,
         id: &str,
@@ -635,6 +640,7 @@ impl AssetProgramStore {
         targets: Vec<TargetSpec>,
         auto_promote_high_confidence_assets: Option<bool>,
         osint_allowed_hosts: Option<Vec<String>>,
+        web_intel: Option<WebIntelPolicy>,
     ) -> Result<AssetProgram> {
         ensure(
             valid_id(id) && !id.starts_with('.'),
@@ -677,9 +683,11 @@ impl AssetProgramStore {
             targets,
             auto_promote_high_confidence_assets,
             osint_allowed_hosts,
+            web_intel,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_or_update(
         &self,
         id: &str,
@@ -688,6 +696,7 @@ impl AssetProgramStore {
         targets: Vec<TargetSpec>,
         auto_promote_high_confidence_assets: Option<bool>,
         osint_allowed_hosts: Option<Vec<String>>,
+        web_intel: Option<WebIntelPolicy>,
     ) -> Result<AssetProgram> {
         ensure(
             valid_id(id) && !id.starts_with('.'),
@@ -716,9 +725,11 @@ impl AssetProgramStore {
             targets,
             auto_promote_high_confidence_assets,
             osint_allowed_hosts,
+            web_intel,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upsert_unlocked(
         &self,
         id: &str,
@@ -727,6 +738,7 @@ impl AssetProgramStore {
         targets: Vec<TargetSpec>,
         auto_promote_high_confidence_assets: Option<bool>,
         osint_allowed_hosts: Option<Vec<String>>,
+        web_intel: Option<WebIntelPolicy>,
     ) -> Result<AssetProgram> {
         ensure(!name.trim().is_empty(), "program name is required")?;
         let now = unix_millis();
@@ -744,6 +756,7 @@ impl AssetProgramStore {
                 promoted_asset_ids: BTreeSet::new(),
                 auto_promote_high_confidence_assets: false,
                 osint_allowed_hosts: default_osint_allowed_hosts(),
+                web_intel: WebIntelPolicy::default(),
                 discovered_assets: BTreeMap::new(),
                 product_models: BTreeMap::new(),
                 invariants: BTreeMap::new(),
@@ -762,6 +775,10 @@ impl AssetProgramStore {
         if let Some(hosts) = osint_allowed_hosts {
             validate_osint_hosts(&hosts)?;
             prog.osint_allowed_hosts = hosts;
+        }
+        if let Some(web_intel) = web_intel {
+            web_intel.validate()?;
+            prog.web_intel = web_intel;
         }
         for raw_t in targets {
             let t = raw_t.normalize_user_input();
@@ -895,6 +912,7 @@ impl AssetProgramStore {
                         .policy
                         .auto_promote_high_confidence_assets,
                     osint_allowed_hosts: state.policy.osint_allowed_hosts.clone(),
+                    web_intel: state.policy.web_intel.clone(),
                     discovered_assets: BTreeMap::new(),
                     product_models: BTreeMap::new(),
                     invariants: BTreeMap::new(),

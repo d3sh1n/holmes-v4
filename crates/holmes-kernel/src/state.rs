@@ -25,16 +25,43 @@ use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, AssetConfidence,
     AssetPromotionStatus, BoundaryPolicy, CaseOperationalState, ChatMessage, CrystallizedTool,
     DiscoveredAsset, EndpointCoverageNode, EndpointObservation, EndpointSignal, ExecutionRecord,
-    Finding, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
+    ExecutionStatus, Finding, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
     InstanceVerificationStatus, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
-    MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS, TargetSpec, VerificationOutcome,
-    extract_single_finding_origin, is_static_asset_path, is_valid_http_approval_pattern,
-    validate_root_cause_key,
+    MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS, RiskActionClass, RiskTier, SandboxMode,
+    TargetSpec, VerificationOutcome, extract_single_finding_origin, is_static_asset_path,
+    is_valid_http_approval_pattern, validate_root_cause_key,
 };
 use crate::{
     Error, MAX_CASE_FINDINGS, MAX_CASE_TARGETS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure,
     valid_hash, valid_id, valid_text,
 };
+
+/// Tools whose successful, in-scope executions produce target-measured evidence (`#90`).
+/// Proxied script traffic counts: it is on the wire too, under its own label.
+fn is_target_measurement_tool(tool: &str, actor: ActorRole) -> bool {
+    actor == ActorRole::Verifier
+        || matches!(tool, "http_request" | "http_batch" | "browser_render")
+        || tool.starts_with("proxy")
+}
+
+/// Program display names kept on one Case. A program renamed more often than this keeps only
+/// its most recent names.
+pub const MAX_CASE_PROGRAM_NAMES: usize = 16;
+
+/// Program display names recorded when a Case is opened (`#90`): the name travels with the id.
+fn program_names_from(
+    program_id: Option<&str>,
+    program_name: Option<&str>,
+) -> Result<BTreeSet<String>> {
+    match (program_id, program_name) {
+        (Some(_), Some(name)) => {
+            ensure(valid_text(name, MAX_TEXT_BYTES), "program_name is invalid")?;
+            Ok([name.trim().to_string()].into())
+        }
+        (None, Some(_)) => Err(Error::Denied("program_name requires program_id".into())),
+        _ => Ok(BTreeSet::new()),
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CaseState {
@@ -42,6 +69,10 @@ pub struct CaseState {
     pub case_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_id: Option<String>,
+    /// Display names the linked `AssetProgram` has carried on this Case (`#90`). A rename
+    /// adds the new name and keeps the old one: the web-intel leak guard refuses all of them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub program_names: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub focus_targets: Vec<String>,
     pub objective: String,
@@ -70,6 +101,28 @@ pub struct CaseState {
     /// Count of endpoint observations dropped after reaching node caps.
     #[serde(default, skip_serializing)]
     pub endpoint_nodes_dropped: u64,
+
+    // --- External vulnerability intel (#90), folded from `ExecutionRecorded` events ---
+    /// Successful `web_search` executions recorded on this Case.
+    #[serde(default)]
+    pub web_searches_used: u32,
+    /// Successful `web_fetch` executions recorded on this Case.
+    #[serde(default)]
+    pub web_fetches_used: u32,
+    /// A `web_search` / `web_fetch` has succeeded on this Case. Everything the agents read
+    /// since is untrusted third-party input, so evidence provenance and the host-side
+    /// execution gate stay in force for the rest of the Case.
+    #[serde(default)]
+    pub has_ingested_external_intel: bool,
+    /// Artifacts produced by in-scope target measurement (folded at `ExecutionRecorded`).
+    #[serde(default, skip_serializing)]
+    pub target_measured_artifacts: BTreeSet<String>,
+    /// URLs `web_fetch` may retrieve: search citations plus validated cross-host redirect targets.
+    #[serde(default)]
+    pub allowed_intel_fetch_urls: BTreeSet<String>,
+    /// Subset of `allowed_intel_fetch_urls` granted by a redirect. These never grant another hop.
+    #[serde(default)]
+    pub derived_intel_fetch_urls: BTreeSet<String>,
 
     // --- Risk Gate #1 ---
     pub approvals: BTreeMap<String, ApprovalRequest>,
@@ -105,6 +158,7 @@ impl Default for CaseState {
             initialized: false,
             case_id: String::new(),
             program_id: None,
+            program_names: BTreeSet::new(),
             focus_targets: Vec::new(),
             objective: String::new(),
             revision: 0,
@@ -119,6 +173,12 @@ impl Default for CaseState {
             crystallized_tools: BTreeMap::new(),
             endpoints: BTreeMap::new(),
             endpoint_nodes_dropped: 0,
+            web_searches_used: 0,
+            web_fetches_used: 0,
+            has_ingested_external_intel: false,
+            target_measured_artifacts: BTreeSet::new(),
+            allowed_intel_fetch_urls: BTreeSet::new(),
+            derived_intel_fetch_urls: BTreeSet::new(),
             approvals: BTreeMap::new(),
             chat_messages: Vec::new(),
             product_models: BTreeMap::new(),
@@ -201,8 +261,13 @@ impl CaseState {
                         | Event::FindingCurated { .. }
                         | Event::FindingInstanceDetached { .. }
                 );
+            // A program rename reaches stopped Cases as well: its name is leak-guard data.
+            let program_relink_on_stopped =
+                matches!(entry.actor, ActorRole::Operator | ActorRole::Runtime)
+                    && matches!(entry.event, Event::ProgramLinked { .. });
             if self.operational_state == CaseOperationalState::Stopped
                 && !operator_admin_on_stopped
+                && !program_relink_on_stopped
                 && !is_replay
             {
                 return Err(Error::Denied(
@@ -218,6 +283,7 @@ impl CaseState {
                 targets,
                 policy,
                 program_id,
+                program_name,
                 focus_targets,
             } => {
                 ensure(valid_id(case_id), "case_id is invalid")?;
@@ -232,6 +298,8 @@ impl CaseState {
                     !targets.is_empty() && targets.len() <= MAX_CASE_TARGETS,
                     "Case requires between 1 and 256 targets",
                 )?;
+                let opening_names =
+                    program_names_from(program_id.as_deref(), program_name.as_deref())?;
                 let effective_policy = if is_replay {
                     policy.normalize_for_replay()
                 } else {
@@ -251,6 +319,7 @@ impl CaseState {
                 self.initialized = true;
                 self.case_id = case_id.clone();
                 self.program_id = program_id.clone();
+                self.program_names = opening_names;
                 self.focus_targets = focus_targets.clone();
                 self.objective = objective.clone();
                 self.targets = map;
@@ -260,6 +329,7 @@ impl CaseState {
 
             Event::ProgramLinked {
                 program_id,
+                program_name,
                 focus_targets,
             } => {
                 ensure(
@@ -267,6 +337,17 @@ impl CaseState {
                     "only Operator or Runtime may bind Case to an AssetProgram",
                 )?;
                 ensure(valid_id(program_id), "program_id is invalid")?;
+                if let Some(name) = program_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    ensure(valid_text(name, MAX_TEXT_BYTES), "program_name is invalid")?;
+                    if self.program_names.len() >= MAX_CASE_PROGRAM_NAMES {
+                        self.program_names.clear();
+                    }
+                    self.program_names.insert(name.to_string());
+                }
                 self.program_id = Some(program_id.clone());
                 if !focus_targets.is_empty() {
                     self.focus_targets = focus_targets.clone();
@@ -491,7 +572,11 @@ impl CaseState {
                 if let Some(observation) = &record.endpoint {
                     observation.validate()?;
                 }
+                if let Some(usage) = &record.intel_usage {
+                    usage.validate()?;
+                }
                 self.executions.insert(record.id.clone(), record.clone());
+                self.fold_intel_execution(record, entry.actor);
                 if let Some(observation) = &record.endpoint {
                     // Proxied script traffic is on the wire too, but under its own label.
                     let provenance = if record.tool.starts_with("proxy") {
@@ -1142,6 +1227,21 @@ impl CaseState {
                         )?;
                     }
                 }
+                // Evidence provenance (#90): external intel is reference data, never proof.
+                if self.provenance_guard_applies(&finding.artifact_hashes) {
+                    self.ensure_target_measured_evidence(
+                        &finding.artifact_hashes,
+                        "finding proposal",
+                    )?;
+                }
+                for inst in &finding.instances {
+                    if self.provenance_guard_applies(&inst.artifact_hashes) {
+                        self.ensure_target_measured_evidence(
+                            &inst.artifact_hashes,
+                            "finding instance",
+                        )?;
+                    }
+                }
                 let mut stored = finding.clone();
                 // Proposals always enter as unverified Candidates regardless of input fields.
                 stored.status = FindingStatus::Candidate;
@@ -1191,6 +1291,15 @@ impl CaseState {
                     return Err(Error::Denied(
                         "Operator-Signed findings cannot be modified by an agent".into(),
                     ));
+                }
+                // Evidence provenance (#90): attaching artifacts (e.g. a fetched advisory)
+                // must not leave the finding resting on intel alone.
+                if !patch.add_artifact_hashes.is_empty() {
+                    let mut effective = existing.artifact_hashes.clone();
+                    effective.extend(patch.add_artifact_hashes.iter().cloned());
+                    if self.provenance_guard_applies(&effective) {
+                        self.ensure_target_measured_evidence(&effective, "finding curation")?;
+                    }
                 }
 
                 // 1. Duplicate consolidation (`merged_into = Some(primary_id)`): transfer evidence
@@ -1543,6 +1652,12 @@ impl CaseState {
                     ensure(
                         self.artifacts.contains_key(h),
                         format!("finding instance cites unregistered artifact '{h}'"),
+                    )?;
+                }
+                if self.provenance_guard_applies(&instance.artifact_hashes) {
+                    self.ensure_target_measured_evidence(
+                        &instance.artifact_hashes,
+                        "finding instance",
                     )?;
                 }
                 let finding = self
@@ -2006,6 +2121,186 @@ impl CaseState {
                 .targets
                 .values()
                 .any(|target| target.matches_network(host, port))
+    }
+
+    /// Effective Risk Gate #1 tier with the `#90` intel-ingestion fallback: after external
+    /// intel has been read on this Case, mutating requests and credential use need Operator
+    /// approval again unless the Operator accepted that risk explicitly.
+    pub fn evaluate_risk(&self, class: RiskActionClass, pattern_key: Option<&str>) -> RiskTier {
+        let tier = self.policy.evaluate_risk(class, pattern_key);
+        if tier == RiskTier::Auto
+            && self.has_ingested_external_intel
+            && !self.policy.web_intel.allow_auto_write_after_intel
+            && matches!(
+                class,
+                RiskActionClass::NetworkWrite | RiskActionClass::CredentialUse
+            )
+        {
+            RiskTier::Approve
+        } else {
+            tier
+        }
+    }
+
+    /// True while the `#90` host-side execution gate is in force: external intel has been
+    /// ingested and the sandbox can reach the network from the Operator's own machine (a
+    /// `LocalWorkspace`, or a Docker sandbox with networking on), so untrusted PoC code must
+    /// not run there without an explicit risk acceptance.
+    pub fn web_intel_exec_gate_active(&self) -> bool {
+        if !self.has_ingested_external_intel || self.policy.web_intel.allow_local_exec_after_intel {
+            return false;
+        }
+        match self.policy.sandbox {
+            SandboxMode::LocalWorkspace => true,
+            SandboxMode::Docker {
+                network_enabled, ..
+            } => network_enabled,
+        }
+    }
+
+    /// True when a URL is a cross-host redirect target granted earlier by `web_fetch`.
+    pub fn is_derived_intel_url(&self, url: &str) -> bool {
+        crate::canonical_intel_url(url)
+            .is_some_and(|key| self.derived_intel_fetch_urls.contains(&key))
+    }
+
+    /// Fold the `#90` intel counters, target-evidence index and fetch permissions carried by
+    /// one execution record. Derived from the ledger only: no in-memory state is involved.
+    fn fold_intel_execution(&mut self, record: &ExecutionRecord, actor: ActorRole) {
+        let is_intel_tool = matches!(
+            record.tool.as_str(),
+            crate::WEB_SEARCH_TOOL | crate::WEB_FETCH_TOOL
+        );
+        if record.status == ExecutionStatus::Succeeded {
+            match record.tool.as_str() {
+                crate::WEB_SEARCH_TOOL => {
+                    self.web_searches_used = self.web_searches_used.saturating_add(1);
+                }
+                crate::WEB_FETCH_TOOL => {
+                    self.web_fetches_used = self.web_fetches_used.saturating_add(1);
+                }
+                _ => {}
+            }
+            if is_intel_tool {
+                self.has_ingested_external_intel = true;
+            }
+            let in_scope = record
+                .target
+                .as_deref()
+                .is_some_and(|t| self.execution_target_in_scope(t));
+            if in_scope && is_target_measurement_tool(&record.tool, actor) {
+                self.target_measured_artifacts
+                    .extend(record.artifact_hashes.iter().cloned());
+            }
+        }
+        if let Some(usage) = &record.intel_usage {
+            for url in &usage.derived_allowed_urls {
+                let Some(key) = crate::canonical_intel_url(url) else {
+                    continue;
+                };
+                self.allowed_intel_fetch_urls.insert(key.clone());
+                if record.tool == crate::WEB_FETCH_TOOL {
+                    self.derived_intel_fetch_urls.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Scope check for the free-form `ExecutionRecord.target` (bare host, `host:port`, or URL).
+    fn execution_target_in_scope(&self, target: &str) -> bool {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let unbracket = |h: &str| h.trim_matches(['[', ']']).to_string();
+        // `host:port` must not be mistaken for a URL: `app.test:443` is a valid "scheme:path"
+        // for the URL parser, so only an explicit `://` counts as a URL.
+        let as_url = if trimmed.contains("://") {
+            url::Url::parse(trimmed).ok()
+        } else {
+            None
+        };
+        let host = if let Some(parsed) = as_url {
+            parsed.host_str().map(unbracket).unwrap_or_default()
+        } else if trimmed.parse::<std::net::IpAddr>().is_ok() {
+            unbracket(trimmed)
+        } else {
+            match trimmed.rsplit_once(':') {
+                Some((host, port))
+                    if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    unbracket(host)
+                }
+                _ => unbracket(trimmed),
+            }
+        };
+        !host.is_empty() && self.is_network_in_scope(&host, None)
+    }
+
+    fn has_whitebox_targets(&self) -> bool {
+        self.targets.values().any(|target| {
+            matches!(
+                target,
+                TargetSpec::RepoPath { .. } | TargetSpec::BinaryFile { .. }
+            )
+        })
+    }
+
+    /// True when `hash` is runtime-captured evidence about an authorized target. External
+    /// intel never qualifies; for white-box Cases local static/sandbox analysis does.
+    pub fn is_target_measured_artifact(&self, hash: &str) -> bool {
+        if self.target_measured_artifacts.contains(hash) {
+            return true;
+        }
+        let Some(meta) = self.artifacts.get(hash) else {
+            return false;
+        };
+        if crate::is_external_intel_media_type(&meta.media_type) {
+            return false;
+        }
+        if let Some(origin) = meta
+            .label
+            .strip_prefix(crate::WEB_SURFACE_PROBE_LABEL_PREFIX)
+        {
+            return url::Url::parse(origin.trim())
+                .ok()
+                .and_then(|parsed| {
+                    parsed
+                        .host_str()
+                        .map(|h| h.trim_matches(['[', ']']).to_string())
+                })
+                .is_some_and(|host| self.is_network_in_scope(&host, None));
+        }
+        if meta.captured_by == crate::OOB_LISTENER_ACTOR_ID {
+            return true;
+        }
+        self.has_whitebox_targets()
+    }
+
+    /// The `#90` provenance guard applies once external intel is in play on this Case, or as
+    /// soon as the cited set itself contains an intel artifact.
+    pub fn provenance_guard_applies(&self, hashes: &BTreeSet<String>) -> bool {
+        self.has_ingested_external_intel
+            || hashes.iter().any(|h| {
+                self.artifacts
+                    .get(h)
+                    .is_some_and(|m| crate::is_external_intel_media_type(&m.media_type))
+            })
+    }
+
+    /// Evidence provenance guard (`#90`): a finding may not rest on external intel, MCP
+    /// output, workspace notes, or target-less shell output alone.
+    pub fn ensure_target_measured_evidence(
+        &self,
+        hashes: &BTreeSet<String>,
+        what: &str,
+    ) -> Result<()> {
+        ensure(
+            hashes.iter().any(|h| self.is_target_measured_artifact(h)),
+            format!(
+                "{what} must cite at least one target-measured artifact (in-scope http/proxy/browser evidence, an in-scope web_surface_probe summary, an OOB hit, or, for white-box Cases, local analysis); external intel, MCP output, workspace notes and target-less shell output do not count"
+            ),
+        )
     }
 
     pub fn pending_assets_count(&self) -> usize {

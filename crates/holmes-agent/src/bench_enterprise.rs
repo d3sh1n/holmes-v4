@@ -2018,6 +2018,7 @@ impl AblationArm {
                 stall_guard: false,
                 auto_curator: false,
                 blind_truth_gate: false,
+                web_intel: false,
             },
             AblationArm::C => AblationSwitches::all_on(),
         }
@@ -2572,6 +2573,7 @@ pub struct EvalConfig {
     pub enable_strategist: bool,
     pub enable_auto_curator: bool,
     pub enable_blind_truth_gate: bool,
+    pub enable_web_intel: bool,
     pub enable_proxy: bool,
     pub work_dir: PathBuf,
     pub llm: EvalLlm,
@@ -2711,6 +2713,9 @@ pub async fn run_one(
     if !cfg.enable_blind_truth_gate {
         switches.blind_truth_gate = false;
     }
+    if !cfg.enable_web_intel {
+        switches.web_intel = false;
+    }
     let mission_cfg = MissionConfig {
         models: models.clone(),
         enable_swarm: true,
@@ -2724,6 +2729,7 @@ pub async fn run_one(
         system_prompt_appendix: Some(appendix(&target.facts.origin)),
         extra_tools: Vec::new(),
         ablation: switches,
+        web_intel: None,
     };
 
     let started = Instant::now();
@@ -2849,8 +2855,11 @@ pub fn plan_lines(cfg: &EvalConfig, model_label: &str) -> String {
         if !cfg.enable_blind_truth_gate {
             s.blind_truth_gate = false;
         }
+        if !cfg.enable_web_intel {
+            s.web_intel = false;
+        }
         out.push_str(&format!(
-            "  {} x {} run(s): switches endpoint_ledger={} http_batch={} lineage_capsule={} stall_guard={} auto_curator={} blind_truth_gate={}\n",
+            "  {} x {} run(s): switches endpoint_ledger={} http_batch={} lineage_capsule={} stall_guard={} auto_curator={} blind_truth_gate={} web_intel={}\n",
             arm.label(),
             cfg.runs,
             s.endpoint_ledger,
@@ -2859,6 +2868,7 @@ pub fn plan_lines(cfg: &EvalConfig, model_label: &str) -> String {
             s.stall_guard,
             s.auto_curator,
             s.blind_truth_gate,
+            s.web_intel,
         ));
     }
     out.push_str(&format!(
@@ -2977,6 +2987,7 @@ pub(crate) async fn scripted_run(work_dir: &Path, arm: AblationArm) -> Result<Ru
         llm: EvalLlm::Scripted {
             prober: Arc::clone(&prober),
         },
+        enable_web_intel: true,
     };
     run_one(
         &cfg,
@@ -3284,6 +3295,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         api_key: "scripted-key".into(),
         default_model: "scripted-model".into(),
         fast_model: None,
+        web_intel: None,
     };
     let work = self_check_dir("wire");
     let cfg = EvalConfig {
@@ -3296,6 +3308,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         enable_strategist: false,
         enable_auto_curator: false,
         enable_blind_truth_gate: false,
+        enable_web_intel: true,
         enable_proxy: true,
         work_dir: work.clone(),
         llm: EvalLlm::Real {
@@ -3352,6 +3365,7 @@ pub struct EvalCliConfig {
     pub enable_strategist: bool,
     pub enable_auto_curator: bool,
     pub enable_blind_truth_gate: bool,
+    pub enable_web_intel: bool,
     pub enable_proxy: bool,
     pub out_dir: Option<PathBuf>,
     pub plan_only: bool,
@@ -3373,6 +3387,7 @@ impl Default for EvalCliConfig {
             enable_strategist: true,
             enable_auto_curator: true,
             enable_blind_truth_gate: true,
+            enable_web_intel: true,
             enable_proxy: true,
             out_dir: None,
             plan_only: false,
@@ -3383,8 +3398,8 @@ impl Default for EvalCliConfig {
 }
 
 pub const EVAL_USAGE: &str = "Usage: holmes eval-ablation [--arms A,B,C] [--runs N] [--timeout SECS] \
-     [--idle-stop SECS] [--workers N] [--out DIR] [--no-strategist] [--no-auto-curator] [--no-blind-truth-gate] [--no-proxy] [--plan] \
-     [--self-check] [--scripted]";
+     [--idle-stop SECS] [--workers N] [--out DIR] [--no-strategist] [--no-auto-curator] [--no-blind-truth-gate] \
+     [--no-web-intel] [--no-proxy] [--plan] [--self-check] [--scripted]";
 
 pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
     let mut cfg = EvalCliConfig::default();
@@ -3451,6 +3466,7 @@ pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
             "--no-strategist" => cfg.enable_strategist = false,
             "--no-auto-curator" => cfg.enable_auto_curator = false,
             "--no-blind-truth-gate" => cfg.enable_blind_truth_gate = false,
+            "--no-web-intel" => cfg.enable_web_intel = false,
             "--no-proxy" => cfg.enable_proxy = false,
             "--plan" => cfg.plan_only = true,
             "--self-check" => cfg.self_check = true,

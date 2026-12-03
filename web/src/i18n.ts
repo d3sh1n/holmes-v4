@@ -512,6 +512,20 @@ const DICT = {
   mcpArgsLabel: { zh: "启动参数（空格分隔）", en: "Arguments (space-separated)" },
   mcpServersUnit: { zh: "个服务", en: "servers" },
   mcpToolsUnit: { zh: "个工具", en: "tools" },
+  webIntelEnabledLabel: { zh: "启用 Web 漏洞情报检索（web_search / web_fetch）", en: "Enable web vulnerability intel (`web_search` / `web_fetch`)" },
+  webIntelShowDetails: { zh: "情报策略详情", en: "Intel policy details" },
+  webIntelHideDetails: { zh: "收起详情", en: "Hide details" },
+  webIntelHint: { zh: "默认关闭。检索与抓取参数严禁携带目标域名 / IP / 组织名 / 凭据（携带即拒绝并记账）；外部情报仅为参考资料，漏洞结论必须来自靶标实测证据。", en: "Off by default. Search and fetch arguments must never carry target domains / IPs / organization names / credentials (such calls are refused and recorded); external intel is reference material only, a finding needs target-measured evidence." },
+  webIntelAllowedDomainsLabel: { zh: "搜索结果域名白名单（空=不限；域名含子域）", en: "Search result allowlist (empty = any; a domain covers subdomains)" },
+  webIntelExcludedDomainsLabel: { zh: "搜索结果域名黑名单", en: "Search result blocklist" },
+  webIntelFetchHostsLabel: { zh: "web_fetch 可读主机白名单（精确主机或 *.domain）", en: "web_fetch allowed hosts (exact host or *.domain)" },
+  webIntelSearchModelLabel: { zh: "搜索侧模型覆盖（留空用 Provider 默认）", en: "Search model override (blank = provider default)" },
+  webIntelMaxSearchesLabel: { zh: "每 Case 搜索上限", en: "Max searches per Case" },
+  webIntelMaxFetchesLabel: { zh: "每 Case 抓取上限", en: "Max fetches per Case" },
+  webIntelXSearchLabel: { zh: "同时挂载 x_search（按抓取计费，无域名过滤）", en: "Also mount x_search (billed per fetched post, no domain filtering)" },
+  webIntelExecAfterLabel: { zh: "风险接受：摄入情报后仍允许宿主机脚本执行", en: "Risk acceptance: keep host-side script execution after intel ingestion" },
+  webIntelAutoWriteLabel: { zh: "风险接受：摄入情报后写操作保持自动", en: "Risk acceptance: keep writes on auto after intel ingestion" },
+  webIntelSaveAsProgramDefault: { zh: "同时保存为该项目默认策略（之后新建的 Case 继承）", en: "Also save as this program's default (new Cases inherit it)" },
 } as const;
 
 export type I18nKey = keyof typeof DICT;

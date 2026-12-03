@@ -20,7 +20,7 @@ use holmes_kernel::{
     ActorRole, ApprovalDecision, AssetProgramOverview, BoundaryPolicy, CaseOverview, CaseStore,
     ChatMessage, ChatRole, CognitionNote, DenyRule, EndpointCoverageFilter, EpisodicCard, Event,
     EventQuery, FindingClass, Goal, GoalStatus, MindPalaceKind, MindPalaceSearchQuery,
-    MindPalaceStore, NoteKind, RiskActionClass, SandboxMode, TargetSpec,
+    MindPalaceStore, NoteKind, RiskActionClass, SandboxMode, TargetSpec, WebIntelPolicy,
     derive_program_seed_from_case, normalize_deny_rule, sanitize_slug,
 };
 use holmes_runtime::{HttpProbeRequest, RuntimeEvent, ShellExecRequest};
@@ -33,7 +33,7 @@ use tower::limit::ConcurrencyLimitLayer;
 use uuid::Uuid;
 
 use crate::auth::{require_operator_auth, security_headers, verify_host_header};
-use crate::{AppState, VERSION, report, valid_case_id};
+use crate::{AppState, VERSION, program_name_for_ledger, report, valid_case_id};
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
@@ -257,6 +257,9 @@ struct CreateOrPatchProgramReq {
     auto_promote_high_confidence_assets: Option<bool>,
     #[serde(default)]
     osint_allowed_hosts: Option<Vec<String>>,
+    /// Default web-intel policy for Cases created under this program (`#90`).
+    #[serde(default)]
+    web_intel: Option<WebIntelPolicy>,
 }
 
 async fn list_programs(State(state): State<AppState>) -> impl IntoResponse {
@@ -345,6 +348,7 @@ async fn create_program(
             targets,
             req.auto_promote_high_confidence_assets,
             req.osint_allowed_hosts,
+            req.web_intel,
         )
         .map_err(|e| match e {
             holmes_kernel::Error::Conflict { .. } => api_err(
@@ -432,8 +436,11 @@ async fn patch_program(
             req.targets,
             req.auto_promote_high_confidence_assets,
             req.osint_allowed_hosts,
+            req.web_intel,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // A rename reaches the linked Cases, whose ledgers carry the names the leak guard refuses.
+    state.refresh_program_name(&prog);
     Ok(Json(serde_json::to_value(prog).unwrap_or(Value::Null)))
 }
 
@@ -840,6 +847,7 @@ async fn bind_case_program(
             ActorRole::Operator,
             "operator",
             &req.program_id,
+            program_name_for_ledger(&prog.name),
             req.focus_targets,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -982,6 +990,9 @@ struct CreateCaseReq {
     auto_promote_high_confidence_assets: Option<bool>,
     #[serde(default)]
     osint_allowed_hosts: Option<Vec<String>>,
+    /// `#90`: overrides the program's default web-intel policy for this Case.
+    #[serde(default)]
+    web_intel: Option<WebIntelPolicy>,
     #[serde(default)]
     initial_goals: Vec<InitialGoalReq>,
 }
@@ -1016,117 +1027,128 @@ async fn create_case(
         .filter(|s| !s.is_empty());
 
     // Resolve AssetProgram & compute merged Scope targets + Case focus_targets.
-    let (resolved_prog_id, all_targets, focus_targets, prog_auto_promote, prog_osint_hosts) =
-        if let Some(pid) = explicit_prog_id {
-            if !valid_case_id(&pid) {
-                return Err(api_err(StatusCode::BAD_REQUEST, "invalid program_id"));
-            }
-            match pstore.load(&pid) {
-                Ok(existing) => {
-                    let updated_prog = if !req.targets.is_empty() {
-                        pstore
-                            .update_targets(&pid, req.targets.clone(), Vec::new())
-                            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
-                    } else {
-                        existing
-                    };
-                    let mut focus = req.focus_target_keys;
-                    for t in &req.targets {
-                        let k = t.canonical_key();
-                        if !focus.contains(&k) {
-                            focus.push(k);
-                        }
+    let (
+        resolved_prog_id,
+        all_targets,
+        focus_targets,
+        prog_auto_promote,
+        prog_osint_hosts,
+        prog_web_intel,
+    ) = if let Some(pid) = explicit_prog_id {
+        if !valid_case_id(&pid) {
+            return Err(api_err(StatusCode::BAD_REQUEST, "invalid program_id"));
+        }
+        match pstore.load(&pid) {
+            Ok(existing) => {
+                let updated_prog = if !req.targets.is_empty() {
+                    pstore
+                        .update_targets(&pid, req.targets.clone(), Vec::new())
+                        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+                } else {
+                    existing
+                };
+                let mut focus = req.focus_target_keys;
+                for t in &req.targets {
+                    let k = t.canonical_key();
+                    if !focus.contains(&k) {
+                        focus.push(k);
                     }
-                    (
-                        pid,
-                        updated_prog.targets.values().cloned().collect::<Vec<_>>(),
-                        focus,
-                        updated_prog.auto_promote_high_confidence_assets,
-                        updated_prog.osint_allowed_hosts,
-                    )
                 }
-                Err(_) => {
-                    if req.targets.is_empty() {
-                        return Err(api_err(
-                            StatusCode::BAD_REQUEST,
-                            "new AssetProgram requires at least one target",
-                        ));
-                    }
-                    let pname = req
-                        .program_name
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| pid.clone());
-                    let created = pstore
-                        .create_or_update(
-                            &pid,
-                            pname,
-                            String::new(),
-                            req.targets.clone(),
-                            req.auto_promote_high_confidence_assets,
-                            req.osint_allowed_hosts.clone(),
-                        )
-                        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-                    let focus = if !req.focus_target_keys.is_empty() {
-                        req.focus_target_keys
-                    } else {
-                        req.targets.iter().map(TargetSpec::canonical_key).collect()
-                    };
-                    (
-                        pid,
-                        created.targets.values().cloned().collect::<Vec<_>>(),
-                        focus,
-                        created.auto_promote_high_confidence_assets,
-                        created.osint_allowed_hosts,
-                    )
+                (
+                    pid,
+                    updated_prog.targets.values().cloned().collect::<Vec<_>>(),
+                    focus,
+                    updated_prog.auto_promote_high_confidence_assets,
+                    updated_prog.osint_allowed_hosts,
+                    updated_prog.web_intel,
+                )
+            }
+            Err(_) => {
+                if req.targets.is_empty() {
+                    return Err(api_err(
+                        StatusCode::BAD_REQUEST,
+                        "new AssetProgram requires at least one target",
+                    ));
                 }
-            }
-        } else {
-            if req.targets.is_empty() {
-                return Err(api_err(
-                    StatusCode::BAD_REQUEST,
-                    "Case requires at least one target or an existing program_id",
-                ));
-            }
-            let mut dummy = holmes_kernel::CaseState {
-                case_id: case_id.clone(),
-                ..Default::default()
-            };
-            for t in &req.targets {
-                dummy.targets.insert(t.canonical_key(), t.clone());
-            }
-            let (derived_pid, derived_name) = derive_program_seed_from_case(&dummy);
-            let pname = req
-                .program_name
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(derived_name);
-            let prog = match pstore.load(&derived_pid) {
-                Ok(_) => pstore
-                    .update_targets(&derived_pid, req.targets.clone(), Vec::new())
-                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
-                Err(_) => pstore
+                let pname = req
+                    .program_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| pid.clone());
+                let created = pstore
                     .create_or_update(
-                        &derived_pid,
+                        &pid,
                         pname,
                         String::new(),
                         req.targets.clone(),
                         req.auto_promote_high_confidence_assets,
                         req.osint_allowed_hosts.clone(),
+                        req.web_intel.clone(),
                     )
-                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
-            };
-            let focus = if !req.focus_target_keys.is_empty() {
-                req.focus_target_keys
-            } else {
-                req.targets.iter().map(TargetSpec::canonical_key).collect()
-            };
-            (
-                derived_pid,
-                prog.targets.values().cloned().collect::<Vec<_>>(),
-                focus,
-                prog.auto_promote_high_confidence_assets,
-                prog.osint_allowed_hosts,
-            )
+                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+                let focus = if !req.focus_target_keys.is_empty() {
+                    req.focus_target_keys
+                } else {
+                    req.targets.iter().map(TargetSpec::canonical_key).collect()
+                };
+                (
+                    pid,
+                    created.targets.values().cloned().collect::<Vec<_>>(),
+                    focus,
+                    created.auto_promote_high_confidence_assets,
+                    created.osint_allowed_hosts,
+                    created.web_intel,
+                )
+            }
+        }
+    } else {
+        if req.targets.is_empty() {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Case requires at least one target or an existing program_id",
+            ));
+        }
+        let mut dummy = holmes_kernel::CaseState {
+            case_id: case_id.clone(),
+            ..Default::default()
         };
+        for t in &req.targets {
+            dummy.targets.insert(t.canonical_key(), t.clone());
+        }
+        let (derived_pid, derived_name) = derive_program_seed_from_case(&dummy);
+        let pname = req
+            .program_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(derived_name);
+        let prog = match pstore.load(&derived_pid) {
+            Ok(_) => pstore
+                .update_targets(&derived_pid, req.targets.clone(), Vec::new())
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
+            Err(_) => pstore
+                .create_or_update(
+                    &derived_pid,
+                    pname,
+                    String::new(),
+                    req.targets.clone(),
+                    req.auto_promote_high_confidence_assets,
+                    req.osint_allowed_hosts.clone(),
+                    req.web_intel.clone(),
+                )
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
+        };
+        let focus = if !req.focus_target_keys.is_empty() {
+            req.focus_target_keys
+        } else {
+            req.targets.iter().map(TargetSpec::canonical_key).collect()
+        };
+        (
+            derived_pid,
+            prog.targets.values().cloned().collect::<Vec<_>>(),
+            focus,
+            prog.auto_promote_high_confidence_assets,
+            prog.osint_allowed_hosts,
+            prog.web_intel,
+        )
+    };
 
     let mut policy = BoundaryPolicy {
         sandbox: req.sandbox,
@@ -1135,12 +1157,18 @@ async fn create_case(
             .auto_promote_high_confidence_assets
             .unwrap_or(prog_auto_promote),
         osint_allowed_hosts: req.osint_allowed_hosts.unwrap_or(prog_osint_hosts),
+        web_intel: req.web_intel.unwrap_or(prog_web_intel),
         ..BoundaryPolicy::authorized_assessment_default()
     };
     if let Some(w) = req.max_concurrent_workers {
         policy.max_concurrent_workers = w;
     }
     let store = CaseStore::new(&dir);
+    // The program's display name travels into the Case ledger for the web-intel leak guard (#90).
+    let program_name = pstore
+        .load(&resolved_prog_id)
+        .ok()
+        .and_then(|prog| program_name_for_ledger(&prog.name));
     let opened = store
         .open_case_in_program(
             &case_id,
@@ -1148,6 +1176,7 @@ async fn create_case(
             all_targets,
             policy,
             Some(resolved_prog_id.clone()),
+            program_name,
             focus_targets,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -2140,6 +2169,10 @@ struct StartMissionReq {
     enable_strategist: bool,
     #[serde(default = "default_true")]
     enable_proxy: bool,
+    /// `#90`: mission-level switch for `web_search` / `web_fetch`; the Case policy's own
+    /// opt-in still applies.
+    #[serde(default = "default_true")]
+    enable_web_intel: bool,
 }
 
 fn default_true() -> bool {
@@ -2208,6 +2241,12 @@ async fn start_mission(
         .fast_model
         .clone()
         .unwrap_or_else(|| prov_cfg.default_model.clone());
+    // `#90`: the first provider that declares a search capability; without one, `web_search`
+    // answers from the key-free OSV / GitHub Advisories / NVD channel.
+    let web_intel = {
+        let list = state.providers.lock().await;
+        holmes_agent::backend_from_providers(&list)
+    };
     // Auto-resume a Paused/Stopped Case when Operator explicitly clicks Start Mission!
     if let Ok(st_pre) = broker.store().read_arc() {
         if st_pre.operational_state == holmes_kernel::CaseOperationalState::Paused {
@@ -2300,7 +2339,11 @@ async fn start_mission(
         initial_prompt: auto_initial_prompt,
         system_prompt_appendix: None,
         extra_tools: Vec::new(),
-        ablation: holmes_agent::AblationSwitches::all_on(),
+        ablation: holmes_agent::AblationSwitches {
+            web_intel: req.enable_web_intel,
+            ..holmes_agent::AblationSwitches::all_on()
+        },
+        web_intel,
     };
 
     // Stop and wait for any previous mission BEFORE starting the new one so two MissionEngines never overlap (#48.3).
@@ -4017,6 +4060,7 @@ async fn test_provider(
         api_key: req.api_key,
         default_model: req.default_model,
         fast_model: req.fast_model,
+        web_intel: None,
     };
     {
         let list = state.providers.lock().await;

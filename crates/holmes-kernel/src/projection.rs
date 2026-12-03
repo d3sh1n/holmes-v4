@@ -236,6 +236,7 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
         Event::ProgramLinked {
             program_id,
             focus_targets,
+            ..
         } => (
             program_id.clone(),
             focus_targets.first().cloned(),

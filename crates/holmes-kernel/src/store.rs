@@ -490,9 +490,12 @@ impl CaseStore {
         targets: Vec<TargetSpec>,
         policy: BoundaryPolicy,
     ) -> Result<Arc<CaseState>> {
-        self.open_case_in_program(case_id, objective, targets, policy, None, Vec::new())
+        self.open_case_in_program(case_id, objective, targets, policy, None, None, Vec::new())
     }
 
+    /// Open a Case, optionally inside an AssetProgram. `program_name` is the program's display
+    /// name, which the Case keeps for the web-intel leak guard (`#90`).
+    #[allow(clippy::too_many_arguments)]
     pub fn open_case_in_program(
         &self,
         case_id: impl Into<String>,
@@ -500,6 +503,7 @@ impl CaseStore {
         targets: Vec<TargetSpec>,
         policy: BoundaryPolicy,
         program_id: Option<String>,
+        program_name: Option<String>,
         focus_targets: Vec<String>,
     ) -> Result<Arc<CaseState>> {
         let targets: Vec<TargetSpec> = targets
@@ -516,16 +520,20 @@ impl CaseStore {
                 targets,
                 policy,
                 program_id,
+                program_name,
                 focus_targets,
             },
         )
     }
 
+    /// Bind the Case to an AssetProgram. Linking the same id again only refreshes the
+    /// recorded display name and focus targets.
     pub fn link_program(
         &self,
         actor: ActorRole,
         actor_id: impl Into<String>,
         program_id: impl Into<String>,
+        program_name: Option<String>,
         focus_targets: Vec<String>,
     ) -> Result<Arc<CaseState>> {
         self.append_latest(
@@ -533,6 +541,7 @@ impl CaseStore {
             actor_id,
             Event::ProgramLinked {
                 program_id: program_id.into(),
+                program_name,
                 focus_targets,
             },
         )

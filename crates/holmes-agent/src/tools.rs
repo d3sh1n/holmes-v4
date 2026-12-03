@@ -16,16 +16,22 @@ use holmes_kernel::{
     Goal, GoalStatus, Hypothesis, HypothesisStatus, ImplementationAssumption, Intent,
     IntentAffinity, IntentKind, IntentStatus, Invariant, MindPalaceSearchQuery, MindPalaceStore,
     NoteKind, Primitive, ProductModel, ProductModelEntry, RequirementSource, RiskActionClass,
-    SeverityCandidate, TargetSpec, VerificationSpec, VersionedObjectRef, endpoint_path_template,
+    SeverityCandidate, TargetSpec, VerificationSpec, VersionedObjectRef, WebIntelUsage,
+    endpoint_path_template,
 };
 use holmes_runtime::{
     HttpProbeRequest, MAX_HTTP_BATCH_ITEMS, RuntimeBroker, RuntimeEvent, ShellExecRequest,
+    StructuredIntelQuery, WebFetchRequest,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::mcp::McpRegistry;
 use crate::provider::ToolDefinition;
+use crate::web_intel::{
+    MAX_FOCUS_TOPIC_BYTES, MAX_SEARCH_QUERY_BYTES, UNTRUSTED_INTEL_MARKER, WebIntelBackend,
+    WebIntelError, WebSearchRequest, filter_citations, web_fetch_definition, web_search_definition,
+};
 
 /// Curated 13-tool offensive SPA + JS hook + HuntProxy subset exposed from embedded `chrome-hook`
 /// to keep per-turn LLM tool schemas lean (~70% smaller than all 35 raw browser tools),
@@ -78,6 +84,9 @@ pub struct ToolExecutor {
     /// from the toolset AND refused at execution time, so an ablation arm cannot reach
     /// it from memory.
     ablation: crate::engine::AblationSwitches,
+    /// Server-side search backend for `web_search` (`#90`). `None` means the key-free
+    /// OSV / GitHub Advisories / NVD channel; the Case policy gates the tool either way.
+    web_intel: Option<Arc<dyn WebIntelBackend>>,
 }
 
 impl ToolExecutor {
@@ -87,6 +96,7 @@ impl ToolExecutor {
             mcp,
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         }
     }
 
@@ -97,6 +107,12 @@ impl ToolExecutor {
 
     pub fn with_ablation(mut self, ablation: crate::engine::AblationSwitches) -> Self {
         self.ablation = ablation;
+        self
+    }
+
+    /// Give `web_search` a provider-backed search channel (`#90`).
+    pub fn with_web_intel(mut self, backend: Option<Arc<dyn WebIntelBackend>>) -> Self {
+        self.web_intel = backend;
         self
     }
 
@@ -310,6 +326,8 @@ impl ToolExecutor {
                     | "save_auth_profile"
                     | "search_mind_palace"
                     | "propose_finding"
+                    | "web_search"
+                    | "web_fetch"
             ),
             ActorRole::Verifier => matches!(
                 tool_name,
@@ -556,6 +574,14 @@ impl ToolExecutor {
         // Phase 4 subsystems, each behind its ablation switch.
         if allow_exec && self.ablation.http_batch {
             defs.push(http_batch_tool_def());
+        }
+        // `#90`: web intel needs the mission switch AND the Operator's Case-level opt-in.
+        if self.ablation.web_intel
+            && matches!(role, ActorRole::Lead | ActorRole::Worker)
+            && self.web_intel_enabled()
+        {
+            defs.push(web_search_definition());
+            defs.push(web_fetch_definition());
         }
         if self.ablation.endpoint_ledger
             && matches!(
@@ -1022,6 +1048,237 @@ impl ToolExecutor {
                 proposed_finding_id: None,
             },
         }
+    }
+
+    /// The `web_search` channel of this mission, when the tool is available (switch on and
+    /// Case opted in); used by prompts that are built once per mission.
+    pub fn web_intel_channel(&self) -> Option<&'static str> {
+        if !self.ablation.web_intel || !self.web_intel_enabled() {
+            return None;
+        }
+        Some(match &self.web_intel {
+            Some(_) => "provider-backed web search (Responses API with server-side search)",
+            None => "key-free structured advisories (OSV / GitHub Advisories / NVD)",
+        })
+    }
+
+    /// `web_search` / `web_fetch` exist for this mission only when the `web_intel` switch is
+    /// on and the Operator opted the Case in.
+    pub fn web_intel_enabled(&self) -> bool {
+        self.broker
+            .store()
+            .read_arc()
+            .map(|state| state.policy.web_intel.enabled)
+            .unwrap_or(false)
+    }
+
+    /// `web_search` (`#90`). The broker runs admission (opt-in, outbound guard over every
+    /// argument, budget) and owns the ledger record; the backend only shapes the request.
+    async fn execute_web_search(
+        &self,
+        ctx: &ToolContext,
+        args: Value,
+    ) -> std::result::Result<(Value, Option<String>), String> {
+        let query = req_str(&args, "query")?;
+        let query = query.trim().to_string();
+        if query.is_empty() || query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(format!(
+                "`query` must be 1..={MAX_SEARCH_QUERY_BYTES} bytes of public technical text"
+            ));
+        }
+        let allowed_domains = opt_str_vec(&args, "allowed_domains");
+        let allowed_domains: Vec<String> = allowed_domains
+            .iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let include_x = args
+            .get("include_x")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let evidence_artifact_hash = opt_str(&args, "evidence_artifact_hash");
+        let structured = StructuredIntelQuery {
+            query: query.clone(),
+            ecosystem: opt_str(&args, "ecosystem"),
+            package: opt_str(&args, "package"),
+            version: opt_str(&args, "version"),
+            cve_id: None,
+        };
+        let request = WebSearchRequest {
+            query,
+            allowed_domains,
+            include_x,
+        };
+        // Every outbound field is scanned; `evidence_artifact_hash` is deliberately not among
+        // them: it is a local hash and never becomes request text.
+        let mut fields: Vec<(&str, &str)> = structured.guard_fields().to_vec();
+        for domain in &request.allowed_domains {
+            fields.push(("allowed_domains", domain.as_str()));
+        }
+        let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let started = now_ms();
+        let preview = format!(
+            "query={:?} ecosystem={:?} package={:?} version={:?} allowed_domains={:?} include_x={include_x}",
+            request.query,
+            structured.ecosystem,
+            structured.package,
+            structured.version,
+            request.allowed_domains
+        );
+        let Some(backend) = &self.web_intel else {
+            // No search-capable provider: the key-free OSV / GitHub Advisories / NVD channel,
+            // which admits and records itself.
+            let value = self
+                .broker
+                .web_intel_free_key_search(
+                    ctx.actor,
+                    &ctx.actor_id,
+                    &structured,
+                    ctx.active_intent_id.as_deref(),
+                    evidence_artifact_hash.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok((wrap_intel(value), None));
+        };
+
+        let state = self
+            .broker
+            .store()
+            .read_arc()
+            .map_err(|e| format!("failed to read Case state: {e}"))?;
+        let (_state, local_hashes) = self.broker.web_search_admit(
+            ctx.actor,
+            &ctx.actor_id,
+            &exec_id,
+            &preview,
+            &fields,
+            evidence_artifact_hash.as_deref(),
+            ctx.active_intent_id.as_deref(),
+        )?;
+        // The channel's own contract (domain limits, list exclusivity) is checked after the
+        // leak guard and before anything is sent.
+        if let Err(reason) = backend.check_domain_filters(&state.policy.web_intel, &request) {
+            self.broker.record_web_search_failure(
+                ctx.actor,
+                &ctx.actor_id,
+                &exec_id,
+                started,
+                &preview,
+                ctx.active_intent_id.as_deref(),
+                &local_hashes,
+                ExecutionStatus::Denied,
+                &reason,
+            );
+            return Err(reason);
+        }
+        let outcome = backend.search(&request, &state.policy.web_intel).await;
+        match outcome {
+            Ok(output) => {
+                let (citations, dropped) =
+                    filter_citations(output.citations, &state.policy.web_intel);
+                let usage = WebIntelUsage {
+                    prompt_tokens: output.prompt_tokens,
+                    completion_tokens: output.completion_tokens,
+                    search_calls: output.search_calls,
+                    derived_allowed_urls: citations.iter().map(|c| c.url.clone()).collect(),
+                };
+                let mut payload = json!({
+                    "backend": backend.kind().label(),
+                    "provider": backend.provider_id(),
+                    "query": request.query,
+                    "answer": output.text,
+                    "citations": citations,
+                    "dropped_citations": dropped,
+                    "usage": {
+                        "prompt_tokens": output.prompt_tokens,
+                        "completion_tokens": output.completion_tokens,
+                        "search_calls": output.search_calls,
+                    },
+                });
+                if dropped > 0 {
+                    payload["citations_note"] = json!(dropped_citations_hint(dropped));
+                }
+                let meta = self
+                    .broker
+                    .record_web_search_success(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        &exec_id,
+                        started,
+                        &preview,
+                        ctx.active_intent_id.as_deref(),
+                        &local_hashes,
+                        &format!("{} {}", backend.kind().label(), request.query),
+                        payload.to_string().as_bytes(),
+                        &usage,
+                    )
+                    .map_err(|e| e.to_string())?;
+                payload["artifact_hash"] = json!(meta.hash);
+                Ok((wrap_intel(payload), None))
+            }
+            Err(error) => {
+                let status = match &error {
+                    WebIntelError::Refused(_) => ExecutionStatus::Denied,
+                    WebIntelError::Backend(_) => ExecutionStatus::Failed,
+                };
+                self.broker.record_web_search_failure(
+                    ctx.actor,
+                    &ctx.actor_id,
+                    &exec_id,
+                    started,
+                    &preview,
+                    ctx.active_intent_id.as_deref(),
+                    &local_hashes,
+                    status,
+                    &error.to_string(),
+                );
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// `web_fetch` (`#90`): admission, transport and the ledger record all live in the broker.
+    async fn execute_web_fetch(
+        &self,
+        ctx: &ToolContext,
+        args: Value,
+    ) -> std::result::Result<(Value, Option<String>), String> {
+        let url = req_str(&args, "url")?;
+        let focus_topic = opt_str(&args, "focus_topic");
+        if focus_topic
+            .as_deref()
+            .is_some_and(|topic| topic.len() > MAX_FOCUS_TOPIC_BYTES)
+        {
+            return Err(format!(
+                "`focus_topic` is limited to {MAX_FOCUS_TOPIC_BYTES} bytes"
+            ));
+        }
+        let res = self
+            .broker
+            .web_fetch(
+                ctx.actor,
+                &ctx.actor_id,
+                WebFetchRequest {
+                    url,
+                    focus_topic,
+                    intent_id: ctx.active_intent_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut payload = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+        if let Some(redirect) = &res.cross_host_redirect {
+            payload["next"] = json!(if redirect.location_allowed {
+                format!(
+                    "Call `web_fetch` on `{}` to follow the redirect (one follow-up is granted).",
+                    redirect.location
+                )
+            } else {
+                "The redirect target was not cleared for fetching (private address, in-scope target, or this page was itself reached through a redirect). Do not retry it.".to_string()
+            });
+        }
+        Ok((wrap_intel(payload), None))
     }
 
     async fn execute_mcp(
@@ -1690,6 +1947,7 @@ impl ToolExecutor {
                         intent_id: ctx.active_intent_id.clone(),
                         error: None,
                         endpoint: None,
+                        intel_usage: None,
                     });
                     return ToolExecutionOutput {
                         content: serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -1747,6 +2005,7 @@ impl ToolExecutor {
                     intent_id: ctx.active_intent_id.clone(),
                     error: None,
                     endpoint: None,
+                    intel_usage: None,
                 });
                 ToolExecutionOutput {
                     content: serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -1776,6 +2035,16 @@ impl ToolExecutor {
             "read_endpoint_coverage" if !self.ablation.endpoint_ledger => {
                 return Err("read_endpoint_coverage is switched off for this mission".into());
             }
+            "web_search" | "web_fetch" if !self.ablation.web_intel => Err(format!(
+                "{tool_name} is switched off for this mission (ablation: --no-web-intel)"
+            )),
+            "web_search" | "web_fetch" if !self.web_intel_enabled() => Err(
+                "web_intel is disabled by Case policy; ask the Operator to enable BoundaryPolicy.web_intel first"
+                    .into(),
+            ),
+
+            "web_search" => return self.execute_web_search(ctx, args).await,
+            "web_fetch" => return self.execute_web_fetch(ctx, args).await,
 
             "http_batch" => {
                 let requests = args
@@ -3842,6 +4111,26 @@ impl ToolExecutor {
             other => Err(format!("unknown tool '{other}'")),
         }
     }
+}
+
+/// Add the fixed untrusted-content marker as the outer `notice` of everything a model reads
+/// from the web.
+fn wrap_intel(mut value: Value) -> Value {
+    let mut wrapped = json!({ "notice": UNTRUSTED_INTEL_MARKER });
+    if let Some(obj) = value.as_object_mut()
+        && let Some(target) = wrapped.as_object_mut()
+    {
+        for (key, item) in obj {
+            target.insert(key.clone(), item.clone());
+        }
+    }
+    wrapped
+}
+
+fn dropped_citations_hint(dropped: usize) -> String {
+    format!(
+        "{dropped} citation(s) were removed: their domains are outside web_intel.allowed_domains or inside excluded_domains."
+    )
 }
 
 fn req_str(args: &Value, key: &str) -> std::result::Result<String, String> {

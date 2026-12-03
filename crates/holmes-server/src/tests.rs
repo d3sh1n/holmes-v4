@@ -4176,3 +4176,356 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
         "inline URL access_token leaked in redacted export: {dumped}"
     );
 }
+
+/// `#90` acceptance matrix item 7 (provider registration) plus the policy API: a program
+/// carries a default web-intel policy, Cases inherit or override it, an existing Case can be
+/// opted in later, and every setting survives a restart through the ledger.
+#[tokio::test]
+async fn issue_90_search_provider_appends_at_end_and_web_intel_policy_round_trips() {
+    use crate::CaseStore;
+    use holmes_agent::{ProviderConfig, ProviderKind, WebIntelBackendKind};
+
+    let entry = crate::xai_search_provider("xai-key".into(), None, None);
+    assert_eq!(entry.id, "xai");
+    assert_eq!(entry.default_model, "grok-4.7");
+    assert_eq!(entry.base_url, "https://api.x.ai/v1");
+    assert_eq!(entry.kind, ProviderKind::OpenAiCompatible);
+    assert_eq!(entry.web_intel, Some(WebIntelBackendKind::XaiResponses));
+    let custom = crate::xai_search_provider(
+        "k".into(),
+        Some("grok-custom".into()),
+        Some("https://llm-gateway.example/v1".into()),
+    );
+    assert_eq!(custom.default_model, "grok-custom");
+    assert_eq!(custom.base_url, "https://llm-gateway.example/v1");
+
+    // Appended last, never twice, and the main (first) provider is never displaced.
+    let main = |id: &str| ProviderConfig {
+        id: id.into(),
+        name: id.into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "http://127.0.0.1:9/v1".into(),
+        api_key: String::new(),
+        default_model: "m".into(),
+        fast_model: None,
+        web_intel: None,
+    };
+    let ids = |providers: &[ProviderConfig]| -> Vec<String> {
+        providers.iter().map(|p| p.id.clone()).collect()
+    };
+    let mut providers = vec![main("openai"), main("bigmodel")];
+    crate::append_search_provider(&mut providers, Some(entry.clone()));
+    assert_eq!(ids(&providers), vec!["openai", "bigmodel", "xai"]);
+    crate::append_search_provider(&mut providers, Some(entry.clone()));
+    assert_eq!(ids(&providers), vec!["openai", "bigmodel", "xai"]);
+    crate::append_search_provider(&mut providers, None);
+    assert_eq!(providers.len(), 3);
+    let mut saved = vec![ProviderConfig {
+        web_intel: None,
+        ..entry.clone()
+    }];
+    crate::append_search_provider(&mut saved, Some(entry));
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].web_intel, None,
+        "an operator-saved entry is left as saved"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let post_case = |case_id: &str, extra: Value| {
+        let mut body = json!({
+            "case_id": case_id,
+            "objective": "#90 web intel policy fixture",
+            "targets": [{ "kind": "web_origin", "origin": "https://app.acme-bank.test" }]
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+
+    // 1. Program-level default; Cases inherit it, override it, or stay closed without one.
+    let prog_res = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "acme-intel",
+            "name": "Acme intel program",
+            "targets": [{ "kind": "web_origin", "origin": "https://app.acme-bank.test" }],
+            "web_intel": {
+                "enabled": true,
+                "max_searches_per_case": 7,
+                "fetch_allowed_hosts": ["nvd.nist.gov", "github.com"]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        prog_res.status().as_u16(),
+        201,
+        "{}",
+        prog_res.text().await.unwrap()
+    );
+    let prog_snap: Value = client
+        .get(format!("{base}/api/programs/acme-intel"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prog_snap["program"]["web_intel"]["enabled"], json!(true));
+    assert_eq!(
+        prog_snap["program"]["web_intel"]["max_searches_per_case"],
+        json!(7)
+    );
+
+    let inherited = post_case("acme-intel-a", json!({ "program_id": "acme-intel" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        inherited.status().as_u16(),
+        201,
+        "{}",
+        inherited.text().await.unwrap()
+    );
+    let policy = CaseStore::new(temp.path().join("acme-intel-a"))
+        .read_arc()
+        .unwrap()
+        .policy
+        .clone();
+    assert!(policy.web_intel.enabled);
+    assert_eq!(policy.web_intel.max_searches_per_case, 7);
+    assert_eq!(
+        policy.web_intel.fetch_allowed_hosts,
+        vec!["nvd.nist.gov", "github.com"]
+    );
+    assert!(!policy.web_intel.allow_local_exec_after_intel);
+
+    let overridden = post_case(
+        "acme-intel-b",
+        json!({ "program_id": "acme-intel", "web_intel": { "enabled": false } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(overridden.status().as_u16(), 201);
+    let policy = CaseStore::new(temp.path().join("acme-intel-b"))
+        .read_arc()
+        .unwrap()
+        .policy
+        .clone();
+    assert!(!policy.web_intel.enabled);
+    assert_eq!(
+        policy.web_intel.max_searches_per_case, 32,
+        "an override is a whole policy"
+    );
+
+    let unlinked = post_case("acme-intel-c", json!({})).await.unwrap();
+    assert_eq!(unlinked.status().as_u16(), 201);
+    let policy = CaseStore::new(temp.path().join("acme-intel-c"))
+        .read_arc()
+        .unwrap()
+        .policy
+        .clone();
+    assert!(!policy.web_intel.enabled, "opt-in: closed by default");
+
+    let invalid = post_case(
+        "acme-intel-bad",
+        json!({ "web_intel": { "allowed_domains": ["not a domain"] } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        invalid.status().as_u16(),
+        400,
+        "{}",
+        invalid.text().await.unwrap()
+    );
+
+    // 2. An existing Case can be opted in later; the patch round-trips the whole policy.
+    let before: Value = client
+        .get(format!("{base}/api/cases/acme-intel-c"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        before["state"]["policy"]["web_intel"]["enabled"],
+        json!(false)
+    );
+    let mut policy = before["state"]["policy"].clone();
+    policy["web_intel"] = json!({
+        "enabled": true,
+        "enable_x_search": true,
+        "search_model": "grok-4.7",
+        "allowed_domains": ["nvd.nist.gov", "github.com"],
+        "excluded_domains": [],
+        "fetch_allowed_hosts": ["nvd.nist.gov", "github.com", "osv.dev"],
+        "max_searches_per_case": 12,
+        "max_fetches_per_case": 20
+    });
+    let patched = client
+        .patch(format!("{base}/api/cases/acme-intel-c/policy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": before["state"]["revision"],
+            "policy": policy,
+            "reason": "#90: enable web intel on an existing Case"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched.status().as_u16(),
+        200,
+        "{}",
+        patched.text().await.unwrap()
+    );
+    let after: Value = client
+        .get(format!("{base}/api/cases/acme-intel-c"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (key, expected) in policy["web_intel"].as_object().unwrap() {
+        assert_eq!(
+            after["state"]["policy"]["web_intel"][key], *expected,
+            "{key}"
+        );
+    }
+    // The two risk-acceptance switches stay closed unless the Operator names them.
+    assert_eq!(
+        after["state"]["policy"]["web_intel"]["allow_local_exec_after_intel"],
+        json!(false)
+    );
+    assert_eq!(
+        after["state"]["policy"]["web_intel"]["allow_auto_write_after_intel"],
+        json!(false)
+    );
+    assert_eq!(
+        after["state"]["policy"]["osint_allowed_hosts"],
+        before["state"]["policy"]["osint_allowed_hosts"],
+        "the rest of the policy is untouched"
+    );
+
+    // 3. A malformed policy is refused at the patch endpoint too.
+    let mut bad = policy.clone();
+    bad["web_intel"]["fetch_allowed_hosts"] =
+        json!((0..101).map(|i| format!("h{i}.test")).collect::<Vec<_>>());
+    let rejected = client
+        .patch(format!("{base}/api/cases/acme-intel-c/policy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": after["state"]["revision"],
+            "policy": bad,
+            "reason": "#90: invalid"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(rejected.status().as_u16(), 200);
+
+    // 4. The program's display name is ledger state too (`#90` leak guard): recorded when a
+    //    Case is created under the program, extended on a rename (the old name stays refused),
+    //    and filled in by the sync for a Case written before the name was recorded.
+    let names = |case_id: &str| -> Vec<String> {
+        CaseStore::new(temp.path().join(case_id))
+            .read_arc()
+            .unwrap()
+            .program_names
+            .iter()
+            .cloned()
+            .collect()
+    };
+    assert_eq!(names("acme-intel-a"), ["Acme intel program".to_string()]);
+    assert_eq!(
+        names("acme-intel-c"),
+        ["acme-bank.test".to_string()],
+        "a Case opened without a program carries the derived program's name"
+    );
+    let renamed = client
+        .patch(format!("{base}/api/programs/acme-intel"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "Acme intel program 2027",
+            "targets": [{ "kind": "web_origin", "origin": "https://app.acme-bank.test" }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        renamed.status().as_u16(),
+        200,
+        "{}",
+        renamed.text().await.unwrap()
+    );
+    for case_id in ["acme-intel-a", "acme-intel-b"] {
+        assert_eq!(
+            names(case_id),
+            [
+                "Acme intel program".to_string(),
+                "Acme intel program 2027".to_string()
+            ],
+            "{case_id}"
+        );
+    }
+    CaseStore::new(temp.path().join("acme-intel-legacy"))
+        .open_case_in_program(
+            "acme-intel-legacy",
+            "legacy",
+            vec![holmes_kernel::TargetSpec::WebOrigin {
+                origin: "https://legacy.acme-bank.test".into(),
+                notes: None,
+            }],
+            holmes_kernel::BoundaryPolicy::default(),
+            Some("acme-intel".into()),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(names("acme-intel-legacy").is_empty());
+
+    // 5. Everything above survives a restart: it is all ledger state, and the startup sync
+    //    brings the older Case up to date.
+    server.abort();
+    let _ = AppState::new(temp.path(), token.clone()).unwrap();
+    assert_eq!(
+        names("acme-intel-legacy"),
+        ["Acme intel program 2027".to_string()]
+    );
+    let reopened = CaseStore::new(temp.path().join("acme-intel-c"))
+        .read_arc()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&reopened.policy.web_intel).unwrap(),
+        after["state"]["policy"]["web_intel"]
+    );
+    let fresh = CaseStore::new(temp.path().join("acme-intel-a"))
+        .read_arc()
+        .unwrap();
+    assert!(fresh.policy.web_intel.enabled);
+}

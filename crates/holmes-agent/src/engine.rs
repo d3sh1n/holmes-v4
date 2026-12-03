@@ -40,6 +40,7 @@ use crate::Result;
 use crate::mcp::McpRegistry;
 use crate::provider::{ChatRequest, DeltaCallback, LlmMessage, LlmProvider, TokenUsage, ToolCall};
 use crate::tools::{ExtraToolHandler, ToolContext, ToolExecutor};
+use crate::web_intel::{LEAD_WEB_INTEL_RULE, worker_web_intel_paragraph};
 
 const COMPACTION_THRESHOLD_MESSAGES: usize = 48;
 const COMPACTION_THRESHOLD_CHARS: usize = 140_000;
@@ -464,6 +465,9 @@ pub struct AblationSwitches {
     pub auto_curator: bool,
     /// Tier 2 narrative-blind adversarial LLM judge + `NeedsRepair` FN rescue (`#88`).
     pub blind_truth_gate: bool,
+    /// Native `web_search` / `web_fetch` vulnerability-intel retrieval (`#90`). The Case
+    /// policy's own opt-in still applies on top of this switch.
+    pub web_intel: bool,
 }
 
 impl AblationSwitches {
@@ -476,6 +480,7 @@ impl AblationSwitches {
             stall_guard: true,
             auto_curator: true,
             blind_truth_gate: true,
+            web_intel: true,
         }
     }
 
@@ -503,6 +508,9 @@ pub struct MissionConfig {
     pub extra_tools: Vec<Arc<dyn ExtraToolHandler>>,
     /// Ablation switches for the Phase 4 subsystems (defaults to all on).
     pub ablation: AblationSwitches,
+    /// Search backend for `web_search` (`#90`): a provider-backed channel, or `None` for the
+    /// key-free OSV / GitHub Advisories / NVD channel.
+    pub web_intel: Option<Arc<dyn crate::web_intel::WebIntelBackend>>,
 }
 
 impl MissionConfig {
@@ -527,6 +535,7 @@ impl MissionConfig {
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: AblationSwitches::all_on(),
+            web_intel: None,
         }
     }
 }
@@ -877,7 +886,8 @@ impl MissionEngine {
 
         let executor = ToolExecutor::new(broker.clone(), mcp.clone())
             .with_extra_tools(config.extra_tools.clone())
-            .with_ablation(config.ablation);
+            .with_ablation(config.ablation)
+            .with_web_intel(config.web_intel.clone());
         let (chat_tx, chat_rx) = mpsc::channel::<String>(32);
         let (steer_tx, steer_rx) = mpsc::channel::<String>(32);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1455,6 +1465,11 @@ async fn run_lead_loop(
         &broker,
         config.enable_swarm,
         config.system_prompt_appendix.as_deref(),
+        config
+            .ablation
+            .web_intel
+            .then(|| executor.web_intel_channel())
+            .flatten(),
     );
     let ctx = ToolContext {
         actor: ActorRole::Lead,
@@ -2006,6 +2021,9 @@ pub(crate) struct WorkerPromptInput<'a> {
     /// Rendering of what earlier attempts on this line already did; `None` when the
     /// lineage switch is off or nothing was handed on.
     pub lineage_capsule: Option<&'a str>,
+    /// `#90`: web-intel discipline when the tools are available, plus the execution-gate note
+    /// while it is in force; `None` when neither applies (the pre-#90 prompt).
+    pub web_intel: Option<&'a str>,
 }
 
 pub(crate) const WORKER_SOP_PROBING_BASELINE: &str = "3. Automated Baseline & Concurrent Enumeration (NEVER click 1-by-1!):\n\
@@ -2073,6 +2091,10 @@ pub(crate) fn build_worker_system_prompt(input: &WorkerPromptInput) -> String {
     if let Some(brief) = input.endpoint_brief {
         system.push_str("\n\nEndpoint coverage ledger (structured, costs no tokens to build):\n");
         system.push_str(brief);
+    }
+    if let Some(web_intel) = input.web_intel {
+        system.push_str("\n\n");
+        system.push_str(web_intel);
     }
     if let Some(extra) = input.appendix {
         system.push_str("\n\n");
@@ -2460,8 +2482,22 @@ async fn run_swarm_worker(
             .lineage_capsule
             .then(|| crate::lineage::lineage_prompt(&broker, &intent))
             .flatten();
+        // #90: the intel paragraph follows the switch and the Case opt-in; the execution-gate
+        // note follows the ledger, whatever the switch says.
+        let (intel_available, exec_gate_active) = broker
+            .store()
+            .read_arc()
+            .map(|st| {
+                (
+                    config.ablation.web_intel && st.policy.web_intel.enabled,
+                    st.web_intel_exec_gate_active(),
+                )
+            })
+            .unwrap_or((false, false));
+        let web_intel = worker_web_intel_paragraph(intel_available, exec_gate_active);
         let system = build_worker_system_prompt(&WorkerPromptInput {
             lineage_capsule: lineage_capsule.as_deref(),
+            web_intel: web_intel.as_deref(),
             worker_id: &worker_id,
             intent_id: &intent.id,
             kind: intent.kind,
@@ -4450,10 +4486,12 @@ async fn run_managed_auto_curator(
 /// Deliberately omits volatile fields (`revision`, `head_hash`, live counters, and changing
 /// `RECON_STATE.md`) so the LLM prompt prefix stays byte-identical across turns and maximizes
 /// server-side KV Prompt Caching. Dynamic workspace state is injected per user turn / compaction.
+#[allow(clippy::too_many_arguments)]
 fn build_lead_system_prompt(
     broker: &RuntimeBroker,
     enable_swarm: bool,
     appendix: Option<&str>,
+    web_intel_channel: Option<&str>,
 ) -> String {
     let static_case_header = broker
         .store()
@@ -4517,6 +4555,15 @@ fn build_lead_system_prompt(
             (or `curate_findings` for quick 1–2 item tweaks)!\n\
          Case Scope:\n{static_case_header}"
     );
+    if let Some(channel) = web_intel_channel {
+        prompt.push_str(
+            "\n\nWeb vulnerability intel (`web_search` / `web_fetch`, enabled by the Operator):\n",
+        );
+        prompt.push_str(LEAD_WEB_INTEL_RULE);
+        prompt.push_str("\nChannel: ");
+        prompt.push_str(channel);
+        prompt.push('.');
+    }
     if let Some(extra) = appendix.filter(|s| !s.trim().is_empty()) {
         prompt.push_str("\n\n");
         prompt.push_str(extra);

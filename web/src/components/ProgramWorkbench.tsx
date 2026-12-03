@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { t, type Lang } from "../i18n";
+import { DEFAULT_WEB_INTEL_POLICY } from "../types";
+import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
 import { canonicalTargetKey, formatTargetLabel, parseTargetSpec } from "../targetUtils";
 import type {
   AssetProgramSnapshot,
@@ -8,6 +10,7 @@ import type {
   DiscoveredAsset,
   SandboxMode,
   TargetSpec,
+  WebIntelPolicy,
 } from "../types";
 
 function parseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
@@ -104,6 +107,9 @@ export function ProgramWorkbench({
   const [newWorkers, setNewWorkers] = useState(2);
   const [goalPreset, setGoalPreset] = useState<"none" | "src" | "web" | "hybrid">("web");
   const [spawningCase, setSpawningCase] = useState(false);
+  // `#90`: web-intel policy of the Case about to be spawned; starts from the program default.
+  const [webIntel, setWebIntel] = useState<WebIntelPolicy | null>(null);
+  const [webIntelAsDefault, setWebIntelAsDefault] = useState(false);
 
   // Add Scope target state
   const [addKind, setAddKind] = useState<TargetSpec["kind"]>("domain_wildcard");
@@ -282,7 +288,18 @@ export function ProgramWorkbench({
         sandbox,
         max_concurrent_workers: Math.max(1, Math.min(8, newWorkers || 2)),
         initial_goals: buildPresetGoals(goalPreset),
+        web_intel: webIntel ?? undefined,
       });
+      if (webIntelAsDefault && webIntel) {
+        await api.patchProgram(program.id, {
+          name: program.name,
+          description: program.description,
+          targets: Object.values(program.targets),
+          auto_promote_high_confidence_assets: program.auto_promote_high_confidence_assets,
+          osint_allowed_hosts: program.osint_allowed_hosts,
+          web_intel: webIntel,
+        });
+      }
       await onProgramMutated();
       onOpenCase(created.case_id, "exec");
     } catch (err) {
@@ -718,6 +735,27 @@ export function ProgramWorkbench({
                     />
                   </div>
                 </div>
+
+                <WebIntelPolicyEditor
+                  lang={lang}
+                  value={webIntel ?? snap.program.web_intel ?? DEFAULT_WEB_INTEL_POLICY}
+                  onChange={(next) => {
+                    setWebIntel(next);
+                    setWebIntelAsDefault(false);
+                  }}
+                />
+                {webIntel && (
+                  <div className="row" style={{ marginTop: 8 }}>
+                    <label className={`toggle-chip ${webIntelAsDefault ? "on" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={webIntelAsDefault}
+                        onChange={(e) => setWebIntelAsDefault(e.target.checked)}
+                      />
+                      {t(lang, "webIntelSaveAsProgramDefault")}
+                    </label>
+                  </div>
+                )}
 
                 <button className="btn btn-primary" type="submit" disabled={spawningCase}>
                   {spawningCase ? t(lang, "running") : t(lang, "createAndEnter")}

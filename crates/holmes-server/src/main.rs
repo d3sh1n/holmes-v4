@@ -382,6 +382,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 targets,
                 BoundaryPolicy::default(),
                 program_id,
+                // The display name is recorded when the server syncs programs.
+                None,
                 focus_keys,
             )?;
             for (idx, title) in goals.into_iter().enumerate() {
@@ -663,6 +665,7 @@ async fn run_eval_ablation_cli(flags: Vec<String>) -> Result<(), Box<dyn std::er
         enable_strategist: cli.enable_strategist && !cli.scripted,
         enable_auto_curator: cli.enable_auto_curator && !cli.scripted,
         enable_blind_truth_gate: cli.enable_blind_truth_gate && !cli.scripted,
+        enable_web_intel: cli.enable_web_intel,
         enable_proxy: cli.enable_proxy,
         work_dir: out_root.clone(),
         llm,
@@ -734,6 +737,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             api_key: key,
             default_model,
             fast_model,
+            web_intel: None,
         });
     }
     if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
@@ -750,6 +754,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             fast_model: std::env::var("HOLMES_FAST_MODEL")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            web_intel: None,
         });
     }
     if let Ok(key) = std::env::var("BIGMODEL_API_KEY")
@@ -768,6 +773,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             fast_model: Some(
                 std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "glm-4-air".into()),
             ),
+            web_intel: None,
         });
     }
     if let Ok(key) = std::env::var("OPENAI_API_KEY")
@@ -784,6 +790,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             fast_model: Some(
                 std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "gpt-4.1-mini".into()),
             ),
+            web_intel: None,
         });
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
@@ -802,6 +809,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
                 std::env::var("HOLMES_FAST_MODEL")
                     .unwrap_or_else(|_| "claude-3-5-haiku-latest".into()),
             ),
+            web_intel: None,
         });
     }
     if let Ok(key) = std::env::var("GEMINI_API_KEY")
@@ -821,6 +829,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             fast_model: Some(
                 std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".into()),
             ),
+            web_intel: None,
         });
     }
     // Fall back to saved Web Console provider configuration (`platform/providers.json`)

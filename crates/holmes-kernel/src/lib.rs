@@ -54,7 +54,8 @@ pub use model::{
     InstanceVerificationStatus, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
     MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS, MAX_ROOT_CAUSE_KEY_BYTES, ResolvedObjectIdSlot,
     RiskActionClass, RiskTier, SandboxMode, SeverityCandidate, TargetSpec, VerificationOutcome,
-    VerificationReceipt, VerificationSpec, can_auto_append_to_primary, default_osint_allowed_hosts,
+    VerificationReceipt, VerificationSpec, WebIntelPolicy, WebIntelUsage,
+    can_auto_append_to_primary, default_intel_fetch_allowed_hosts, default_osint_allowed_hosts,
     endpoint_path_template, endpoint_vector, extract_finding_origins,
     extract_single_finding_origin, extract_target_web_origins,
     finding_classes_compatible_for_consolidation, graphql_root_field,
@@ -90,6 +91,61 @@ pub const MAX_TEXT_BYTES: usize = 4096;
 pub const MAX_SUMMARY_BYTES: usize = 512;
 /// Maximum artifact hash references per single object.
 pub const MAX_ARTIFACT_REFS: usize = 64;
+
+/// Artifact media type of a `web_search` result (`#90`). External intel is reference data only:
+/// it can never be the sole evidence of a finding (see `CaseState::ensure_target_measured_evidence`).
+pub const WEB_INTEL_SEARCH_MEDIA_TYPE: &str = "application/vnd.holmes.web-search+json";
+/// Artifact media type of a `web_fetch` page (`#90`).
+pub const WEB_INTEL_FETCH_MEDIA_TYPE: &str = "application/vnd.holmes.web-fetch+markdown";
+/// Label prefix of the `web_surface_probe` summary artifact (followed by the probed origin).
+pub const WEB_SURFACE_PROBE_LABEL_PREFIX: &str = "web_surface_probe ";
+/// `captured_by` of out-of-band hit artifacts written by the runtime OOB listener.
+pub const OOB_LISTENER_ACTOR_ID: &str = "oob-listener";
+/// `tool` name recorded for `web_search` executions.
+pub const WEB_SEARCH_TOOL: &str = "web_search";
+/// `tool` name recorded for `web_fetch` executions.
+pub const WEB_FETCH_TOOL: &str = "web_fetch";
+/// Maximum number of citation / redirect URLs folded into `allowed_intel_fetch_urls` per execution.
+pub const MAX_INTEL_ALLOWED_URLS_PER_EXECUTION: usize = 64;
+/// Maximum length of one URL in `allowed_intel_fetch_urls`.
+pub const MAX_INTEL_URL_BYTES: usize = 2048;
+
+/// Canonical spelling of an intel URL as the ledger folds it: trimmed, `http` upgraded to
+/// `https` (its default port dropped), fragment removed. `None` for anything but a plain
+/// http(s) URL without embedded credentials, so such an entry never becomes a permission.
+pub fn canonical_intel_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_INTEL_URL_BYTES {
+        return None;
+    }
+    let mut url = url::Url::parse(trimmed).ok()?;
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            if url.port() == Some(80) {
+                let _ = url.set_port(None);
+            }
+            url.set_scheme("https").ok()?;
+        }
+        _ => return None,
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+/// True for the two external-intel artifact media types (`#90`).
+pub fn is_external_intel_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        WEB_INTEL_SEARCH_MEDIA_TYPE | WEB_INTEL_FETCH_MEDIA_TYPE
+    )
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

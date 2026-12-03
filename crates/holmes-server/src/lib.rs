@@ -14,13 +14,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use holmes_agent::{McpRegistry, McpServerConfig, MissionHandle, ProviderConfig, ProviderKind};
-use holmes_kernel::{ActorRole, AssetProgramStore, CaseStore, derive_program_seed_from_case};
+use holmes_agent::{
+    McpRegistry, McpServerConfig, MissionHandle, ProviderConfig, ProviderKind, WebIntelBackendKind,
+};
+use holmes_kernel::{
+    ActorRole, AssetProgram, AssetProgramStore, CaseState, CaseStore, MAX_TEXT_BYTES,
+    derive_program_seed_from_case,
+};
 use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast};
 
 pub const VERSION: &str = "4.0.0";
+
+/// An AssetProgram's display name as recorded on its Cases. The Case ledger accepts text of
+/// at most `MAX_TEXT_BYTES`, and a program name is free text.
+pub(crate) fn program_name_for_ledger(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_TEXT_BYTES {
+        return Some(trimmed.to_string());
+    }
+    let mut end = MAX_TEXT_BYTES;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].to_string())
+}
 
 static PLATFORM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -88,6 +110,37 @@ impl AppState {
         AssetProgramStore::new(self.programs_dir())
     }
 
+    /// Record the program's display name on one of its Cases when the Case does not have it
+    /// (`#90`: the web-intel leak guard refuses those names, so a rename and a Case written
+    /// before the name was recorded are both brought up to date).
+    fn record_program_name(dir: &Path, case: &CaseState, program: &AssetProgram) {
+        let Some(name) = program_name_for_ledger(&program.name) else {
+            return;
+        };
+        if case.program_names.contains(&name) {
+            return;
+        }
+        let _ = CaseStore::new(dir).link_program(
+            ActorRole::Runtime,
+            "program-sync",
+            &program.id,
+            Some(name),
+            Vec::new(),
+        );
+    }
+
+    /// Bring every Case linked to `program` up to date with its current display name.
+    pub fn refresh_program_name(&self, program: &AssetProgram) {
+        for (_case_id, dir) in self.list_case_dirs() {
+            let Ok(case) = CaseStore::new(&dir).read_arc() else {
+                continue;
+            };
+            if case.program_id.as_deref() == Some(program.id.as_str()) {
+                Self::record_program_name(&dir, &case, program);
+            }
+        }
+    }
+
     /// Ensure every readable Case on disk is linked to an `AssetProgram` and syncs its
     /// Scope + Cognition + shared vault (`auth_profiles.json` / `RECON_STATE.md`) non-destructively.
     pub fn sync_programs_and_migrate_orphans(&self) {
@@ -106,6 +159,7 @@ impl AppState {
                         ActorRole::Runtime,
                         "program-migrator",
                         &derived_id,
+                        None,
                         focus,
                     ) {
                         st = updated;
@@ -114,6 +168,9 @@ impl AppState {
                 }
             };
             let _ = pstore.sync_from_case(&pid, &st);
+            if let Ok(program) = pstore.load(&pid) {
+                Self::record_program_name(&dir, &st, &program);
+            }
             // Non-destructively merge Case `auth_profiles.json` (array or legacy object format)
             // upward into Program shared vault (`#4`).
             let case_auth = dir.join("workspace/auth_profiles.json");
@@ -605,7 +662,10 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
         && !bytes.iter().all(|b| b.is_ascii_whitespace())
     {
         match serde_json::from_slice::<Vec<ProviderConfig>>(&bytes) {
-            Ok(list) if !list.is_empty() => return list,
+            Ok(mut list) if !list.is_empty() => {
+                append_search_provider(&mut list, xai_search_provider_from_env());
+                return list;
+            }
             Ok(_) => {}
             Err(err) => {
                 backup_corrupt_platform_file(&path, "platform/providers.json", &bytes, &err);
@@ -625,6 +685,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             api_key: key,
             default_model: std::env::var("HOLMES_MODEL").unwrap_or_else(|_| "gpt-4.1".into()),
             fast_model: Some("gpt-4.1-mini".into()),
+            web_intel: None,
         });
     }
     if let Ok(key) = std::env::var("BIGMODEL_API_KEY")
@@ -643,6 +704,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             fast_model: Some(
                 std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "glm-4-air".into()),
             ),
+            web_intel: None,
         });
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
@@ -656,6 +718,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             api_key: key,
             default_model: "claude-sonnet-4-20250514".into(),
             fast_model: Some("claude-3-5-haiku-latest".into()),
+            web_intel: None,
         });
     }
     if let Ok(key) = std::env::var("GEMINI_API_KEY")
@@ -672,10 +735,68 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             api_key: key,
             default_model: "gemini-2.5-pro".into(),
             fast_model: Some("gemini-2.5-flash".into()),
+            web_intel: None,
         });
     }
+    append_search_provider(&mut seeded, xai_search_provider_from_env());
     let _ = json!({}); // keep json macro used cleanly
     seeded
+}
+
+/// Model of the search provider registered for `XAI_API_KEY` when nothing more specific is
+/// configured (the Responses API example model in xAI's tool documentation).
+const DEFAULT_XAI_SEARCH_MODEL: &str = "grok-4.7";
+
+/// `#90`: the search-capable provider entry registered for `XAI_API_KEY`. It makes xAI's
+/// server-side web search usable by `web_search`; the chat path is unaffected.
+///
+/// The model comes from `XAI_SEARCH_MODEL`, then `XAI_MODEL`, else [`DEFAULT_XAI_SEARCH_MODEL`];
+/// `WebIntelPolicy.search_model` overrides both per Case.
+pub(crate) fn xai_search_provider(
+    api_key: String,
+    model: Option<String>,
+    base_url: Option<String>,
+) -> ProviderConfig {
+    ProviderConfig {
+        id: "xai".into(),
+        name: "xAI (web search)".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: base_url.unwrap_or_else(|| "https://api.x.ai/v1".into()),
+        api_key,
+        default_model: model.unwrap_or_else(|| DEFAULT_XAI_SEARCH_MODEL.into()),
+        fast_model: None,
+        web_intel: Some(WebIntelBackendKind::XaiResponses),
+    }
+}
+
+/// The entry for `XAI_API_KEY`, from the environment; `None` when the key is unset or blank.
+fn xai_search_provider_from_env() -> Option<ProviderConfig> {
+    let non_empty = |value: String| {
+        let trimmed = value.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+    let key = std::env::var("XAI_API_KEY").ok().and_then(non_empty)?;
+    let model = std::env::var("XAI_SEARCH_MODEL")
+        .ok()
+        .and_then(non_empty)
+        .or_else(|| std::env::var("XAI_MODEL").ok().and_then(non_empty));
+    let base_url = std::env::var("XAI_BASE_URL").ok().and_then(non_empty);
+    Some(xai_search_provider(key, model, base_url))
+}
+
+/// Append `candidate` at the end of `providers`, so the first entry stays the main provider.
+/// An entry the operator saved under the same id is left exactly as it is.
+pub(crate) fn append_search_provider(
+    providers: &mut Vec<ProviderConfig>,
+    candidate: Option<ProviderConfig>,
+) {
+    let Some(candidate) = candidate else {
+        return;
+    };
+    if providers.iter().any(|provider| provider.id == candidate.id) {
+        return;
+    }
+    providers.push(candidate);
 }
 
 pub fn build_router(state: AppState) -> axum::Router {

@@ -128,6 +128,8 @@ holmes eval-ablation --scripted --runs 2 --out /tmp/holmes-eval-scripted
 | `http_batch` | 原生受控并发批量探测（单批 ≤ 64 条、并发 ≤ 8），逐条经过禁令/Scope/风险门禁并写入端点账本，命中 WAF / 429 自动停发 |
 | `http_request` | 受 Scope 与速率策略保护的 HTTP 客户端，支持 `auth_profile` 自动注入凭证库角色、`session_slot` 自动维持多步 Cookie Jar、WAF 与伪 200 提示 |
 | `auth_diff_probe` | 一键横评 `none`（未登录）与多个 `auth_profiles.json` 角色的响应差异，辅助定位水平/垂直越权（IDOR/BOLA） |
+| `web_search` | 检索公开漏洞与技术情报（CVE / GHSA / 厂商通告 / 文档）：配置了搜索 Provider 时走 xAI / OpenAI Responses 服务端搜索（无真实搜索回执即报错），否则直查 OSV / GitHub Advisories / NVD；入参严禁携带目标域名 / IP / 组织名 / 凭据（命中即拒绝并记账），需操作员在策略面板显式开启 |
+| `web_fetch` | 把公开技术页面（通告、厂商公告、文档）读取为 Markdown：强制直连并钉死已校验的公网 IP（不经上游代理），默认主机白名单，仅跟随同主机重定向，跨主机重定向返回并按预检授予一跳许可 |
 | `save_auth_profile` | 受控凭证保险箱写入接口，强制以标准 JSON 数组无损合并多角色会话并自动登记 `auth_session` 原语唤醒挂起任务 |
 | `mcp__chrome-hook__*` | 内置隔离 Chromium 动态分析套件（13 项工具），自动预载 `crypto_log.js` / `xhr_log.js` / `fetch_log.js` 捕获前端加解密密钥与明文参数，登录态自动同步入库 |
 | `crystallize_tool` | 将针对特定目标定制的并发枚举器、加签器或协议测试脚本注册沉淀至 `workspace/tools/` 并支持同轮立即执行 |

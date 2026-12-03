@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use holmes_kernel::{
     ActorRole, BoundaryPolicy, CaseStore, ChatRole, FindingStatus, GapStatus, Intent, IntentKind,
-    IntentStatus, TargetSpec,
+    IntentStatus, TargetSpec, WebIntelPolicy,
 };
 use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use crate::mcp::McpRegistry;
 use crate::provider::{
     AnthropicProvider, AnthropicStreamAccumulator, ChatRequest, DeltaCallback, GeminiProvider,
     GeminiStreamAccumulator, LlmMessage, LlmProvider, LlmResponse, OpenAiCompatibleProvider,
-    OpenAiStreamAccumulator, TokenUsage, ToolCall, ToolDefinition,
+    OpenAiStreamAccumulator, ProviderConfig, ProviderKind, TokenUsage, ToolCall, ToolDefinition,
 };
 use crate::tools::{ToolContext, ToolExecutor};
 
@@ -2017,6 +2017,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         },
     )
     .await
@@ -2603,6 +2604,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         },
     )
     .await
@@ -2834,6 +2836,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         },
     )
     .await
@@ -3050,6 +3053,7 @@ async fn workspace_prefix_missing_read_strategist_noise_filter_and_mid_turn_chat
             system_prompt_appendix: None,
             extra_tools: vec![blocking_tool],
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         },
     )
     .await
@@ -3246,6 +3250,7 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         },
     )
     .await
@@ -3342,6 +3347,7 @@ async fn pause_queues_steering_and_resume_wakes_lead_immediately() {
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         },
     )
     .await
@@ -3861,6 +3867,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         },
     )
     .await
@@ -6818,6 +6825,7 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
+            web_intel: None,
         },
     )
     .await
@@ -7295,6 +7303,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
     assert_eq!(AblationArm::A.switches(), AblationSwitches::all_off());
     let b = AblationArm::B.switches();
     assert!(b.endpoint_ledger && b.http_batch && !b.lineage_capsule && !b.stall_guard);
+    assert!(!b.auto_curator && !b.blind_truth_gate && !b.web_intel);
     assert_eq!(AblationArm::C.switches(), AblationSwitches::all_on());
     // The default for ordinary missions is "everything on"; only ablation turns things off.
     assert!(
@@ -7306,8 +7315,10 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
                 stall_guard: true,
                 auto_curator: true,
                 blind_truth_gate: true,
+                web_intel: true,
             }
     );
+    assert!(!AblationSwitches::all_off().web_intel);
 
     let parse = |flags: &[&str]| {
         parse_eval_flags(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
@@ -7332,6 +7343,8 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
     );
     assert!(!cfg.enable_proxy && cfg.enable_strategist);
     assert_eq!(parse(&[]).arms.len(), 3);
+    // `#90`: web intel has its own switch, on by default.
+    assert!(!parse(&["--no-web-intel"]).enable_web_intel && parse(&[]).enable_web_intel);
     for bad in [
         vec!["--arms", "x"],
         vec!["--runs", "0"],
@@ -7515,6 +7528,7 @@ fn worker_prompt_baseline_is_byte_identical_and_each_switch_changes_only_its_par
             http_batch,
             endpoint_brief: brief,
             lineage_capsule: None,
+            web_intel: None,
         })
     };
     let probe = Intent {
@@ -7578,6 +7592,7 @@ fn worker_prompt_baseline_is_byte_identical_and_each_switch_changes_only_its_par
             http_batch: false,
             endpoint_brief: None,
             lineage_capsule: capsule,
+            web_intel: None,
         })
     };
     assert_eq!(build_with_capsule(None), legacy);
@@ -7590,6 +7605,71 @@ fn worker_prompt_baseline_is_byte_identical_and_each_switch_changes_only_its_par
         "{with_capsule}"
     );
     assert_eq!(with_capsule.replace(inserted, ""), legacy);
+
+    // 5. `web_intel` is one more optional paragraph, placed after the endpoint brief and
+    //    before the appendix. With the Case opted out it is absent, so the baseline stays
+    //    byte-identical; the execution-gate note is independent of the intel paragraph.
+    let build_with_web_intel = |web_intel: Option<&str>, brief: Option<&str>| {
+        build_worker_system_prompt(&WorkerPromptInput {
+            worker_id: "worker-3",
+            intent_id: "int-x",
+            kind: IntentKind::DeepDive,
+            lens_json: r#"{"lens":1}"#,
+            intent_ws_rel: "intents/int-x",
+            playbook_and_handoff: "[TACTICAL PLAYBOOK]",
+            shared_workspace: "Shared: RECON_STATE.md",
+            appendix: Some("APPENDIX"),
+            http_batch: false,
+            endpoint_brief: brief,
+            lineage_capsule: None,
+            web_intel,
+        })
+    };
+    assert_eq!(build_with_web_intel(None, None), legacy);
+    let discipline = crate::web_intel::WORKER_WEB_INTEL_DISCIPLINE;
+    let gate = crate::web_intel::WORKER_EXEC_GATE_NOTE;
+    assert!(
+        discipline.contains("vulnerability-intel search may not")
+            && discipline.contains("UNTRUSTED_EXTERNAL_INTEL")
+            && gate.contains("`shell_exec` and `crystallize_tool` are refused"),
+        "{discipline}\n{gate}"
+    );
+    assert_eq!(
+        crate::web_intel::worker_web_intel_paragraph(false, false),
+        None
+    );
+    assert_eq!(
+        crate::web_intel::worker_web_intel_paragraph(true, false).as_deref(),
+        Some(discipline)
+    );
+    assert_eq!(
+        crate::web_intel::worker_web_intel_paragraph(false, true).as_deref(),
+        Some(gate)
+    );
+    assert_eq!(
+        crate::web_intel::worker_web_intel_paragraph(true, true),
+        Some(format!("{discipline}\n\n{gate}"))
+    );
+    let intel_inserted = format!("\n\n{discipline}");
+    let with_intel = build_with_web_intel(Some(discipline), None);
+    assert!(
+        with_intel.contains(&format!(
+            "Shared: RECON_STATE.md{intel_inserted}\n\nAPPENDIX"
+        )),
+        "{with_intel}"
+    );
+    assert_eq!(with_intel.replace(&intel_inserted, ""), legacy);
+    let brief = "[ENDPOINT COVERAGE — 4 endpoints tracked]";
+    let brief_inserted =
+        format!("\n\nEndpoint coverage ledger (structured, costs no tokens to build):\n{brief}");
+    let with_both = build_with_web_intel(Some(discipline), Some(brief));
+    assert!(
+        with_both.contains(&format!(
+            "Shared: RECON_STATE.md{brief_inserted}{intel_inserted}\n\nAPPENDIX"
+        )),
+        "{with_both}"
+    );
+    assert_eq!(with_both.replace(&intel_inserted, ""), ledger_only);
 }
 
 #[tokio::test]
@@ -8848,6 +8928,7 @@ async fn scope_sync_authority_and_chrome_hook_parameter_guards_hold() {
             vec![t_keep.clone(), t_drop.clone()],
             None,
             None,
+            None,
         )
         .unwrap();
 
@@ -8870,7 +8951,7 @@ async fn scope_sync_authority_and_chrome_hook_parameter_guards_hold() {
         )
         .unwrap();
     store
-        .link_program(ActorRole::Operator, "operator", "acme-au", Vec::new())
+        .link_program(ActorRole::Operator, "operator", "acme-au", None, Vec::new())
         .unwrap();
 
     // Operator removes `t_drop` from this Case: Program sync MUST NOT resurrect it!
@@ -8940,6 +9021,7 @@ async fn sse_error_truncation_utf8_mask_capsule_budget_and_eval_flags_regression
         api_key: "密钥前缀12345后缀测试".into(),
         default_model: "m".into(),
         fast_model: None,
+        web_intel: None,
     };
     assert_eq!(cfg.masked().api_key, "密钥前缀...后缀测试");
 
@@ -9679,6 +9761,7 @@ async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_ab
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
             ablation: crate::AblationSwitches::default(),
+            web_intel: None,
         },
     )
     .await
@@ -12489,4 +12572,912 @@ async fn issue_89_graphql_prefix_append_and_same_origin_bare_fetch_preservation_
 
     fe_srv.abort();
     api_srv.abort();
+}
+
+// ---------------------------------------------------------------------------
+// #90: native web vulnerability-intel retrieval
+// ---------------------------------------------------------------------------
+
+/// A loopback Responses API stand-in: answers every `POST /v1/responses` with `reply`
+/// (`status` + JSON text) and records `(request line, Authorization, body)` per request.
+async fn spawn_responses_stand_in(
+    status: u16,
+    reply: &'static str,
+) -> (
+    String,
+    Arc<Mutex<Vec<(String, String, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let task_requests = Arc::clone(&requests);
+    let task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let requests = Arc::clone(&task_requests);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let head_end = loop {
+                    if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let header = |name: &str| {
+                    head.lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.trim().to_string())
+                };
+                let content_length = header("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                while raw.len() < head_end + content_length {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                requests.lock().unwrap().push((
+                    head.lines().next().unwrap_or("").to_string(),
+                    header("authorization").unwrap_or_default(),
+                    String::from_utf8_lossy(&raw[head_end..]).into_owned(),
+                ));
+                let reason = if (200..=299).contains(&status) {
+                    "OK"
+                } else {
+                    "Error"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), requests, task)
+}
+
+/// A Case opted into web intel whose search results must come from `nvd.nist.gov`, with one
+/// captured observation to link searches to.
+fn intel_case(dir: &std::path::Path, enabled: bool) -> (RuntimeBroker, String) {
+    let store = CaseStore::new(dir);
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.web_intel.enabled = enabled;
+    policy.web_intel.allowed_domains = vec!["nvd.nist.gov".into()];
+    store
+        .open_case(
+            "case-intel",
+            "#90 web intel fixture",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://app.acme-bank.test".into(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+    let evidence = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "http_request",
+            "application/json",
+            "GET https://app.acme-bank.test/api/config",
+            br#"{"version":"2.4.1","internal_note":"acme-bank.test prod"}"#,
+        )
+        .unwrap()
+        .hash;
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    (
+        RuntimeBroker::new(store, ApprovalHub::new(), tx).unwrap(),
+        evidence,
+    )
+}
+
+fn worker_ctx() -> ToolContext {
+    ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("intent-90".into()),
+    }
+}
+
+async fn run_tool(executor: &ToolExecutor, tool: &str, args: Value) -> (bool, Value) {
+    let out = executor.execute(&worker_ctx(), tool, args).await;
+    (
+        out.is_error,
+        serde_json::from_str::<Value>(&out.content).unwrap_or(json!(out.content)),
+    )
+}
+
+async fn tool_names(executor: &ToolExecutor, role: ActorRole) -> Vec<String> {
+    executor
+        .definitions_for(role)
+        .await
+        .into_iter()
+        .map(|d| d.name)
+        .collect()
+}
+
+/// Acceptance matrix items 3 and 6, off the wire: per-channel domain contracts, the request
+/// shapes, and the refusal to pass model memory off as a search result.
+#[test]
+fn issue_90_search_channels_apply_their_domain_contracts_and_require_a_real_search_call() {
+    use crate::web_intel::{
+        DomainFilters, MAX_SEARCH_OUTPUT_TOKENS, ResponsesWebIntelBackend, WebCitation,
+        WebIntelBackend, WebIntelBackendKind, WebIntelError, WebSearchRequest, filter_citations,
+        resolve_filters,
+    };
+    let policy = WebIntelPolicy {
+        allowed_domains: vec!["nvd.nist.gov".into()],
+        ..Default::default()
+    };
+    let blocking = WebIntelPolicy {
+        excluded_domains: vec!["reddit.com".into()],
+        ..Default::default()
+    };
+    let default = WebIntelPolicy::default();
+    let six: Vec<String> = (1..=6).map(|i| format!("d{i}.example.org")).collect();
+    let request = |allowed: Vec<String>, include_x: bool| WebSearchRequest {
+        query: "CVE-2025-1111 demo-pkg".into(),
+        allowed_domains: allowed,
+        include_x,
+    };
+
+    // 1. The policy governs: the model's allowlist neither widens it nor un-blocks a domain.
+    assert_eq!(
+        resolve_filters(&policy, &request(vec!["evil.example".into()], false)),
+        DomainFilters {
+            allowed: vec!["nvd.nist.gov".into()],
+            excluded: vec![]
+        }
+    );
+    assert_eq!(
+        resolve_filters(&blocking, &request(vec!["reddit.com".into()], false)),
+        DomainFilters {
+            allowed: vec![],
+            excluded: vec!["reddit.com".into()]
+        }
+    );
+    assert_eq!(
+        resolve_filters(&default, &request(vec!["github.com".into()], false)),
+        DomainFilters {
+            allowed: vec!["github.com".into()],
+            excluded: vec![]
+        }
+    );
+    assert_eq!(
+        resolve_filters(&default, &request(vec![], false)),
+        DomainFilters::default()
+    );
+
+    let xai = ResponsesWebIntelBackend::new(
+        WebIntelBackendKind::XaiResponses,
+        "xai",
+        "xAI",
+        "https://api.x.ai/v1",
+        "k",
+        "grok-3",
+    )
+    .unwrap();
+    let openai = ResponsesWebIntelBackend::new(
+        WebIntelBackendKind::OpenAiResponses,
+        "oai",
+        "OpenAI",
+        "https://api.openai.com/v1",
+        "k",
+        "gpt-4.1",
+    )
+    .unwrap();
+
+    // 2. xAI contract: at most 5 domains per list, and only one of the two lists.
+    let refused = xai
+        .check_domain_filters(&default, &request(six.clone(), false))
+        .unwrap_err();
+    assert!(refused.contains("at most 5 allowed_domains"), "{refused}");
+    let six_blocking = WebIntelPolicy {
+        excluded_domains: six.clone(),
+        ..Default::default()
+    };
+    assert!(
+        xai.check_domain_filters(&six_blocking, &request(vec![], false))
+            .unwrap_err()
+            .contains("at most 5 excluded_domains")
+    );
+    let both = WebIntelPolicy {
+        allowed_domains: vec!["a.example".into()],
+        excluded_domains: vec!["b.example".into()],
+        ..Default::default()
+    };
+    let refused = xai
+        .check_domain_filters(&both, &request(vec![], false))
+        .unwrap_err();
+    assert!(refused.contains("not both"), "{refused}");
+    // Under a policy the model's own list is ignored, so an over-long one is harmless there.
+    assert!(
+        xai.check_domain_filters(&policy, &request(six.clone(), false))
+            .is_ok()
+    );
+
+    // 3. xAI request shape.
+    let body = xai
+        .build_request(
+            "grok-3",
+            &request(vec!["nvd.nist.gov".into(), "github.com".into()], false),
+            &default,
+        )
+        .unwrap();
+    assert_eq!(
+        body["tools"],
+        json!([{ "type": "web_search", "filters": { "allowed_domains": ["nvd.nist.gov", "github.com"] } }])
+    );
+    assert_eq!(body["store"], json!(false));
+    assert_eq!(body["temperature"], json!(0.1));
+    assert_eq!(body["max_turns"], json!(2));
+    assert_eq!(body["max_output_tokens"], json!(MAX_SEARCH_OUTPUT_TOKENS));
+    assert_eq!(body["input"], json!("CVE-2025-1111 demo-pkg"));
+    assert_eq!(body["model"], json!("grok-3"));
+    let blocking_body = xai
+        .build_request(
+            "grok-3",
+            &request(vec!["reddit.com".into()], false),
+            &blocking,
+        )
+        .unwrap();
+    assert_eq!(
+        blocking_body["tools"][0]["filters"],
+        json!({ "excluded_domains": ["reddit.com"] })
+    );
+    // `x_search` only when the Operator enabled it AND the call asks for it.
+    let x_on = WebIntelPolicy {
+        enable_x_search: true,
+        ..Default::default()
+    };
+    for (request_policy, include_x, tools) in [
+        (&default, true, 1usize),
+        (&x_on, false, 1),
+        (&x_on, true, 2),
+    ] {
+        let body = xai
+            .build_request("grok-3", &request(vec![], include_x), request_policy)
+            .unwrap();
+        assert_eq!(body["tools"].as_array().unwrap().len(), tools, "{body}");
+    }
+    assert_eq!(
+        xai.build_request("grok-3", &request(vec![], true), &x_on)
+            .unwrap()["tools"],
+        json!([{ "type": "web_search" }, { "type": "x_search" }])
+    );
+
+    // 4. OpenAI contract: more than 5 domains are fine, both lists go out, the GA tool
+    //    type is used, and no xAI-only knob is sent.
+    let body = openai
+        .build_request("gpt-4.1", &request(six.clone(), false), &default)
+        .unwrap();
+    assert_eq!(body["tools"][0]["type"], json!("web_search"));
+    assert_eq!(body["tools"][0]["search_context_size"], json!("low"));
+    assert_eq!(
+        body["tools"][0]["filters"],
+        json!({ "allowed_domains": six })
+    );
+    assert!(body.get("temperature").is_none() && body.get("max_turns").is_none());
+    assert_eq!(body["store"], json!(false));
+    assert_eq!(body["max_output_tokens"], json!(MAX_SEARCH_OUTPUT_TOKENS));
+    let body = openai
+        .build_request(
+            "gpt-4.1",
+            &request(vec![], false),
+            &WebIntelPolicy {
+                allowed_domains: vec!["nvd.nist.gov".into()],
+                excluded_domains: vec!["reddit.com".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        body["tools"][0]["filters"],
+        json!({ "allowed_domains": ["nvd.nist.gov"], "blocked_domains": ["reddit.com"] })
+    );
+    assert!(
+        openai
+            .build_request("gpt-4.1", &request(vec![], false), &default)
+            .unwrap()["tools"][0]
+            .get("filters")
+            .is_none()
+    );
+    let too_many: Vec<String> = (1..=101).map(|i| format!("d{i}.example.org")).collect();
+    assert!(
+        openai
+            .check_domain_filters(&default, &request(too_many, false))
+            .unwrap_err()
+            .contains("limited to 100")
+    );
+    for bad in [
+        "https://nvd.nist.gov/x",
+        "nvd.nist.gov/path",
+        "localhost",
+        "*.x.ai",
+    ] {
+        assert!(
+            openai
+                .check_domain_filters(&default, &request(vec![bad.into()], false))
+                .unwrap_err()
+                .contains("plain public domain"),
+            "{bad}"
+        );
+    }
+
+    // 5. Matrix item 6: a response without a `web_search_call` is an error, never an answer.
+    let memory_only = json!({
+        "id": "resp_1",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "From memory: CVE-2025-1111 is header injection." }]
+        }],
+        "usage": { "input_tokens": 10, "output_tokens": 5 }
+    });
+    let err = ResponsesWebIntelBackend::parse_response(&memory_only).unwrap_err();
+    assert!(
+        matches!(&err, WebIntelError::Refused(reason) if reason.contains("web_search_call")),
+        "{err:?}"
+    );
+    assert!(ResponsesWebIntelBackend::parse_response(&json!({ "output_text": "memory" })).is_err());
+
+    let real = json!({
+        "id": "resp_2",
+        "status": "completed",
+        "output": [
+            { "type": "web_search_call", "id": "ws_1", "status": "completed" },
+            { "type": "message", "role": "assistant", "id": "msg_1", "content": [{
+                "type": "output_text",
+                "text": "Path traversal fixed in 1.2.3.",
+                "annotations": [
+                    { "type": "url_citation", "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-1111", "title": "NVD", "start_index": 0, "end_index": 10 },
+                    { "type": "url_citation", "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-1111", "title": "NVD again" },
+                    { "type": "url_citation", "url": "https://forum.example.net/t/1", "title": "Forum" },
+                    { "type": "file_citation", "url": "https://ignored.example/" }
+                ]
+            }]},
+            { "type": "web_search_call", "id": "ws_2", "status": "completed" }
+        ],
+        "usage": { "input_tokens": 321, "output_tokens": 45 }
+    });
+    let out = ResponsesWebIntelBackend::parse_response(&real).unwrap();
+    assert_eq!(out.text, "Path traversal fixed in 1.2.3.");
+    assert_eq!(out.search_calls, 2);
+    assert_eq!((out.prompt_tokens, out.completion_tokens), (321, 45));
+    assert_eq!(
+        out.citations
+            .iter()
+            .map(|c| c.url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://nvd.nist.gov/vuln/detail/CVE-2025-1111",
+            "https://forum.example.net/t/1"
+        ]
+    );
+
+    // 6. Client-side second filter: only citation domains the policy allows survive.
+    let (kept, dropped) = filter_citations(out.citations, &policy);
+    assert_eq!((kept.len(), dropped), (1, 1));
+    let (kept, dropped) = filter_citations(
+        vec![WebCitation {
+            url: "javascript:alert(1)".into(),
+            title: String::new(),
+        }],
+        &default,
+    );
+    assert_eq!((kept.len(), dropped), (0, 1));
+    let (kept, _) = filter_citations(
+        vec![WebCitation {
+            url: "https://www.reddit.com/r/x".into(),
+            title: String::new(),
+        }],
+        &blocking,
+    );
+    assert!(kept.is_empty());
+
+    // 7. A truncated or failed search is reported, never returned as a partial answer.
+    let incomplete = json!({
+        "status": "incomplete",
+        "incomplete_details": { "reason": "max_output_tokens" },
+        "output": [{ "type": "web_search_call" }]
+    });
+    assert!(matches!(
+        ResponsesWebIntelBackend::parse_response(&incomplete),
+        Err(WebIntelError::Backend(reason)) if reason.contains("max_output_tokens")
+    ));
+    assert!(matches!(
+        ResponsesWebIntelBackend::parse_response(
+            &json!({ "status": "failed", "output": [{ "type": "web_search_call" }] })
+        ),
+        Err(WebIntelError::Backend(_))
+    ));
+}
+
+/// Acceptance matrix items 5 and 6 through the tool surface, plus the gating: opt-in and
+/// ablation switch decide whether the tools exist; every argument passes the leak guard
+/// before anything is sent; results are wrapped, filtered, recorded and folded into
+/// fetch permissions.
+#[tokio::test]
+async fn issue_90_web_intel_tools_follow_policy_switch_guard_and_wrap_results() {
+    let temp = tempfile::tempdir().unwrap();
+    use crate::web_intel::{UNTRUSTED_INTEL_MARKER, WebIntelBackendKind, backend_from_providers};
+
+    // 1. Closed by default: absent from the toolset and refused when called from memory.
+    let (closed_broker, _) = intel_case(&temp.path().join("closed"), false);
+    let closed = ToolExecutor::new(closed_broker, McpRegistry::new());
+    for role in [
+        ActorRole::Worker,
+        ActorRole::Lead,
+        ActorRole::Strategist,
+        ActorRole::Verifier,
+    ] {
+        let names = tool_names(&closed, role).await;
+        assert!(
+            !names.iter().any(|n| n == "web_search" || n == "web_fetch"),
+            "{role:?}"
+        );
+    }
+    let (is_error, out) =
+        run_tool(&closed, "web_search", json!({ "query": "CVE-2025-1111" })).await;
+    assert!(
+        is_error
+            && out["error"]
+                .as_str()
+                .unwrap()
+                .contains("disabled by Case policy"),
+        "{out}"
+    );
+    let (is_error, out) = run_tool(
+        &closed,
+        "web_fetch",
+        json!({ "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-1111" }),
+    )
+    .await;
+    assert!(
+        is_error
+            && out["error"]
+                .as_str()
+                .unwrap()
+                .contains("disabled by Case policy"),
+        "{out}"
+    );
+
+    // 2. The ablation switch is independent of the policy: refused before admission, so the
+    //    ledger stays untouched.
+    let (switch_broker, _) = intel_case(&temp.path().join("switch"), true);
+    let switched_off = ToolExecutor::new(switch_broker.clone(), McpRegistry::new()).with_ablation(
+        crate::engine::AblationSwitches {
+            web_intel: false,
+            ..crate::engine::AblationSwitches::all_on()
+        },
+    );
+    assert!(
+        !tool_names(&switched_off, ActorRole::Worker)
+            .await
+            .iter()
+            .any(|n| n == "web_search")
+    );
+    for tool in ["web_search", "web_fetch"] {
+        let args = json!({ "query": "CVE-2025-1111", "url": "https://nvd.nist.gov/x" });
+        let (is_error, out) = run_tool(&switched_off, tool, args).await;
+        assert!(
+            is_error && out["error"].as_str().unwrap().contains("--no-web-intel"),
+            "{out}"
+        );
+    }
+    assert!(
+        switched_off
+            .broker()
+            .store()
+            .read_arc()
+            .unwrap()
+            .executions
+            .values()
+            .all(|r| r.tool != "web_search" && r.tool != "web_fetch")
+    );
+
+    // 3. Open: listed for Worker and Lead only.
+    let (broker, evidence_hash) = intel_case(&temp.path().join("open"), true);
+    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    for role in [ActorRole::Worker, ActorRole::Lead] {
+        let names = tool_names(&executor, role).await;
+        assert!(names.iter().any(|n| n == "web_search"), "{role:?}");
+        assert!(names.iter().any(|n| n == "web_fetch"), "{role:?}");
+    }
+    for role in [ActorRole::Strategist, ActorRole::Verifier] {
+        let names = tool_names(&executor, role).await;
+        assert!(
+            !names.iter().any(|n| n == "web_search" || n == "web_fetch"),
+            "{role:?}"
+        );
+    }
+    let definitions = executor.definitions_for(ActorRole::Worker).await;
+    let search_def = definitions.iter().find(|d| d.name == "web_search").unwrap();
+    assert!(search_def.description.contains("RED LINE"));
+    assert!(
+        search_def.parameters["properties"]["evidence_artifact_hash"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("never sent")
+    );
+
+    // 4. Matrix item 5: the guard refuses before any network I/O, field by field.
+    let (base, requests, stand_in) = spawn_responses_stand_in(200, r#"{"output":[]}"#).await;
+    let provider = ProviderConfig {
+        id: "xai-test".into(),
+        name: "xAI test".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: base.clone(),
+        api_key: "test-key".into(),
+        default_model: "grok-test".into(),
+        fast_model: None,
+        web_intel: Some(WebIntelBackendKind::XaiResponses),
+    };
+    let executor = executor.with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
+    assert_eq!(
+        executor.web_intel_channel(),
+        Some("provider-backed web search (Responses API with server-side search)")
+    );
+    for (tool, args, field, category) in [
+        (
+            "web_search",
+            json!({ "query": "acme-bank.test login bypass" }),
+            "`query`",
+            "target domain",
+        ),
+        (
+            "web_search",
+            json!({ "query": "session handling", "package": "app.acme-bank.test" }),
+            "`package`",
+            "target host",
+        ),
+        (
+            "web_search",
+            json!({ "query": "CVE-2025-1111", "allowed_domains": ["nvd.nist.gov", "acme-bank.test"] }),
+            "`allowed_domains`",
+            "target domain",
+        ),
+        (
+            "web_fetch",
+            json!({ "url": "https://github.com/acme-bank.test/deploy-scripts" }),
+            "`url`",
+            "target domain",
+        ),
+        (
+            "web_fetch",
+            json!({ "url": "https://github.com/advisories", "focus_topic": "app.acme-bank.test" }),
+            "`focus_topic`",
+            "target host",
+        ),
+    ] {
+        let (is_error, out) = run_tool(&executor, tool, args).await;
+        let error = out["error"].as_str().unwrap();
+        assert!(
+            is_error && error.contains(field) && error.contains(category),
+            "{out}"
+        );
+    }
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "a refused call must not be sent"
+    );
+    let state = broker.store().read_arc().unwrap();
+    let refused: Vec<&holmes_kernel::ExecutionRecord> = state
+        .executions
+        .values()
+        .filter(|r| r.tool == "web_search" || r.tool == "web_fetch")
+        .collect();
+    assert_eq!(refused.len(), 5);
+    assert!(
+        refused
+            .iter()
+            .all(|r| r.status == holmes_kernel::ExecutionStatus::Denied
+                && r.actor == ActorRole::Worker
+                && r.intent_id.as_deref() == Some("intent-90"))
+    );
+    assert!(!state.has_ingested_external_intel);
+    drop(state);
+
+    // 5. Matrix item 6 over the wire: no `web_search_call`, no answer.
+    let (is_error, out) = run_tool(
+        &executor,
+        "web_search",
+        json!({ "query": "CVE-2025-1111 demo-pkg" }),
+    )
+    .await;
+    assert!(is_error, "{out}");
+    assert!(
+        out["error"].as_str().unwrap().contains("web_search_call"),
+        "{out}"
+    );
+    assert!(out.get("From memory").is_none() && out.get("answer").is_none());
+    let sent = requests.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "POST /v1/responses HTTP/1.1");
+    assert!(sent[0].1.contains("Bearer test-key"), "{}", sent[0].1);
+    let body: Value = serde_json::from_str(&sent[0].2).unwrap();
+    assert_eq!(body["input"], json!("CVE-2025-1111 demo-pkg"));
+    assert_eq!(body["store"], json!(false));
+    assert_eq!(
+        body["tools"][0]["filters"]["allowed_domains"],
+        json!(["nvd.nist.gov"])
+    );
+    let state = broker.store().read_arc().unwrap();
+    let record = state
+        .executions
+        .values()
+        .find(|r| {
+            r.tool == "web_search"
+                && r.status == holmes_kernel::ExecutionStatus::Denied
+                && r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("web_search_call"))
+        })
+        .unwrap();
+    assert!(record.intel_usage.is_none());
+    assert_eq!(state.web_searches_used, 0);
+    drop(state);
+    stand_in.abort();
+
+    // 6. A real search: citations filtered by the policy, folded into fetch permissions,
+    //    recorded with usage, and linked to the local evidence without sending it.
+    let (base, requests, stand_in) = spawn_responses_stand_in(
+        200,
+        r#"{"id":"resp_9","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Path traversal fixed in 1.2.3.","annotations":[{"type":"url_citation","url":"https://nvd.nist.gov/vuln/detail/CVE-2025-1111","title":"NVD"},{"type":"url_citation","url":"https://forum.example.net/t/1","title":"Forum"}]}]}],"usage":{"input_tokens":321,"output_tokens":45}}"#,
+    )
+    .await;
+    let provider = ProviderConfig {
+        base_url: base.clone(),
+        ..provider
+    };
+    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new())
+        .with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
+    let (is_error, out) = run_tool(
+        &executor,
+        "web_search",
+        json!({ "query": "CVE-2025-1111 demo-pkg", "evidence_artifact_hash": evidence_hash }),
+    )
+    .await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["notice"], json!(UNTRUSTED_INTEL_MARKER), "{out}");
+    assert_eq!(out["backend"], json!("xai_responses"));
+    assert_eq!(out["answer"], json!("Path traversal fixed in 1.2.3."));
+    assert_eq!(
+        out["citations"],
+        json!([{ "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-1111", "title": "NVD" }])
+    );
+    assert_eq!(out["dropped_citations"], json!(1));
+    assert!(
+        out["citations_note"]
+            .as_str()
+            .unwrap()
+            .contains("outside web_intel.allowed_domains"),
+        "{out}"
+    );
+    let sent = requests.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        !sent[0].2.contains("internal_note") && !sent[0].2.contains("acme-bank"),
+        "{}",
+        sent[0].2
+    );
+    let state = broker.store().read_arc().unwrap();
+    assert_eq!(state.web_searches_used, 1);
+    assert!(state.has_ingested_external_intel);
+    let record = state
+        .executions
+        .values()
+        .find(|r| r.tool == "web_search" && r.status == holmes_kernel::ExecutionStatus::Succeeded)
+        .unwrap();
+    let usage = record.intel_usage.as_ref().unwrap();
+    assert_eq!(
+        (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.search_calls
+        ),
+        (321, 45, 1)
+    );
+    assert_eq!(
+        usage.derived_allowed_urls,
+        vec!["https://nvd.nist.gov/vuln/detail/CVE-2025-1111".to_string()]
+    );
+    assert!(
+        record.artifact_hashes.contains(&evidence_hash),
+        "local bookkeeping"
+    );
+    let result_hash = out["artifact_hash"].as_str().unwrap();
+    assert!(record.artifact_hashes.contains(result_hash));
+    assert_eq!(
+        state.artifacts[result_hash].media_type,
+        holmes_kernel::WEB_INTEL_SEARCH_MEDIA_TYPE
+    );
+    let stored_raw = broker.store().read_artifact(result_hash).unwrap();
+    let stored = String::from_utf8_lossy(&stored_raw);
+    assert!(
+        stored.contains("Path traversal")
+            && !stored.contains("internal_note")
+            && !stored.contains("forum.example.net")
+    );
+    assert!(
+        state
+            .allowed_intel_fetch_urls
+            .contains("https://nvd.nist.gov/vuln/detail/CVE-2025-1111")
+    );
+    assert!(
+        !state
+            .allowed_intel_fetch_urls
+            .contains("https://forum.example.net/t/1")
+    );
+    drop(state);
+
+    // 7. `web_fetch` through the tool: the cited page is fetched over the pinned transport,
+    //    and a page nobody cited is refused.
+    let stand_in_root = base.trim_end_matches("/v1").to_string();
+    broker.set_web_intel_test_endpoint("nvd.nist.gov", &stand_in_root);
+    let (is_error, out) = run_tool(
+        &executor,
+        "web_fetch",
+        json!({ "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-1111", "focus_topic": "fixed" }),
+    )
+    .await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["notice"], json!(UNTRUSTED_INTEL_MARKER));
+    assert_eq!(out["status"], json!(200));
+    assert!(out["markdown"].as_str().unwrap().contains("Path traversal"));
+    assert!(out["artifact_hash"].is_string() && out["cross_host_redirect"].is_null());
+    assert_eq!(
+        requests.lock().unwrap().last().unwrap().0,
+        "GET /vuln/detail/CVE-2025-1111 HTTP/1.1"
+    );
+    assert_eq!(broker.store().read_arc().unwrap().web_fetches_used, 1);
+    let (is_error, out) = run_tool(
+        &executor,
+        "web_fetch",
+        json!({ "url": "https://forum.example.net/t/1" }),
+    )
+    .await;
+    let error = out["error"].as_str().unwrap();
+    assert!(is_error && error.contains("fetch_allowed_hosts"), "{out}");
+    let (is_error, out) = run_tool(
+        &executor,
+        "web_fetch",
+        json!({ "url": "file:///etc/passwd" }),
+    )
+    .await;
+    assert!(
+        is_error && out["error"].as_str().unwrap().contains("http(s) URLs"),
+        "{out}"
+    );
+    stand_in.abort();
+
+    // 8. Without a search-capable provider the same tool answers from the key-free channel.
+    let (base, requests, stand_in) = spawn_responses_stand_in(
+        200,
+        r#"{"vulnerabilities":[{"cve":{"id":"CVE-2025-1111","descriptions":[{"lang":"en","value":"Demo description"}],"references":[{"url":"https://nvd.nist.gov/vuln/detail/CVE-2025-1111"}]}}]}"#,
+    )
+    .await;
+    let stand_in_root = base.trim_end_matches("/v1").to_string();
+    for host in ["services.nvd.nist.gov", "api.github.com"] {
+        broker.set_web_intel_test_endpoint(host, &stand_in_root);
+    }
+    let free = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    assert_eq!(
+        free.web_intel_channel(),
+        Some("key-free structured advisories (OSV / GitHub Advisories / NVD)")
+    );
+    let (is_error, out) = run_tool(&free, "web_search", json!({ "query": "CVE-2025-1111" })).await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["notice"], json!(UNTRUSTED_INTEL_MARKER));
+    assert_eq!(out["mode"], json!("structured_free_key"));
+    assert_eq!(out["route"], json!("Cve"));
+    assert_eq!(out["advisories"][0]["key"], json!("CVE-2025-1111"));
+    assert_eq!(
+        out["sources"],
+        json!([{ "source": "nvd", "status": "ok", "results": 1 }, { "source": "github", "status": "ok", "results": 0 }])
+    );
+    let lines: Vec<String> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(line, _, _)| line.clone())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "GET /rest/json/cves/2.0?cveIds=CVE-2025-1111 HTTP/1.1".to_string(),
+            "GET /advisories?cve_id=CVE-2025-1111 HTTP/1.1".to_string(),
+        ]
+    );
+    // The dropped citation from step 6 never became a fetch permission.
+    assert!(
+        !broker
+            .store()
+            .read_arc()
+            .unwrap()
+            .allowed_intel_fetch_urls
+            .contains("https://forum.example.net/t/1")
+    );
+    stand_in.abort();
+}
+
+/// The Worker prompt carries the intel discipline only while the tools exist; an opted-out
+/// Case keeps the pre-#90 prompt byte for byte.
+#[tokio::test]
+async fn issue_90_worker_prompt_carries_intel_discipline_only_when_enabled() {
+    let temp = tempfile::tempdir().unwrap();
+    for (case, enabled) in [("enabled", true), ("disabled", false)] {
+        let (broker, _) = intel_case(&temp.path().join(case), enabled);
+        let saw = Arc::new(Mutex::new(String::new()));
+        let saw_prompt = Arc::clone(&saw);
+        let provider = ScriptedProvider::new(
+            "mock-intel-worker",
+            vec![Box::new(move |req| {
+                *saw_prompt.lock().unwrap() = req.system.clone();
+                LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "t1".into(),
+                        name: "record_dead_end".into(),
+                        arguments: json!({
+                            "fingerprint": format!("intel:{enabled}:done"),
+                            "target": "https://app.acme-bank.test",
+                            "reason": "prompt probe"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                }
+            })],
+        );
+        let mut cfg = MissionConfig::with_single_provider(provider, "mock-fast");
+        cfg.enable_strategist = false;
+        let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = broker
+                .store()
+                .read_arc()
+                .unwrap()
+                .intents
+                .get("int-seed-1")
+                .is_some_and(|i| i.status == IntentStatus::Completed);
+            if done || tokio::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        handle.stop();
+        let system = saw.lock().unwrap().clone();
+        assert!(
+            !system.is_empty(),
+            "the Worker never ran for the {case} Case"
+        );
+        let has_intel = system.contains("Web vulnerability intel (`web_search` / `web_fetch`");
+        assert_eq!(has_intel, enabled, "{case}: {system}");
+        assert!(
+            !system.contains("[EXECUTION GATE"),
+            "no intel was ingested: {system}"
+        );
+        assert!(
+            system.ends_with("APPENDIX") || !system.contains("APPENDIX"),
+            "the intel paragraph must precede the appendix"
+        );
+    }
 }

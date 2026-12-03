@@ -16,6 +16,7 @@ import type {
   ProviderConfig,
   SandboxMode,
   TargetSpec,
+  WebIntelPolicy,
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "holmes_v4_token";
@@ -95,6 +96,7 @@ export const api = {
     targets: TargetSpec[];
     auto_promote_high_confidence_assets?: boolean;
     osint_allowed_hosts?: string[];
+    web_intel?: WebIntelPolicy;
   }) =>
     request<AssetProgram>("/api/programs", {
       method: "POST",
@@ -112,6 +114,7 @@ export const api = {
       targets: TargetSpec[];
       auto_promote_high_confidence_assets?: boolean;
       osint_allowed_hosts?: string[];
+      web_intel?: WebIntelPolicy;
     }
   ) =>
     request<AssetProgram>(`/api/programs/${encodeURIComponent(programId)}`, {
@@ -182,6 +185,7 @@ export const api = {
     rate_limit_ms?: number | null;
     auto_promote_high_confidence_assets?: boolean;
     osint_allowed_hosts?: string[];
+    web_intel?: WebIntelPolicy;
     initial_goals?: Array<{
       id?: string;
       parent_id?: string;

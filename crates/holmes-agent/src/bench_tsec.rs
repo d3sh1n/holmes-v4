@@ -517,6 +517,7 @@ pub fn benchmark_boundary_policy(max_concurrent_workers: u32) -> BoundaryPolicy 
         osint_allowed_hosts: Vec::new(),
         upstream_proxy: None,
         deny_rules: Vec::new(),
+        web_intel: holmes_kernel::WebIntelPolicy::default(),
     }
 }
 
@@ -1343,6 +1344,7 @@ async fn execute_started_challenge(
         system_prompt_appendix: Some(appendix),
         extra_tools,
         ablation: crate::engine::AblationSwitches::all_on(),
+        web_intel: None,
     };
 
     // Track Lead activity SEPARATELY from Worker/Strategist activity so busy Swarm Workers

@@ -103,11 +103,18 @@ pub enum Event {
         policy: BoundaryPolicy,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         program_id: Option<String>,
+        /// Display name of the AssetProgram at opening time (`#90`: the web-intel leak guard
+        /// refuses it, so it has to travel with the Case, not only with the program store).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program_name: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         focus_targets: Vec<String>,
     },
     ProgramLinked {
         program_id: String,
+        /// Current display name of the AssetProgram; a rename is re-linked under the same id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program_name: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         focus_targets: Vec<String>,
     },

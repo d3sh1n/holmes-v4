@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, downloadTextFile, subscribeCaseStream } from "../api";
 import { t, type Lang } from "../i18n";
+import { DEFAULT_WEB_INTEL_POLICY } from "../types";
 import { formatTargetLabel, parseTargetSpec } from "../targetUtils";
 import type {
   AssetProgramOverview,
@@ -18,6 +19,7 @@ import type {
   TokenUsageSnapshot,
 } from "../types";
 import { ArtifactDrawer } from "./ArtifactDrawer";
+import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
 import { EndpointLedger } from "./EndpointLedger";
 import { AttackGraph } from "./AttackGraph";
 import { MarkdownView } from "./MarkdownView";
@@ -4215,6 +4217,12 @@ export function CaseWorkbench({
                         placeholder="crt.sh, dns.google, cloudflare-dns.com, rdap.org, fofa.info"
                       />
                     </div>
+
+                    <WebIntelPolicyEditor
+                      lang={lang}
+                      value={policyDraft.web_intel ?? DEFAULT_WEB_INTEL_POLICY}
+                      onChange={(web_intel) => updatePolicyDraft({ ...policyDraft, web_intel })}
+                    />
 
                     <div
                       style={{

@@ -28,10 +28,54 @@ export interface BoundaryPolicy {
   max_executions?: number | null;
   auto_promote_high_confidence_assets?: boolean;
   osint_allowed_hosts?: string[];
+  /** `#90` external web vulnerability-intel retrieval (Operator-only; closed by default). */
+  web_intel?: WebIntelPolicy;
   upstream_proxy?: string | null;
   /** Operator hard bans: the runtime refuses every request to these paths. */
   deny_rules?: DenyRule[];
 }
+
+/** `#90`: policy of `web_search` / `web_fetch`. Closed by default; the two risk-acceptance
+ *  switches only matter once external intel has been ingested on the Case. */
+export interface WebIntelPolicy {
+  enabled: boolean;
+  /** Also mount xAI `x_search` (billed per fetched post, no domain filtering). */
+  enable_x_search: boolean;
+  /** Risk acceptance: keep non-Operator command execution available in a host-side sandbox. */
+  allow_local_exec_after_intel: boolean;
+  /** Risk acceptance: keep `NetworkWrite` / `CredentialUse` on `auto` after ingestion. */
+  allow_auto_write_after_intel: boolean;
+  search_model?: string | null;
+  /** Authoritative allowlist for search results (a domain covers its subdomains). */
+  allowed_domains: string[];
+  excluded_domains: string[];
+  /** Hosts `web_fetch` may read without a prior citation (exact host or `*.domain`). */
+  fetch_allowed_hosts: string[];
+  max_searches_per_case: number;
+  max_fetches_per_case: number;
+}
+
+/** Mirrors `WebIntelPolicy::default()` on the server. */
+export const DEFAULT_WEB_INTEL_POLICY: WebIntelPolicy = {
+  enabled: false,
+  enable_x_search: false,
+  allow_local_exec_after_intel: false,
+  allow_auto_write_after_intel: false,
+  search_model: null,
+  allowed_domains: [],
+  excluded_domains: [],
+  fetch_allowed_hosts: [
+    "github.com",
+    "raw.githubusercontent.com",
+    "osv.dev",
+    "nvd.nist.gov",
+    "cve.org",
+    "cveawg.mitre.org",
+    "services.nvd.nist.gov",
+  ],
+  max_searches_per_case: 32,
+  max_fetches_per_case: 48,
+};
 
 export type TargetSpec =
   | {
@@ -159,6 +203,8 @@ export interface AssetProgram {
   targets: Record<string, TargetSpec>;
   auto_promote_high_confidence_assets: boolean;
   osint_allowed_hosts: string[];
+  /** Default web-intel policy for Cases created under this program (`#90`). */
+  web_intel?: WebIntelPolicy;
   discovered_assets: Record<string, DiscoveredAsset>;
   product_models: Record<
     string,
@@ -383,6 +429,8 @@ export interface CaseSnapshot {
   state: {
     case_id: string;
     program_id?: string;
+    /** Display names the linked program has carried (#90 leak-guard data). */
+    program_names?: string[];
     focus_targets?: string[];
     objective: string;
     revision: number;

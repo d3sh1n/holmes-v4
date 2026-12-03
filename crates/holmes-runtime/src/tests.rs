@@ -3,14 +3,20 @@ use std::fs;
 use std::time::Duration;
 
 use holmes_kernel::{
-    ActorRole, ApprovalDecision, BoundaryPolicy, CaseStore, Finding, FindingClass, FindingStatus,
-    RiskActionClass, SeverityCandidate, TargetSpec, VerificationOutcome, VerificationSpec,
+    ActorRole, ApprovalDecision, BoundaryPolicy, CaseStore, ExecutionRecord, ExecutionStatus,
+    Finding, FindingClass, FindingStatus, RiskActionClass, RiskTier, SandboxMode,
+    SeverityCandidate, TargetSpec, VerificationOutcome, VerificationSpec, WEB_FETCH_TOOL,
+    WEB_INTEL_FETCH_MEDIA_TYPE, WEB_INTEL_SEARCH_MEDIA_TYPE, WEB_SEARCH_TOOL, canonical_intel_url,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-use crate::{ApprovalHub, HttpProbeRequest, RuntimeBroker, RuntimeEvent, ShellExecRequest};
+use crate::web_fetch::{WebFetchRequest, html_to_markdown, normalize_intel_url};
+use crate::web_intel::{IntelRoute, StructuredIntelQuery};
+use crate::{
+    ApprovalHub, HttpProbeRequest, RuntimeBroker, RuntimeError, RuntimeEvent, ShellExecRequest,
+};
 
 async fn spawn_mock_http_server() -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5307,4 +5313,1616 @@ async fn issue_89_error_diff_gate_b_no_conflict_wire_query_bytes_oob_inconclusiv
     assert_eq!(r_repaired.outcome, VerificationOutcome::Verified);
 
     srv.abort();
+}
+
+// ---------------------------------------------------------------------------
+// #90: native web vulnerability-intel retrieval
+// ---------------------------------------------------------------------------
+
+/// One canned answer of the loopback stand-in that plays the public intel sources.
+struct StandinRoute {
+    path: &'static str,
+    status: u16,
+    content_type: &'static str,
+    body: &'static str,
+    location: Option<&'static str>,
+}
+
+/// Everything the stand-in was asked: `(request line, Host header, body)` and the full heads.
+#[derive(Clone, Default)]
+struct StandinLog {
+    requests: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    heads: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl StandinLog {
+    fn len(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    fn request_lines(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(line, _, _)| line.clone())
+            .collect()
+    }
+
+    fn clear(&self) {
+        self.requests.lock().unwrap().clear();
+        self.heads.lock().unwrap().clear();
+    }
+}
+
+async fn spawn_intel_standin(routes: Vec<StandinRoute>) -> (u16, StandinLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = StandinLog::default();
+    let routes = Arc::new(routes);
+    let task_log = log.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (routes, log) = (routes.clone(), task_log.clone());
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let head_end = loop {
+                    if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let header = |name: &str| {
+                    head.lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.trim().to_string())
+                };
+                let content_length = header("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                while raw.len() < head_end + content_length {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let request_line = head.lines().next().unwrap_or("").to_string();
+                log.requests.lock().unwrap().push((
+                    request_line.clone(),
+                    header("host").unwrap_or_default(),
+                    String::from_utf8_lossy(&raw[head_end..]).into_owned(),
+                ));
+                log.heads.lock().unwrap().push(head);
+                let path = request_line.split(' ').nth(1).unwrap_or("");
+                let route = routes.iter().find(|r| {
+                    path == r.path
+                        || path
+                            .strip_prefix(r.path)
+                            .is_some_and(|rest| rest.starts_with('?'))
+                });
+                let reply = match route {
+                    None => "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    Some(r) => {
+                        let reason = match r.status {
+                            200 => "OK",
+                            301 => "Moved Permanently",
+                            302 => "Found",
+                            _ => "Status",
+                        };
+                        let mut head = format!(
+                            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            r.status,
+                            r.content_type,
+                            r.body.len()
+                        );
+                        if let Some(location) = r.location {
+                            head.push_str(&format!("Location: {location}\r\n"));
+                        }
+                        format!("{head}\r\n{}", r.body)
+                    }
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (port, log)
+}
+
+/// A loopback HTTP proxy stand-in: records every request line it receives, answers 502.
+async fn spawn_counting_proxy() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task_hits = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = task_hits.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let first = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                hits.lock().unwrap().push(first);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+    (port, hits)
+}
+
+fn intel_policy() -> BoundaryPolicy {
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.web_intel.enabled = true;
+    policy
+}
+
+fn intel_fetch(url: &str, focus: Option<&str>) -> WebFetchRequest {
+    WebFetchRequest {
+        url: url.into(),
+        focus_topic: focus.map(str::to_string),
+        intent_id: Some("intent-90".into()),
+    }
+}
+
+async fn expect_denied(broker: &RuntimeBroker, req: WebFetchRequest) -> String {
+    match broker.web_fetch(ActorRole::Worker, "worker-1", req).await {
+        Err(RuntimeError::Denied(reason)) => reason,
+        Err(other) => panic!("expected Denied, got {other:?}"),
+        Ok(res) => panic!("expected Denied, got {res:?}"),
+    }
+}
+
+fn gate_echo() -> ShellExecRequest {
+    ShellExecRequest {
+        command: "sh".into(),
+        args: vec!["-c".into(), "echo gate-probe".into()],
+        cwd: None,
+        env: BTreeMap::new(),
+        stdin: None,
+        timeout_secs: 10,
+        action_class: RiskActionClass::LocalAnalysis,
+        target: None,
+        intent_id: None,
+        session_slot: None,
+    }
+}
+
+fn mutating_post(origin: &str, query: &str) -> HttpProbeRequest {
+    HttpProbeRequest {
+        method: "POST".into(),
+        url: format!("{origin}/mutate?{query}"),
+        headers: BTreeMap::new(),
+        body: Some("x=1".into()),
+        timeout_secs: Some(5),
+        intent_id: None,
+        session_slot: None,
+        follow_redirects: false,
+        auth_role: None,
+    }
+}
+
+fn set_policy(broker: &RuntimeBroker, edit: impl FnOnce(&mut BoundaryPolicy), reason: &str) {
+    let state = broker.store().read_arc().unwrap();
+    let mut policy = state.policy.clone();
+    edit(&mut policy);
+    broker
+        .store()
+        .update_policy(state.revision, policy, reason)
+        .unwrap();
+}
+
+/// #90 acceptance matrix, runtime side of items 1, 2 (address checks, redirects), 5 and 7:
+/// outbound guard with zero network, strict-public transport, redirect permissions, budget,
+/// and the host-side execution gate after intel has been ingested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue_90_web_intel_guard_transport_redirects_budget_and_exec_gate() {
+    let temp = tempfile::tempdir().unwrap();
+    let (target_origin, target_task) = spawn_mock_http_server().await;
+    let (port, log) = spawn_intel_standin(vec![
+        StandinRoute {
+            path: "/guide",
+            status: 200,
+            content_type: "text/html",
+            body: "<html><head><title>Guide</title><script>steal()</script></head><body><h1>Hardening guide</h1><p>Disable the admin console on production hosts.</p><p>Rotate the signing key after upgrading to 2.4.1.</p><noscript>noise</noscript></body></html>",
+            location: None,
+        },
+        StandinRoute {
+            path: "/old",
+            status: 302,
+            content_type: "text/plain",
+            body: "",
+            location: Some("/guide"),
+        },
+        StandinRoute {
+            path: "/vuln/detail/CVE-2025-1234",
+            status: 302,
+            content_type: "text/plain",
+            body: "",
+            location: Some("https://vendor.example.org/advisory"),
+        },
+        StandinRoute {
+            path: "/advisory",
+            status: 200,
+            content_type: "text/markdown",
+            body: "# Vendor advisory\n\nFixed in 2.4.2.",
+            location: None,
+        },
+        StandinRoute {
+            path: "/advisories/GHSA-2222-3333-4444",
+            status: 302,
+            content_type: "text/plain",
+            body: "",
+            location: Some("https://vendor.example.org/patch"),
+        },
+        StandinRoute {
+            path: "/patch",
+            status: 302,
+            content_type: "text/plain",
+            body: "",
+            location: Some("/patch/hop"),
+        },
+        StandinRoute {
+            path: "/patch/hop",
+            status: 302,
+            content_type: "text/plain",
+            body: "",
+            location: Some("https://cdn.example.net/patch.diff"),
+        },
+        StandinRoute {
+            path: "/to-target",
+            status: 302,
+            content_type: "text/plain",
+            body: "",
+            location: Some("https://app.acme-bank.test/admin"),
+        },
+        StandinRoute {
+            path: "/to-private",
+            status: 302,
+            content_type: "text/plain",
+            body: "",
+            location: Some("https://intranet.example.org/x"),
+        },
+    ])
+    .await;
+    let standin = format!("http://127.0.0.1:{port}");
+    let case_dir = temp.path().join("case");
+    let broker = setup_broker(
+        &case_dir,
+        vec![
+            TargetSpec::WebOrigin {
+                origin: target_origin.clone(),
+                notes: None,
+            },
+            TargetSpec::WebOrigin {
+                origin: "https://app.acme-bank.test".into(),
+                notes: None,
+            },
+            TargetSpec::Cidr {
+                cidr: "10.0.0.0/8".into(),
+                notes: None,
+            },
+        ],
+        intel_policy(),
+    );
+    for host in ["nvd.nist.gov", "github.com", "vendor.example.org"] {
+        broker.set_web_intel_test_endpoint(host, &standin);
+    }
+    broker.set_web_intel_test_dns("intranet.example.org", vec!["10.0.0.5".parse().unwrap()]);
+
+    // URL normalization: the ledger spelling, the https upgrade, and what is never accepted.
+    assert_eq!(
+        canonical_intel_url("http://OSV.dev:80/a#frag").as_deref(),
+        Some("https://osv.dev/a")
+    );
+    assert_eq!(
+        canonical_intel_url("  https://github.com/x?y=1#z  ").as_deref(),
+        Some("https://github.com/x?y=1")
+    );
+    for refused in [
+        "ftp://github.com/x",
+        "https://user:pw@github.com/x",
+        "file:///etc/passwd",
+        "github.com/x",
+        "",
+    ] {
+        assert!(canonical_intel_url(refused).is_none(), "{refused}");
+    }
+    assert_eq!(
+        normalize_intel_url("http://osv.dev/x", false)
+            .unwrap()
+            .as_str(),
+        "https://osv.dev/x"
+    );
+    assert!(normalize_intel_url("https://u:p@osv.dev/", false).is_err());
+    assert!(normalize_intel_url("file:///etc/passwd", true).is_err());
+    let markdown = html_to_markdown(
+        "<h1>T</h1><script>steal()</script><p>body &amp; soul</p><noscript>n</noscript>",
+    );
+    assert!(
+        markdown.contains("# T") && markdown.contains("soul"),
+        "{markdown}"
+    );
+    assert!(
+        !markdown.contains("steal()") && !markdown.contains("noscript"),
+        "{markdown}"
+    );
+
+    // Before any intel is ingested, neither the gate nor the write fallback is in force.
+    broker
+        .exec_shell(ActorRole::Worker, "worker-1", gate_echo())
+        .await
+        .unwrap();
+    broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            mutating_post(&target_origin, "before=1"),
+        )
+        .await
+        .unwrap();
+
+    // ---- matrix item 5: outbound guard, data-driven, over every field ----
+    let reason = expect_denied(
+        &broker,
+        intel_fetch("https://github.com/acme-bank.test/deploy-scripts", None),
+    )
+    .await;
+    assert!(
+        reason.contains("`url`") && reason.contains("target domain"),
+        "{reason}"
+    );
+
+    let reason = expect_denied(
+        &broker,
+        intel_fetch(
+            "https://github.com/advisories",
+            Some("app.acme-bank.test session handling"),
+        ),
+    )
+    .await;
+    assert!(
+        reason.contains("`focus_topic`") && reason.contains("target host"),
+        "{reason}"
+    );
+
+    // Percent-encoding and the `[.]` spelling do not get a target name past the guard.
+    for url in [
+        "https://github.com/search?q=app%2Eacme-bank%2Etest",
+        "https://github.com/search?q=app[.]acme-bank[.]test",
+        "https://github.com/10.0.0.0%2F8",
+    ] {
+        let reason = expect_denied(&broker, intel_fetch(url, None)).await;
+        assert!(
+            reason.contains("must never leave the host"),
+            "{url}: {reason}"
+        );
+    }
+
+    // Credentials: from the vault, then from a captured wire exchange.
+    let workspace = broker.store().workspace_dir();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        workspace.join("auth_profiles.json"),
+        r#"[{"id":"user_a","role":"user_a","header_name":"Authorization","header_value":"Bearer eyJhbGciOiJIUzI1NiJ9.user-a-session"}]"#,
+    )
+    .unwrap();
+    let reason = expect_denied(
+        &broker,
+        intel_fetch(
+            "https://github.com/search?q=eyJhbGciOiJIUzI1NiJ9.user-a-session",
+            None,
+        ),
+    )
+    .await;
+    assert!(reason.contains("credential"), "{reason}");
+    // Mixed case (a JWT is case-sensitive) and a percent-encoded spelling are both caught.
+    for url in [
+        "https://github.com/search?q=x&t=eyJhbGciOiJIUzI1NiJ9.user-a-session",
+        "https://github.com/search?q=%65yJhbGciOiJIUzI1NiJ9.user-a-session",
+    ] {
+        let reason = expect_denied(&broker, intel_fetch(url, None)).await;
+        assert!(reason.contains("credential"), "{url}: {reason}");
+    }
+    broker
+        .store()
+        .store_artifact(
+            ActorRole::Runtime,
+            "http_request",
+            "application/vnd.holmes.http+json",
+            "GET https://app.acme-bank.test/login",
+            br#"{"request":{"method":"GET"},"response":{"status":200,"headers":{"Set-Cookie":"sid=9f3acbe21d7e4b8061aa; Path=/"}}}"#,
+        )
+        .unwrap();
+    let reason = expect_denied(
+        &broker,
+        intel_fetch("https://github.com/search?q=9f3acbe21d7e4b8061aa", None),
+    )
+    .await;
+    assert!(reason.contains("credential"), "{reason}");
+
+    assert_eq!(log.len(), 0, "a guard refusal must not reach the network");
+    let state = broker.store().read_arc().unwrap();
+    let refused: Vec<&ExecutionRecord> = state
+        .executions
+        .values()
+        .filter(|r| r.tool == WEB_FETCH_TOOL)
+        .collect();
+    assert_eq!(refused.len(), 9);
+    assert!(refused.iter().all(|r| r.status == ExecutionStatus::Denied
+        && r.error.is_some()
+        && r.intent_id.as_deref() == Some("intent-90")
+        && r.artifact_hashes.is_empty()));
+    assert!(!state.has_ingested_external_intel);
+    drop(state);
+
+    // ---- matrix item 5, the rest of the Case data: organization, discovered asset, program,
+    //      addresses and networks (compared as values, whatever their spelling) ----
+    let rev = broker.store().read_arc().unwrap().revision;
+    broker
+        .store()
+        .update_targets(
+            rev,
+            vec![
+                TargetSpec::Organization {
+                    id: "org-90".into(),
+                    name: "Northwind Traders".into(),
+                    aliases: vec!["Globex".into()],
+                    icp_or_asn: None,
+                    notes: None,
+                },
+                TargetSpec::HostPort {
+                    host: "192.168.10.5".into(),
+                    port: Some(8443),
+                    protocol: None,
+                },
+                TargetSpec::HostPort {
+                    host: "2001:db8::1".into(),
+                    port: None,
+                    protocol: None,
+                },
+            ],
+            Vec::new(),
+            "#90 test: organization and internal hosts",
+        )
+        .unwrap();
+    broker
+        .store()
+        .record_discovered_asset(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_kernel::DiscoveredAsset {
+                id: "asset-90".into(),
+                source_target_key: "https://app.acme-bank.test".into(),
+                target: TargetSpec::WebOrigin {
+                    origin: "https://cdn.northwind-cdn.test".into(),
+                    notes: None,
+                },
+                confidence: holmes_kernel::AssetConfidence::Medium,
+                attribution_evidence: "certificate name".into(),
+                source: "crt.sh".into(),
+                artifact_hashes: BTreeSet::new(),
+                status: holmes_kernel::AssetPromotionStatus::Pending,
+                discovered_by: "worker-1".into(),
+                discovered_at_revision: rev,
+                decision_reason: None,
+            },
+        )
+        .unwrap();
+    broker
+        .store()
+        .link_program(
+            ActorRole::Operator,
+            "operator",
+            "northwind-2026",
+            Some("黑曜石金融项目".into()),
+            Vec::new(),
+        )
+        .unwrap();
+    for (url, focus, field, category) in [
+        (
+            "https://github.com/search?q=Northwind+Traders+jwt",
+            None,
+            "url",
+            "organization name",
+        ),
+        (
+            "https://github.com/search?q=globex+jwt",
+            None,
+            "url",
+            "organization alias",
+        ),
+        (
+            "https://github.com/search?q=cdn.northwind-cdn.test",
+            None,
+            "url",
+            "target host",
+        ),
+        (
+            "https://github.com/search?q=northwind-2026",
+            None,
+            "url",
+            "asset program id",
+        ),
+        (
+            "https://github.com/search?q=黑曜石金融项目",
+            None,
+            "url",
+            "asset program name",
+        ),
+        (
+            "https://github.com/search?q=Northwind_Traders.jwt",
+            None,
+            "url",
+            "organization name",
+        ),
+        (
+            "https://github.com/search?q=app%2Eacme-bank%2Btest",
+            None,
+            "url",
+            "target host",
+        ),
+        (
+            "https://github.com/advisories",
+            Some("192.168.10.5 admin console"),
+            "focus_topic",
+            "target address",
+        ),
+        (
+            "https://github.com/search?q=10.1.2.3",
+            None,
+            "url",
+            "target network",
+        ),
+        (
+            "https://github.com/search?q=2001:0db8:0000:0000:0000:0000:0000:0001",
+            None,
+            "url",
+            "target address",
+        ),
+    ] {
+        let reason = expect_denied(&broker, intel_fetch(url, focus)).await;
+        assert!(
+            reason.contains(&format!("`{field}`")) && reason.contains(category),
+            "{url}: {reason}"
+        );
+    }
+    // Data that identifies nobody else's Case is not refused.
+    let state = broker.store().read_arc().unwrap();
+    let guard = crate::web_intel::IntelGuard::build(&state, broker.store());
+    for clean in [
+        "Spring Boot 2.4.1 actuator CVE",
+        "hardening guide for 203.0.113.9 and fd00::1",
+        "trading platform jwt weakness",
+        "version 1.2.3.4 release notes",
+    ] {
+        assert!(guard.violation("query", clean).is_none(), "{clean}");
+    }
+    drop(state);
+    assert_eq!(log.len(), 0, "a guard refusal must not reach the network");
+
+    // ---- a legitimate fetch: https upgrade, HTML to Markdown, focus excerpt, artifact ----
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://nvd.nist.gov/guide", Some("signing key")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.url, "https://nvd.nist.gov/guide");
+    assert_eq!(res.final_url, "https://nvd.nist.gov/guide");
+    assert_eq!(res.status, 200);
+    assert!(!res.cached && res.focused);
+    assert!(res.markdown.contains("Rotate the signing key"));
+    assert!(!res.markdown.contains("steal()") && !res.markdown.contains("noise"));
+    let hash = res.artifact_hash.unwrap();
+    let state = broker.store().read_arc().unwrap();
+    let meta = &state.artifacts[&hash];
+    assert_eq!(meta.media_type, WEB_INTEL_FETCH_MEDIA_TYPE);
+    assert!(meta.label.starts_with("web_fetch "));
+    let raw = broker.store().read_artifact(&hash).unwrap();
+    let full = String::from_utf8_lossy(&raw);
+    assert!(full.contains("Rotate the signing key") && !full.contains("steal()"));
+    assert_eq!(state.web_fetches_used, 1);
+    assert!(state.has_ingested_external_intel);
+    drop(state);
+    assert_eq!(log.request_lines(), vec!["GET /guide HTTP/1.1".to_string()]);
+    assert_eq!(
+        log.requests.lock().unwrap()[0].1,
+        format!("127.0.0.1:{port}")
+    );
+
+    // Case-scoped cache: served from memory, still recorded and still counted.
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://nvd.nist.gov/guide", None),
+        )
+        .await
+        .unwrap();
+    assert!(res.cached && !res.focused);
+    assert_eq!(log.len(), 1);
+    assert_eq!(broker.store().read_arc().unwrap().web_fetches_used, 2);
+
+    // Same-host redirect: followed.
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://nvd.nist.gov/old", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (res.status, res.final_url.as_str()),
+        (200, "https://nvd.nist.gov/guide")
+    );
+    assert!(res.cross_host_redirect.is_none());
+    assert_eq!(
+        log.request_lines()[1..],
+        vec![
+            "GET /old HTTP/1.1".to_string(),
+            "GET /guide HTTP/1.1".to_string()
+        ]
+    );
+
+    // ---- matrix item 2: cross-host redirect is returned, and grants exactly its location ----
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://nvd.nist.gov/vuln/detail/CVE-2025-1234", None),
+        )
+        .await
+        .unwrap();
+    let redirect = res.cross_host_redirect.unwrap();
+    assert_eq!(
+        (redirect.status, redirect.location.as_str()),
+        (302, "https://vendor.example.org/advisory")
+    );
+    assert!(redirect.location_allowed);
+    assert_eq!(
+        log.request_lines().last().unwrap(),
+        "GET /vuln/detail/CVE-2025-1234 HTTP/1.1"
+    );
+    let reason = expect_denied(
+        &broker,
+        intel_fetch("https://vendor.example.org/other", None),
+    )
+    .await;
+    assert!(reason.contains("fetch_allowed_hosts"), "{reason}");
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://vendor.example.org/advisory", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, 200);
+    assert!(res.markdown.contains("Fixed in 2.4.2"));
+
+    // A URL that was itself granted by a redirect never grants another hop, even across a
+    // same-host redirect in between.
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://github.com/advisories/GHSA-2222-3333-4444", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.cross_host_redirect.unwrap().location,
+        "https://vendor.example.org/patch"
+    );
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://vendor.example.org/patch", None),
+        )
+        .await
+        .unwrap();
+    let redirect = res.cross_host_redirect.unwrap();
+    assert_eq!(redirect.location, "https://cdn.example.net/patch.diff");
+    assert!(!redirect.location_allowed);
+    let state = broker.store().read_arc().unwrap();
+    assert!(
+        !state
+            .allowed_intel_fetch_urls
+            .contains("https://cdn.example.net/patch.diff")
+    );
+    assert!(
+        state
+            .derived_intel_fetch_urls
+            .contains("https://vendor.example.org/patch")
+    );
+    drop(state);
+    let reason = expect_denied(
+        &broker,
+        intel_fetch("https://cdn.example.net/patch.diff", None),
+    )
+    .await;
+    assert!(reason.contains("fetch_allowed_hosts"), "{reason}");
+
+    // Redirects into the target estate or towards a private address grant nothing.
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://github.com/to-target", None),
+        )
+        .await
+        .unwrap();
+    let redirect = res.cross_host_redirect.unwrap();
+    assert_eq!(redirect.location, "https://app.acme-bank.test/admin");
+    assert!(!redirect.location_allowed);
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://github.com/to-private", None),
+        )
+        .await
+        .unwrap();
+    assert!(!res.cross_host_redirect.unwrap().location_allowed);
+    assert_eq!(
+        log.request_lines().last().unwrap(),
+        "GET /to-private HTTP/1.1"
+    );
+
+    // ---- matrix item 2: address checks (allowlist widened so the transport is reached) ----
+    set_policy(
+        &broker,
+        |policy| {
+            policy.web_intel.fetch_allowed_hosts.extend(
+                [
+                    "192.168.1.5",
+                    "intranet.example.org",
+                    "mixed.example.org",
+                    "nx-holmes-90.invalid",
+                ]
+                .map(str::to_string),
+            );
+        },
+        "#90 test: widen the fetch allowlist to reach the address checks",
+    );
+    broker.set_web_intel_test_dns(
+        "mixed.example.org",
+        vec![
+            "93.184.216.34".parse().unwrap(),
+            "192.168.1.1".parse().unwrap(),
+        ],
+    );
+    let reason = expect_denied(&broker, intel_fetch("https://192.168.1.5/", None)).await;
+    assert!(
+        reason.contains("'192.168.1.5' is a non-public address"),
+        "{reason}"
+    );
+    let reason = expect_denied(&broker, intel_fetch("https://intranet.example.org/", None)).await;
+    assert!(
+        reason.contains("resolved to non-public address 10.0.0.5"),
+        "{reason}"
+    );
+    let reason = expect_denied(&broker, intel_fetch("https://mixed.example.org/", None)).await;
+    assert!(
+        reason.contains("non-public address 192.168.1.1"),
+        "{reason}"
+    );
+    let reason = expect_denied(&broker, intel_fetch("https://nx-holmes-90.invalid/", None)).await;
+    assert!(reason.contains("did not resolve locally"), "{reason}");
+    // An in-scope target is diverted to http_request rather than fetched.
+    let reason = expect_denied(&broker, intel_fetch("https://10.0.0.7/", None)).await;
+    assert!(reason.contains("in-scope target"), "{reason}");
+
+    // ---- budget: ledger-folded, cached pages included ----
+    let used = broker.store().read_arc().unwrap().web_fetches_used;
+    set_policy(
+        &broker,
+        |policy| policy.web_intel.max_fetches_per_case = used,
+        "#90 test: exhaust the fetch budget",
+    );
+    let reason = expect_denied(&broker, intel_fetch("https://nvd.nist.gov/guide", None)).await;
+    assert!(reason.contains("budget"), "{reason}");
+    assert_eq!(broker.store().read_arc().unwrap().web_fetches_used, used);
+    set_policy(
+        &broker,
+        |policy| policy.web_intel.max_fetches_per_case = 48,
+        "#90 test: restore the fetch budget",
+    );
+
+    // ---- matrix item 7: replaying the ledger restores every counter and permission ----
+    let before = broker.store().read_arc().unwrap();
+    let snapshot = (
+        before.web_searches_used,
+        before.web_fetches_used,
+        before.allowed_intel_fetch_urls.clone(),
+        before.derived_intel_fetch_urls.clone(),
+        before
+            .executions
+            .values()
+            .filter(|r| r.intel_usage.is_some())
+            .count(),
+    );
+    assert_eq!(snapshot.4, 9);
+    drop(before);
+    let reopened_store = CaseStore::new(&case_dir);
+    let reopened = reopened_store.read_arc().unwrap();
+    assert_eq!(
+        (
+            reopened.web_searches_used,
+            reopened.web_fetches_used,
+            reopened.allowed_intel_fetch_urls.clone(),
+            reopened.derived_intel_fetch_urls.clone(),
+            reopened
+                .executions
+                .values()
+                .filter(|r| r.intel_usage.is_some())
+                .count(),
+        ),
+        snapshot
+    );
+    assert!(reopened.has_ingested_external_intel);
+    drop(reopened);
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let second = RuntimeBroker::new(reopened_store, ApprovalHub::new(), tx)
+        .unwrap()
+        .with_approval_timeout(Duration::from_secs(10));
+    second.set_web_intel_test_endpoint("vendor.example.org", &standin);
+    let res = second
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-2",
+            intel_fetch("https://vendor.example.org/advisory", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, 200);
+    assert!(!res.cached, "the page cache is per process");
+    let reason = expect_denied(
+        &second,
+        intel_fetch("https://vendor.example.org/other", None),
+    )
+    .await;
+    assert!(reason.contains("fetch_allowed_hosts"), "{reason}");
+
+    // ---- matrix item 1: write fallback and host-side execution gate after ingestion ----
+    let mut rx = broker.subscribe();
+    let broker_bg = broker.clone();
+    let after_intel = mutating_post(&target_origin, "after=1");
+    let paused = tokio::spawn(async move {
+        broker_bg
+            .http_request(ActorRole::Worker, "worker-1", after_intel)
+            .await
+    });
+    let pending = loop {
+        match rx.recv().await.unwrap() {
+            RuntimeEvent::ApprovalPending { request, .. } => break request,
+            _ => continue,
+        }
+    };
+    let rev = broker.store().read_arc().unwrap().revision;
+    broker
+        .resolve_approval(
+            rev,
+            &pending.id,
+            ApprovalDecision::ApprovedOnce,
+            Some("#90 test".into()),
+        )
+        .unwrap();
+    assert_eq!(paused.await.unwrap().unwrap().status, 200);
+
+    let err = broker
+        .exec_shell(ActorRole::Worker, "worker-1", gate_echo())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::Denied(reason) if reason.contains("allow_local_exec_after_intel")),
+        "{err:?}"
+    );
+    // The same holds for a script the model wrote itself after ingesting intel: the gate
+    // keys on the ledger state, not on artifact references.
+    broker
+        .fs_write(
+            ActorRole::Worker,
+            "worker-1",
+            "tools/harmless.sh",
+            b"#!/bin/sh\necho written-after-intel\n",
+        )
+        .unwrap();
+    let written_script = ShellExecRequest {
+        args: vec!["tools/harmless.sh".into()],
+        ..gate_echo()
+    };
+    let err = broker
+        .exec_shell(ActorRole::Worker, "worker-1", written_script.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::Denied(reason) if reason.contains("allow_local_exec_after_intel")),
+        "{err:?}"
+    );
+    let err = broker
+        .crystallize_tool(
+            ActorRole::Worker,
+            "worker-1",
+            "tool-90",
+            "poc-90",
+            "runs the downloaded PoC",
+            None,
+            "tools/poc-90.sh",
+            b"#!/bin/sh\necho poc\n",
+            "poc-90",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::Denied(reason) if reason.contains("allow_local_exec_after_intel"))
+    );
+    let state = broker.store().read_arc().unwrap();
+    for tool in ["shell_exec", "crystallize_tool"] {
+        assert!(
+            state.executions.values().any(|r| r.tool == tool
+                && r.status == ExecutionStatus::Denied
+                && r.actor == ActorRole::Worker
+                && r.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("allow_local_exec_after_intel"))),
+            "no Denied ledger entry for {tool}"
+        );
+    }
+    assert!(!state.crystallized_tools.contains_key("tool-90"));
+    assert_eq!(
+        state.evaluate_risk(RiskActionClass::CredentialUse, None),
+        RiskTier::Approve
+    );
+    assert_eq!(
+        state.evaluate_risk(RiskActionClass::NetworkRead, None),
+        RiskTier::Auto
+    );
+    drop(state);
+    // `VerificationSpec::CommandPoC` reaches the host through the same gate: the Verifier
+    // gets a not-executed receipt, and nothing is run (so nothing is judged) on that basis.
+    let measured = broker
+        .store()
+        .read_arc()
+        .unwrap()
+        .target_measured_artifacts
+        .iter()
+        .next()
+        .expect("an in-scope request was measured earlier")
+        .clone();
+    broker
+        .store()
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-90-command-poc".into(),
+                title: "Command PoC after intel ingestion".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::High,
+                cwe: None,
+                target: target_origin.clone(),
+                summary: "s".into(),
+                impact: "i".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [measured].into(),
+                verification: VerificationSpec::CommandPoC {
+                    command: "sh".into(),
+                    args: vec!["-c".into(), "echo GATE-90-RAN".into()],
+                    cwd: None,
+                    expect_exit_code: Some(0),
+                    expect_stdout_contains: Some("GATE-90-RAN".into()),
+                    expect_stderr_contains: None,
+                    script_artifact_hash: None,
+                    timeout_secs: 5,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+    let receipt = broker
+        .run_verification("verifier-90", None, "f-90-command-poc")
+        .await
+        .unwrap();
+    assert_eq!(receipt.outcome, VerificationOutcome::Inconclusive);
+    assert!(
+        receipt.summary.contains("PoC was not executed")
+            && receipt.summary.contains("allow_local_exec_after_intel"),
+        "{}",
+        receipt.summary
+    );
+    let report: serde_json::Value = serde_json::from_slice(
+        &broker
+            .store()
+            .read_artifact(receipt.artifact_hashes.first().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        report.pointer("/kind"),
+        Some(&serde_json::json!("command_poc"))
+    );
+    assert_eq!(
+        report.pointer("/status"),
+        Some(&serde_json::json!("inconclusive_not_executed"))
+    );
+    assert!(
+        report
+            .pointer("/reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| r.contains("allow_local_exec_after_intel")),
+        "{report}"
+    );
+    assert!(
+        broker
+            .store()
+            .read_arc()
+            .unwrap()
+            .executions
+            .values()
+            .any(|r| r.tool == "shell_exec"
+                && r.actor == ActorRole::Verifier
+                && r.status == ExecutionStatus::Denied),
+        "no Denied ledger entry for the Verifier's CommandPoC"
+    );
+    // The Operator is never locked out of the machine.
+    broker
+        .exec_shell(ActorRole::Operator, "operator", gate_echo())
+        .await
+        .unwrap();
+
+    // Explicit risk acceptance: the gate opens, writes stay on Auto.
+    set_policy(
+        &broker,
+        |policy| {
+            policy.web_intel.allow_local_exec_after_intel = true;
+            policy.web_intel.allow_auto_write_after_intel = true;
+        },
+        "#90 test: accept the risk",
+    );
+    broker
+        .exec_shell(ActorRole::Worker, "worker-1", gate_echo())
+        .await
+        .unwrap();
+    let run = broker
+        .exec_shell(ActorRole::Worker, "worker-1", written_script)
+        .await
+        .unwrap();
+    assert!(
+        run.stdout_preview.contains("written-after-intel"),
+        "the script itself is harmless: {}",
+        run.stdout_preview
+    );
+    broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            mutating_post(&target_origin, "accepted=1"),
+        )
+        .await
+        .unwrap();
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, RuntimeEvent::ApprovalPending { .. }));
+    }
+
+    // An offline Docker sandbox is not a host-side execution path.
+    set_policy(
+        &broker,
+        |policy| {
+            policy.web_intel.allow_local_exec_after_intel = false;
+            policy.sandbox = SandboxMode::Docker {
+                image: "alpine:3.20".into(),
+                network_enabled: false,
+            };
+        },
+        "#90 test: offline docker",
+    );
+    let state = broker.store().read_arc().unwrap();
+    assert_eq!(
+        broker.web_intel_exec_gate_reason(&state, ActorRole::Worker),
+        None
+    );
+    drop(state);
+    set_policy(
+        &broker,
+        |policy| {
+            policy.sandbox = SandboxMode::Docker {
+                image: "alpine:3.20".into(),
+                network_enabled: true,
+            };
+        },
+        "#90 test: docker with networking",
+    );
+    let state = broker.store().read_arc().unwrap();
+    assert!(
+        broker
+            .web_intel_exec_gate_reason(&state, ActorRole::Worker)
+            .is_some()
+    );
+    assert!(
+        broker
+            .web_intel_exec_gate_reason(&state, ActorRole::Verifier)
+            .is_some()
+    );
+    assert_eq!(
+        broker.web_intel_exec_gate_reason(&state, ActorRole::Operator),
+        None
+    );
+
+    target_task.abort();
+}
+
+const NO_PROXY_CHILD_MARK: &str = "HOLMES_90_NO_PROXY_CHILD";
+const NO_PROXY_CHILD_TEST: &str = "tests::issue_90_intel_transport_ignores_environment_proxies";
+
+/// Matrix item 2: with `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` all pointing at a loopback
+/// proxy, `web_fetch` still connects to the address it pinned itself, by that hostname.
+/// Environment proxies are read when a client is built, so the probe runs as a child test
+/// process of this binary with those variables set.
+#[tokio::test]
+async fn issue_90_intel_transport_ignores_environment_proxies() {
+    if std::env::var_os(NO_PROXY_CHILD_MARK).is_none() {
+        let (proxy_port, proxy_hits) = spawn_counting_proxy().await;
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        let output = tokio::time::timeout(
+            Duration::from_secs(180),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    NO_PROXY_CHILD_TEST,
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(NO_PROXY_CHILD_MARK, "1")
+                .env("HOLMES_90_PROXY_PORT", proxy_port.to_string())
+                .env("HTTP_PROXY", &proxy)
+                .env("http_proxy", &proxy)
+                .env("HTTPS_PROXY", &proxy)
+                .env("https_proxy", &proxy)
+                .env("ALL_PROXY", &proxy)
+                .env("all_proxy", &proxy)
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await
+        .expect("child test process timed out")
+        .expect("spawn child test process");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "child probe failed:\n{text}");
+        assert!(
+            text.contains("HOLMES_90_CHILD_PROBE_OK"),
+            "child probe did not report:\n{text}"
+        );
+        // Exactly the control request, nothing from `web_fetch`.
+        assert_eq!(
+            *proxy_hits.lock().unwrap(),
+            vec!["GET http://control.example.test:1/control HTTP/1.1".to_string()]
+        );
+        return;
+    }
+
+    let proxy_port: u16 = std::env::var("HOLMES_90_PROXY_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (port, log) = spawn_intel_standin(vec![StandinRoute {
+        path: "/pinned",
+        status: 200,
+        content_type: "text/plain",
+        body: "pinned-stand-in-ok",
+        location: None,
+    }])
+    .await;
+    let mut policy = intel_policy();
+    policy.upstream_proxy = Some(format!("http://127.0.0.1:{proxy_port}"));
+    policy.web_intel.fetch_allowed_hosts = vec!["docs.example.test".into()];
+    let broker = setup_broker(
+        &temp.path().join("case"),
+        vec![TargetSpec::Cidr {
+            cidr: "192.0.2.0/24".into(),
+            notes: None,
+        }],
+        policy,
+    );
+    // Resolves to a public address (accepted), served by the loopback stand-in on `port`.
+    broker.set_web_intel_test_dns("docs.example.test", vec!["93.184.216.34".parse().unwrap()]);
+    // Positive control: a client built without `.no_proxy()` does go through the environment
+    // proxy, which answers 502. The environment is therefore in force for this process.
+    let control = reqwest::Client::builder()
+        .build()
+        .unwrap()
+        .get("http://control.example.test:1/control")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(control.status().as_u16(), 502);
+
+    let res = broker
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch(&format!("http://docs.example.test:{port}/pinned"), None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.markdown, "pinned-stand-in-ok");
+    let requests = log.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "GET /pinned HTTP/1.1");
+    assert_eq!(requests[0].1, format!("docs.example.test:{port}"));
+    eprintln!("HOLMES_90_CHILD_PROBE_OK");
+}
+
+/// Matrix items 5 and 7 on the key-free channel: routes, merged advisories, ledger record,
+/// guard over every argument, and `evidence_artifact_hash` as local bookkeeping only.
+#[tokio::test]
+async fn issue_90_free_key_channel_queries_osv_github_and_nvd() {
+    let temp = tempfile::tempdir().unwrap();
+    let (port, log) = spawn_intel_standin(vec![
+        StandinRoute {
+            path: "/v1/query",
+            status: 200,
+            content_type: "application/json",
+            body: r#"{"vulns":[{"id":"PYSEC-2025-0001","aliases":["CVE-2025-1111","GHSA-aaaa-bbbb-cccc"],"summary":"Path traversal in demo-pkg","affected":[{"ranges":[{"events":[{"introduced":"0"},{"fixed":"1.2.3"}]}]}],"references":[{"url":"https://osv.dev/vulnerability/PYSEC-2025-0001"}]}]}"#,
+            location: None,
+        },
+        StandinRoute {
+            path: "/advisories",
+            status: 200,
+            content_type: "application/json",
+            body: r#"[{"ghsa_id":"GHSA-aaaa-bbbb-cccc","identifiers":["GHSA-aaaa-bbbb-cccc","CVE-2025-1111"],"summary":"Path traversal in demo-pkg","severity":"moderate","vulnerabilities":[{"first_patched_version":{"identifier":"1.2.3"}}],"references":[{"url":"https://github.com/advisories/GHSA-aaaa-bbbb-cccc"}],"published_at":"2025-01-01T00:00:00Z"}]"#,
+            location: None,
+        },
+        StandinRoute {
+            path: "/rest/json/cves/2.0",
+            status: 200,
+            content_type: "application/json",
+            body: r#"{"vulnerabilities":[{"cve":{"id":"CVE-2025-1111","descriptions":[{"lang":"en","value":"Demo description"}],"metrics":{"cvssMetricV31":[{"cvssData":{"baseSeverity":"HIGH"}}]},"references":[{"url":"https://nvd.nist.gov/vuln/detail/CVE-2025-1111"}],"configurations":[{"nodes":[{"cpeMatch":[{"criteria":"cpe:2.3:a:demo:demo-pkg:*:*:*:*:*:*:*:*"}]}]}],"cisaExploitAdd":"2025-02-01"}}]}"#,
+            location: None,
+        },
+    ])
+    .await;
+    let standin = format!("http://127.0.0.1:{port}");
+    let broker = setup_broker(
+        &temp.path().join("case"),
+        vec![TargetSpec::WebOrigin {
+            origin: "https://app.acme-bank.test".into(),
+            notes: None,
+        }],
+        intel_policy(),
+    );
+    for host in ["api.osv.dev", "api.github.com", "services.nvd.nist.gov"] {
+        broker.set_web_intel_test_endpoint(host, &standin);
+    }
+    let keyword = || StructuredIntelQuery {
+        query: "spring framework auth bypass".into(),
+        ..Default::default()
+    };
+    let package = || StructuredIntelQuery {
+        query: "demo-pkg 1.2.2 path traversal".into(),
+        ecosystem: Some("pip".into()),
+        package: Some("demo-pkg".into()),
+        version: Some("1.2.2".into()),
+        cve_id: None,
+    };
+    let cve = || StructuredIntelQuery {
+        query: "what is CVE-2025-1111".into(),
+        ..Default::default()
+    };
+
+    // Routing: a CVE id anywhere in the query, a complete package coordinate, else keywords.
+    assert_eq!(keyword().route(), IntelRoute::Keyword);
+    assert_eq!(package().route(), IntelRoute::Package);
+    assert_eq!(cve().route(), IntelRoute::Cve);
+    assert_eq!(
+        StructuredIntelQuery {
+            query: "demo-pkg".into(),
+            ecosystem: Some("pip".into()),
+            package: Some("demo-pkg".into()),
+            version: None,
+            cve_id: None,
+        }
+        .route(),
+        IntelRoute::Keyword
+    );
+
+    // Guard first: the target name never leaves the host, nothing is sent.
+    let err = broker
+        .web_intel_free_key_search(
+            ActorRole::Worker,
+            "worker-1",
+            &StructuredIntelQuery {
+                query: "acme-bank.test login bypass".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Denied(ref r) if r.contains("target domain")),
+        "{err:?}"
+    );
+    let err = broker
+        .web_intel_free_key_search(
+            ActorRole::Worker,
+            "worker-1",
+            &StructuredIntelQuery {
+                query: "path traversal".into(),
+                package: Some("app.acme-bank.test".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Denied(ref r) if r.contains("`package`")),
+        "{err:?}"
+    );
+    assert_eq!(log.len(), 0);
+
+    // Package coordinate: OSV by POST, GitHub Advisories by `affects` + `ecosystem`.
+    let out = broker
+        .web_intel_free_key_search(
+            ActorRole::Worker,
+            "worker-1",
+            &package(),
+            Some("intent-1"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["mode"], "structured_free_key");
+    assert_eq!(out["route"], "Package");
+    let requests = log.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, "POST /v1/query HTTP/1.1");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[0].2).unwrap(),
+        serde_json::json!({"package": {"name": "demo-pkg", "ecosystem": "PyPI"}, "version": "1.2.2"})
+    );
+    assert_eq!(
+        requests[1].0,
+        "GET /advisories?affects=demo-pkg%401.2.2&ecosystem=pip HTTP/1.1"
+    );
+    let github_head = log.heads.lock().unwrap()[1].to_ascii_lowercase();
+    assert!(
+        github_head.contains("x-github-api-version: 2022-11-28"),
+        "{github_head}"
+    );
+    assert!(
+        github_head.contains("accept: application/vnd.github+json"),
+        "{github_head}"
+    );
+    let advisories = out["advisories"].as_array().unwrap();
+    assert_eq!(advisories.len(), 1);
+    assert_eq!(advisories[0]["key"], "CVE-2025-1111");
+    assert_eq!(
+        advisories[0]["sources"],
+        serde_json::json!(["osv", "github"])
+    );
+    assert_eq!(
+        advisories[0]["fixed_versions"],
+        serde_json::json!(["1.2.3"])
+    );
+    assert_eq!(advisories[0]["severity"], "moderate");
+    let state = broker.store().read_arc().unwrap();
+    assert_eq!(state.web_searches_used, 1);
+    assert_eq!(state.web_fetches_used, 0);
+    let record = state
+        .executions
+        .values()
+        .find(|r| r.tool == WEB_SEARCH_TOOL && r.status == ExecutionStatus::Succeeded)
+        .unwrap();
+    assert_eq!(record.intent_id.as_deref(), Some("intent-1"));
+    assert_eq!(record.intel_usage.as_ref().unwrap().search_calls, 2);
+    let hash = out["artifact_hash"].as_str().unwrap();
+    assert!(record.artifact_hashes.contains(hash));
+    assert_eq!(
+        state.artifacts[hash].media_type,
+        WEB_INTEL_SEARCH_MEDIA_TYPE
+    );
+    drop(state);
+
+    // CVE id taken from the query: NVD `cveIds` and GitHub `cve_id`; records merge by CVE.
+    log.clear();
+    let out = broker
+        .web_intel_free_key_search(ActorRole::Worker, "worker-1", &cve(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(out["route"], "Cve");
+    assert_eq!(
+        log.request_lines(),
+        vec![
+            "GET /rest/json/cves/2.0?cveIds=CVE-2025-1111 HTTP/1.1".to_string(),
+            "GET /advisories?cve_id=CVE-2025-1111 HTTP/1.1".to_string(),
+        ]
+    );
+    let advisories = out["advisories"].as_array().unwrap();
+    assert_eq!(advisories.len(), 1);
+    assert_eq!(advisories[0]["key"], "CVE-2025-1111");
+    assert_eq!(
+        advisories[0]["sources"],
+        serde_json::json!(["nvd", "github"])
+    );
+    assert_eq!(
+        advisories[0]["ids"],
+        serde_json::json!(["CVE-2025-1111", "GHSA-aaaa-bbbb-cccc"])
+    );
+    assert_eq!(advisories[0]["severity"], "HIGH");
+    assert_eq!(advisories[0]["known_exploited"], true);
+    assert_eq!(
+        advisories[0]["fixed_versions"],
+        serde_json::json!(["1.2.3"])
+    );
+    assert_eq!(advisories[0]["references"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        advisories[0]["cpes"],
+        serde_json::json!(["cpe:2.3:a:demo:demo-pkg:*:*:*:*:*:*:*:*"])
+    );
+
+    // `evidence_artifact_hash` is bookkeeping: linked on the ledger, absent from the wire.
+    log.clear();
+    let evidence = broker
+        .store()
+        .store_artifact(
+            ActorRole::Runtime,
+            "http_request",
+            "application/json",
+            "GET https://app.acme-bank.test/api/config",
+            br#"{"version":"2.4.1","internal_note":"acme-bank.test prod"}"#,
+        )
+        .unwrap();
+    let out = broker
+        .web_intel_free_key_search(
+            ActorRole::Worker,
+            "worker-1",
+            &cve(),
+            Some("intent-2"),
+            Some(&evidence.hash),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        log.request_lines(),
+        vec![
+            "GET /rest/json/cves/2.0?cveIds=CVE-2025-1111 HTTP/1.1".to_string(),
+            "GET /advisories?cve_id=CVE-2025-1111 HTTP/1.1".to_string(),
+        ]
+    );
+    let state = broker.store().read_arc().unwrap();
+    let record = state
+        .executions
+        .values()
+        .find(|r| r.intent_id.as_deref() == Some("intent-2"))
+        .unwrap();
+    assert_eq!(record.artifact_hashes.len(), 2);
+    assert!(record.artifact_hashes.contains(&evidence.hash));
+    let sent = broker
+        .store()
+        .read_artifact(out["artifact_hash"].as_str().unwrap())
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&sent).contains("internal_note"));
+    let err = broker
+        .web_intel_free_key_search(
+            ActorRole::Worker,
+            "worker-1",
+            &cve(),
+            None,
+            Some(&"0".repeat(64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Denied(ref r) if r.contains("does not belong to this Case")),
+        "{err:?}"
+    );
+    drop(state);
+
+    // A failing source is reported, and does not fail the call.
+    log.clear();
+    broker.set_web_intel_test_endpoint("services.nvd.nist.gov", "http://127.0.0.1:9");
+    let out = broker
+        .web_intel_free_key_search(ActorRole::Worker, "worker-1", &keyword(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(out["route"], "Keyword");
+    assert_eq!(out["advisories"], serde_json::json!([]));
+    let sources = out["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["source"], "nvd");
+    assert_eq!(sources[0]["status"], "error");
+
+    // The search budget is ledger-folded as well (a call with a failing source still counts:
+    // its sources were queried).
+    let state = broker.store().read_arc().unwrap();
+    assert_eq!(state.web_searches_used, 4);
+    let revision = state.revision;
+    let mut policy = state.policy.clone();
+    policy.web_intel.max_searches_per_case = 4;
+    broker
+        .store()
+        .update_policy(revision, policy, "#90 test: exhaust the search budget")
+        .unwrap();
+    drop(state);
+    let err = broker
+        .web_intel_free_key_search(ActorRole::Worker, "worker-1", &keyword(), None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Denied(ref r) if r.contains("web_search budget")),
+        "{err:?}"
+    );
+
+    // Opt-in: closed by default.
+    let closed = setup_broker(
+        &temp.path().join("closed"),
+        vec![TargetSpec::Cidr {
+            cidr: "192.0.2.0/24".into(),
+            notes: None,
+        }],
+        BoundaryPolicy::default(),
+    );
+    let err = closed
+        .web_intel_free_key_search(ActorRole::Worker, "worker-1", &keyword(), None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Denied(ref r) if r.contains("disabled by Case policy")),
+        "{err:?}"
+    );
+    let err = closed
+        .web_fetch(
+            ActorRole::Worker,
+            "worker-1",
+            intel_fetch("https://github.com/a", None),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Denied(ref r) if r.contains("disabled by Case policy")),
+        "{err:?}"
+    );
 }

@@ -23,6 +23,7 @@ pub mod mcp;
 pub mod provider;
 pub mod stall_guard;
 pub mod tools;
+pub mod web_intel;
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,10 @@ pub use provider::{
 pub use tools::{
     ExtraToolHandler, ToolContext, ToolExecutor, enforce_hygiene_and_operator_bans_on_open_queue,
     sync_operator_ban_rules,
+};
+pub use web_intel::{
+    ResponsesWebIntelBackend, UNTRUSTED_INTEL_MARKER, WebCitation, WebIntelBackend,
+    WebIntelBackendKind, WebIntelError, WebSearchOutput, WebSearchRequest, backend_from_providers,
 };
 
 #[derive(Debug, thiserror::Error)]

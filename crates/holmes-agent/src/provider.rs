@@ -95,6 +95,10 @@ pub struct ProviderConfig {
     pub default_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_model: Option<String>,
+    /// Server-side web search this provider can also be used for (`#90`). Set explicitly on
+    /// the provider entry; the chat provider itself is unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_intel: Option<crate::web_intel::WebIntelBackendKind>,
 }
 
 impl ProviderConfig {

@@ -541,7 +541,7 @@ async fn handle_client(
             RiskActionClass::OutOfScopeEgress
         };
         let pattern = format!("CONNECT {host}:{port}");
-        let tier = case.policy.evaluate_risk(class, Some(&pattern));
+        let tier = case.evaluate_risk(class, Some(&pattern));
         let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let started_at_ms = now_ms();
 
@@ -891,7 +891,7 @@ async fn handle_client(
         }
     };
 
-    let tier = case.policy.evaluate_risk(class, Some(&pattern_key));
+    let tier = case.evaluate_risk(class, Some(&pattern_key));
     let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let started_at_ms = now_ms();
 
@@ -1257,6 +1257,7 @@ async fn handle_client(
                                     None,
                                     true,
                                 ),
+                                intel_usage: None,
                             },
                         )
                         .await;
@@ -1384,6 +1385,7 @@ async fn handle_client(
                         cap_hash,
                         true,
                     ),
+                    intel_usage: None,
                 });
             })
             .await;
@@ -1446,6 +1448,7 @@ async fn handle_client(
                         None,
                         false,
                     ),
+                    intel_usage: None,
                 },
             )
             .await;
@@ -1550,6 +1553,7 @@ async fn relay_tls_only_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
                         .into(),
                 ),
                 endpoint: None,
+                intel_usage: None,
             };
             if let Ok(updated) = store.record_execution(rec) {
                 let _ = events.send(RuntimeEvent::CaseUpdated {
@@ -2179,6 +2183,7 @@ async fn refuse_proxy_request(
             intent_id: None,
             error: Some(error.to_string()),
             endpoint,
+            intel_usage: None,
         },
     )
     .await;
