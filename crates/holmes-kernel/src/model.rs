@@ -1702,6 +1702,9 @@ pub struct EndpointMethodCoverage {
 pub struct EndpointCoverageNode {
     pub key: String,
     pub origin: String,
+    /// All in-scope origins associated with this `path_template` when aggregated (`#87`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<String>,
     pub path_template: String,
     pub first_seen_revision: u64,
     pub last_seen_revision: u64,
@@ -2176,6 +2179,13 @@ pub enum VerificationSpec {
         negative_control_body: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         negative_control_must_not_contain: Option<String>,
+        /// Optional declaration of where the target object identifier lives in `url` (`#87`),
+        /// e.g. `"path:2"`, `"path:-1"`, or `"query:orgId"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        object_id_location: Option<String>,
+        /// Optional non-existent sentinel object identifier of the same shape as the original ID (`#87`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sentinel_object_id: Option<String>,
     },
     /// Deterministic sandbox PoC script or command (binary, reverse, crypto, protocol, mobile, multi-step Web).
     #[serde(rename = "command_poc")]
@@ -2252,6 +2262,8 @@ impl VerificationSpec {
                 url,
                 expect_status,
                 expect_body_contains,
+                object_id_location,
+                sentinel_object_id,
                 ..
             } => {
                 ensure(
@@ -2274,6 +2286,20 @@ impl VerificationSpec {
                             .is_some_and(|s| !s.is_empty()),
                     "http_replay must specify expect_status or expect_body_contains",
                 )?;
+                if let Some(loc) = object_id_location {
+                    let t = loc.trim();
+                    ensure(
+                        !t.is_empty() && t.len() <= 128,
+                        "http_replay object_id_location must be 1..=128 bytes when set",
+                    )?;
+                }
+                if let Some(sid) = sentinel_object_id {
+                    let t = sid.trim();
+                    ensure(
+                        !t.is_empty() && t.len() <= 256 && !t.chars().any(char::is_whitespace),
+                        "http_replay sentinel_object_id must be 1..=256 non-whitespace bytes when set",
+                    )?;
+                }
             }
             Self::CommandPoC {
                 command,
@@ -3042,4 +3068,481 @@ pub fn can_auto_append_to_primary(primary: &Finding, candidate: &Finding) -> boo
         FindingStatus::Candidate | FindingStatus::Verified
     ) && primary.instances.len() < MAX_FINDING_INSTANCES
         && matches_same_root_cause(primary, candidate)
+}
+
+/// Resolved object-identifier slot inside an `HttpReplay` URL (`#87` Truth Gate #2 Gate B).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedObjectIdSlot {
+    PathSegment(usize),
+    QueryParam(String),
+}
+
+fn is_uuid_shape(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn is_crockford_base32_ulid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 26
+        && matches!(b[0], b'0'..=b'7')
+        && b.iter().all(|c| {
+            let u = c.to_ascii_uppercase();
+            u.is_ascii_digit()
+                || (u.is_ascii_uppercase() && !matches!(u, b'I' | b'L' | b'O' | b'U'))
+        })
+}
+
+fn split_id_prefix(s: &str) -> Option<(&str, char, &str)> {
+    if is_uuid_shape(s) {
+        return None;
+    }
+    for sep in ['_', '-'] {
+        if let Some(pos) = s.find(sep) {
+            let prefix = &s[..pos];
+            let rest = &s[pos + 1..];
+            if (1..=16).contains(&prefix.len())
+                && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+                && rest.len() >= 3
+            {
+                return Some((prefix, sep, rest));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve `object_id_location` (e.g. `"path:2"`, `"path:-1"`, `"query:orgId"`, `"orgId"`,
+/// or template `"/v1/orgs/{id}"`) against `raw_url` and extract the concrete original ID (`#87`).
+pub fn resolve_url_object_id_slot(
+    raw_url: &str,
+    location: &str,
+) -> std::result::Result<(ResolvedObjectIdSlot, String), String> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|e| format!("invalid http_replay url '{raw_url}': {e}"))?;
+    let segments: Vec<String> = parsed
+        .path_segments()
+        .map(|it| {
+            it.filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let query_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("object_id_location cannot be empty".into());
+    }
+
+    let resolve_seg_index =
+        |raw_idx: &str| -> std::result::Result<(ResolvedObjectIdSlot, String), String> {
+            let idx_signed: isize = raw_idx.trim().parse().map_err(|_| {
+            format!(
+                "invalid path segment index '{raw_idx}' in object_id_location '{loc}' (url segments={segments:?})"
+            )
+        })?;
+            let resolved = if idx_signed < 0 {
+                let back = (-idx_signed) as usize;
+                if back == 0 || back > segments.len() {
+                    return Err(format!(
+                        "negative path index {idx_signed} out of bounds for {} path segment(s) {segments:?}",
+                        segments.len()
+                    ));
+                }
+                segments.len() - back
+            } else {
+                let u = idx_signed as usize;
+                if u >= segments.len() {
+                    return Err(format!(
+                        "path segment index {u} out of bounds for {} path segment(s) {segments:?} (0-based)",
+                        segments.len()
+                    ));
+                }
+                u
+            };
+            let val = segments[resolved].clone();
+            if val.is_empty() {
+                return Err(format!("path segment {resolved} is empty in '{raw_url}'"));
+            }
+            Ok((ResolvedObjectIdSlot::PathSegment(resolved), val))
+        };
+
+    let resolve_query_key =
+        |key: &str| -> std::result::Result<(ResolvedObjectIdSlot, String), String> {
+            let k = key.trim().trim_start_matches('?');
+            if let Some((_, v)) = query_pairs.iter().find(|(qk, _)| qk == k) {
+                if v.is_empty() {
+                    return Err(format!("query parameter '{k}' is empty in '{raw_url}'"));
+                }
+                return Ok((ResolvedObjectIdSlot::QueryParam(k.to_string()), v.clone()));
+            }
+            let available: Vec<&str> = query_pairs.iter().map(|(qk, _)| qk.as_str()).collect();
+            Err(format!(
+                "query parameter '{k}' not found in '{raw_url}' (available query keys={available:?})"
+            ))
+        };
+
+    let lower = loc.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("path:")
+        .or_else(|| lower.strip_prefix("segment:"))
+        .or_else(|| lower.strip_prefix("path_segment:"))
+    {
+        let raw_rest = &loc[loc.len() - rest.len()..];
+        if raw_rest.starts_with('/') {
+            let tpl_segs: Vec<&str> = raw_rest.split('/').filter(|s| !s.is_empty()).collect();
+            if tpl_segs.len() == segments.len()
+                && let Some(pos) = tpl_segs
+                    .iter()
+                    .position(|s| (s.starts_with('{') && s.ends_with('}')) || s.starts_with(':'))
+            {
+                return Ok((
+                    ResolvedObjectIdSlot::PathSegment(pos),
+                    segments[pos].clone(),
+                ));
+            }
+        }
+        return resolve_seg_index(raw_rest);
+    }
+    if let Some(inner) = lower
+        .strip_prefix("path[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        return resolve_seg_index(inner);
+    }
+    if let Some(rest) = lower
+        .strip_prefix("query:")
+        .or_else(|| lower.strip_prefix("query."))
+        .or_else(|| lower.strip_prefix("param:"))
+    {
+        let raw_key = &loc[loc.len() - rest.len()..];
+        return resolve_query_key(raw_key);
+    }
+    if let Some(raw_key) = loc.strip_prefix('?') {
+        return resolve_query_key(raw_key);
+    }
+    if loc.starts_with('/') {
+        let tpl_segs: Vec<&str> = loc.split('/').filter(|s| !s.is_empty()).collect();
+        if tpl_segs.len() == segments.len()
+            && let Some(pos) = tpl_segs
+                .iter()
+                .position(|s| (s.starts_with('{') && s.ends_with('}')) || s.starts_with(':'))
+        {
+            return Ok((
+                ResolvedObjectIdSlot::PathSegment(pos),
+                segments[pos].clone(),
+            ));
+        }
+    }
+    if query_pairs.iter().any(|(qk, _)| qk == loc) {
+        return resolve_query_key(loc);
+    }
+    if loc.parse::<isize>().is_ok() {
+        return resolve_seg_index(loc);
+    }
+
+    let available_q: Vec<&str> = query_pairs.iter().map(|(qk, _)| qk.as_str()).collect();
+    Err(format!(
+        "unrecognized object_id_location '{loc}' for '{raw_url}'; use 'path:<0-based-index>' (segments={segments:?}) or 'query:<param>' (query_keys={available_q:?})"
+    ))
+}
+
+/// True iff `candidate` is distinct from `original` and preserves its structural ID shape
+/// so backend parameter type validators do not reject the sentinel before business logic (`#87`).
+pub fn sentinel_matches_id_shape(original: &str, candidate: &str) -> bool {
+    let orig = original.trim();
+    let cand = candidate.trim();
+    if orig.is_empty()
+        || cand.is_empty()
+        || orig == cand
+        || cand.chars().any(char::is_whitespace)
+        || cand.contains('/')
+        || cand.contains('?')
+        || cand.contains('#')
+        || cand.contains('&')
+    {
+        return false;
+    }
+    if is_uuid_shape(orig) {
+        return is_uuid_shape(cand) && !orig.eq_ignore_ascii_case(cand);
+    }
+    if orig.bytes().all(|b| b.is_ascii_digit()) {
+        if !cand.bytes().all(|b| b.is_ascii_digit()) || cand.len() > 19 {
+            return false;
+        }
+        if cand.len() > 1 && cand.starts_with('0') {
+            return false;
+        }
+        if orig.parse::<i32>().is_ok() {
+            return cand.parse::<i32>().is_ok_and(|v| v > 0);
+        }
+        return cand.len() == orig.len();
+    }
+    if is_crockford_base32_ulid(orig) {
+        return is_crockford_base32_ulid(cand) && !orig.eq_ignore_ascii_case(cand);
+    }
+    if orig.len() >= 16 && orig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return cand.len() == orig.len()
+            && cand.bytes().all(|b| b.is_ascii_hexdigit())
+            && !orig.eq_ignore_ascii_case(cand);
+    }
+    if let Some((prefix, sep, rest_orig)) = split_id_prefix(orig) {
+        let head = format!("{prefix}{sep}");
+        let Some(rest_cand) = cand.strip_prefix(&head) else {
+            return false;
+        };
+        return sentinel_matches_id_shape(rest_orig, rest_cand);
+    }
+    cand.len() == orig.len()
+        && cand
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Deterministically synthesize a shape-preserving non-existent sentinel ID from `original`
+/// mixed with 16 random `entropy` bytes (`Uuid::new_v4().as_bytes()`) (`#87`).
+pub fn synthesize_sentinel_for_id(original: &str, entropy: &[u8; 16]) -> String {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+    let orig = original.trim();
+    if is_uuid_shape(orig) {
+        let fmt_uuid = |x: &[u8; 16]| -> String {
+            format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                x[0],
+                x[1],
+                x[2],
+                x[3],
+                x[4],
+                x[5],
+                x[6],
+                x[7],
+                x[8],
+                x[9],
+                x[10],
+                x[11],
+                x[12],
+                x[13],
+                x[14],
+                x[15]
+            )
+        };
+        let mut b = *entropy;
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        let mut s = fmt_uuid(&b);
+        if s.eq_ignore_ascii_case(orig) {
+            b[15] ^= 0x01;
+            s = fmt_uuid(&b);
+        }
+        return s;
+    }
+    if orig.bytes().all(|b| b.is_ascii_digit()) && !orig.is_empty() {
+        let mut seed = u64::from_le_bytes([
+            entropy[0], entropy[1], entropy[2], entropy[3], entropy[4], entropy[5], entropy[6],
+            entropy[7],
+        ]);
+        if orig.parse::<i32>().is_ok() {
+            // Stay safely inside positive SQL INT4 (`100_000_000..=999_999_999 <= i32::MAX`).
+            let mut val = 100_000_000u64 + (seed % 900_000_000);
+            if val.to_string() == orig {
+                val = if val < 999_999_999 { val + 1 } else { val - 1 };
+            }
+            return val.to_string();
+        }
+        let mut out = String::with_capacity(orig.len());
+        for (i, ch) in orig.bytes().enumerate() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((entropy[i % 16] as u64) | 1);
+            let mut d = if i == 0 {
+                b'1' + ((seed % 8) as u8)
+            } else {
+                b'0' + ((seed % 10) as u8)
+            };
+            if i == orig.len() - 1
+                && out.as_bytes() == &orig.as_bytes()[..orig.len() - 1]
+                && d == ch
+            {
+                d = if d == b'9' { b'8' } else { d + 1 };
+            }
+            out.push(d as char);
+        }
+        return out;
+    }
+    if is_crockford_base32_ulid(orig) {
+        let prefer_lower = orig.bytes().any(|b| b.is_ascii_lowercase());
+        let mut out = String::with_capacity(26);
+        out.push_str(&orig[..2]);
+        for i in 0..24 {
+            let idx = (entropy[i % 16].wrapping_add((i as u8).wrapping_mul(13)) & 31) as usize;
+            let mut ch = CROCKFORD[idx] as char;
+            if prefer_lower {
+                ch = ch.to_ascii_lowercase();
+            }
+            out.push(ch);
+        }
+        if out.eq_ignore_ascii_case(orig) {
+            out.pop();
+            out.push(if orig.ends_with('Z') || orig.ends_with('z') {
+                if prefer_lower { 'x' } else { 'X' }
+            } else if prefer_lower {
+                'z'
+            } else {
+                'Z'
+            });
+        }
+        return out;
+    }
+    if orig.len() >= 16 && orig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let alphabet = if orig.bytes().any(|b| b.is_ascii_uppercase())
+            && !orig.bytes().any(|b| b.is_ascii_lowercase())
+        {
+            HEX_UPPER
+        } else {
+            HEX_LOWER
+        };
+        let mut out = String::with_capacity(orig.len());
+        for i in 0..orig.len() {
+            let byte = entropy[i % 16].wrapping_add((i as u8).wrapping_mul(17));
+            let nib = if i % 2 == 0 { byte & 0x0f } else { byte >> 4 } as usize;
+            out.push(alphabet[nib] as char);
+        }
+        if out.eq_ignore_ascii_case(orig) {
+            let flip = if out.ends_with('0') { '1' } else { '0' };
+            out.pop();
+            out.push(flip);
+        }
+        return out;
+    }
+    if let Some((prefix, sep, rest)) = split_id_prefix(orig) {
+        return format!("{prefix}{sep}{}", synthesize_sentinel_for_id(rest, entropy));
+    }
+    let mut out = String::with_capacity(orig.len());
+    for (i, b) in orig.bytes().enumerate() {
+        let r = entropy[i % 16].wrapping_add((i as u8).wrapping_mul(29));
+        let next = if b.is_ascii_digit() {
+            b'0' + (r % 10)
+        } else if b.is_ascii_uppercase() {
+            b'A' + (r % 26)
+        } else if b.is_ascii_lowercase() {
+            b'a' + (r % 26)
+        } else {
+            b
+        };
+        out.push(next as char);
+    }
+    if out == orig && !out.is_empty() {
+        let last = orig.as_bytes()[orig.len() - 1];
+        out.pop();
+        let replacement = if last.is_ascii_digit() {
+            if last == b'9' {
+                '8'
+            } else {
+                (last + 1) as char
+            }
+        } else if last.is_ascii_uppercase() {
+            if last == b'Z' {
+                'Y'
+            } else {
+                (last + 1) as char
+            }
+        } else if last == b'z' {
+            'y'
+        } else {
+            'z'
+        };
+        out.push(replacement);
+    }
+    out
+}
+
+/// Rewrite the resolved object-ID slot inside `raw_url` with `new_id` (`#87`).
+pub fn rewrite_url_object_id(
+    raw_url: &str,
+    slot: &ResolvedObjectIdSlot,
+    new_id: &str,
+) -> Option<String> {
+    let mut parsed = Url::parse(raw_url.trim()).ok()?;
+    match slot {
+        ResolvedObjectIdSlot::PathSegment(idx) => {
+            let trailing_slash = parsed.path().len() > 1 && parsed.path().ends_with('/');
+            let mut segs: Vec<String> = parsed
+                .path_segments()?
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if *idx >= segs.len() {
+                return None;
+            }
+            segs[*idx] = new_id.to_string();
+            let mut new_path = format!("/{}", segs.join("/"));
+            if trailing_slash {
+                new_path.push('/');
+            }
+            parsed.set_path(&new_path);
+        }
+        ResolvedObjectIdSlot::QueryParam(key) => {
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let mut replaced = false;
+            {
+                let mut serializer = parsed.query_pairs_mut();
+                serializer.clear();
+                for (k, v) in pairs {
+                    if k == *key && !replaced {
+                        serializer.append_pair(&k, new_id);
+                        replaced = true;
+                    } else {
+                        serializer.append_pair(&k, &v);
+                    }
+                }
+            }
+            if !replaced {
+                return None;
+            }
+        }
+    }
+    let out = parsed.to_string();
+    (out != raw_url).then_some(out)
+}
+
+/// Fallback when `object_id_location` is omitted: replace the last UUID or pure-numeric
+/// path segment in `raw_url` with a fresh random shape-matched sentinel (`#87`).
+pub fn substitute_fallback_random_sentinel_url(
+    raw_url: &str,
+    entropy: &[u8; 16],
+) -> Option<(String, String)> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let segs: Vec<String> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for (idx, seg) in segs.iter().enumerate().rev() {
+        let is_uuid = is_uuid_shape(seg);
+        let is_numeric = !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
+        if is_uuid || is_numeric {
+            let sentinel = synthesize_sentinel_for_id(seg, entropy);
+            let url =
+                rewrite_url_object_id(raw_url, &ResolvedObjectIdSlot::PathSegment(idx), &sentinel)?;
+            return Some((url, sentinel));
+        }
+    }
+    None
 }

@@ -394,6 +394,8 @@ async fn multi_domain_verification_runner_promotes_verified_and_falsifies_fake_f
                     negative_control_headers: BTreeMap::new(),
                     negative_control_body: None,
                     negative_control_must_not_contain: Some("holmes-canary-99".into()),
+                    object_id_location: None,
+                    sentinel_object_id: None,
                 },
                 status: FindingStatus::Candidate,
                 proposed_by: "lead-1".into(),
@@ -1269,6 +1271,8 @@ async fn verifier_replays_state_changing_requests_only_with_approval() {
                         negative_control_headers: BTreeMap::new(),
                         negative_control_body: None,
                         negative_control_must_not_contain: None,
+                        object_id_location: None,
+                        sentinel_object_id: None,
                     },
                     status: FindingStatus::Candidate,
                     proposed_by: "worker-1".into(),
@@ -1285,7 +1289,7 @@ async fn verifier_replays_state_changing_requests_only_with_approval() {
     };
 
     // An idempotent read still verifies without bothering the operator (unchanged behaviour).
-    propose("f-read", "GET", "/api/orders/1");
+    propose("f-read", "GET", "/api/orders/summary");
     let receipt = broker
         .run_verification("verifier-1", None, "f-read")
         .await
@@ -2210,6 +2214,8 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                         negative_control_headers: BTreeMap::new(),
                         negative_control_body: None,
                         negative_control_must_not_contain: None,
+                        object_id_location: None,
+                        sentinel_object_id: None,
                     },
                     status: FindingStatus::Candidate,
                     proposed_by: "worker-1".into(),
@@ -2299,6 +2305,8 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                     negative_control_headers: BTreeMap::new(),
                     negative_control_body: None,
                     negative_control_must_not_contain: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
                 },
                 status: FindingStatus::Candidate,
                 proposed_by: "worker-1".into(),
@@ -2776,6 +2784,8 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                     negative_control_headers: BTreeMap::new(),
                     negative_control_body: None,
                     negative_control_must_not_contain: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
                 },
                 status: FindingStatus::Candidate,
                 proposed_by: "w1".into(),
@@ -3183,6 +3193,8 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
                         negative_control_headers: BTreeMap::new(),
                         negative_control_body: None,
                         negative_control_must_not_contain: None,
+                        object_id_location: None,
+                        sentinel_object_id: None,
                     },
                     status: FindingStatus::Candidate,
                     proposed_by: "w1".into(),
@@ -3610,6 +3622,8 @@ async fn wave2_round3_plaintext_connect_smuggle_sms_unicode_xss_marker_and_opena
                         negative_control_headers: BTreeMap::new(),
                         negative_control_body: None,
                         negative_control_must_not_contain: None,
+                        object_id_location: None,
+                        sentinel_object_id: None,
                     },
                     status: FindingStatus::Candidate,
                     proposed_by: "w1".into(),
@@ -3776,6 +3790,8 @@ async fn issue_85_verifier_blocks_bac_error_status_and_ignored_path_id_while_ver
                         negative_control_headers: BTreeMap::new(),
                         negative_control_body: None,
                         negative_control_must_not_contain: None,
+                        object_id_location: None,
+                        sentinel_object_id: None,
                     },
                     status: FindingStatus::Candidate,
                     proposed_by: "w1".into(),
@@ -3850,6 +3866,510 @@ async fn issue_85_verifier_blocks_bac_error_status_and_ignored_path_id_while_ver
         VerificationOutcome::Verified,
         "real IDOR returning victim data (sentinel=404) must still Verify cleanly: {}",
         r_real.summary
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_87_verifier_fail_closed_sentinel_error_diff_and_declaration_first_gate_b() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let victim_uuid = "37ca6f98-90b9-47d9-86c4-4a49c3da1c32";
+    let victim_oid = "65f1a2b3c4d5e6f708192a3b";
+    let transient_flaky_hits = Arc::new(AtomicUsize::new(0));
+    let transient_hits_srv = Arc::clone(&transient_flaky_hits);
+    let req_seq = Arc::new(AtomicUsize::new(1));
+    let req_seq_srv = Arc::clone(&req_seq);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let transient_hits_srv = Arc::clone(&transient_hits_srv);
+            let req_seq_srv = Arc::clone(&req_seq_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let raw_target = parts.next().unwrap_or("/");
+                let has_bypass_hdr = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("x-original-url:"));
+                let authed = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer "));
+
+                // 1a. Sentinel always drops connection -> must become Inconclusive (never Verified!).
+                if raw_target.starts_with("/v1/drop-on-sentinel/") {
+                    if !authed {
+                        let body = r#"{"error":"unauth"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if raw_target.ends_with(victim_uuid) {
+                        let body = r#"{"email":"victim-drop@acme.test"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    // Otherwise drop socket immediately without HTTP response!
+                    return;
+                }
+
+                // 1b. Sentinel drops on 1st attempt, succeeds (404) on 1-retry -> Verified!
+                if raw_target.starts_with("/v1/flaky-sentinel/") {
+                    if !authed {
+                        let body = r#"{"error":"unauth"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if raw_target.ends_with(victim_uuid) {
+                        let body = r#"{"email":"victim-flaky@acme.test"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if transient_hits_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return;
+                    }
+                    let body = r#"{"error":"not found"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let (status_line, body): (&str, String) = if method == "POST"
+                    && raw_target == "/v1/admin/roles"
+                {
+                    // 2. Error-code differential auth bypass: normal -> 403, bypass header -> 400 validation error!
+                    if has_bypass_hdr {
+                        ("400 Bad Request", r#"{"errors":[{"field":"name"}]}"#.into())
+                    } else {
+                        ("403 Forbidden", r#"{"error":"Forbidden"}"#.into())
+                    }
+                } else if method == "POST" && raw_target == "/v1/admin/crash" {
+                    if has_bypass_hdr {
+                        (
+                            "500 Internal Server Error",
+                            r#"{"error":"db panic"}"#.into(),
+                        )
+                    } else {
+                        ("403 Forbidden", r#"{"error":"Forbidden"}"#.into())
+                    }
+                } else if raw_target.starts_with("/v1/dyn-len-ignored/") {
+                    if !authed {
+                        ("401 Unauthorized", r#"{"error":"unauth"}"#.into())
+                    } else {
+                        // 3a. Handler ignores path ID and embeds variable-length (>40B diff) requestId!
+                        let seq = req_seq_srv.fetch_add(1, Ordering::SeqCst);
+                        let pad = if seq == 1 {
+                            "short"
+                        } else {
+                            "very-long-dynamic-request-trace-identifier-padding-000000000000"
+                        };
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"id":"caller-org","owner":"shared-tenant@acme.test","requestId":"{pad}"}}"#
+                            ),
+                        )
+                    }
+                } else if raw_target.starts_with("/v1/query-ignored?orgId=") {
+                    if !authed {
+                        ("401 Unauthorized", r#"{"error":"unauth"}"#.into())
+                    } else {
+                        // 3b. Query-param ID ignored by handler.
+                        (
+                            "200 OK",
+                            r#"{"org":"default-org","contact":"shared-query@acme.test"}"#.into(),
+                        )
+                    }
+                } else if raw_target.starts_with("/v1/docs/") {
+                    // 3b-2. 24-hex ObjectId real IDOR: returns victim record for victim_oid, 200 empty record for sentinel!
+                    if raw_target == format!("/v1/docs/{victim_oid}") && authed {
+                        (
+                            "200 OK",
+                            r#"{"id":"65f1a2b3c4d5e6f708192a3b","email":"ceo-24hex@acme.test"}"#
+                                .into(),
+                        )
+                    } else if authed {
+                        ("200 OK", r#"{"id":null,"email":""}"#.into())
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"unauth"}"#.into())
+                    }
+                } else if raw_target.starts_with("/v1/public-ignored/") {
+                    // 3c. Unauthenticated GET endpoint (no credential headers) that ignores path ID.
+                    (
+                        "200 OK",
+                        r#"{"banner":"public-default-banner-value"}"#.into(),
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"Not Found"}"#.into())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.risk_rules.insert(
+        RiskActionClass::ExploitDelivery,
+        holmes_kernel::RiskTier::Auto,
+    );
+    let store = CaseStore::new(dir.path());
+    store
+        .open_case(
+            "case-87-runtime",
+            "Issue #87 Truth Gate #2 acceptance suite",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let art = store
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "seed", b"ok")
+        .unwrap();
+
+    let mut auth_hdrs = BTreeMap::new();
+    auth_hdrs.insert("Authorization".into(), "Bearer low-priv".into());
+
+    let insert_finding = |id: &str, class: FindingClass, spec: VerificationSpec| {
+        store
+            .propose_finding(
+                ActorRole::Worker,
+                "w1",
+                Finding {
+                    id: id.into(),
+                    title: format!("Test {id}"),
+                    class,
+                    severity_candidate: SeverityCandidate::High,
+                    cwe: Some("CWE-639".into()),
+                    target: origin.clone(),
+                    summary: "s".into(),
+                    impact: "i".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verification: spec,
+                    status: FindingStatus::Candidate,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
+                },
+            )
+            .unwrap();
+    };
+
+    // Case 1a: Sentinel connection drop -> Inconclusive + sentinel_status="not_executed"
+    insert_finding(
+        "f-sentinel-drop",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/drop-on-sentinel/{victim_uuid}"),
+            headers: auth_hdrs.clone(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("victim-drop@acme.test".into()),
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+    );
+    let r_drop = broker
+        .run_verification("verifier-1", None, "f-sentinel-drop")
+        .await
+        .unwrap();
+    assert_eq!(
+        r_drop.outcome,
+        VerificationOutcome::Inconclusive,
+        "failed sentinel request must NEVER fail-open to Verified: {}",
+        r_drop.summary
+    );
+    let drop_art = store
+        .read_artifact(r_drop.artifact_hashes.iter().next().unwrap())
+        .unwrap();
+    let drop_json: serde_json::Value = serde_json::from_slice(&drop_art).unwrap();
+    assert_eq!(drop_json["sentinel_status"], "not_executed");
+
+    // Case 1b: Transient 1st-attempt sentinel failure recovers on 1-retry -> Verified!
+    insert_finding(
+        "f-sentinel-retry",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/flaky-sentinel/{victim_uuid}"),
+            headers: auth_hdrs.clone(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("victim-flaky@acme.test".into()),
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+    );
+    let r_retry = broker
+        .run_verification("verifier-1", None, "f-sentinel-retry")
+        .await
+        .unwrap();
+    assert_eq!(r_retry.outcome, VerificationOutcome::Verified);
+
+    // Case 2: Error-status differential (pos=400 validation error vs neg=403 -> Verified; pos=500 -> Falsified; pos=404 -> Falsified)
+    let mut bypass_hdrs = auth_hdrs.clone();
+    bypass_hdrs.insert("X-Original-URL".into(), "/v1/admin/roles".into());
+    insert_finding(
+        "f-err-diff-ok",
+        FindingClass::PrivilegeEscalation,
+        VerificationSpec::HttpReplay {
+            method: "POST".into(),
+            url: format!("{origin}/v1/admin/roles"),
+            headers: bypass_hdrs.clone(),
+            body: Some("{}".into()),
+            expect_status: Some(400),
+            expect_body_contains: Some(r#""field":"name""#.into()),
+            negative_control_url: Some(format!("{origin}/v1/admin/roles")),
+            negative_control_method: Some("POST".into()),
+            negative_control_headers: auth_hdrs.clone(),
+            negative_control_body: Some("{}".into()),
+            negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+    );
+    let r_diff_ok = broker
+        .run_verification("verifier-1", None, "f-err-diff-ok")
+        .await
+        .unwrap();
+    assert_eq!(
+        r_diff_ok.outcome,
+        VerificationOutcome::Verified,
+        "400 handler validation vs 403 middleware block must Verify: {}",
+        r_diff_ok.summary
+    );
+
+    insert_finding(
+        "f-err-diff-500",
+        FindingClass::PrivilegeEscalation,
+        VerificationSpec::HttpReplay {
+            method: "POST".into(),
+            url: format!("{origin}/v1/admin/crash"),
+            headers: bypass_hdrs.clone(),
+            body: Some("{}".into()),
+            expect_status: Some(500),
+            expect_body_contains: Some("db panic".into()),
+            negative_control_url: Some(format!("{origin}/v1/admin/crash")),
+            negative_control_method: Some("POST".into()),
+            negative_control_headers: auth_hdrs.clone(),
+            negative_control_body: Some("{}".into()),
+            negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+    );
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-err-diff-500")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Falsified,
+        "500 response must remain Falsified even with negative control"
+    );
+
+    insert_finding(
+        "f-err-diff-404",
+        FindingClass::PrivilegeEscalation,
+        VerificationSpec::HttpReplay {
+            method: "POST".into(),
+            url: format!("{origin}/v1/admin/roles/..;/miss"),
+            headers: bypass_hdrs,
+            body: Some("{}".into()),
+            expect_status: Some(404),
+            expect_body_contains: Some("Not Found".into()),
+            negative_control_url: Some(format!("{origin}/v1/admin/roles")),
+            negative_control_method: Some("POST".into()),
+            negative_control_headers: auth_hdrs.clone(),
+            negative_control_body: Some("{}".into()),
+            negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+    );
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-err-diff-404")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Falsified,
+        "404 router miss must NOT pass as error-differential auth bypass"
+    );
+
+    // Case 3a: Dynamic >40B requestId cannot bypass Gate B when needle is declared!
+    insert_finding(
+        "f-dyn-len-fp",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/dyn-len-ignored/{victim_uuid}"),
+            headers: auth_hdrs.clone(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("shared-tenant@acme.test".into()),
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+    );
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-dyn-len-fp")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Falsified,
+        ">16B dynamic requestId must not bypass needle-based Gate B"
+    );
+
+    // Case 3b: Query param `?orgId=<uuid>` with declared `object_id_location` -> Falsified when ignored!
+    insert_finding(
+        "f-query-ignored",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/query-ignored?orgId={victim_uuid}"),
+            headers: auth_hdrs.clone(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("shared-query@acme.test".into()),
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            object_id_location: Some("query:orgId".into()),
+            sentinel_object_id: Some("11111111-2222-4333-8444-555555555555".into()),
+        },
+    );
+    let r_q = broker
+        .run_verification("verifier-1", None, "f-query-ignored")
+        .await
+        .unwrap();
+    assert_eq!(r_q.outcome, VerificationOutcome::Falsified);
+    assert!(r_q.summary.contains("ignored query object identifier"));
+
+    // Case 3c: Unauthenticated GET (no credential headers) ignoring path ID -> Falsified!
+    insert_finding(
+        "f-no-cred-ignored",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/public-ignored/{victim_uuid}"),
+            headers: BTreeMap::new(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("public-default-banner-value".into()),
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+    );
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-no-cred-ignored")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Falsified,
+        "unauthenticated GET endpoint ignoring path ID must trigger Gate B"
+    );
+
+    // Case 3d: 24-hex ObjectId real IDOR where sentinel returns `200 {"id":null,"email":""}` -> stays Verified!
+    insert_finding(
+        "f-24hex-real-idor",
+        FindingClass::BrokenAccessControl,
+        VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/v1/docs/{victim_oid}"),
+            headers: auth_hdrs,
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("ceo-24hex@acme.test".into()),
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            object_id_location: Some("path:2".into()),
+            sentinel_object_id: Some("65f1a2b3c4d5e6f70819dead".into()),
+        },
+    );
+    assert_eq!(
+        broker
+            .run_verification("verifier-1", None, "f-24hex-real-idor")
+            .await
+            .unwrap()
+            .outcome,
+        VerificationOutcome::Verified,
+        "real 24-hex IDOR where sentinel returns 200 empty record must remain Verified"
     );
 
     srv.abort();

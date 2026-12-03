@@ -580,6 +580,7 @@ export interface EndpointMethodCoverage {
 export interface EndpointCoverageNode {
   key: string;
   origin: string;
+  origins?: string[];
   path_template: string;
   first_seen_revision: number;
   last_seen_revision: number;
@@ -597,6 +598,7 @@ export interface EndpointCoverageView {
   matched_total?: number;
   dropped_nodes?: number;
   unprobed: number;
+  unprobed_methods?: number;
   single_role: number;
   self_reported_only: number;
   denied_attempts: number;

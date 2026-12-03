@@ -5946,6 +5946,8 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
             negative_control_headers: std::collections::BTreeMap::new(),
             negative_control_body: None,
             negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
         },
         status: FindingStatus::Candidate,
         proposed_by: "worker-1".into(),
@@ -7252,6 +7254,8 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
         negative_control_headers: std::collections::BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        object_id_location: None,
+        sentinel_object_id: None,
     };
     let matched = classify_spec(&spec, &facts);
     assert_eq!(
@@ -11303,6 +11307,8 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
                         negative_control_headers: BTreeMap::new(),
                         negative_control_body: None,
                         negative_control_must_not_contain: None,
+                        object_id_location: None,
+                        sentinel_object_id: None,
                     },
                     status: FindingStatus::Candidate,
                     proposed_by: "w1".into(),
@@ -11342,4 +11348,364 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
 
     handle.stop_and_wait(Duration::from_secs(2)).await;
     srv_a.abort();
+}
+
+#[tokio::test]
+async fn issue_87_precheck_contract_origin_binding_and_large_vendor_bundle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn b64_encode(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_origin = format!("http://127.0.0.1:{api_port}");
+    let api_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = api_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"error":"Forbidden"}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Build a >4.4 MiB monolithic bundle containing 300 `node_modules/` inline sourcemaps BEFORE
+    // the application API module (exceeding both the old 4 MiB cap and the old 256-map cap!).
+    let vendor_map_b64 = b64_encode(
+        serde_json::json!({
+            "version": 3,
+            "sources": ["webpack://app/node_modules/heavy-ui/index.js"],
+            "sourcesContent": ["export const ui = 1;"]
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let app_ts = format!(
+        "const VITE_API_BASE = \"{api_origin}\";\n\
+         export async function purgeWorkspace(wsId: string) {{\n\
+           return axios.delete(`${{VITE_API_BASE}}/v1/workspaces/${{wsId}}`, {{ data: {{ force: true }} }});\n\
+         }}\n"
+    );
+    let app_map_b64 = b64_encode(
+        serde_json::json!({
+            "version": 3,
+            "sources": ["webpack://app/src/api/workspaces.ts"],
+            "sourcesContent": [app_ts]
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let mut big_bundle = String::with_capacity(4_700_000);
+    for i in 0..300 {
+        big_bundle.push_str(&format!(
+            "/*! ./node_modules/pkg-{i}/index.js */\neval(\"/* {} */\\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,{vendor_map_b64}\\n//# sourceURL=webpack-internal:///./node_modules/pkg-{i}/index.js\");\n",
+            "v".repeat(14_500)
+        ));
+    }
+    assert!(
+        big_bundle.len() > 4_300_000,
+        "vendor prefix must exceed old 4 MiB limit: len={}",
+        big_bundle.len()
+    );
+    big_bundle.push_str(&format!(
+        "eval(\"console.log('app');\\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,{app_map_b64}\\n//# sourceURL=webpack-internal:///./src/api/workspaces.ts\");\n"
+    ));
+
+    let fe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fe_port = fe_listener.local_addr().unwrap().port();
+    let fe_origin = format!("http://127.0.0.1:{fe_port}");
+    let bundle_srv = big_bundle.clone();
+    let fe_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = fe_listener.accept().await else {
+                break;
+            };
+            let js = bundle_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ct, body): (&str, &str, String) = match path {
+                    "/" => (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><head><script src="/monolith.js"></script></head><body>spa</body></html>"#
+                            .into(),
+                    ),
+                    "/monolith.js" => ("200 OK", "application/javascript", js),
+                    _ => ("404 Not Found", "text/html", "not found".into()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path());
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.risk_rules.insert(
+        holmes_kernel::RiskActionClass::NetworkWrite,
+        holmes_kernel::RiskTier::Auto,
+    );
+    policy.risk_rules.insert(
+        holmes_kernel::RiskActionClass::ExploitDelivery,
+        holmes_kernel::RiskTier::Auto,
+    );
+    policy.risk_rules.insert(
+        holmes_kernel::RiskActionClass::DestructiveOp,
+        holmes_kernel::RiskTier::Auto,
+    );
+    store
+        .open_case(
+            "case-87-agent",
+            "Issue #87 agent contract origin & precheck test",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: fe_origin.clone(),
+                    notes: Some("spa".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: api_origin.clone(),
+                    notes: Some("api".into()),
+                },
+            ],
+            policy,
+        )
+        .unwrap();
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-87".into()),
+    };
+
+    // 1. Probe >4.4 MiB bundle: extracts `DELETE /v1/workspaces/{id}` bound ONLY to `api_origin`,
+    //    never polluting `fe_origin`, and returns `api_call_anchor_windows`!
+    let probe_res = exec
+        .execute(
+            &worker_ctx,
+            "web_surface_probe",
+            json!({ "origin": fe_origin }),
+        )
+        .await;
+    assert!(!probe_res.is_error, "probe failed: {}", probe_res.content);
+    let p_json: Value = serde_json::from_str(&probe_res.content).unwrap();
+    let contracts = p_json["extracted_api_contracts"].as_array().unwrap();
+    let ws_c = contracts
+        .iter()
+        .find(|c| c["method"] == "DELETE" && c["path_template"] == "/v1/workspaces/{id}")
+        .expect("contract past 300 vendor maps and >4 MiB offset must be extracted");
+    assert_eq!(ws_c["target_origin"], json!(api_origin));
+    assert!(
+        !p_json["api_call_anchor_windows"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "api_call_anchor_windows must return bounded call-site context snippets"
+    );
+
+    // Frontend static origin must NOT have `/v1/workspaces/{id}` registered!
+    let raw_state = store.read_arc().unwrap();
+    assert!(
+        !raw_state
+            .endpoints
+            .values()
+            .any(|n| n.origin == fe_origin && n.path_template == "/v1/workspaces/{id}"),
+        "frontend static origin must not receive ghost contract when VITE_API_BASE points to companion API"
+    );
+    assert!(
+        raw_state
+            .endpoints
+            .values()
+            .any(|n| n.origin == api_origin && n.path_template == "/v1/workspaces/{id}"),
+        "companion API origin must receive the bound contract"
+    );
+
+    // Once probed on `api_origin`, `unprobed_methods` drops to 0!
+    let _ = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "DELETE",
+                "url": format!("{api_origin}/v1/workspaces/37ca6f98-90b9-47d9-86c4-4a49c3da1c32")
+            }),
+        )
+        .await;
+    let cov_after = exec
+        .execute(
+            &worker_ctx,
+            "read_endpoint_coverage",
+            json!({ "unprobed_methods": true }),
+        )
+        .await;
+    let cov_json: Value = serde_json::from_str(&cov_after.content).unwrap();
+    assert!(
+        !cov_json["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["endpoint"] == "/v1/workspaces/{id}"),
+        "probed companion contract must clear from unprobed_methods"
+    );
+
+    // 2. `propose_finding` pre-check tests (#87 Items 2 & 3):
+    let art = store
+        .store_artifact(ActorRole::Worker, "worker-1", "text/plain", "ev", b"ok")
+        .unwrap();
+
+    // 2a. Error-status 400 WITHOUT negative_control_url -> rejected listing 4 conditions.
+    let no_neg = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-400-no-neg",
+                "title": "Auth bypass without control",
+                "class": "privilege_escalation",
+                "severity_candidate": "high",
+                "target": api_origin,
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "POST",
+                    "url": format!("{api_origin}/v1/admin/roles"),
+                    "expect_status": 400,
+                    "expect_body_contains": "\"field\":\"name\""
+                }
+            }),
+        )
+        .await;
+    assert!(no_neg.is_error && no_neg.content.contains("ALL 4 conditions"));
+
+    // 2b. Error-status 400 WITH negative_control_url + business error needle -> accepted!
+    let with_neg = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-400-with-neg",
+                "title": "Route middleware bypass reaching role validator",
+                "class": "privilege_escalation",
+                "severity_candidate": "high",
+                "target": api_origin,
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "POST",
+                    "url": format!("{api_origin}/v1/admin/roles"),
+                    "headers": { "X-Original-URL": "/v1/admin/roles" },
+                    "expect_status": 400,
+                    "expect_body_contains": "\"field\":\"name\"",
+                    "negative_control_url": format!("{api_origin}/v1/admin/roles")
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !with_neg.is_error,
+        "400 BAC/PE with negative_control_url must pass pre-check: {}",
+        with_neg.content
+    );
+
+    // 2c. Weak bare JSON key needle (`"\"email\""`) & malformed sentinel (`"bad"`) -> rejected!
+    let weak_needle = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-weak-needle",
+                "title": "IDOR with bare key needle",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": api_origin,
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{api_origin}/v1/orgs/37ca6f98-90b9-47d9-86c4-4a49c3da1c32"),
+                    "expect_status": 200,
+                    "expect_body_contains": "\"email\""
+                }
+            }),
+        )
+        .await;
+    assert!(weak_needle.is_error && weak_needle.content.contains("victim-specific value"));
+
+    let bad_sentinel = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-bad-sentinel",
+                "title": "IDOR with malformed sentinel",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": api_origin,
+                "summary": "s",
+                "impact": "i",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{api_origin}/v1/orgs/37ca6f98-90b9-47d9-86c4-4a49c3da1c32"),
+                    "expect_status": 200,
+                    "expect_body_contains": "victim@acme.test",
+                    "object_id_location": "path:2",
+                    "sentinel_object_id": "not-a-valid-uuid"
+                }
+            }),
+        )
+        .await;
+    assert!(bad_sentinel.is_error && bad_sentinel.content.contains("sentinel_object_id"));
+
+    fe_srv.abort();
+    api_srv.abort();
 }

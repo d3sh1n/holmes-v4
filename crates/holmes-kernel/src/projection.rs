@@ -1400,30 +1400,192 @@ impl CaseState {
         }
     }
 
+    /// Aggregate sibling `EndpointCoverageNode`s sharing `path_template` across origins (`#87`),
+    /// merging method/vector/role outcomes so a contract probed on a companion API origin clears
+    /// static `Discovered` ghost duplicates on the frontend origin while surfacing all `origins`.
+    fn merge_endpoint_group(group: &[&EndpointCoverageNode]) -> EndpointCoverageNode {
+        let mut origins_set = BTreeSet::new();
+        for n in group {
+            if n.origins.is_empty() {
+                origins_set.insert(n.origin.clone());
+            } else {
+                origins_set.extend(n.origins.iter().cloned());
+            }
+        }
+        let primary = group
+            .iter()
+            .copied()
+            .find(|n| n.probed())
+            .unwrap_or(group[0]);
+        let mut merged = primary.clone();
+        merged.origins = origins_set.into_iter().collect();
+        for other in group {
+            if std::ptr::eq(*other, primary) {
+                continue;
+            }
+            merged.first_seen_revision = merged.first_seen_revision.min(other.first_seen_revision);
+            merged.last_seen_revision = merged.last_seen_revision.max(other.last_seen_revision);
+            merged.denied_attempts = merged.denied_attempts.saturating_add(other.denied_attempts);
+            merged.provenance.extend(other.provenance.iter().cloned());
+            for id in &other.intent_ids {
+                if merged.intent_ids.len() >= crate::model::MAX_ENDPOINT_INTENTS {
+                    break;
+                }
+                merged.intent_ids.insert(id.clone());
+            }
+            for (method, other_mc) in &other.methods {
+                let dst_mc = merged.methods.entry(method.clone()).or_default();
+                let had_real = dst_mc.request_count > 0;
+                dst_mc.request_count = dst_mc.request_count.saturating_add(other_mc.request_count);
+                if (!had_real && other_mc.last_status.is_some()) || dst_mc.last_status.is_none() {
+                    dst_mc.last_status = other_mc.last_status;
+                }
+                for st in &other_mc.statuses {
+                    if !dst_mc.statuses.contains(st)
+                        && dst_mc.statuses.len() < crate::model::MAX_ENDPOINT_STATUSES
+                    {
+                        dst_mc.statuses.push(*st);
+                    }
+                }
+                for (vec_name, other_vc) in &other_mc.vectors {
+                    if dst_mc.vectors.len() >= crate::model::MAX_ENDPOINT_VECTORS_PER_METHOD
+                        && !dst_mc.vectors.contains_key(vec_name)
+                    {
+                        continue;
+                    }
+                    let dst_vc = dst_mc.vectors.entry(vec_name.clone()).or_default();
+                    for (role_name, other_out) in &other_vc.roles {
+                        if dst_vc.roles.len() >= crate::model::MAX_ENDPOINT_ROLES_PER_VECTOR
+                            && !dst_vc.roles.contains_key(role_name)
+                        {
+                            continue;
+                        }
+                        match dst_vc.roles.get_mut(role_name) {
+                            None => {
+                                dst_vc.roles.insert(role_name.clone(), other_out.clone());
+                            }
+                            Some(dst_out) => {
+                                if dst_out.signal == crate::model::EndpointSignal::Discovered
+                                    && other_out.signal != crate::model::EndpointSignal::Discovered
+                                {
+                                    *dst_out = other_out.clone();
+                                } else if other_out.signal
+                                    != crate::model::EndpointSignal::Discovered
+                                {
+                                    dst_out.request_count = dst_out
+                                        .request_count
+                                        .saturating_add(other_out.request_count);
+                                    dst_out.on_wire |= other_out.on_wire;
+                                    if other_out.signal == crate::model::EndpointSignal::Allowed
+                                        || dst_out.status.is_none()
+                                    {
+                                        dst_out.signal = other_out.signal;
+                                        dst_out.status = other_out.status;
+                                        if other_out.artifact_hash.is_some() {
+                                            dst_out.artifact_hash = other_out.artifact_hash.clone();
+                                        }
+                                    }
+                                    dst_out.last_seen_revision = dst_out
+                                        .last_seen_revision
+                                        .max(other_out.last_seen_revision);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        merged
+    }
+
+    fn effective_endpoint_nodes(&self, focus: Option<&str>) -> Vec<EndpointCoverageNode> {
+        let consolidated = self.consolidated_host_set();
+        let globally_probed_templates: BTreeSet<&str> = self
+            .endpoints
+            .values()
+            .filter(|n| n.probed())
+            .map(|n| n.path_template.as_str())
+            .collect();
+        let globally_probed_methods: BTreeSet<(&str, &str)> = self
+            .endpoints
+            .values()
+            .flat_map(|n| {
+                n.methods.keys().filter_map(move |m| {
+                    n.method_probed(m)
+                        .then_some((n.path_template.as_str(), m.as_str()))
+                })
+            })
+            .collect();
+
+        if let Some(f) = focus {
+            let mut matched: Vec<EndpointCoverageNode> = Vec::new();
+            for node in self
+                .endpoints
+                .values()
+                .filter(|n| targets_match(&n.origin, f, &consolidated))
+            {
+                let mut copy = node.clone();
+                if copy.origins.is_empty() {
+                    copy.origins.push(copy.origin.clone());
+                }
+                // Strip static `Discovered`-only methods that were already probed on a companion
+                // in-scope origin so single-origin focus never nags about ghost SPA duplicates (`#87`).
+                if !node.probed() {
+                    copy.methods.retain(|m, _| {
+                        if m == EndpointCoverageNode::DISCOVERED_METHOD {
+                            !globally_probed_templates.contains(node.path_template.as_str())
+                        } else {
+                            !globally_probed_methods
+                                .contains(&(node.path_template.as_str(), m.as_str()))
+                        }
+                    });
+                    if copy.methods.is_empty() && copy.denied_attempts == 0 {
+                        continue;
+                    }
+                } else {
+                    copy.methods.retain(|m, _| {
+                        node.method_probed(m)
+                            || (m != EndpointCoverageNode::DISCOVERED_METHOD
+                                && !globally_probed_methods
+                                    .contains(&(node.path_template.as_str(), m.as_str())))
+                    });
+                }
+                matched.push(copy);
+            }
+            matched
+        } else {
+            let mut groups: BTreeMap<&str, Vec<&EndpointCoverageNode>> = BTreeMap::new();
+            for node in self.endpoints.values() {
+                groups
+                    .entry(node.path_template.as_str())
+                    .or_default()
+                    .push(node);
+            }
+            groups
+                .into_values()
+                .map(|g| Self::merge_endpoint_group(&g))
+                .collect()
+        }
+    }
+
     /// Compact coverage brief for planner prompts. Built with no tokens: what is
     /// known but never requested, and what has only ever been exercised under one
     /// identity (so a cross-role comparison was never made). Empty when nothing is
     /// tracked for `focus`.
     pub fn endpoint_coverage_brief(&self, focus: Option<&str>) -> String {
-        let consolidated = self.consolidated_host_set();
-        let in_focus = |origin: &str| focus.is_none_or(|f| targets_match(origin, f, &consolidated));
-        let nodes: Vec<&EndpointCoverageNode> = self
-            .endpoints
-            .values()
-            .filter(|node| in_focus(&node.origin))
-            .collect();
+        let nodes = self.effective_endpoint_nodes(focus);
         if nodes.is_empty() {
             return String::new();
         }
-        let mut unprobed: Vec<&EndpointCoverageNode> = nodes
+        let mut unprobed_templates: Vec<String> = nodes
             .iter()
-            .copied()
             .filter(|node| node.unprobed())
+            .map(|node| node.path_template.clone())
             .collect();
-        unprobed.sort_by(|a, b| a.path_template.cmp(&b.path_template));
+        unprobed_templates.sort();
+        unprobed_templates.dedup();
         let mut unprobed_methods: Vec<(u8, String)> = nodes
             .iter()
-            .copied()
             .flat_map(|node| {
                 node.unprobed_methods().into_iter().map(move |method| {
                     // Prioritize state-changing write/delete methods ahead of read verbs.
@@ -1441,7 +1603,6 @@ impl CaseState {
         unprobed_methods.dedup();
         let mut singles: Vec<(String, &EndpointCoverageNode)> = nodes
             .iter()
-            .copied()
             .filter(|node| node.probed())
             .flat_map(|node| {
                 node.single_role_vectors()
@@ -1466,7 +1627,7 @@ impl CaseState {
         let mut lines = vec![format!(
             "[ENDPOINT COVERAGE — {} endpoints tracked · {} never requested · {} single-identity only · {denied} refused attempt(s)]",
             nodes.len(),
-            unprobed.len(),
+            unprobed_templates.len(),
             singles.len()
         )];
         if !unprobed_methods.is_empty() {
@@ -1486,13 +1647,9 @@ impl CaseState {
                 }
             ));
         }
-        if !unprobed.is_empty() {
-            let listed: Vec<String> = unprobed
-                .iter()
-                .take(16)
-                .map(|node| node.path_template.clone())
-                .collect();
-            let extra = unprobed.len().saturating_sub(listed.len());
+        if !unprobed_templates.is_empty() {
+            let listed: Vec<String> = unprobed_templates.iter().take(16).cloned().collect();
+            let extra = unprobed_templates.len().saturating_sub(listed.len());
             lines.push(format!(
                 "Never requested (known from bundles/route lists): {}{}",
                 listed.join(" · "),
@@ -1537,21 +1694,18 @@ impl CaseState {
     /// Paged, filtered view of the endpoint coverage ledger for the console and
     /// `read_endpoint_coverage`.
     pub fn endpoint_coverage_view(&self, filter: &EndpointCoverageFilter) -> EndpointCoverageView {
-        let consolidated = self.consolidated_host_set();
-        let mut nodes: Vec<EndpointCoverageNode> = self
-            .endpoints
-            .values()
-            .filter(|node| {
-                filter
-                    .origin
-                    .as_deref()
-                    .is_none_or(|focus| targets_match(&node.origin, focus, &consolidated))
-            })
+        let base_nodes = self.effective_endpoint_nodes(filter.origin.as_deref());
+        let all_effective = if filter.origin.is_none() {
+            base_nodes.clone()
+        } else {
+            self.effective_endpoint_nodes(None)
+        };
+        let mut nodes: Vec<EndpointCoverageNode> = base_nodes
+            .into_iter()
             .filter(|node| !filter.unprobed_only || node.unprobed())
             .filter(|node| !filter.unprobed_methods_only || !node.unprobed_methods().is_empty())
             .filter(|node| !filter.single_role_only || (!node.single_role_vectors().is_empty()))
             .filter(|node| !filter.self_reported_only || node.self_reported_only())
-            .cloned()
             .collect();
         let matched_total = nodes.len();
         nodes.sort_by(|a, b| {
@@ -1564,24 +1718,26 @@ impl CaseState {
         } else {
             filter.limit.min(500)
         });
-        let all = self.endpoints.values();
         EndpointCoverageView {
             case_id: self.case_id.clone(),
             revision: self.revision,
-            total: self.endpoints.len(),
+            total: all_effective.len(),
             matched_total,
             dropped_nodes: self.endpoint_nodes_dropped,
-            unprobed: all.clone().filter(|node| node.unprobed()).count(),
-            unprobed_methods: all
-                .clone()
+            unprobed: all_effective.iter().filter(|node| node.unprobed()).count(),
+            unprobed_methods: all_effective
+                .iter()
                 .filter(|node| !node.unprobed_methods().is_empty())
                 .count(),
-            single_role: all
-                .clone()
+            single_role: all_effective
+                .iter()
                 .filter(|node| !node.single_role_vectors().is_empty())
                 .count(),
-            self_reported_only: all.clone().filter(|node| node.self_reported_only()).count(),
-            denied_attempts: all.map(|node| node.denied_attempts).sum(),
+            self_reported_only: all_effective
+                .iter()
+                .filter(|node| node.self_reported_only())
+                .count(),
+            denied_attempts: all_effective.iter().map(|node| node.denied_attempts).sum(),
             endpoints: nodes,
         }
     }

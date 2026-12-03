@@ -1061,6 +1061,8 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
             negative_control_headers: BTreeMap::new(),
             negative_control_body: None,
             negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
         }
         .validate()
         .is_ok()
@@ -2574,6 +2576,8 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
             negative_control_headers: BTreeMap::new(),
             negative_control_body: None,
             negative_control_must_not_contain: None,
+            object_id_location: None,
+            sentinel_object_id: None,
         },
         status: FindingStatus::Candidate,
         proposed_by: "worker-1".into(),
@@ -2898,6 +2902,8 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        object_id_location: None,
+        sentinel_object_id: None,
     };
     let s1_hash = spec_s1.canonical_hash();
     let mut spec_s2 = spec_s1.clone();
@@ -3996,6 +4002,8 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        object_id_location: None,
+        sentinel_object_id: None,
     };
     let mk_finding = |id: &str,
                       target: &str,
@@ -4405,5 +4413,203 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
     assert_eq!(
         *replayed, *cas_st,
         "full replay of all #84 finding/instance events must match live state byte-for-byte"
+    );
+}
+
+#[test]
+fn issue_87_object_id_slot_shape_and_cross_origin_coverage_aggregation() {
+    use crate::model::{
+        EndpointCoverageNode, EndpointObservation, EndpointSignal, ResolvedObjectIdSlot,
+        endpoint_path_template, resolve_url_object_id_slot, rewrite_url_object_id,
+        sentinel_matches_id_shape, synthesize_sentinel_for_id,
+    };
+    use crate::projection::EndpointCoverageFilter;
+
+    // 1. Slot resolution across path index, negative index, template, and query parameter.
+    let u = "https://api.acme.test/v1/orgs/37ca6f98-90b9-47d9-86c4-4a49c3da1c32/members?projectId=65f1a2b3c4d5e6f708192a3b&limit=10";
+    let (s_path, orig_uuid) = resolve_url_object_id_slot(u, "path:2").unwrap();
+    assert_eq!(s_path, ResolvedObjectIdSlot::PathSegment(2));
+    assert_eq!(orig_uuid, "37ca6f98-90b9-47d9-86c4-4a49c3da1c32");
+
+    let (s_tpl, _) = resolve_url_object_id_slot(u, "/v1/orgs/{id}/members").unwrap();
+    assert_eq!(s_tpl, ResolvedObjectIdSlot::PathSegment(2));
+
+    let (s_query, orig_oid) = resolve_url_object_id_slot(u, "query:projectId").unwrap();
+    assert_eq!(
+        s_query,
+        ResolvedObjectIdSlot::QueryParam("projectId".into())
+    );
+    assert_eq!(orig_oid, "65f1a2b3c4d5e6f708192a3b");
+
+    // 2. Strict shape matching + per-run random sentinel synthesis across UUID, INT4, 24-hex ObjectId, ULID, and prefixed IDs.
+    let entropy = [
+        0x5a, 0x19, 0xc3, 0x77, 0x42, 0x8e, 0x11, 0xd0, 0x3b, 0x9f, 0x64, 0x2c, 0xe8, 0x05, 0x71,
+        0xae,
+    ];
+    for sample in [
+        "37ca6f98-90b9-47d9-86c4-4a49c3da1c32",
+        "42",
+        "65f1a2b3c4d5e6f708192a3b",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "org_37ca6f9890b947d986c44a49",
+    ] {
+        let syn = synthesize_sentinel_for_id(sample, &entropy);
+        assert_ne!(syn, sample);
+        assert!(
+            sentinel_matches_id_shape(sample, &syn),
+            "synthesized sentinel '{syn}' must match shape of '{sample}'"
+        );
+    }
+    assert!(
+        !sentinel_matches_id_shape("37ca6f98-90b9-47d9-86c4-4a49c3da1c32", "not-a-uuid"),
+        "malformed sentinel must be rejected so type validators cannot cause false Verified"
+    );
+    assert!(
+        !sentinel_matches_id_shape("42", "99999999999999"),
+        "INT4 original must reject overflowing BIGINT sentinel"
+    );
+    let rewritten_q = rewrite_url_object_id(u, &s_query, "65f1a2b3c4d5e6f708192a99").unwrap();
+    assert!(rewritten_q.contains("projectId=65f1a2b3c4d5e6f708192a99"));
+    assert!(rewritten_q.contains("limit=10"));
+
+    // 3. Cross-origin EndpointCoverageView & brief aggregation (#87 Acceptance Test 4).
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path());
+    let fe = "http://127.0.0.1:18080";
+    let api = "http://127.0.0.1:3333";
+    store
+        .open_case(
+            "case-87-cov",
+            "cross-origin coverage dedup test",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: fe.into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: api.into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+
+    let mk_obs = |orig: &str,
+                  method: &str,
+                  path: &str,
+                  status: Option<u16>,
+                  sig: EndpointSignal,
+                  on_wire: bool| {
+        EndpointObservation {
+            method: method.into(),
+            origin: orig.into(),
+            path: path.into(),
+            path_template: endpoint_path_template(path),
+            role: if on_wire {
+                "user_a".into()
+            } else {
+                "none".into()
+            },
+            vector: String::new(),
+            status,
+            signal: sig,
+            content_type: None,
+            body_len: 0,
+            actor: ActorRole::Worker,
+            execution_id: None,
+            artifact_hash: None,
+            intent_id: None,
+            on_wire,
+            observed_at_ms: 1,
+        }
+    };
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![
+                    mk_obs(
+                        fe,
+                        "DELETE",
+                        "/v1/projects/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                    mk_obs(
+                        api,
+                        "DELETE",
+                        "/v1/projects/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                    mk_obs(
+                        fe,
+                        EndpointCoverageNode::DISCOVERED_METHOD,
+                        "/v1/projects/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                ],
+                source: "discovered".into(),
+            },
+        )
+        .unwrap();
+
+    let st1 = store.read_arc().unwrap();
+    let view1 = st1.endpoint_coverage_view(&EndpointCoverageFilter::default());
+    assert_eq!(
+        view1.total, 1,
+        "shared template across FE + API must aggregate into 1 row"
+    );
+    assert_eq!(view1.unprobed, 1);
+    assert_eq!(view1.unprobed_methods, 1);
+    assert_eq!(
+        view1.endpoints[0].origins,
+        vec![fe.to_string(), api.to_string()]
+    );
+
+    // Probe DELETE /v1/projects/<id> on companion API origin -> clears unprobed across both!
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![mk_obs(
+                    api,
+                    "DELETE",
+                    "/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2",
+                    Some(403),
+                    EndpointSignal::AuthWall,
+                    true,
+                )],
+                source: "runtime".into(),
+            },
+        )
+        .unwrap();
+
+    let st2 = store.read_arc().unwrap();
+    let view2 = st2.endpoint_coverage_view(&EndpointCoverageFilter::default());
+    assert_eq!(view2.total, 1);
+    assert_eq!(
+        view2.unprobed, 0,
+        "companion probe must clear unprobed count"
+    );
+    assert_eq!(
+        view2.unprobed_methods, 0,
+        "companion probe must clear unprobed_methods count"
+    );
+    assert!(
+        !st2.endpoint_coverage_brief(None)
+            .contains("Never requested")
+    );
+    assert!(
+        !st2.endpoint_coverage_brief(Some(fe))
+            .contains("/v1/projects/{id}"),
+        "frontend-focused brief must not nag about ghost contract already probed on companion API"
     );
 }

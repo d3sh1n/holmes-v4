@@ -40,8 +40,8 @@ const MAX_READ_BYTES: usize = 512 * 1024;
 const MAX_HTTP_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 /// Bounded streaming capture allowance for `GET *.js`/`*.mjs` frontend bundles so modern
 /// Webpack/Next.js dev bundles (where `node_modules/` precedes app modules) are not truncated
-/// right before `./pages/` and `./utils/` (`#86`), while all other HTTP responses stay at 2 MiB.
-const MAX_JS_BUNDLE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+/// right before `./pages/` and `./utils/` (`#86`, `#87`), while all other HTTP responses stay at 2 MiB.
+const MAX_JS_BUNDLE_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_SEARCH_HITS_PER_LINE: usize = 6;
@@ -1566,8 +1566,13 @@ impl RuntimeBroker {
                     path_lc.ends_with(".js") || path_lc.ends_with(".mjs")
                 }
                 && resp_headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("content-type")
-                        && v.to_ascii_lowercase().contains("javascript")
+                    if !k.eq_ignore_ascii_case("content-type") {
+                        return false;
+                    }
+                    let ct = v.to_ascii_lowercase();
+                    ct.contains("javascript")
+                        || ct.contains("ecmascript")
+                        || ct.starts_with("text/plain")
                 });
             let capture_limit = if is_js_bundle {
                 MAX_JS_BUNDLE_CAPTURE_BYTES
@@ -2712,6 +2717,8 @@ impl RuntimeBroker {
                 negative_control_headers,
                 negative_control_body,
                 negative_control_must_not_contain,
+                object_id_location,
+                sentinel_object_id,
             } => {
                 let mut pos = match self
                     .http_request(
@@ -2900,22 +2907,42 @@ impl RuntimeBroker {
                     );
                 }
 
-                // Truth Gate #2 (#85): BrokenAccessControl / PrivilegeEscalation cannot be proven
-                // by an error-status (`>= 400`) response (e.g. a shared downstream SDK 401/500
-                // emitted before/without enforcing path `:id` ownership).
-                if ok
-                    && matches!(
-                        finding.class,
-                        holmes_kernel::FindingClass::BrokenAccessControl
-                            | holmes_kernel::FindingClass::PrivilegeEscalation
-                    )
-                    && pos.status >= 400
-                {
-                    ok = false;
-                    notes.push(format!(
-                        "falsified: {:?} http_replay returned error status {} (must prove successful unauthorized data read or state change, not a shared 4xx/5xx error)",
-                        finding.class, pos.status
-                    ));
+                // Truth Gate #2 (#85 / #87): Gate A for BrokenAccessControl / PrivilegeEscalation
+                // when `pos.status >= 400`. Unqualified error responses (e.g. shared downstream SDK
+                // 401/500 or router 404/405) are Falsified; error-differential auth-middleware
+                // bypasses are allowed ONLY when `negative_control_url` is declared and ALL 4
+                // differential assertions hold.
+                let is_bac_or_pe = matches!(
+                    finding.class,
+                    holmes_kernel::FindingClass::BrokenAccessControl
+                        | holmes_kernel::FindingClass::PrivilegeEscalation
+                );
+                let has_declared_neg_url = negative_control_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let is_error_diff_mode = is_bac_or_pe && pos.status >= 400;
+                if ok && is_error_diff_mode {
+                    if !has_declared_neg_url {
+                        ok = false;
+                        notes.push(format!(
+                            "falsified: {:?} http_replay returned error status {} (must prove 2xx/3xx unauthorized access or supply negative_control_url for business-4xx differential)",
+                            finding.class, pos.status
+                        ));
+                    } else if !(400..500).contains(&pos.status)
+                        || matches!(pos.status, 401 | 403 | 404 | 405 | 429)
+                    {
+                        ok = false;
+                        notes.push(format!(
+                            "falsified: {:?} http_replay returned error status {} (error-differential proof requires business-layer 4xx positive status excluding 401/403/404/405/429 and 5xx)",
+                            finding.class, pos.status
+                        ));
+                    } else if !has_positive_needle {
+                        ok = false;
+                        notes.push(format!(
+                            "falsified: {:?} http_replay returned error status {} without non-empty expect_body_contains business-error signature",
+                            finding.class, pos.status
+                        ));
+                    }
                 }
 
                 // Reflected/HTTP CrossSiteScripting contract: JSON / plain-text responses and
@@ -2981,7 +3008,12 @@ impl RuntimeBroker {
                     notes.push(format!("falsified by SPA Soft-404 guard: {s404}"));
                 }
 
-                if ok && let Some(neg_url) = negative_control_url {
+                if ok
+                    && let Some(neg_url) = negative_control_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
                     let neg_method = negative_control_method
                         .clone()
                         .unwrap_or_else(|| method.clone());
@@ -2989,12 +3021,11 @@ impl RuntimeBroker {
                         .clone()
                         .or_else(|| if neg_url == url { body.clone() } else { None });
                     let neg = match self
-                        .http_request(
-                            ActorRole::Verifier,
+                        .execute_verification_control_probe(
                             verifier_id,
                             HttpProbeRequest {
                                 method: neg_method.clone(),
-                                url: neg_url.clone(),
+                                url: neg_url.to_string(),
                                 headers: negative_control_headers.clone(),
                                 body: neg_body,
                                 timeout_secs: Some(30),
@@ -3007,23 +3038,22 @@ impl RuntimeBroker {
                         .await
                     {
                         Ok(resp) => resp,
-                        Err(err) => match verification_not_executed_reason(&err) {
-                            Some(why) => {
-                                return self.record_inconclusive_receipt(
-                                    verifier_id,
-                                    verifier_model,
-                                    finding_id,
-                                    Some(spec_hash),
-                                    format!("negative control was not executed: {why}"),
-                                    serde_json::json!({
-                                        "kind": "http_replay",
-                                        "status": "inconclusive_not_executed",
-                                        "reason": why,
-                                    }),
-                                );
-                            }
-                            None => return Err(err),
-                        },
+                        Err(why) => {
+                            return self.record_inconclusive_receipt(
+                                verifier_id,
+                                verifier_model,
+                                finding_id,
+                                Some(spec_hash),
+                                format!("negative control was not executed: {why}"),
+                                serde_json::json!({
+                                    "kind": "http_replay",
+                                    "status": "inconclusive_not_executed",
+                                    "negative_control_status": "not_executed",
+                                    "reason": why,
+                                    "notes": notes,
+                                }),
+                            );
+                        }
                     };
                     let neg_full_body = self
                         .load_captured_json_str(&neg.artifact_hash, "/response/body")
@@ -3040,12 +3070,27 @@ impl RuntimeBroker {
                             "negative control unexpectedly contained '{forbidden}'"
                         ));
                     }
+                    if ok && is_error_diff_mode {
+                        if !matches!(neg.status, 401 | 403) || neg.status == pos.status {
+                            ok = false;
+                            notes.push(format!(
+                                "falsified: error-differential negative control must return auth-denial 401/403 != pos.status ({}), got neg.status={}",
+                                pos.status, neg.status
+                            ));
+                        }
+                        if let Some(needle) = expect_body_contains
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            && neg_full_body.contains(needle)
+                        {
+                            ok = false;
+                            notes.push(format!(
+                                "falsified: negative control also contained positive business-error needle '{needle}'"
+                            ));
+                        }
+                    }
                 } else if ok
-                    && matches!(
-                        finding.class,
-                        holmes_kernel::FindingClass::BrokenAccessControl
-                            | holmes_kernel::FindingClass::PrivilegeEscalation
-                    )
+                    && is_bac_or_pe
                     && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
                     && headers.keys().any(|k| is_credential_header_name(k))
                 {
@@ -3054,9 +3099,8 @@ impl RuntimeBroker {
                         .filter(|(k, _)| !is_credential_header_name(k))
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
-                    if let Ok(anon_resp) = self
-                        .http_request(
-                            ActorRole::Verifier,
+                    let anon_resp = match self
+                        .execute_verification_control_probe(
                             verifier_id,
                             HttpProbeRequest {
                                 method: method.clone(),
@@ -3072,74 +3116,200 @@ impl RuntimeBroker {
                         )
                         .await
                     {
-                        let anon_body = self
-                            .load_captured_json_str(&anon_resp.artifact_hash, "/response/body")
-                            .unwrap_or_else(|| anon_resp.body_preview.clone());
-                        let same_needle = expect_body_contains
-                            .as_deref()
-                            .is_some_and(|n| anon_body.contains(n));
-                        if (200..300).contains(&anon_resp.status)
-                            && same_needle
-                            && anon_body.len().abs_diff(pos_full_body.len()) <= 16
-                        {
-                            ok = false;
-                            notes.push(format!(
-                                "falsified: unauthenticated baseline returned identical {} response (len={}; public resource, not BrokenAccessControl)",
-                                anon_resp.status,
-                                anon_body.len()
-                            ));
+                        Ok(resp) => resp,
+                        Err(why) => {
+                            return self.record_inconclusive_receipt(
+                                verifier_id,
+                                verifier_model,
+                                finding_id,
+                                Some(spec_hash),
+                                format!("unauthenticated baseline control was not executed: {why}"),
+                                serde_json::json!({
+                                    "kind": "http_replay",
+                                    "status": "inconclusive_not_executed",
+                                    "anon_baseline_status": "not_executed",
+                                    "reason": why,
+                                    "notes": notes,
+                                }),
+                            );
                         }
+                    };
+                    let anon_body = self
+                        .load_captured_json_str(&anon_resp.artifact_hash, "/response/body")
+                        .unwrap_or_else(|| anon_resp.body_preview.clone());
+                    let same_as_pos = match expect_body_contains
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(n) => anon_body.contains(n),
+                        None => {
+                            anon_body == pos_full_body
+                                && anon_body.len().abs_diff(pos_full_body.len()) <= 16
+                        }
+                    };
+                    if (200..300).contains(&anon_resp.status) && same_as_pos {
+                        ok = false;
+                        notes.push(format!(
+                            "falsified: unauthenticated baseline returned matching {} response (len={}; public resource, not BrokenAccessControl)",
+                            anon_resp.status,
+                            anon_body.len()
+                        ));
                     }
                 }
-                // Truth Gate #2 (#85): Ignored-path-ID sentinel control for authenticated
-                // idempotent GET/HEAD BrokenAccessControl claims. Scoped specifically to
-                // BrokenAccessControl (not vertical PrivilegeEscalation against caller's own
-                // tenant admin route): if replacing the path object ID with a synthetic
-                // non-existent sentinel returns the exact same 2xx response under the same
-                // credentials, the handler ignores the path ID (e.g. reads `ctx.state.orgId`).
+                // Truth Gate #2 (#85 / #87): Gate B ignored-object-ID sentinel control for
+                // idempotent GET/HEAD BrokenAccessControl (and object-scoped PrivilegeEscalation)
+                // claims. Declaration-first: uses `object_id_location` + shape-validated/random
+                // `sentinel_object_id` and `expect_body_contains` needle without length-diff bypass;
+                // never swallows transport/policy errors as Verified.
+                let has_declared_id_slot = object_id_location
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let gate_b_class_eligible = finding.class
+                    == holmes_kernel::FindingClass::BrokenAccessControl
+                    || (finding.class == holmes_kernel::FindingClass::PrivilegeEscalation
+                        && (is_error_diff_mode || has_declared_id_slot));
+                let gate_b_status_eligible = (200..300).contains(&pos.status) || is_error_diff_mode;
                 if ok
-                    && finding.class == holmes_kernel::FindingClass::BrokenAccessControl
+                    && gate_b_class_eligible
                     && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
-                    && (200..300).contains(&pos.status)
-                    && headers.keys().any(|k| is_credential_header_name(k))
-                    && let Some(sentinel_url) = substitute_sentinel_object_id(url)
-                    && negative_control_url.as_deref() != Some(sentinel_url.as_str())
+                    && gate_b_status_eligible
                 {
-                    if let Ok(sentinel_resp) = self
-                        .http_request(
-                            ActorRole::Verifier,
-                            verifier_id,
-                            HttpProbeRequest {
-                                method: method.clone(),
-                                url: sentinel_url,
-                                headers: headers.clone(),
-                                body: body.clone(),
-                                timeout_secs: Some(20),
-                                intent_id: None,
-                                session_slot: None,
-                                follow_redirects: false,
-                                auth_role: None,
-                            },
-                        )
-                        .await
+                    let entropy = *Uuid::new_v4().as_bytes();
+                    let resolved_sentinel: Option<(String, String, &'static str)> = if let Some(
+                        loc,
+                    ) =
+                        object_id_location
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                     {
+                        match holmes_kernel::resolve_url_object_id_slot(url, loc) {
+                            Ok((slot, orig_id)) => {
+                                let chosen_id = match sentinel_object_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(explicit)
+                                        if holmes_kernel::sentinel_matches_id_shape(
+                                            &orig_id, explicit,
+                                        ) =>
+                                    {
+                                        explicit.to_string()
+                                    }
+                                    Some(_) => {
+                                        notes.push(
+                                                "sentinel_object_id did not match original ID shape; substituted shape-preserving random sentinel"
+                                                    .into(),
+                                            );
+                                        holmes_kernel::synthesize_sentinel_for_id(
+                                            &orig_id, &entropy,
+                                        )
+                                    }
+                                    None => holmes_kernel::synthesize_sentinel_for_id(
+                                        &orig_id, &entropy,
+                                    ),
+                                };
+                                let slot_label = match slot {
+                                    holmes_kernel::ResolvedObjectIdSlot::PathSegment(_) => "path",
+                                    holmes_kernel::ResolvedObjectIdSlot::QueryParam(_) => "query",
+                                };
+                                holmes_kernel::rewrite_url_object_id(url, &slot, &chosen_id)
+                                    .map(|u| (u, chosen_id, slot_label))
+                            }
+                            Err(err) => {
+                                ok = false;
+                                notes.push(format!(
+                                    "falsified: invalid declared object_id_location: {err}"
+                                ));
+                                None
+                            }
+                        }
+                    } else {
+                        holmes_kernel::substitute_fallback_random_sentinel_url(url, &entropy)
+                            .map(|(u, sid)| (u, sid, "path"))
+                    };
+
+                    if ok
+                        && let Some((sentinel_url, sentinel_id, slot_label)) = resolved_sentinel
+                        && negative_control_url.as_deref() != Some(sentinel_url.as_str())
+                    {
+                        let sentinel_resp = match self
+                            .execute_verification_control_probe(
+                                verifier_id,
+                                HttpProbeRequest {
+                                    method: method.clone(),
+                                    url: sentinel_url.clone(),
+                                    headers: headers.clone(),
+                                    body: body.clone(),
+                                    timeout_secs: Some(20),
+                                    intent_id: None,
+                                    session_slot: None,
+                                    follow_redirects: false,
+                                    auth_role: None,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(resp) => resp,
+                            Err(why) => {
+                                return self.record_inconclusive_receipt(
+                                    verifier_id,
+                                    verifier_model,
+                                    finding_id,
+                                    Some(spec_hash),
+                                    format!("Gate B sentinel control was not executed: {why}"),
+                                    serde_json::json!({
+                                        "kind": "http_replay",
+                                        "status": "inconclusive_not_executed",
+                                        "sentinel_status": "not_executed",
+                                        "sentinel_url": sentinel_url,
+                                        "reason": why,
+                                        "notes": notes,
+                                    }),
+                                );
+                            }
+                        };
                         let sentinel_body = self
                             .load_captured_json_str(&sentinel_resp.artifact_hash, "/response/body")
                             .unwrap_or_else(|| sentinel_resp.body_preview.clone());
-                        let same_content = match expect_body_contains.as_deref() {
-                            Some(n) if !n.trim().is_empty() => sentinel_body.contains(n),
-                            _ => sentinel_body == pos_full_body,
-                        };
-                        if sentinel_resp.status == pos.status
-                            && same_content
-                            && sentinel_body.len().abs_diff(pos_full_body.len()) <= 16
+                        notes.push(format!(
+                            "sentinel_control ({slot_label}={sentinel_id}) status={}",
+                            sentinel_resp.status
+                        ));
+                        match expect_body_contains
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
                         {
-                            ok = false;
-                            notes.push(format!(
-                                "falsified: handler ignored path object identifier (non-existent sentinel ID returned identical {} response, len={})",
-                                sentinel_resp.status,
-                                sentinel_body.len()
-                            ));
+                            Some(needle) => {
+                                if sentinel_resp.status == pos.status
+                                    && sentinel_body.contains(needle)
+                                {
+                                    ok = false;
+                                    notes.push(format!(
+                                        "falsified: handler ignored {slot_label} object identifier (non-existent sentinel '{sentinel_id}' returned {} response still containing declared needle, len={})",
+                                        sentinel_resp.status,
+                                        sentinel_body.len()
+                                    ));
+                                }
+                            }
+                            None => {
+                                notes.push(
+                                    "hint: declare a victim-specific expect_body_contains needle instead of relying on body-length fallback"
+                                        .into(),
+                                );
+                                if sentinel_resp.status == pos.status
+                                    && sentinel_body == pos_full_body
+                                    && sentinel_body.len().abs_diff(pos_full_body.len()) <= 16
+                                {
+                                    ok = false;
+                                    notes.push(format!(
+                                        "falsified: handler ignored {slot_label} object identifier (non-existent sentinel '{sentinel_id}' returned identical {} response, len={})",
+                                        sentinel_resp.status,
+                                        sentinel_body.len()
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -5464,50 +5634,32 @@ pub fn normalize_workspace_rel_path(spec: &str) -> &str {
     if s == "." { "" } else { s }
 }
 
-/// Replace the last concrete UUID or pure-numeric object-identifier path segment in `raw_url`
-/// with a synthetic non-existent sentinel ID for Truth Gate #2 ignored-path-ID verification (`#85`).
-/// Never rewrites version prefixes like `v1` or non-ID route words.
-pub(crate) fn substitute_sentinel_object_id(raw_url: &str) -> Option<String> {
-    let mut parsed = Url::parse(raw_url).ok()?;
-    let segments: Vec<String> = parsed.path_segments()?.map(ToOwned::to_owned).collect();
-    let mut replaced_idx = None;
-    let mut replacement = String::new();
-    for (idx, seg) in segments.iter().enumerate().rev() {
-        let bytes = seg.as_bytes();
-        let is_uuid = bytes.len() == 36
-            && bytes.iter().filter(|b| **b == b'-').count() == 4
-            && bytes.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-');
-        let is_numeric_id = !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit());
-        if is_uuid {
-            let sentinel = if seg.eq_ignore_ascii_case("00000000-0000-4000-8000-00000000dead") {
-                "00000000-0000-4000-8000-00000000beef"
-            } else {
-                "00000000-0000-4000-8000-00000000dead"
-            };
-            replaced_idx = Some(idx);
-            replacement = sentinel.to_string();
-            break;
-        }
-        if is_numeric_id {
-            let sentinel = if seg == "999999991" {
-                "999999992"
-            } else {
-                "999999991"
-            };
-            replaced_idx = Some(idx);
-            replacement = sentinel.to_string();
-            break;
+impl RuntimeBroker {
+    /// Execute a Truth Gate #2 control probe (`negative_control`, unauthenticated baseline, or
+    /// Gate B sentinel) with 1 retry on transient transport errors and zero silent fail-open (`#87`).
+    async fn execute_verification_control_probe(
+        &self,
+        verifier_id: &str,
+        req: HttpProbeRequest,
+    ) -> std::result::Result<HttpProbeResponse, String> {
+        match self
+            .http_request(ActorRole::Verifier, verifier_id, req.clone())
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(RuntimeError::Http(_)) | Err(RuntimeError::Io(_)) => {
+                match self
+                    .http_request(ActorRole::Verifier, verifier_id, req)
+                    .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(err) => Err(verification_not_executed_reason(&err)
+                        .unwrap_or_else(|| format!("transport error after 1 retry: {err}"))),
+                }
+            }
+            Err(err) => {
+                Err(verification_not_executed_reason(&err).unwrap_or_else(|| err.to_string()))
+            }
         }
     }
-    let idx = replaced_idx?;
-    let mut next_segments = segments;
-    next_segments[idx] = replacement;
-    let leading_slash = parsed.path().starts_with('/');
-    let mut new_path = next_segments.join("/");
-    if leading_slash && !new_path.starts_with('/') {
-        new_path.insert(0, '/');
-    }
-    parsed.set_path(&new_path);
-    let out = parsed.to_string();
-    (out != raw_url).then_some(out)
 }

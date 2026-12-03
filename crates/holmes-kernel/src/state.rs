@@ -1876,6 +1876,7 @@ impl CaseState {
                 EndpointCoverageNode {
                     key: key.clone(),
                     origin: obs.origin.clone(),
+                    origins: vec![obs.origin.clone()],
                     path_template: obs.path_template.clone(),
                     first_seen_revision: revision,
                     last_seen_revision: revision,

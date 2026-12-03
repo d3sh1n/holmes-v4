@@ -288,7 +288,11 @@ function EndpointRow({
           <span className="badge b-red">×{node.denied_attempts}</span>
         )}
       </td>
-      <td className="mono">{hostOf(node.origin)}</td>
+      <td className="mono">
+        {(node.origins && node.origins.length > 0 ? node.origins : [node.origin])
+          .map(hostOf)
+          .join(" · ")}
+      </td>
       <td className="mono" style={{ whiteSpace: "nowrap" }}>
         {Object.entries(node.methods)
           .filter(([method]) => method !== "*")

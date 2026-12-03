@@ -1547,6 +1547,8 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                     negative_control_headers: BTreeMap::new(),
                     negative_control_body: None,
                     negative_control_must_not_contain: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
                 },
                 status: FindingStatus::Candidate,
                 proposed_by: "worker-1".into(),
@@ -1607,6 +1609,8 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                     negative_control_headers: BTreeMap::new(),
                     negative_control_body: Some(r#"{"order_id":888}"#.into()),
                     negative_control_must_not_contain: Some("ceo@acme.com".into()),
+                    object_id_location: None,
+                    sentinel_object_id: None,
                 },
                 status: FindingStatus::Candidate,
                 proposed_by: "worker-1".into(),
@@ -2674,6 +2678,8 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        object_id_location: None,
+        sentinel_object_id: None,
     };
     let v_hash = spec.canonical_hash();
     store_a
@@ -3317,6 +3323,8 @@ async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_gua
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        object_id_location: None,
+        sentinel_object_id: None,
     };
     let v_hash = v_spec.canonical_hash();
     store_a
@@ -3770,6 +3778,8 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        object_id_location: None,
+        sentinel_object_id: None,
     };
     store
         .propose_finding(
@@ -3834,6 +3844,8 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
         negative_control_headers: BTreeMap::new(),
         negative_control_body: None,
         negative_control_must_not_contain: None,
+        object_id_location: None,
+        sentinel_object_id: None,
     };
     store
         .append_finding_instance(
