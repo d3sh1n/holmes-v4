@@ -201,6 +201,8 @@ impl ToolExecutor {
                         | "fs_search"
                         | "crystallize_tool"
                         | "run_crystallized_tool"
+                        | "web_search"
+                        | "web_fetch"
                 ) && !d.name.starts_with("mcp__")
             })
             .collect::<Vec<_>>();
@@ -234,6 +236,8 @@ impl ToolExecutor {
                 | "fs_search"
                 | "crystallize_tool"
                 | "run_crystallized_tool"
+                | "web_search"
+                | "web_fetch"
         ) || name.starts_with("mcp__")
         {
             return ToolExecutionOutput {
@@ -1104,8 +1108,30 @@ impl ToolExecutor {
             version: opt_str(&args, "version"),
             cve_id: None,
         };
+        let mut effective_query = query.clone();
+        let query_lc = query.to_ascii_lowercase();
+        let mut extra_coords: Vec<&str> = Vec::new();
+        for part in [
+            structured.ecosystem.as_deref(),
+            structured.package.as_deref(),
+            structured.version.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !query_lc.contains(&trimmed.to_ascii_lowercase()) {
+                extra_coords.push(trimmed);
+            }
+        }
+        if !extra_coords.is_empty() {
+            let suffix = format!(" ({})", extra_coords.join(" "));
+            if effective_query.len() + suffix.len() <= MAX_SEARCH_QUERY_BYTES {
+                effective_query.push_str(&suffix);
+            }
+        }
         let request = WebSearchRequest {
-            query,
+            query: effective_query,
             allowed_domains,
             include_x,
         };
@@ -1115,19 +1141,22 @@ impl ToolExecutor {
         for domain in &request.allowed_domains {
             fields.push(("allowed_domains", domain.as_str()));
         }
-        let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let started = now_ms();
-        let preview = format!(
-            "query={:?} ecosystem={:?} package={:?} version={:?} allowed_domains={:?} include_x={include_x}",
-            request.query,
-            structured.ecosystem,
-            structured.package,
-            structured.version,
-            request.allowed_domains
-        );
-        let Some(backend) = &self.web_intel else {
-            // No search-capable provider: the key-free OSV / GitHub Advisories / NVD channel,
-            // which admits and records itself.
+        let state = self
+            .broker
+            .store()
+            .read_arc()
+            .map_err(|e| format!("failed to read Case state: {e}"))?;
+        let is_bare_cve = holmes_runtime::cve_id_in(&query)
+            .is_some_and(|cve| query.trim().eq_ignore_ascii_case(&cve));
+        let prefer_structured_direct = !request.include_x
+            && request.allowed_domains.is_empty()
+            && state.policy.web_intel.allowed_domains.is_empty()
+            && state.policy.web_intel.excluded_domains.is_empty()
+            && (structured.route() == holmes_runtime::IntelRoute::Package || is_bare_cve);
+        if self.web_intel.is_none() || prefer_structured_direct {
+            // Either no search-capable provider is configured, or the caller supplied an exact
+            // `(ecosystem, package, version)` coordinate / bare CVE id with no custom domain/X
+            // filter — answer directly from OSV / GitHub Advisories / NVD.
             let value = self
                 .broker
                 .web_intel_free_key_search(
@@ -1140,14 +1169,19 @@ impl ToolExecutor {
                 .await
                 .map_err(|e| e.to_string())?;
             return Ok((wrap_intel(value), None));
-        };
-
-        let state = self
-            .broker
-            .store()
-            .read_arc()
-            .map_err(|e| format!("failed to read Case state: {e}"))?;
-        let (_state, local_hashes) = self.broker.web_search_admit(
+        }
+        let backend = self.web_intel.as_ref().expect("checked is_some");
+        let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let started = now_ms();
+        let preview = format!(
+            "query={:?} ecosystem={:?} package={:?} version={:?} allowed_domains={:?} include_x={include_x}",
+            request.query,
+            structured.ecosystem,
+            structured.package,
+            structured.version,
+            request.allowed_domains
+        );
+        let (state, local_hashes, _lease) = self.broker.web_search_admit(
             ctx.actor,
             &ctx.actor_id,
             &exec_id,
@@ -1169,10 +1203,13 @@ impl ToolExecutor {
                 &local_hashes,
                 ExecutionStatus::Denied,
                 &reason,
+                None,
             );
             return Err(reason);
         }
-        let outcome = backend.search(&request, &state.policy.web_intel).await;
+        let outcome = backend
+            .search_with_usage(&request, &state.policy.web_intel)
+            .await;
         match outcome {
             Ok(output) => {
                 let (citations, dropped) =
@@ -1217,7 +1254,7 @@ impl ToolExecutor {
                 payload["artifact_hash"] = json!(meta.hash);
                 Ok((wrap_intel(payload), None))
             }
-            Err(error) => {
+            Err((error, billed_usage)) => {
                 let status = match &error {
                     WebIntelError::Refused(_) => ExecutionStatus::Denied,
                     WebIntelError::Backend(_) => ExecutionStatus::Failed,
@@ -1232,6 +1269,7 @@ impl ToolExecutor {
                     &local_hashes,
                     status,
                     &error.to_string(),
+                    billed_usage,
                 );
                 Err(error.to_string())
             }
@@ -1323,6 +1361,32 @@ impl ToolExecutor {
                     )
                 })
                 .to_string(),
+                is_error: true,
+                proposed_finding_id: None,
+            };
+        }
+        if remote_tool != "browser_close"
+            && let Some(reason) = self.broker.web_intel_exec_gate_reason(&state, ctx.actor)
+        {
+            let _ = self.broker.store().record_execution(ExecutionRecord {
+                id: exec_id,
+                actor: ctx.actor,
+                actor_id: ctx.actor_id.clone(),
+                tool: format!("mcp__{server}__{remote_tool}"),
+                target: None,
+                args_preview: args.to_string().chars().take(400).collect(),
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: started,
+                finished_at_ms: Some(now_ms()),
+                intent_id: ctx.active_intent_id.clone(),
+                error: Some(reason.clone()),
+                endpoint: None,
+                intel_usage: None,
+            });
+            return ToolExecutionOutput {
+                content: json!({ "error": reason }).to_string(),
                 is_error: true,
                 proposed_finding_id: None,
             };

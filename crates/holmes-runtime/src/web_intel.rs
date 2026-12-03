@@ -153,16 +153,54 @@ impl GuardBuilder {
     }
 
     fn push_credential(&mut self, raw: &str) {
-        // Cookie-style values carry several secrets in one header.
-        let candidates: Vec<&str> = if raw.contains(';') || raw.contains('=') {
-            raw.split([';', '=']).map(str::trim).collect()
-        } else if let Some(last) = raw.split_whitespace().last() {
-            vec![last]
-        } else {
-            Vec::new()
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let add_tok = |out: &mut Vec<String>, tok: &str| {
+            let clean = tok.trim().trim_matches(['"', '\'']);
+            if !clean.is_empty() {
+                out.push(clean.to_string());
+                let unpadded = clean.trim_end_matches('=');
+                if unpadded.len() != clean.len() && !unpadded.is_empty() {
+                    out.push(unpadded.to_string());
+                }
+            }
         };
-        for candidate in candidates {
-            let candidate = candidate.trim().trim_matches(['"', '\'']);
+        let mut owned: Vec<String> = Vec::new();
+        if trimmed.contains(';') {
+            // Cookie / Set-Cookie header carrying several `name=value` attributes.
+            for part in trimmed.split(';') {
+                let part = part.trim();
+                if let Some((k, v)) = part.split_once('=') {
+                    add_tok(&mut owned, k);
+                    add_tok(&mut owned, v);
+                } else {
+                    add_tok(&mut owned, part);
+                }
+            }
+        } else if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace)
+            && !scheme.contains('=')
+            && !rest.trim().chars().any(char::is_whitespace)
+        {
+            // Authorization-style `<Scheme> <secret>` (including Base64 `Basic ...=` / `Bearer ...=`).
+            add_tok(&mut owned, rest);
+        } else if let Some((k, v)) = trimmed.split_once('=')
+            && !k.trim().is_empty()
+            && !v.trim_end_matches('=').is_empty()
+            && k.trim()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            // Single `name=value` pair (e.g. `sessionid=dXNlcjpzZWNyZXQ=`) as well as raw token.
+            add_tok(&mut owned, k);
+            add_tok(&mut owned, v);
+            add_tok(&mut owned, trimmed);
+        } else {
+            add_tok(&mut owned, trimmed);
+        }
+        for candidate in &owned {
+            let candidate = candidate.as_str();
             if candidate.len() < INTEL_GUARD_MIN_SECRET_BYTES
                 || candidate.chars().any(char::is_whitespace)
                 || candidate.contains("://")
@@ -460,26 +498,41 @@ fn canonical_name(value: &str) -> String {
         .collect()
 }
 
-/// `value` with every `%XX` sequence decoded. Decoding may split a UTF-8 sequence; the
+/// `value` with `%XX` sequences iteratively decoded (up to 3 passes so double-encoded names
+/// or credentials cannot slip past a single decode). Decoding may split a UTF-8 sequence; the
 /// result is only used for searching, so lossy conversion is fine.
 fn percent_decoded(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) =
-                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+    let once = |input: &str| -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(byte) =
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(byte);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
         }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let mut current = once(value);
+    for _ in 0..2 {
+        if !current.contains('%') {
+            break;
+        }
+        let next = once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    current
 }
 
 // ---------------------------------------------------------------------------
@@ -733,28 +786,63 @@ fn github_advisories(value: &Value) -> Vec<Value> {
     items
         .iter()
         .map(|advisory| {
-            let fixed: Vec<String> = advisory
-                .get("vulnerabilities")
-                .and_then(Value::as_array)
-                .map(|vs| {
-                    vs.iter()
-                        .filter_map(|v| {
-                            v.get("first_patched_version")?
-                                .get("identifier")?
-                                .as_str()
-                        })
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut fixed_set: BTreeSet<String> = BTreeSet::new();
+            if let Some(vs) = advisory.get("vulnerabilities").and_then(Value::as_array) {
+                for v in vs {
+                    if let Some(fpv) = v.get("first_patched_version")
+                        && let Some(ver) = fpv
+                            .as_str()
+                            .or_else(|| fpv.get("identifier").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        fixed_set.insert(ver.to_string());
+                    }
+                }
+            }
+            let mut aliases: Vec<String> = Vec::new();
+            let push_alias = |out: &mut Vec<String>, raw: &str| {
+                let trimmed = raw.trim();
+                if out.len() < 8 && !trimmed.is_empty() && !out.iter().any(|a| a == trimmed) {
+                    out.push(trimmed.to_string());
+                }
+            };
+            if let Some(cve_id) = advisory.get("cve_id").and_then(Value::as_str) {
+                push_alias(&mut aliases, cve_id);
+            }
+            if let Some(ids) = advisory.get("identifiers").and_then(Value::as_array) {
+                for item in ids {
+                    if let Some(s) = item
+                        .as_str()
+                        .or_else(|| item.get("value").and_then(Value::as_str))
+                    {
+                        push_alias(&mut aliases, s);
+                    }
+                    if aliases.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            aliases.truncate(8);
+            let mut refs = reference_urls(advisory.get("references"));
+            if let Some(html_url) = advisory
+                .get("html_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                && refs.len() < 8
+                && !refs.iter().any(|r| r == html_url)
+            {
+                refs.push(html_url.to_string());
+            }
             json!({
                 "id": advisory.get("ghsa_id").and_then(Value::as_str),
                 "source": "github",
-                "aliases": string_list(advisory.get("identifiers"), 8),
+                "aliases": aliases,
                 "summary": advisory.get("summary").and_then(Value::as_str).map(|s| clip_advisory_text(s, 600)),
                 "severity": advisory.get("severity").and_then(Value::as_str),
-                "fixed_versions": fixed,
-                "references": reference_urls(advisory.get("references")),
+                "fixed_versions": fixed_set.into_iter().collect::<Vec<_>>(),
+                "references": refs,
                 "published_at": advisory.get("published_at").and_then(Value::as_str),
             })
         })
@@ -1214,10 +1302,45 @@ impl RuntimeBroker {
 
     // -- web_search -----------------------------------------------------------
 
+    pub(crate) fn try_reserve_intel_budget(
+        &self,
+        kind: IntelBudgetKind,
+    ) -> std::result::Result<(Arc<CaseState>, IntelBudgetLease), String> {
+        let mut guard = self
+            .intel_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = self.store().read_arc().map_err(|e| e.to_string())?;
+        match kind {
+            IntelBudgetKind::Search => {
+                let max = state.policy.web_intel.max_searches_per_case;
+                if state.web_searches_used.saturating_add(guard.0) >= max {
+                    return Err(format!("per-Case web_search budget of {max} is exhausted"));
+                }
+                guard.0 = guard.0.saturating_add(1);
+            }
+            IntelBudgetKind::Fetch => {
+                let max = state.policy.web_intel.max_fetches_per_case;
+                if state.web_fetches_used.saturating_add(guard.1) >= max {
+                    return Err(format!("per-Case web_fetch budget of {max} is exhausted"));
+                }
+                guard.1 = guard.1.saturating_add(1);
+            }
+        }
+        Ok((
+            state,
+            IntelBudgetLease {
+                counters: std::sync::Arc::clone(self.intel_inflight()),
+                kind,
+            },
+        ))
+    }
+
     /// Admission for one `web_search` (any backend): policy opt-in, outbound guard over every
-    /// argument, per-Case budget. A refusal is recorded as a `Denied` execution before
-    /// anything leaves the host. `evidence_artifact_hash` is local bookkeeping only: it is
-    /// checked against the Case and written to the ledger, never read or sent.
+    /// argument, per-Case budget (including concurrent in-flight reservations). A refusal is
+    /// recorded as a `Denied` execution before anything leaves the host. `evidence_artifact_hash`
+    /// is local bookkeeping only: it is checked against the Case and written to the ledger,
+    /// never read or sent.
     #[allow(clippy::too_many_arguments)]
     pub fn web_search_admit(
         &self,
@@ -1228,10 +1351,10 @@ impl RuntimeBroker {
         fields: &[(&str, &str)],
         evidence_artifact_hash: Option<&str>,
         intent_id: Option<&str>,
-    ) -> std::result::Result<(Arc<CaseState>, Vec<String>), String> {
+    ) -> std::result::Result<(Arc<CaseState>, Vec<String>, IntelBudgetLease), String> {
         let state = self.ensure_runnable(actor).map_err(|e| e.to_string())?;
         let mut local_hashes = Vec::new();
-        let admitted = || -> std::result::Result<(), String> {
+        let admitted = || -> std::result::Result<(Arc<CaseState>, IntelBudgetLease), String> {
             if !state.policy.web_intel.enabled {
                 return Err(
                     "web_intel is disabled by Case policy; the Operator must enable BoundaryPolicy.web_intel first"
@@ -1239,12 +1362,6 @@ impl RuntimeBroker {
                 );
             }
             self.intel_guard_check(&state, fields)?;
-            if state.web_searches_used >= state.policy.web_intel.max_searches_per_case {
-                return Err(format!(
-                    "per-Case web_search budget of {} is exhausted",
-                    state.policy.web_intel.max_searches_per_case
-                ));
-            }
             if let Some(hash) = evidence_artifact_hash {
                 if !state.artifacts.contains_key(hash) {
                     return Err(format!(
@@ -1253,31 +1370,35 @@ impl RuntimeBroker {
                 }
                 local_hashes.push(hash.to_string());
             }
-            Ok(())
+            self.try_reserve_intel_budget(IntelBudgetKind::Search)
         }();
-        if let Err(reason) = admitted {
-            self.record_intel_execution(
-                actor,
-                actor_id,
-                exec_id,
-                now_ms(),
-                WEB_SEARCH_TOOL,
-                None,
-                args_preview,
-                ExecutionStatus::Denied,
-                None,
-                &[],
-                intent_id.map(str::to_string),
-                Some(reason.clone()),
-                None,
-            );
-            return Err(reason);
-        }
-        Ok((state, local_hashes))
+        let (fresh_state, lease) = match admitted {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.record_intel_execution(
+                    actor,
+                    actor_id,
+                    exec_id,
+                    now_ms(),
+                    WEB_SEARCH_TOOL,
+                    None,
+                    args_preview,
+                    ExecutionStatus::Denied,
+                    None,
+                    &[],
+                    intent_id.map(str::to_string),
+                    Some(reason.clone()),
+                    None,
+                );
+                return Err(reason);
+            }
+        };
+        Ok((fresh_state, local_hashes, lease))
     }
 
     /// Ledger entry for a `web_search` that was refused after admission (for example by a
-    /// backend's domain-filter contract) or that failed on the network.
+    /// backend's domain-filter contract) or that failed on the network. `usage` records any
+    /// upstream tokens/search calls already billed before the failure (e.g. `incomplete`).
     #[allow(clippy::too_many_arguments)]
     pub fn record_web_search_failure(
         &self,
@@ -1290,10 +1411,15 @@ impl RuntimeBroker {
         local_hashes: &[String],
         status: ExecutionStatus,
         reason: &str,
+        usage: Option<WebIntelUsage>,
     ) {
         if !matches!(status, ExecutionStatus::Denied | ExecutionStatus::Failed) {
             return;
         }
+        let clean_usage = usage.map(|mut u| {
+            u.derived_allowed_urls.clear();
+            u
+        });
         self.record_intel_execution(
             actor,
             actor_id,
@@ -1307,7 +1433,7 @@ impl RuntimeBroker {
             local_hashes,
             intent_id.map(str::to_string),
             Some(reason.to_string()),
-            None,
+            clean_usage,
         );
     }
 
@@ -1376,7 +1502,7 @@ impl RuntimeBroker {
         let exec_id = format!("exec-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let started = now_ms();
         let preview = query.preview();
-        let (_state, local_hashes) = match self.web_search_admit(
+        let (_state, local_hashes, _lease) = match self.web_search_admit(
             actor,
             actor_id,
             &exec_id,
@@ -1432,8 +1558,32 @@ impl RuntimeBroker {
                     &local_hashes,
                     ExecutionStatus::Failed,
                     &error.to_string(),
+                    None,
                 );
                 Err(error)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntelBudgetKind {
+    Search,
+    Fetch,
+}
+
+/// RAII reservation of one per-Case search or fetch slot while network I/O is in flight.
+pub struct IntelBudgetLease {
+    counters: std::sync::Arc<std::sync::Mutex<(u32, u32)>>,
+    kind: IntelBudgetKind,
+}
+
+impl Drop for IntelBudgetLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.counters.lock() {
+            match self.kind {
+                IntelBudgetKind::Search => guard.0 = guard.0.saturating_sub(1),
+                IntelBudgetKind::Fetch => guard.1 = guard.1.saturating_sub(1),
             }
         }
     }

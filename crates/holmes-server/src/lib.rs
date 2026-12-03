@@ -770,7 +770,7 @@ pub(crate) fn xai_search_provider(
 }
 
 /// The entry for `XAI_API_KEY`, from the environment; `None` when the key is unset or blank.
-fn xai_search_provider_from_env() -> Option<ProviderConfig> {
+pub fn xai_search_provider_from_env() -> Option<ProviderConfig> {
     let non_empty = |value: String| {
         let trimmed = value.trim().to_string();
         (!trimmed.is_empty()).then_some(trimmed)
@@ -786,7 +786,7 @@ fn xai_search_provider_from_env() -> Option<ProviderConfig> {
 
 /// Append `candidate` at the end of `providers`, so the first entry stays the main provider.
 /// An entry the operator saved under the same id is left exactly as it is.
-pub(crate) fn append_search_provider(
+pub fn append_search_provider(
     providers: &mut Vec<ProviderConfig>,
     candidate: Option<ProviderConfig>,
 ) {

@@ -374,16 +374,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
-            let store = CaseStore::new(case_dir);
+            let store = CaseStore::new(&case_dir);
+            let mut policy = BoundaryPolicy::default();
+            let mut resolved_prog_name: Option<String> = None;
+            if let Some(ref pid) = program_id {
+                let mut prog_roots = Vec::new();
+                if let Ok(custom_root) = std::env::var("HOLMES_ROOT")
+                    && !custom_root.trim().is_empty()
+                {
+                    prog_roots.push(PathBuf::from(custom_root.trim()).join("platform/programs"));
+                }
+                if let Some(parent) = PathBuf::from(&case_dir).parent() {
+                    prog_roots.push(parent.join("platform/programs"));
+                }
+                prog_roots.push(default_platform_root().join("platform/programs"));
+                for proot in prog_roots {
+                    let pstore = holmes_kernel::AssetProgramStore::new(proot);
+                    if let Ok(prog) = pstore.load(pid) {
+                        policy.auto_promote_high_confidence_assets =
+                            prog.auto_promote_high_confidence_assets;
+                        policy.osint_allowed_hosts = prog.osint_allowed_hosts;
+                        policy.web_intel = prog.web_intel;
+                        let trimmed = prog.name.trim().to_string();
+                        if !trimmed.is_empty() {
+                            resolved_prog_name = Some(trimmed);
+                        }
+                        break;
+                    }
+                }
+            }
             let focus_keys: Vec<String> = targets.iter().map(TargetSpec::canonical_key).collect();
             let opened = store.open_case_in_program(
                 case_id,
                 objective,
                 targets,
-                BoundaryPolicy::default(),
+                policy,
                 program_id,
-                // The display name is recorded when the server syncs programs.
-                None,
+                resolved_prog_name,
                 focus_keys,
             )?;
             for (idx, title) in goals.into_iter().enumerate() {
@@ -463,6 +490,7 @@ async fn run_bench_tsec_cli(flags: Vec<String>) -> Result<(), Box<dyn std::error
     let mut enable_proxy = !env_flag("HOLMES_TSEC_NO_PROXY");
     let mut enable_swarm = !env_flag("HOLMES_TSEC_NO_SWARM");
     let mut enable_strategist = !env_flag("HOLMES_TSEC_NO_STRATEGIST");
+    let mut enable_web_intel = env_flag("HOLMES_TSEC_WEB_INTEL");
 
     let mut idx = 0;
     while idx < flags.len() {
@@ -521,6 +549,8 @@ async fn run_bench_tsec_cli(flags: Vec<String>) -> Result<(), Box<dyn std::error
             "--no-proxy" => enable_proxy = false,
             "--no-swarm" => enable_swarm = false,
             "--no-strategist" => enable_strategist = false,
+            "--enable-web-intel" => enable_web_intel = true,
+            "--no-web-intel" => enable_web_intel = false,
             other => {
                 return Err(format!("unknown flag for `holmes bench tsec`: {other}").into());
             }
@@ -567,6 +597,11 @@ async fn run_bench_tsec_cli(flags: Vec<String>) -> Result<(), Box<dyn std::error
         enable_proxy
     );
 
+    let mut search_candidates = vec![prov_cfg.clone()];
+    holmes_server::append_search_provider(
+        &mut search_candidates,
+        holmes_server::xai_search_provider_from_env(),
+    );
     let mut runner_cfg = TsecRunnerConfig::new(base_url, token, work_dir.clone(), models);
     runner_cfg.max_concurrent_challenges = concurrency;
     runner_cfg.per_challenge_timeout_secs = timeout_secs;
@@ -574,6 +609,12 @@ async fn run_bench_tsec_cli(flags: Vec<String>) -> Result<(), Box<dyn std::error
     runner_cfg.enable_proxy = enable_proxy;
     runner_cfg.enable_swarm = enable_swarm;
     runner_cfg.enable_strategist = enable_strategist;
+    runner_cfg.enable_web_intel = enable_web_intel;
+    runner_cfg.web_intel = if enable_web_intel {
+        holmes_agent::backend_from_providers(&search_candidates)
+    } else {
+        None
+    };
     runner_cfg.allow_hints = allow_hints;
     runner_cfg.skip_vpn_check = skip_vpn_check;
     runner_cfg.only_challenges = only_challenges;
@@ -651,6 +692,19 @@ async fn run_eval_ablation_cli(flags: Vec<String>) -> Result<(), Box<dyn std::er
             .join("eval-ablation")
             .join(format!("run-{ts}"))
     });
+    let web_intel = if cli.scripted || !cli.enable_web_intel {
+        None
+    } else {
+        let mut candidates = Vec::new();
+        if let EvalLlm::Real { ref provider, .. } = llm {
+            candidates.push(provider.clone());
+        }
+        holmes_server::append_search_provider(
+            &mut candidates,
+            holmes_server::xai_search_provider_from_env(),
+        );
+        holmes_agent::backend_from_providers(&candidates)
+    };
     let eval_cfg = EvalConfig {
         arms: cli.arms.clone(),
         runs: cli.runs,
@@ -666,6 +720,7 @@ async fn run_eval_ablation_cli(flags: Vec<String>) -> Result<(), Box<dyn std::er
         enable_auto_curator: cli.enable_auto_curator && !cli.scripted,
         enable_blind_truth_gate: cli.enable_blind_truth_gate && !cli.scripted,
         enable_web_intel: cli.enable_web_intel,
+        web_intel,
         enable_proxy: cli.enable_proxy,
         work_dir: out_root.clone(),
         llm,

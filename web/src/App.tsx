@@ -13,6 +13,7 @@ import type {
   MindPalaceHit,
   ProviderConfig,
   TargetSpec,
+  WebIntelBackendKind,
 } from "./types";
 
 type NavPage = "dashboard" | "cases" | "findings" | "mind_palace" | "settings";
@@ -135,6 +136,7 @@ const PROVIDER_PRESETS: Array<{
   base_url: string;
   default_model: string;
   fast_model: string;
+  web_intel?: WebIntelBackendKind | null;
 }> = [
   {
     label: "BigModel GLM (Coding Plan)",
@@ -159,6 +161,15 @@ const PROVIDER_PRESETS: Array<{
     base_url: "https://api.openai.com/v1",
     default_model: "gpt-4.1",
     fast_model: "gpt-4.1-mini",
+  },
+  {
+    label: "xAI Grok",
+    name: "xAI Grok",
+    kind: "open_ai_compatible",
+    base_url: "https://api.x.ai/v1",
+    default_model: "grok-4.7",
+    fast_model: "grok-4.7",
+    web_intel: "xai_responses",
   },
   {
     label: "Anthropic",
@@ -240,6 +251,7 @@ export function App() {
   const [provKey, setProvKey] = useState("");
   const [provModel, setProvModel] = useState("glm-5.3");
   const [provFast, setProvFast] = useState("glm-5.3-flash");
+  const [provWebIntel, setProvWebIntel] = useState<WebIntelBackendKind | "">("");
   const [provTestingId, setProvTestingId] = useState<string | null>(null);
   const [provTestResult, setProvTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
@@ -543,6 +555,7 @@ export function App() {
     setProvKey("");
     setProvModel(p.default_model);
     setProvFast(p.fast_model || "");
+    setProvWebIntel(p.web_intel ?? "");
   }
 
   async function handleSaveProvider(e: React.FormEvent) {
@@ -571,11 +584,13 @@ export function App() {
           api_key: provKey,
           default_model: provModel,
           fast_model: provFast || undefined,
+          web_intel: provWebIntel || null,
         },
         !editingProvId
       );
       setEditingProvId(null);
       setProvKey("");
+      setProvWebIntel("");
       const r = await api.listProviders();
       setProviders(r.providers);
       await loadAll();
@@ -1863,6 +1878,9 @@ export function App() {
                                     <span className="row" style={{ gap: 6 }}>
                                       <strong>{p.name}</strong>
                                       <span className="badge b-cyan">{p.kind}</span>
+                                      {p.web_intel && (
+                                        <span className="badge b-green mono">{p.web_intel}</span>
+                                      )}
                                     </span>
                                     <span
                                       className="mono cell-sub"
@@ -1936,6 +1954,7 @@ export function App() {
                             setProvKey("");
                             setProvModel(pre.default_model);
                             setProvFast(pre.fast_model);
+                            setProvWebIntel(pre.web_intel ?? "");
                           }}
                         >
                           {pre.label}
@@ -2006,6 +2025,22 @@ export function App() {
                             value={provFast}
                             onChange={(e) => setProvFast(e.target.value)}
                           />
+                        </div>
+                        <div className="form-field">
+                          <label>{t(lang, "provWebIntelLabel")}</label>
+                          <select
+                            className="select mono"
+                            value={provWebIntel}
+                            onChange={(e) =>
+                              setProvWebIntel(e.target.value as WebIntelBackendKind | "")
+                            }
+                          >
+                            <option value="">{t(lang, "provWebIntelNone")}</option>
+                            <option value="xai_responses">{t(lang, "provWebIntelXai")}</option>
+                            <option value="openai_responses">
+                              {t(lang, "provWebIntelOpenai")}
+                            </option>
+                          </select>
                         </div>
                       </div>
                       <div className="row">

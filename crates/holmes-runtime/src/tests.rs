@@ -6926,3 +6926,227 @@ async fn issue_90_free_key_channel_queries_osv_github_and_nvd() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn issue_90_review_fixes_padded_credentials_github_rest_schema_and_concurrent_budget() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Padded `Basic` / `Bearer` secrets containing `=` and double-percent-encoded names/secrets
+    //    must be caught by `IntelGuard`.
+    let broker = setup_broker(
+        &temp.path().join("cred-guard"),
+        vec![
+            TargetSpec::WebOrigin {
+                origin: "https://app.acme-bank.test".into(),
+                notes: None,
+            },
+            TargetSpec::Organization {
+                id: "org-nw".into(),
+                name: "Northwind Traders".into(),
+                aliases: Vec::new(),
+                icp_or_asn: None,
+                notes: None,
+            },
+        ],
+        intel_policy(),
+    );
+    std::fs::write(
+        broker.store().workspace_dir().join("auth_profiles.json"),
+        serde_json::to_vec(&serde_json::json!([
+            {
+                "id": "basic-1",
+                "header_name": "Authorization",
+                "header_value": "Basic dXNlcjpzZWNyZXQ="
+            },
+            {
+                "id": "bearer-1",
+                "header_name": "Authorization",
+                "header_value": "Bearer eyJhbGciOiJIUzI1NiJ9.cGF5bG9hZA=="
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let state = broker.store().read_arc().unwrap();
+    let guard = broker.intel_guard(&state);
+    for (label, leaked) in [
+        ("full basic b64", "cve lookup dXNlcjpzZWNyZXQ="),
+        ("unpadded basic b64", "cve lookup dXNlcjpzZWNyZXQ"),
+        ("full bearer b64", "token eyJhbGciOiJIUzI1NiJ9.cGF5bG9hZA=="),
+        ("double-encoded basic", "dXNlcjpzZWNyZXQ%253D"),
+        ("double-encoded org", "Northwind%2520Traders advisory"),
+    ] {
+        assert!(
+            guard.violation("query", leaked).is_some(),
+            "expected IntelGuard violation for {label}: {leaked}"
+        );
+    }
+
+    // 2. Real GitHub Global Advisories REST schema (`cve_id`, object `identifiers`, string
+    //    `first_patched_version`, `html_url`) merges cleanly under `CVE-*` with fixed versions.
+    let (port, _log) = spawn_intel_standin(vec![
+        StandinRoute {
+            path: "/v1/query",
+            status: 200,
+            content_type: "application/json",
+            body: r#"{"vulns":[{"id":"GHSA-9999-8888-7777","aliases":["CVE-2025-9999"],"summary":"OSV summary","affected":[]}]}"#,
+            location: None,
+        },
+        StandinRoute {
+            path: "/advisories",
+            status: 200,
+            content_type: "application/json",
+            body: r#"[{"ghsa_id":"GHSA-9999-8888-7777","cve_id":"CVE-2025-9999","html_url":"https://github.com/advisories/GHSA-9999-8888-7777","identifiers":[{"type":"GHSA","value":"GHSA-9999-8888-7777"},{"type":"CVE","value":"CVE-2025-9999"}],"summary":"GitHub summary","severity":"high","vulnerabilities":[{"package":{"ecosystem":"npm","name":"demo-pkg"},"first_patched_version":"2.0.1"}],"references":["https://example.org/advisory"],"published_at":"2025-03-01T00:00:00Z"}]"#,
+            location: None,
+        },
+    ])
+    .await;
+    let standin = format!("http://127.0.0.1:{port}");
+    for host in ["api.osv.dev", "api.github.com"] {
+        broker.set_web_intel_test_endpoint(host, &standin);
+    }
+    let merged = broker
+        .web_intel_free_key_search(
+            ActorRole::Worker,
+            "worker-1",
+            &StructuredIntelQuery {
+                query: "demo-pkg".into(),
+                ecosystem: Some("npm".into()),
+                package: Some("demo-pkg".into()),
+                version: Some("2.0.0".into()),
+                cve_id: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let advisories = merged["advisories"].as_array().unwrap();
+    assert_eq!(
+        advisories.len(),
+        1,
+        "OSV and GitHub REST must merge on CVE-2025-9999: {merged}"
+    );
+    assert_eq!(advisories[0]["key"], "CVE-2025-9999");
+    assert_eq!(
+        advisories[0]["fixed_versions"],
+        serde_json::json!(["2.0.1"])
+    );
+    assert!(
+        advisories[0]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u.as_str() == Some("https://github.com/advisories/GHSA-9999-8888-7777")),
+        "{merged}"
+    );
+
+    // 3. Concurrent Swarm TOCTOU budget gate: 4 parallel tasks against `max_searches_per_case = 1`
+    //    and `max_fetches_per_case = 1` while network I/O is slow must admit strictly 1 each.
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slow_hits_srv = std::sync::Arc::clone(&slow_hits);
+    let slow_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = slow_listener.accept().await {
+            let hits = std::sync::Arc::clone(&slow_hits_srv);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let (ct, body) = if req_str.contains("/rest/json/cves/2.0") {
+                    ("application/json", r#"{"vulnerabilities":[]}"#)
+                } else {
+                    ("text/markdown", "# Advisory\n\nSafe text.")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut tight_policy = intel_policy();
+    tight_policy.web_intel.max_searches_per_case = 1;
+    tight_policy.web_intel.max_fetches_per_case = 1;
+    let race_broker = setup_broker(
+        &temp.path().join("budget-race"),
+        vec![TargetSpec::WebOrigin {
+            origin: "https://app.acme-bank.test".into(),
+            notes: None,
+        }],
+        tight_policy,
+    );
+    let slow_base = format!("http://{slow_addr}");
+    for host in ["services.nvd.nist.gov", "github.com"] {
+        race_broker.set_web_intel_test_endpoint(host, &slow_base);
+    }
+
+    let search_tasks: Vec<_> = (0..4)
+        .map(|idx| {
+            let b = race_broker.clone();
+            tokio::spawn(async move {
+                b.web_intel_free_key_search(
+                    ActorRole::Worker,
+                    &format!("worker-{idx}"),
+                    &StructuredIntelQuery {
+                        query: format!("spring RCE {idx}"),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut search_ok = 0usize;
+    let mut search_denied = 0usize;
+    for t in search_tasks {
+        match t.await.unwrap() {
+            Ok(_) => search_ok += 1,
+            Err(RuntimeError::Denied(r)) if r.contains("web_search budget of 1 is exhausted") => {
+                search_denied += 1;
+            }
+            other => panic!("unexpected search result: {other:?}"),
+        }
+    }
+    assert_eq!((search_ok, search_denied), (1, 3));
+
+    let fetch_tasks: Vec<_> = (0..4)
+        .map(|idx| {
+            let b = race_broker.clone();
+            tokio::spawn(async move {
+                b.web_fetch(
+                    ActorRole::Worker,
+                    &format!("worker-{idx}"),
+                    intel_fetch(&format!("https://github.com/advisories/page-{idx}"), None),
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut fetch_ok = 0usize;
+    let mut fetch_denied = 0usize;
+    for t in fetch_tasks {
+        match t.await.unwrap() {
+            Ok(_) => fetch_ok += 1,
+            Err(RuntimeError::Denied(r)) if r.contains("web_fetch budget of 1 is exhausted") => {
+                fetch_denied += 1;
+            }
+            other => panic!("unexpected fetch result: {other:?}"),
+        }
+    }
+    assert_eq!((fetch_ok, fetch_denied), (1, 3));
+    assert_eq!(
+        slow_hits.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "strictly 1 upstream search + 1 upstream fetch must hit the network"
+    );
+    slow_srv.abort();
+}

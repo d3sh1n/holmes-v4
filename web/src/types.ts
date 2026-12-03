@@ -560,6 +560,8 @@ export interface AttackGraphView {
   edges: Array<{ from: string; to: string; relation: string }>;
 }
 
+export type WebIntelBackendKind = "xai_responses" | "openai_responses";
+
 export interface ProviderConfig {
   id: string;
   name: string;
@@ -568,6 +570,7 @@ export interface ProviderConfig {
   api_key: string;
   default_model: string;
   fast_model?: string;
+  web_intel?: WebIntelBackendKind | null;
 }
 
 export interface McpServerConfig {

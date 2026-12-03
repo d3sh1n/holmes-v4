@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::broker::RuntimeBroker;
-use crate::web_intel::{MAX_INTEL_FETCH_BYTES, clip_bytes, read_capped};
+use crate::web_intel::{
+    IntelBudgetKind, IntelBudgetLease, MAX_INTEL_FETCH_BYTES, clip_bytes, read_capped,
+};
 use crate::{Result, RuntimeError, now_ms};
 use holmes_kernel::{MAX_INTEL_URL_BYTES, canonical_intel_url};
 
@@ -233,8 +235,8 @@ impl RuntimeBroker {
         let started = now_ms();
         let preview = clip_bytes(req.url.trim(), 400);
 
-        let url = match self.web_fetch_admission(&state, &req) {
-            Ok(url) => url,
+        let (url, _lease) = match self.web_fetch_admission(&state, &req) {
+            Ok(admitted) => admitted,
             Err((target, reason)) => {
                 self.record_intel_execution(
                     actor,
@@ -256,14 +258,15 @@ impl RuntimeBroker {
         };
         let host = host_of(&url);
 
-        if let Some(cached) = self.cached_web_fetch(url.as_str()).await {
-            let (markdown, focused) =
-                focus_excerpt(&cached.page.full_markdown, req.focus_topic.as_deref());
-            let artifact = self
+        if let Some(cached) = self.cached_web_fetch(url.as_str()).await
+            && let Some(artifact) = self
                 .store()
                 .read_arc()
                 .ok()
-                .and_then(|s| s.artifacts.get(&cached.page.artifact_hash).cloned());
+                .and_then(|s| s.artifacts.get(&cached.page.artifact_hash).cloned())
+        {
+            let (markdown, focused) =
+                focus_excerpt(&cached.page.full_markdown, req.focus_topic.as_deref());
             self.record_intel_execution(
                 actor,
                 actor_id,
@@ -273,7 +276,7 @@ impl RuntimeBroker {
                 Some(host),
                 &preview,
                 ExecutionStatus::Succeeded,
-                artifact.as_ref(),
+                Some(&artifact),
                 &[],
                 req.intent_id.clone(),
                 None,
@@ -481,7 +484,7 @@ impl RuntimeBroker {
         &self,
         state: &CaseState,
         req: &WebFetchRequest,
-    ) -> std::result::Result<Url, (Option<String>, String)> {
+    ) -> std::result::Result<(Url, IntelBudgetLease), (Option<String>, String)> {
         if !state.policy.web_intel.enabled {
             return Err((
                 None,
@@ -533,16 +536,10 @@ impl RuntimeBroker {
                 ),
             ));
         }
-        if state.web_fetches_used >= state.policy.web_intel.max_fetches_per_case {
-            return Err((
-                Some(host),
-                format!(
-                    "per-Case web_fetch budget of {} is exhausted",
-                    state.policy.web_intel.max_fetches_per_case
-                ),
-            ));
-        }
-        Ok(url)
+        let (_fresh, lease) = self
+            .try_reserve_intel_budget(IntelBudgetKind::Fetch)
+            .map_err(|reason| (Some(host), reason))?;
+        Ok((url, lease))
     }
 
     /// Perform the request, following same-host redirects only.

@@ -13481,3 +13481,186 @@ async fn issue_90_worker_prompt_carries_intel_discipline_only_when_enabled() {
         );
     }
 }
+
+#[tokio::test]
+async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_and_incomplete_budget()
+ {
+    use crate::web_intel::{ResponsesWebIntelBackend, WebIntelBackendKind, backend_from_providers};
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. `parse_response_for` ignores failed `web_search_call` items and accepts `x_search` calls
+    //    only when `allow_x` is enabled; `extract_billed_usage` captures `incomplete` token burn.
+    let failed_call = json!({
+        "status": "completed",
+        "output": [
+            { "type": "web_search_call", "status": "failed" },
+            { "type": "message", "content": [{ "type": "output_text", "text": "hallucinated" }] }
+        ]
+    });
+    assert!(ResponsesWebIntelBackend::parse_response(&failed_call).is_err());
+
+    let x_only = json!({
+        "status": "completed",
+        "output": [
+            { "type": "custom_tool_call", "name": "x_keyword_search", "status": "completed" },
+            { "type": "message", "content": [{ "type": "output_text", "text": "PoC thread summary" }] }
+        ],
+        "usage": { "input_tokens": 50, "output_tokens": 20 }
+    });
+    assert!(ResponsesWebIntelBackend::parse_response_for(&x_only, false).is_err());
+    let parsed_x = ResponsesWebIntelBackend::parse_response_for(&x_only, true).unwrap();
+    assert_eq!(parsed_x.search_calls, 1);
+    assert_eq!(parsed_x.text, "PoC thread summary");
+
+    // 2. Even with a search provider configured, an exact `(ecosystem, package, version)` lookup
+    //    or bare CVE id (with default domain policy) routes straight to OSV/GitHub/NVD; when
+    //    `allowed_domains` forces provider search, `(ecosystem, package, version)` are preserved
+    //    in `request.query`.
+    let (broker, _) = intel_case(&temp.path().join("routing"), true);
+    {
+        let st = broker.store().read_arc().unwrap();
+        let mut pol = st.policy.clone();
+        pol.web_intel.allowed_domains.clear();
+        pol.web_intel.max_searches_per_case = 3;
+        broker
+            .store()
+            .update_policy(
+                st.revision,
+                pol,
+                "clear domain filter for direct structured route",
+            )
+            .unwrap();
+    }
+    let (free_base, free_reqs, free_srv) = spawn_responses_stand_in(
+        200,
+        r#"{"vulns":[{"id":"GHSA-test-1","aliases":["CVE-2025-4242"],"summary":"vm2 sandbox escape"}]}"#,
+    )
+    .await;
+    let free_root = free_base.trim_end_matches("/v1").to_string();
+    for host in ["api.osv.dev", "api.github.com", "services.nvd.nist.gov"] {
+        broker.set_web_intel_test_endpoint(host, &free_root);
+    }
+    let (prov_base, prov_reqs, prov_srv) = spawn_responses_stand_in(
+        200,
+        r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"web_search_call","status":"completed"}],"usage":{"input_tokens":400,"output_tokens":8192}}"#,
+    )
+    .await;
+    let provider = ProviderConfig {
+        id: "xai-test".into(),
+        name: "xAI test".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: prov_base,
+        api_key: "test-key".into(),
+        default_model: "grok-4.7".into(),
+        fast_model: None,
+        web_intel: Some(WebIntelBackendKind::XaiResponses),
+    };
+    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new())
+        .with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
+
+    // Swarm Supervisor Lead must NOT see or execute `web_search` / `web_fetch` directly.
+    let sup_defs = executor.definitions_for_swarm_supervisor().await;
+    assert!(
+        !sup_defs
+            .iter()
+            .any(|d| d.name == "web_search" || d.name == "web_fetch")
+    );
+    let sup_denied = executor
+        .execute_swarm_supervisor_only(
+            &ToolContext {
+                actor: ActorRole::Lead,
+                actor_id: "lead".into(),
+                active_intent_id: None,
+            },
+            "web_fetch",
+            json!({ "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-4242" }),
+        )
+        .await;
+    assert!(sup_denied.is_error);
+
+    // Exact package coordinate routes directly to OSV/GitHub without hitting the Responses API.
+    let (is_error, out) = run_tool(
+        &executor,
+        "web_search",
+        json!({
+            "query": "sandbox escape",
+            "ecosystem": "npm",
+            "package": "vm2",
+            "version": "3.9.16"
+        }),
+    )
+    .await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["mode"], json!("structured_free_key"));
+    assert_eq!(out["route"], json!("Package"));
+    assert!(
+        prov_reqs.lock().unwrap().is_empty(),
+        "structured package lookup must not hit paid Responses endpoint"
+    );
+    assert!(!free_reqs.lock().unwrap().is_empty());
+
+    // Now external intel HAS been ingested (`web_searches_used == 1`): host-side `execute_mcp`
+    // must be blocked by `web_intel_exec_gate_reason`!
+    let mcp_out = executor
+        .execute(
+            &ToolContext {
+                actor: ActorRole::Worker,
+                actor_id: "worker-1".into(),
+                active_intent_id: Some("intent-90".into()),
+            },
+            "mcp__chrome-hook__browser_eval",
+            json!({ "expression": "1+1" }),
+        )
+        .await;
+    assert!(
+        mcp_out.is_error && mcp_out.content.contains("external intel has been ingested"),
+        "{}",
+        mcp_out.content
+    );
+
+    // When per-call `allowed_domains` forces the Responses backend, `(ecosystem, package, version)`
+    // are synthesized into `input`, AND an `incomplete` response that already ran `web_search_call`
+    // records billed `intel_usage` and advances `web_searches_used`!
+    let (is_error, inc_out) = run_tool(
+        &executor,
+        "web_search",
+        json!({
+            "query": "known RCE",
+            "ecosystem": "npm",
+            "package": "vm2",
+            "version": "3.9.16",
+            "allowed_domains": ["github.com"]
+        }),
+    )
+    .await;
+    assert!(
+        is_error
+            && inc_out["error"]
+                .as_str()
+                .unwrap()
+                .contains("max_output_tokens")
+    );
+    let sent = prov_reqs.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    let sent_body: Value = serde_json::from_str(&sent[0].2).unwrap();
+    assert_eq!(sent_body["input"], json!("known RCE (npm vm2 3.9.16)"));
+    let st_after = broker.store().read_arc().unwrap();
+    assert_eq!(
+        st_after.web_searches_used, 2,
+        "billed incomplete search must advance web_searches_used"
+    );
+    let failed_rec = st_after
+        .executions
+        .values()
+        .find(|r| r.tool == "web_search" && r.status == holmes_kernel::ExecutionStatus::Failed)
+        .unwrap();
+    let u = failed_rec.intel_usage.as_ref().unwrap();
+    assert_eq!(
+        (u.prompt_tokens, u.completion_tokens, u.search_calls),
+        (400, 8192, 1)
+    );
+
+    free_srv.abort();
+    prov_srv.abort();
+}

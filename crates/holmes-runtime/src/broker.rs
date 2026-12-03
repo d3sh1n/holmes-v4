@@ -266,6 +266,9 @@ pub struct RuntimeBroker {
     intel_guard_cache: Arc<Mutex<Option<(IntelGuardCacheKey, IntelGuard)>>>,
     /// `#90` `web_fetch` page cache (Case-scoped, TTL-bounded).
     web_fetch_cache: Arc<tokio::sync::Mutex<Vec<CachedWebFetch>>>,
+    /// `#90` in-flight `(searches, fetches)` reservations so concurrent Swarm Workers cannot
+    /// overshoot `max_searches_per_case` / `max_fetches_per_case` while network I/O is pending.
+    intel_inflight: Arc<Mutex<(u32, u32)>>,
     /// Compile-time test seams for the `#90` strict-public transport. They do not exist in
     /// release builds, so no runtime input can open a private-address or plain-HTTP path.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -311,6 +314,7 @@ impl RuntimeBroker {
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             intel_guard_cache: Arc::new(Mutex::new(None)),
             web_fetch_cache: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            intel_inflight: Arc::new(Mutex::new((0, 0))),
             #[cfg(any(test, feature = "test-hooks"))]
             web_intel_test_dns: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -355,6 +359,10 @@ impl RuntimeBroker {
 
     pub(crate) fn web_fetch_cache(&self) -> &Arc<tokio::sync::Mutex<Vec<CachedWebFetch>>> {
         &self.web_fetch_cache
+    }
+
+    pub(crate) fn intel_inflight(&self) -> &Arc<Mutex<(u32, u32)>> {
+        &self.intel_inflight
     }
 
     /// Test-only: the addresses the strict-public resolver answers for `host`. They still go

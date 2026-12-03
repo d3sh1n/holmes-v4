@@ -2192,17 +2192,27 @@ impl CaseState {
                 self.target_measured_artifacts
                     .extend(record.artifact_hashes.iter().cloned());
             }
-        }
-        if let Some(usage) = &record.intel_usage {
-            for url in &usage.derived_allowed_urls {
-                let Some(key) = crate::canonical_intel_url(url) else {
-                    continue;
-                };
-                self.allowed_intel_fetch_urls.insert(key.clone());
-                if record.tool == crate::WEB_FETCH_TOOL {
-                    self.derived_intel_fetch_urls.insert(key);
+            if let Some(usage) = &record.intel_usage {
+                for url in &usage.derived_allowed_urls {
+                    let Some(key) = crate::canonical_intel_url(url) else {
+                        continue;
+                    };
+                    self.allowed_intel_fetch_urls.insert(key.clone());
+                    if record.tool == crate::WEB_FETCH_TOOL {
+                        self.derived_intel_fetch_urls.insert(key);
+                    }
                 }
             }
+        } else if record.status == ExecutionStatus::Failed
+            && record.tool == crate::WEB_SEARCH_TOOL
+            && record
+                .intel_usage
+                .as_ref()
+                .is_some_and(|u| u.search_calls > 0 || u.completion_tokens > 0)
+        {
+            // Upstream executed a billed search (e.g. status="incomplete" at max_output_tokens),
+            // so count it against the per-Case search budget to stop retry loops burning quota.
+            self.web_searches_used = self.web_searches_used.saturating_add(1);
         }
     }
 

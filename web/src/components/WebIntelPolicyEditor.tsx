@@ -1,11 +1,55 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { t, type Lang } from "../i18n";
 import type { WebIntelPolicy } from "../types";
 
 const splitList = (text: string) =>
-  text.split(/[,，\n]+/)
+  text
+    .split(/[,，\n]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+
+const sameList = (a: string[], b: string[]) =>
+  a.length === b.length && a.every((v, idx) => v === b[idx]);
+
+function DomainListInput({
+  items,
+  onChange,
+  disabled,
+  placeholder,
+}: {
+  items: string[];
+  onChange: (next: string[]) => void;
+  disabled?: boolean;
+  placeholder?: string;
+}) {
+  const [draft, setDraft] = useState(() => items.join(", "));
+  useEffect(() => {
+    if (!sameList(splitList(draft), items)) {
+      setDraft(items.join(", "));
+    }
+    // Sync only when external `items` diverges from what `draft` parses to,
+    // preserving trailing commas/spaces while the operator is actively typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items]);
+
+  return (
+    <input
+      className="input mono"
+      disabled={disabled}
+      value={draft}
+      placeholder={placeholder}
+      onChange={(e) => {
+        const nextText = e.target.value;
+        setDraft(nextText);
+        const parsed = splitList(nextText);
+        if (!sameList(parsed, items)) {
+          onChange(parsed);
+        }
+      }}
+      onBlur={() => setDraft(items.join(", "))}
+    />
+  );
+}
 
 const toCount = (raw: string, backstop: number) => {
   const n = Number(raw);
@@ -64,30 +108,27 @@ export function WebIntelPolicyEditor({
         >
           <div className="form-field" style={{ marginBottom: 0 }}>
             <label>{t(lang, "webIntelAllowedDomainsLabel")}</label>
-            <input
-              className="input mono"
+            <DomainListInput
               disabled={disabled}
-              value={value.allowed_domains.join(", ")}
-              onChange={(e) => patch({ allowed_domains: splitList(e.target.value) })}
+              items={value.allowed_domains}
+              onChange={(allowed_domains) => patch({ allowed_domains })}
               placeholder="nvd.nist.gov, github.com"
             />
           </div>
           <div className="form-field" style={{ marginBottom: 0 }}>
             <label>{t(lang, "webIntelExcludedDomainsLabel")}</label>
-            <input
-              className="input mono"
+            <DomainListInput
               disabled={disabled}
-              value={value.excluded_domains.join(", ")}
-              onChange={(e) => patch({ excluded_domains: splitList(e.target.value) })}
+              items={value.excluded_domains}
+              onChange={(excluded_domains) => patch({ excluded_domains })}
             />
           </div>
           <div className="form-field" style={{ marginBottom: 0 }}>
             <label>{t(lang, "webIntelFetchHostsLabel")}</label>
-            <input
-              className="input mono"
+            <DomainListInput
               disabled={disabled}
-              value={value.fetch_allowed_hosts.join(", ")}
-              onChange={(e) => patch({ fetch_allowed_hosts: splitList(e.target.value) })}
+              items={value.fetch_allowed_hosts}
+              onChange={(fetch_allowed_hosts) => patch({ fetch_allowed_hosts })}
             />
           </div>
           <div className="form-field" style={{ marginBottom: 0 }}>

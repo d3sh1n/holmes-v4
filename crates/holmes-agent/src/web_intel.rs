@@ -38,6 +38,7 @@ pub enum WebIntelBackendKind {
     XaiResponses,
     /// OpenAI `web_search` tool: `allowed_domains` / `blocked_domains`, up to 100 each.
     #[default]
+    #[serde(rename = "openai_responses", alias = "open_ai_responses")]
     OpenAiResponses,
 }
 
@@ -146,6 +147,16 @@ pub trait WebIntelBackend: Send + Sync {
         request: &WebSearchRequest,
         policy: &WebIntelPolicy,
     ) -> std::result::Result<WebSearchOutput, WebIntelError>;
+    /// Search variant that also surfaces billed upstream token/call counts when a response
+    /// fails after server-side search execution (e.g. `status == "incomplete"`).
+    async fn search_with_usage(
+        &self,
+        request: &WebSearchRequest,
+        policy: &WebIntelPolicy,
+    ) -> std::result::Result<WebSearchOutput, (WebIntelError, Option<holmes_kernel::WebIntelUsage>)>
+    {
+        self.search(request, policy).await.map_err(|e| (e, None))
+    }
 }
 
 /// One `POST {base_url}/responses` search client, shaped by [`WebIntelBackendKind`].
@@ -170,6 +181,7 @@ impl ResponsesWebIntelBackend {
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(120))
             .build()?;
@@ -269,8 +281,69 @@ impl ResponsesWebIntelBackend {
         Ok(body)
     }
 
+    /// True when an `output` item represents a non-failed server-side search call.
+    fn is_completed_search_item(item: &Value, allow_x: bool) -> bool {
+        if matches!(
+            item.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled")
+        ) {
+            return false;
+        }
+        match item.get("type").and_then(Value::as_str) {
+            Some("web_search_call") => true,
+            Some("x_search_call") if allow_x => true,
+            Some("custom_tool_call") if allow_x => item
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.starts_with("x_")),
+            _ => false,
+        }
+    }
+
+    /// Extract billed token/search counts from a raw `/v1/responses` JSON payload when the
+    /// upstream provider already ran a search or generated output tokens before failing
+    /// (for example `status == "incomplete"` at `max_output_tokens`).
+    pub fn extract_billed_usage(
+        body: &Value,
+        allow_x: bool,
+    ) -> Option<holmes_kernel::WebIntelUsage> {
+        let search_calls = body
+            .get("output")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| Self::is_completed_search_item(item, allow_x))
+                    .count() as u32
+            })
+            .unwrap_or(0);
+        let prompt_tokens = body
+            .pointer("/usage/input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let completion_tokens = body
+            .pointer("/usage/output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        (search_calls > 0 || completion_tokens > 0).then_some(holmes_kernel::WebIntelUsage {
+            prompt_tokens,
+            completion_tokens,
+            search_calls,
+            derived_allowed_urls: Vec::new(),
+        })
+    }
+
     /// Read one Responses document. Refuses anything that did not come out of a real search.
     pub fn parse_response(body: &Value) -> std::result::Result<WebSearchOutput, WebIntelError> {
+        Self::parse_response_for(body, false)
+    }
+
+    /// Read one Responses document, optionally accepting `x_search` tool call items when the
+    /// request explicitly enabled X search.
+    pub fn parse_response_for(
+        body: &Value,
+        allow_x: bool,
+    ) -> std::result::Result<WebSearchOutput, WebIntelError> {
         let output = body
             .get("output")
             .and_then(Value::as_array)
@@ -282,7 +355,7 @@ impl ResponsesWebIntelBackend {
             })?;
         let search_calls = output
             .iter()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call"))
+            .filter(|item| Self::is_completed_search_item(item, allow_x))
             .count() as u32;
         if search_calls == 0 {
             return Err(WebIntelError::Refused(
@@ -418,43 +491,74 @@ impl WebIntelBackend for ResponsesWebIntelBackend {
         request: &WebSearchRequest,
         policy: &WebIntelPolicy,
     ) -> std::result::Result<WebSearchOutput, WebIntelError> {
+        self.search_with_usage(request, policy)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    async fn search_with_usage(
+        &self,
+        request: &WebSearchRequest,
+        policy: &WebIntelPolicy,
+    ) -> std::result::Result<WebSearchOutput, (WebIntelError, Option<holmes_kernel::WebIntelUsage>)>
+    {
         let model = policy
             .search_model
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .unwrap_or(&self.default_model);
-        let body = self.build_request(model, request, policy)?;
+        let allow_x = self.kind == WebIntelBackendKind::XaiResponses
+            && policy.enable_x_search
+            && request.include_x;
+        let body = self
+            .build_request(model, request, policy)
+            .map_err(|e| (e, None))?;
         let url = format!("{}/responses", self.base_url);
         let mut http = self.client.post(&url).json(&body);
         if !self.api_key.is_empty() {
             http = http.bearer_auth(&self.api_key);
         }
         let response = http.send().await.map_err(|e| {
-            WebIntelError::Backend(format!("{}: search request failed: {e}", self.name))
+            (
+                WebIntelError::Backend(format!("{}: search request failed: {e}", self.name)),
+                None,
+            )
         })?;
         let status = response.status();
         let text = response.text().await.map_err(|e| {
-            WebIntelError::Backend(format!(
-                "{}: reading the search response failed: {e}",
-                self.name
-            ))
+            (
+                WebIntelError::Backend(format!(
+                    "{}: reading the search response failed: {e}",
+                    self.name
+                )),
+                None,
+            )
         })?;
         if !status.is_success() {
             let preview: String = text.chars().take(600).collect();
-            return Err(WebIntelError::Backend(format!(
-                "{} returned HTTP {status}: {preview}",
-                self.name
-            )));
+            return Err((
+                WebIntelError::Backend(format!("{} returned HTTP {status}: {preview}", self.name)),
+                None,
+            ));
         }
         let value: Value = serde_json::from_str(&text).map_err(|e| {
             let preview: String = text.chars().take(300).collect();
-            WebIntelError::Backend(format!(
-                "{} returned invalid JSON ({status}): {e} | body={preview}",
-                self.name
-            ))
+            (
+                WebIntelError::Backend(format!(
+                    "{} returned invalid JSON ({status}): {e} | body={preview}",
+                    self.name
+                )),
+                None,
+            )
         })?;
-        Self::parse_response(&value)
+        Self::parse_response_for(&value, allow_x).map_err(|err| {
+            let billed = match &err {
+                WebIntelError::Backend(_) => Self::extract_billed_usage(&value, allow_x),
+                WebIntelError::Refused(_) => None,
+            };
+            (err, billed)
+        })
     }
 }
 

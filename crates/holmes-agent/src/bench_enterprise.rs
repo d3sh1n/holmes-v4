@@ -2574,6 +2574,7 @@ pub struct EvalConfig {
     pub enable_auto_curator: bool,
     pub enable_blind_truth_gate: bool,
     pub enable_web_intel: bool,
+    pub web_intel: Option<Arc<dyn crate::web_intel::WebIntelBackend>>,
     pub enable_proxy: bool,
     pub work_dir: PathBuf,
     pub llm: EvalLlm,
@@ -2668,11 +2669,26 @@ pub async fn run_one(
             let _ = std::fs::remove_dir_all(&arm_dir);
         }
     }
+    let mut switches = arm.switches();
+    if !cfg.enable_auto_curator {
+        switches.auto_curator = false;
+    }
+    if !cfg.enable_blind_truth_gate {
+        switches.blind_truth_gate = false;
+    }
+    if !cfg.enable_web_intel {
+        switches.web_intel = false;
+    }
     let case_dir = arm_dir.join("case");
     let case_id = format!("eval-{}-run-{run_idx}", arm.slug());
     let store = CaseStore::new(&case_dir);
     let mut policy = benchmark_boundary_policy(cfg.workers);
     policy.max_executions = Some(EVAL_MAX_EXECUTIONS);
+    if switches.web_intel && scripted.is_none() {
+        policy.web_intel.enabled = true;
+        policy.web_intel.allow_local_exec_after_intel = true;
+        policy.web_intel.allow_auto_write_after_intel = true;
+    }
     store.open_case(
         &case_id,
         format!(
@@ -2706,16 +2722,6 @@ pub async fn run_one(
     )?;
     crate::tools::sync_operator_ban_rules(&broker);
 
-    let mut switches = arm.switches();
-    if !cfg.enable_auto_curator {
-        switches.auto_curator = false;
-    }
-    if !cfg.enable_blind_truth_gate {
-        switches.blind_truth_gate = false;
-    }
-    if !cfg.enable_web_intel {
-        switches.web_intel = false;
-    }
     let mission_cfg = MissionConfig {
         models: models.clone(),
         enable_swarm: true,
@@ -2729,7 +2735,11 @@ pub async fn run_one(
         system_prompt_appendix: Some(appendix(&target.facts.origin)),
         extra_tools: Vec::new(),
         ablation: switches,
-        web_intel: None,
+        web_intel: if switches.web_intel {
+            cfg.web_intel.clone()
+        } else {
+            None
+        },
     };
 
     let started = Instant::now();
@@ -2988,6 +2998,7 @@ pub(crate) async fn scripted_run(work_dir: &Path, arm: AblationArm) -> Result<Ru
             prober: Arc::clone(&prober),
         },
         enable_web_intel: true,
+        web_intel: None,
     };
     run_one(
         &cfg,
@@ -3309,6 +3320,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         enable_auto_curator: false,
         enable_blind_truth_gate: false,
         enable_web_intel: true,
+        web_intel: None,
         enable_proxy: true,
         work_dir: work.clone(),
         llm: EvalLlm::Real {

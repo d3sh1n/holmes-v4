@@ -51,7 +51,7 @@ pub use telemetry::{
 pub use web_fetch::{
     CrossHostRedirect, WebFetchRequest, WebFetchResponse, html_to_markdown, normalize_intel_url,
 };
-pub use web_intel::{IntelGuard, StructuredIntelQuery, cve_id_in};
+pub use web_intel::{IntelBudgetLease, IntelGuard, IntelRoute, StructuredIntelQuery, cve_id_in};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {

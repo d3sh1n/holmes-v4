@@ -855,6 +855,8 @@ pub struct TsecRunnerConfig {
     pub enable_swarm: bool,
     pub enable_strategist: bool,
     pub enable_proxy: bool,
+    pub enable_web_intel: bool,
+    pub web_intel: Option<Arc<dyn crate::web_intel::WebIntelBackend>>,
     pub allow_hints: bool,
     pub skip_vpn_check: bool,
     pub vpn_check_url: String,
@@ -885,6 +887,8 @@ impl TsecRunnerConfig {
             enable_swarm: true,
             enable_strategist: true,
             enable_proxy: true,
+            enable_web_intel: false,
+            web_intel: None,
             allow_hints: false,
             skip_vpn_check: false,
             vpn_check_url: DEFAULT_VPN_CHECK_URL.into(),
@@ -1266,7 +1270,12 @@ async fn execute_started_challenge(
         });
     }
 
-    let policy = benchmark_boundary_policy(cfg.workers_per_challenge);
+    let mut policy = benchmark_boundary_policy(cfg.workers_per_challenge);
+    if cfg.enable_web_intel {
+        policy.web_intel.enabled = true;
+        policy.web_intel.allow_local_exec_after_intel = true;
+        policy.web_intel.allow_auto_write_after_intel = true;
+    }
     let store = CaseStore::new(case_dir);
     let objective = format!(
         "TSecBench [{}] (difficulty={}, level={}, flags={}) — recover all flags inside authorized targets {:?}",
@@ -1343,8 +1352,15 @@ async fn execute_started_challenge(
         initial_prompt: Some(initial_prompt),
         system_prompt_appendix: Some(appendix),
         extra_tools,
-        ablation: crate::engine::AblationSwitches::all_on(),
-        web_intel: None,
+        ablation: crate::engine::AblationSwitches {
+            web_intel: cfg.enable_web_intel,
+            ..crate::engine::AblationSwitches::all_on()
+        },
+        web_intel: if cfg.enable_web_intel {
+            cfg.web_intel.clone()
+        } else {
+            None
+        },
     };
 
     // Track Lead activity SEPARATELY from Worker/Strategist activity so busy Swarm Workers

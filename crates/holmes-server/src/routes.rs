@@ -4001,8 +4001,15 @@ fn normalize_provider_base_url(raw: &str) -> String {
 async fn save_provider(
     State(state): State<AppState>,
     Query(q): Query<SaveProviderQuery>,
-    Json(mut cfg): Json<ProviderConfig>,
+    Json(raw): Json<Value>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let has_web_intel_field = raw.as_object().is_some_and(|m| m.contains_key("web_intel"));
+    let mut cfg: ProviderConfig = serde_json::from_value(raw).map_err(|e| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid provider config: {e}"),
+        )
+    })?;
     let create_only = flag_on(&q.create);
     let mut list = state.providers.lock().await;
     if let Some(existing) = list.iter_mut().find(|p| p.id == cfg.id) {
@@ -4018,6 +4025,9 @@ async fn save_provider(
         let incoming = cfg.api_key.trim();
         if incoming.is_empty() || incoming == "***" || incoming == existing.masked().api_key {
             cfg.api_key = existing.api_key.clone();
+        }
+        if !has_web_intel_field {
+            cfg.web_intel = existing.web_intel;
         }
         *existing = cfg;
     } else {

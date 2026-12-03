@@ -4529,3 +4529,100 @@ async fn issue_90_search_provider_appends_at_end_and_web_intel_policy_round_trip
         .unwrap();
     assert!(fresh.policy.web_intel.enabled);
 }
+
+#[tokio::test]
+async fn issue_90_save_provider_preserves_or_updates_web_intel_capability() {
+    use holmes_agent::WebIntelBackendKind;
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    {
+        let mut list = state.providers.lock().await;
+        list.push(crate::xai_search_provider(
+            "xai-secret-key".into(),
+            None,
+            None,
+        ));
+    }
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Editing an existing provider without sending `web_intel` preserves its capability.
+    let res = client
+        .post(format!("{base}/api/settings/providers"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "xai",
+            "name": "xAI Grok Edited",
+            "kind": "open_ai_compatible",
+            "base_url": "https://api.x.ai/v1",
+            "api_key": "",
+            "default_model": "grok-4.7-fast"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    {
+        let list = state.providers.lock().await;
+        let xai = list.iter().find(|p| p.id == "xai").unwrap();
+        assert_eq!(xai.api_key, "xai-secret-key");
+        assert_eq!(xai.default_model, "grok-4.7-fast");
+        assert_eq!(xai.web_intel, Some(WebIntelBackendKind::XaiResponses));
+    }
+
+    // 2. Explicitly configuring `openai_responses` or clearing with `null` takes effect.
+    let res = client
+        .post(format!("{base}/api/settings/providers?create=1"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "openai-search",
+            "name": "OpenAI Search",
+            "kind": "open_ai_compatible",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "sk-openai",
+            "default_model": "gpt-4.1",
+            "web_intel": "openai_responses"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    {
+        let list = state.providers.lock().await;
+        let oa = list.iter().find(|p| p.id == "openai-search").unwrap();
+        assert_eq!(oa.web_intel, Some(WebIntelBackendKind::OpenAiResponses));
+    }
+
+    let res = client
+        .post(format!("{base}/api/settings/providers"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "xai",
+            "name": "xAI Chat Only",
+            "kind": "open_ai_compatible",
+            "base_url": "https://api.x.ai/v1",
+            "api_key": "",
+            "default_model": "grok-4.7-fast",
+            "web_intel": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    {
+        let list = state.providers.lock().await;
+        let xai = list.iter().find(|p| p.id == "xai").unwrap();
+        assert_eq!(xai.web_intel, None);
+    }
+    server.abort();
+}
