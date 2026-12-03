@@ -5811,4 +5811,79 @@ fn issue_90_web_intel_policy_fold_provenance_and_risk_fallback() {
             .propose_finding(ActorRole::Worker, "worker-1", finding)
             .is_err()
     );
+
+    // 6. A white-box Case keeps its local analysis as evidence once intel is in play; the
+    //    intel itself still is not.
+    let whitebox = CaseStore::new(temp.path().join("whitebox"));
+    whitebox
+        .open_case(
+            "case-wb",
+            "White-box assessment with external intel",
+            vec![
+                TargetSpec::RepoPath {
+                    id: "order-svc".into(),
+                    path: "/srv/repos/order-svc".into(),
+                    commit: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://app.example.test".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let wb_intel = whitebox
+        .store_artifact(
+            ActorRole::Runtime,
+            "web_search",
+            crate::WEB_INTEL_SEARCH_MEDIA_TYPE,
+            "web_search CVE-2021-41773",
+            br#"{"citations":[]}"#,
+        )
+        .unwrap();
+    let wb_script = whitebox
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "text/plain",
+            "script",
+            b"n/a",
+        )
+        .unwrap();
+    let analysis = whitebox
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/vnd.holmes.shell+json",
+            "shell_exec",
+            br#"{"tool":"semgrep","findings":1}"#,
+        )
+        .unwrap();
+    whitebox
+        .record_execution(intel_record(
+            "exec-wb-1",
+            ActorRole::Worker,
+            crate::WEB_SEARCH_TOOL,
+            Some("api.x.ai"),
+            ExecutionStatus::Succeeded,
+            &[&wb_intel],
+            None,
+        ))
+        .unwrap();
+    let finding = intel_finding("f-wb-intel", &[wb_intel.hash], &wb_script.hash);
+    assert!(
+        whitebox
+            .propose_finding(ActorRole::Worker, "worker-1", finding)
+            .is_err(),
+        "intel is not evidence on a white-box Case either"
+    );
+    let finding = intel_finding(
+        "f-wb-analysis",
+        std::slice::from_ref(&analysis.hash),
+        &wb_script.hash,
+    );
+    whitebox
+        .propose_finding(ActorRole::Worker, "worker-1", finding)
+        .unwrap_or_else(|e| panic!("local analysis is evidence on a white-box Case: {e}"));
 }
