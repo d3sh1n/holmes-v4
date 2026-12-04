@@ -176,6 +176,14 @@ pub struct CaseState {
     pub last_mission_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tuning_digest: Option<String>,
+
+    // --- #99: Deferred / Deprioritized / Stalled Workstream Ledger & Activity Clocks ---
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred_directions: BTreeMap<String, crate::model::DeferredDirection>,
+    #[serde(default, skip_serializing)]
+    pub intent_activity_ms: BTreeMap<String, (u64, u64)>,
+    #[serde(default, skip_serializing)]
+    pub finding_proposed_at_ms: BTreeMap<String, u64>,
 }
 
 impl Default for CaseState {
@@ -227,6 +235,9 @@ impl Default for CaseState {
             imported_cards: BTreeMap::new(),
             last_mission_run_id: None,
             active_tuning_digest: None,
+            deferred_directions: BTreeMap::new(),
+            intent_activity_ms: BTreeMap::new(),
+            finding_proposed_at_ms: BTreeMap::new(),
         }
     }
 }
@@ -302,6 +313,7 @@ impl CaseState {
                         | Event::RiskCoverageRecorded { .. }
                         | Event::TrafficImported { .. }
                         | Event::OriginBaselineCalibrated { .. }
+                        | Event::DirectionDeferred { .. }
                 );
             // A program rename reaches stopped Cases as well: its name is leak-guard data.
             let program_relink_on_stopped =
@@ -1070,6 +1082,19 @@ impl CaseState {
                 {
                     stored.parked_by_guard = true;
                 }
+                let entry_ts = entry.timestamp_ms;
+                self.intent_activity_ms
+                    .entry(stored.id.clone())
+                    .and_modify(|(_, last)| *last = (*last).max(entry_ts))
+                    .or_insert((entry_ts, entry_ts));
+                if stored.status == IntentStatus::Completed {
+                    for def in self.deferred_directions.values_mut() {
+                        if !def.resolved && def.related_intent_ids.contains(&stored.id) {
+                            def.resolved = true;
+                            def.updated_at_ms = entry_ts;
+                        }
+                    }
+                }
                 self.intents.insert(stored.id.clone(), stored);
             }
 
@@ -1144,6 +1169,11 @@ impl CaseState {
                 intent.lease_expires_at_ms = Some(*lease_expires_at_ms);
                 intent.parked_by_guard = false;
                 intent.updated_at_revision = entry.revision;
+                let entry_ts = entry.timestamp_ms;
+                self.intent_activity_ms
+                    .entry(intent_id.clone())
+                    .and_modify(|(_, last)| *last = (*last).max(entry_ts))
+                    .or_insert((entry_ts, entry_ts));
             }
 
             Event::PrimitiveRecorded { primitive } => {
@@ -1455,7 +1485,12 @@ impl CaseState {
                     if inst.proposed_at_revision == 0 {
                         inst.proposed_at_revision = entry.revision;
                     }
+                    if inst.proposed_at_ms == 0 {
+                        inst.proposed_at_ms = entry.timestamp_ms;
+                    }
                 }
+                self.finding_proposed_at_ms
+                    .insert(stored.id.clone(), entry.timestamp_ms);
                 self.auto_record_finding_risk_coverage(&stored, &entry.actor_id, entry.revision);
                 self.findings.insert(stored.id.clone(), stored);
             }
@@ -1576,6 +1611,11 @@ impl CaseState {
                         severity_candidate: Some(existing.severity_candidate),
                         proposed_by: existing.proposed_by.clone(),
                         proposed_at_revision: existing.proposed_at_revision,
+                        proposed_at_ms: self
+                            .finding_proposed_at_ms
+                            .get(&existing.id)
+                            .copied()
+                            .unwrap_or(entry.timestamp_ms),
                         verifications: existing.verifications.clone(),
                     });
 
@@ -1970,6 +2010,9 @@ impl CaseState {
                     stored.verifications.clear();
                 }
                 stored.proposed_at_revision = entry.revision;
+                if stored.proposed_at_ms == 0 {
+                    stored.proposed_at_ms = entry.timestamp_ms;
+                }
                 finding.instances.push(stored);
             }
 
@@ -2446,6 +2489,26 @@ impl CaseState {
                 }
                 self.last_mission_run_id = Some(run_id.clone());
                 self.active_tuning_digest = Some(tuning_digest.clone());
+            }
+
+            Event::DirectionDeferred { deferral } => {
+                if !is_replay {
+                    deferral.validate()?;
+                } else {
+                    ensure(valid_id(&deferral.id), "deferred direction id is invalid")?;
+                }
+                let mut next = deferral.clone();
+                if let Some(prev) = self.deferred_directions.get(&next.id) {
+                    if next.created_at_ms == 0 {
+                        next.created_at_ms = prev.created_at_ms;
+                    }
+                } else if next.created_at_ms == 0 {
+                    next.created_at_ms = entry.timestamp_ms;
+                }
+                if next.updated_at_ms == 0 {
+                    next.updated_at_ms = entry.timestamp_ms;
+                }
+                self.deferred_directions.insert(next.id.clone(), next);
             }
 
             Event::Unknown => {

@@ -587,6 +587,9 @@ pub struct MissionConfig {
     /// Disable `trace.jsonl` overwrite rotation (`#83` Phase 0.2: set `true` in `eval-ablation`
     /// so long benchmark runs retain 100% lossless trace telemetry).
     pub disable_trace_rotation: bool,
+    /// Wall-clock threshold in milliseconds (`default = 4h`) before an unclaimed open workstream
+    /// emits a proactive `Event::DirectionDeferred` + Operator confirmation notice (`#99`).
+    pub workstream_stall_notify_ms: u64,
 }
 
 impl MissionConfig {
@@ -613,6 +616,7 @@ impl MissionConfig {
             ablation: AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         }
     }
 }
@@ -1675,6 +1679,11 @@ async fn run_lead_loop(
                 RESUME_SIGNAL_TOKEN.to_string()
             }
             _ = tokio::time::sleep(Duration::from_millis(1800)), if can_auto_check => {
+                let _ = crate::stall_guard::detect_and_notify_stalled_workstreams(
+                    &broker,
+                    now_ms(),
+                    config.workstream_stall_notify_ms,
+                );
                 if last_turn_finished_at.elapsed() < Duration::from_millis(1600) {
                     continue;
                 }
@@ -1719,7 +1728,7 @@ async fn run_lead_loop(
         let incoming = if incoming == RESUME_SIGNAL_TOKEN {
             auto_wakeups_this_cycle = 0;
             if paused_inbox.is_empty() {
-                "[CASE RESUMED] Case resumed by operator. Inspect `[LIVE ATTACK GRAPH WAR-BOARD]` and `RECON_STATE.md`, summarize live progress for the operator, register any confirmed defects not yet in `findings`, and continue full-spectrum assessment."
+                "[CASE RESUMED] Case resumed by operator. Inspect `[LIVE ATTACK GRAPH WAR-BOARD]` and `RECON_STATE.md`, summarize live progress (including `### 被搁置方向`) for the operator, register any confirmed defects not yet in `findings`, and continue full-spectrum assessment."
                     .to_string()
             } else {
                 let queued = std::mem::take(&mut paused_inbox).join("\n\n");
@@ -1735,6 +1744,13 @@ async fn run_lead_loop(
         } else {
             incoming
         };
+        let is_periodic_sitrep_turn = auto_wakeups_this_cycle > 0
+            || incoming.starts_with("[CASE RESUMED]")
+            || incoming.starts_with("[AUTONOMOUS CHECKPOINT")
+            || incoming.contains("战报")
+            || incoming.contains("进展")
+            || incoming.to_ascii_lowercase().contains("sitrep")
+            || incoming.to_ascii_lowercase().contains("status");
 
         // Purge any already-queued Open intents newly banned by the Operator and boost Goal intents!
         crate::tools::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
@@ -1975,7 +1991,7 @@ async fn run_lead_loop(
             });
 
             if resp.tool_calls.is_empty() {
-                record_lead_reply(&broker, resp.text);
+                record_lead_reply_with_sitrep(&broker, resp.text, is_periodic_sitrep_turn);
                 lead_replied_or_aborted = true;
                 break;
             }
@@ -2121,7 +2137,7 @@ async fn run_lead_loop(
             let mut settled_with_summary = false;
             if turn_budget >= 4 && !*cancel_rx.borrow() {
                 history.push(LlmMessage::User {
-                    content: "[SUPERVISOR MANDATORY SETTLEMENT — ALL TOOLS DISABLED] 本轮编排步数已达上限。请立即直接用简明中文向操作员汇报：(1) 当前关键进展与已确认发现；(2) 已为你置顶派发给后台 Swarm Worker 接力执行的任务清单。".into(),
+                    content: "[SUPERVISOR MANDATORY SETTLEMENT — ALL TOOLS DISABLED] 本轮编排步数已达上限。请立即直接用简明中文向操作员汇报：(1) 当前关键进展与已确认发现；(2) 已为你置顶派发给后台 Swarm Worker 接力执行的任务清单；(3) `### 被搁置方向`（列出当前被降级、暂缓或停摆的测试方向及原因，若无则明确写无）。".into(),
                 });
                 let settle_req = ChatRequest {
                     model: config.models.strong_model.clone(),
@@ -2147,18 +2163,19 @@ async fn run_lead_loop(
                             text: txt.clone(),
                             tool_calls: Vec::new(),
                         });
-                        record_lead_reply(&broker, txt);
+                        record_lead_reply_with_sitrep(&broker, txt, true);
                         settled_with_summary = true;
                     }
                 }
             }
             if !settled_with_summary {
-                record_lead_reply(
+                record_lead_reply_with_sitrep(
                     &broker,
                     format!(
                         "已完成本轮 {} 步主控调度与证据落盘，后台 Swarm Worker 正继续并发推进任务队列（如需补充指令或追问某条链路可随时发送消息）。",
                         turn_budget
                     ),
+                    true,
                 );
             }
         }
@@ -3691,6 +3708,7 @@ pub(crate) fn strategist_cognitive_signature(state: &holmes_kernel::CaseState) -
     state.hypotheses.len().hash(&mut h);
     state.risk_coverage.len().hash(&mut h);
     state.stale_references().len().hash(&mut h);
+    state.deferred_directions.len().hash(&mut h);
     h.finish()
 }
 
@@ -4206,6 +4224,14 @@ async fn run_async_strategist(
             continue;
         };
         if state.operational_state != CaseOperationalState::Active {
+            continue;
+        };
+        let _ = crate::stall_guard::detect_and_notify_stalled_workstreams(
+            &broker,
+            now_ms(),
+            config.workstream_stall_notify_ms,
+        );
+        let Ok(state) = broker.store().read_arc() else {
             continue;
         };
 
@@ -5216,6 +5242,10 @@ fn build_lead_system_prompt(
             multi-line scripts in `bash -c`** (write script file first, then execute). NEVER call `record_dead_end` on transient timeouts or proxy errors. \
             When the Operator asks to organize/deduplicate/polish existing `findings` (issues), call `dispatch_curator(focus=...)` for full-board curation \
             (or `curate_findings` for quick 1–2 item tweaks)!\n\
+         5. Proactive Deferral Disclosure (`defer_direction` & `### 被搁置方向`): NEVER silently drop or deprioritize an in-scope testing direction \
+            (such as primary-target version->CVE verification displaced by other findings). Whenever you deprioritize, defer, or postpone a direction, \
+            IMMEDIATELY call `defer_direction(workstream=..., reason=..., affected_scope=...)` so the Operator is notified proactively, and ALWAYS include \
+            a `### 被搁置方向` section in periodic/checkpoint sitreps!\n\
          Case Scope:\n{static_case_header}"
     );
     if let Some(channel) = web_intel_channel {
@@ -5234,11 +5264,75 @@ fn build_lead_system_prompt(
     prompt
 }
 
-fn record_lead_reply(broker: &RuntimeBroker, text: String) {
+/// Deterministically render the mandatory `### 被搁置方向` section for Lead sitreps and
+/// Case reports (`#99`), covering both unresolved `DeferredDirection` records and `Parked` intents.
+pub fn render_deferred_directions_sitrep_section(state: &holmes_kernel::CaseState) -> String {
+    let mut bullets: Vec<String> = Vec::new();
+    let mut covered_intents: BTreeSet<&str> = BTreeSet::new();
+
+    for d in state.deferred_directions.values().filter(|d| !d.resolved) {
+        for iid in &d.related_intent_ids {
+            covered_intents.insert(iid.as_str());
+        }
+        bullets.push(format!(
+            "- **[{}]** {} — 原因：{}；影响范围：{}",
+            d.kind.zh_label(),
+            d.workstream,
+            d.reason,
+            d.affected_scope
+        ));
+    }
+
+    for intent in state
+        .intents
+        .values()
+        .filter(|i| i.status == IntentStatus::Parked && !covered_intents.contains(i.id.as_str()))
+        .take(8)
+    {
+        let tgt = intent.target.as_deref().unwrap_or("global");
+        let reason = intent
+            .outcome_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("等待前置条件或操作员确认");
+        bullets.push(format!(
+            "- **[已泊车 Intent]** `{}`（{}） — 原因：{}；影响范围：`{tgt}`",
+            intent.id, intent.title, reason
+        ));
+    }
+
+    if bullets.is_empty() {
+        "### 被搁置方向\n- 当前无被搁置、降级或长期停摆的测试方向。".to_string()
+    } else {
+        format!("### 被搁置方向\n{}", bullets.join("\n"))
+    }
+}
+
+fn record_lead_reply_with_sitrep(broker: &RuntimeBroker, text: String, force_sitrep_section: bool) {
+    let final_text = if let Ok(st) = broker.store().read_arc() {
+        let has_unresolved = st.deferred_directions.values().any(|d| !d.resolved)
+            || st
+                .intents
+                .values()
+                .any(|i| i.status == IntentStatus::Parked);
+        let already_mentioned =
+            text.contains("被搁置方向") || text.to_ascii_lowercase().contains("deferred direction");
+        if !already_mentioned && (force_sitrep_section || has_unresolved) {
+            format!(
+                "{}\n\n{}",
+                text.trim_end(),
+                render_deferred_directions_sitrep_section(&st)
+            )
+        } else {
+            text
+        }
+    } else {
+        text
+    };
     let msg = ChatMessage {
         id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12]),
         role: ChatRole::Lead,
-        content: clip_chat_for_ledger(&text, MAX_LEDGER_CHAT_BYTES),
+        content: clip_chat_for_ledger(&final_text, MAX_LEDGER_CHAT_BYTES),
         steering: false,
         timestamp_ms: now_ms(),
         artifact_hashes: BTreeSet::new(),

@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { t, type Lang } from "../i18n";
-import { canonicalTargetKey, formatTargetLabel, parseTargetSpec } from "../targetUtils";
+import {
+  canonicalTargetKey,
+  formatTargetLabel,
+  normalizeTargetInputPaste,
+  parseTargetSpecs,
+} from "../targetUtils";
 import {
   DEFAULT_WEB_INTEL_POLICY,
   type AssetProgramSnapshot,
@@ -333,12 +338,12 @@ export function ProgramWorkbench({
     setError(null);
     const extraTargets: TargetSpec[] = [];
     if (extraTargetVal.trim()) {
-      const parsed = parseTargetSpec(extraTargetKind, extraTargetVal, "", {});
-      if (parsed.error || !parsed.target) {
+      const parsed = parseTargetSpecs(extraTargetKind, extraTargetVal, "", {});
+      if (parsed.error || !parsed.targets?.length) {
         setError(parsed.error || "Invalid extra target");
         return;
       }
-      extraTargets.push(parsed.target);
+      extraTargets.push(...parsed.targets);
     }
     const focus = [...selectedFocusKeys];
     for (const et of extraTargets) {
@@ -397,27 +402,29 @@ export function ProgramWorkbench({
 
   async function handleAddProgramTarget() {
     setError(null);
-    const parsed = parseTargetSpec(addKind, addVal, addId, {
+    const parsed = parseTargetSpecs(addKind, addVal, addId, {
       aliasesRaw: addAliases,
       icpOrAsn: addIcp,
       excludeHostsRaw: addExcl,
     });
-    if (parsed.error || !parsed.target) {
+    if (parsed.error || !parsed.targets?.length) {
       setError(parsed.error || "Invalid target");
       return;
     }
-    const targetToAdd = parsed.target;
-    const candKey = canonicalTargetKey(targetToAdd);
-    if (program.targets[candKey] && !addId.trim()) {
-      setError(
-        lang === "zh"
-          ? `授权 Scope 中已存在相同键 "${candKey}"；请指定不同的目标名称或 ID。`
-          : `Target "${candKey}" already exists in Program Scope.`
-      );
-      return;
+    const targetsToAdd = parsed.targets;
+    if (targetsToAdd.length === 1) {
+      const candKey = canonicalTargetKey(targetsToAdd[0]);
+      if (program.targets[candKey] && !addId.trim()) {
+        setError(
+          lang === "zh"
+            ? `授权 Scope 中已存在相同键 "${candKey}"；请指定不同的目标名称或 ID。`
+            : `Target "${candKey}" already exists in Program Scope.`
+        );
+        return;
+      }
     }
     try {
-      await api.updateProgramTargets(program.id, [targetToAdd], []);
+      await api.updateProgramTargets(program.id, targetsToAdd, []);
       setAddVal("");
       setAddId("");
       setAddAliases("");
@@ -777,6 +784,7 @@ export function ProgramWorkbench({
                     <option value="web_origin">{t(lang, "kindWebOrigin")}</option>
                     <option value="domain_wildcard">{t(lang, "kindDomainWildcard")}</option>
                     <option value="host_port">{t(lang, "kindHostPort")}</option>
+                    <option value="cidr">{t(lang, "kindCidr")}</option>
                     <option value="repo_path">{t(lang, "kindRepoPath")}</option>
                   </select>
                   <input
@@ -784,7 +792,12 @@ export function ProgramWorkbench({
                     style={{ flex: "1 1 260px" }}
                     value={extraTargetVal}
                     onChange={(e) => setExtraTargetVal(e.target.value)}
-                    placeholder={t(lang, "extraSubTargetLabel")}
+                    onPaste={(e) => normalizeTargetInputPaste(e, extraTargetVal, setExtraTargetVal)}
+                    placeholder={
+                      extraTargetKind === "cidr"
+                        ? "192.168.1.10, 192.168.1.10-192.168.1.20, 10.0.0.0/24"
+                        : t(lang, "extraSubTargetLabel")
+                    }
                   />
                 </div>
 
@@ -1056,12 +1069,15 @@ export function ProgramWorkbench({
                   style={{ flex: "1 1 220px" }}
                   value={addVal}
                   onChange={(e) => setAddVal(e.target.value)}
+                  onPaste={(e) => normalizeTargetInputPaste(e, addVal, setAddVal)}
                   placeholder={
                     addKind === "domain_wildcard"
                       ? "*.lixiangoa.com"
                       : addKind === "web_origin"
                         ? "https://user-center-api.lixiangoa.com"
-                        : t(lang, "targetValue")
+                        : addKind === "cidr"
+                          ? "192.168.1.10, 192.168.1.10-192.168.1.20, 10.0.0.0/24"
+                          : t(lang, "targetValue")
                   }
                 />
                 <button

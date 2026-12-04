@@ -1363,6 +1363,7 @@ async fn execute_started_challenge(
             None
         },
         disable_trace_rotation: false,
+        workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
     };
 
     // Track Lead activity SEPARATELY from Worker/Strategist activity so busy Swarm Workers

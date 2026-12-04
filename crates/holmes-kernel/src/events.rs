@@ -11,8 +11,8 @@ use crate::cognition::{
 use crate::mind_palace::EpisodicCard;
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, ChatMessage,
-    CrystallizedTool, DiscoveredAsset, EndpointObservation, ExecutionRecord, Finding,
-    FindingCurationPatch, ImportedTrafficSummary, RiskCoverageEntry, TargetSpec,
+    CrystallizedTool, DeferredDirection, DiscoveredAsset, EndpointObservation, ExecutionRecord,
+    Finding, FindingCurationPatch, ImportedTrafficSummary, RiskCoverageEntry, TargetSpec,
     VerificationReceipt,
 };
 
@@ -306,6 +306,10 @@ pub enum Event {
         #[serde(default)]
         tuning_snapshot: serde_json::Value,
     },
+    // --- #99: Proactive Deferral & Stalled Workstream Ledger ---
+    DirectionDeferred {
+        deferral: DeferredDirection,
+    },
     /// Replay-only forward-compatibility catch-all (`#83`): strictly rejected with `Error::Denied`
     /// on live `CaseState::apply`, tolerated cleanly during cold replay (`apply_replay`).
     #[serde(other)]
@@ -359,6 +363,7 @@ impl Event {
             Self::RiskCoverageRecorded { .. } => "risk_coverage_recorded",
             Self::TrafficImported { .. } => "traffic_imported",
             Self::MissionStarted { .. } => "mission_started",
+            Self::DirectionDeferred { .. } => "direction_deferred",
             Self::Unknown => "unknown",
         }
     }

@@ -369,6 +369,34 @@ pub fn markdown_report_with_options(
     if !state.risk_coverage.is_empty() {
         render_risk_coverage_markdown(&mut out, state, store, opts);
     }
+    if !state.deferred_directions.is_empty() {
+        out.push_str("\n## 被搁置方向 (Deferred & Stalled Directions)\n\n");
+        let empty_hashes = std::collections::BTreeSet::new();
+        for d in state.deferred_directions.values() {
+            let status_tag = if d.resolved {
+                "resolved"
+            } else {
+                d.kind.as_str()
+            };
+            let ws =
+                redact_for_case_report(&d.workstream, store, &empty_hashes, opts.include_secrets);
+            let rsn = redact_for_case_report(&d.reason, store, &empty_hashes, opts.include_secrets);
+            let scp = redact_for_case_report(
+                &d.affected_scope,
+                store,
+                &empty_hashes,
+                opts.include_secrets,
+            );
+            out.push_str(&format!(
+                "- **[{} / {}]** {} — 原因：{}；影响范围：{}\n",
+                d.kind.zh_label(),
+                status_tag,
+                ws,
+                rsn,
+                scp
+            ));
+        }
+    }
     out
 }
 
@@ -862,6 +890,15 @@ pub fn json_report_with_store_and_options(
             })
             .collect();
         map.insert("risk_coverage".into(), Value::Array(risk_rows));
+    }
+    if !state.deferred_directions.is_empty()
+        && let Some(map) = report_obj.as_object_mut()
+    {
+        map.insert(
+            "deferred_directions".into(),
+            serde_json::to_value(state.deferred_directions.values().collect::<Vec<_>>())
+                .unwrap_or(Value::Null),
+        );
     }
     serde_json::to_string_pretty(&report_obj).unwrap_or_else(|_| "{}".into())
 }

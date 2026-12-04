@@ -384,6 +384,7 @@ impl ToolExecutor {
                     | "upsert_product_model"
                     | "upsert_invariant"
                     | "upsert_hypothesis"
+                    | "defer_direction"
                     | "search_mind_palace"
             ),
             ActorRole::Worker => {
@@ -1006,6 +1007,27 @@ impl ToolExecutor {
                             "contrary_artifacts": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["id", "target", "title", "mechanism"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "defer_direction".into(),
+                    description: "Explicitly record and proactively notify the Operator whenever you deprioritize, defer, or postpone a testing direction or workstream (e.g. primary-target version->CVE verification displaced by higher-priority findings, or a surface parked pending prerequisites). Records `Event::DirectionDeferred` on the ledger and broadcasts a structured decision + reason + affected_scope notice into the Operator chat stream.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Optional stable slug ID (e.g. 'def-primary-cve')" },
+                            "workstream": { "type": "string", "description": "Name of the deprioritized/deferred testing direction (e.g. '主目标版本 → CVE 区间匹配验证')" },
+                            "kind": {
+                                "type": "string",
+                                "enum": ["deprioritized", "deferred", "stalled"],
+                                "description": "Classification (`deprioritized` when displaced by other priorities, `deferred` when postponed, `stalled` when blocked/idle)"
+                            },
+                            "reason": { "type": "string", "description": "Concrete reason why this direction is being deprioritized or postponed" },
+                            "affected_scope": { "type": "string", "description": "Affected targets, endpoints, or open Intent IDs" },
+                            "related_intent_ids": { "type": "array", "items": { "type": "string" } },
+                            "resolved": { "type": "boolean", "description": "Set `true` to mark a previously deferred direction as resumed/resolved" }
+                        },
+                        "required": ["workstream", "reason", "affected_scope"]
                     }),
                 },
             ]);
@@ -5259,13 +5281,67 @@ impl ToolExecutor {
                     finding.root_cause_key = Some(canonical_key);
                 }
 
-                // 1. Root-Cause Consolidation (`#84` Single-Fix Principle):
-                //    - Never auto-consolidate `EndpointLogic`, non-concrete targets, or incompatible `FindingClass`es.
-                //    - If the matching primary is `Signed`, NEVER mutate it; record as standalone `Candidate`
-                //      with `appends_to = Some(signed_id)` for Operator review.
-                //    - If the matching primary is `Candidate` or `Verified`, append an `Unverified` child
-                //      `FindingInstance` (enforcing `instances.len() < 64`) and queue independent instance verification!
-                if let Some(primary) = find_matching_root_cause_primary(&cur_state, &finding) {
+                // 1. Exact ID retry deduplication (idempotent re-submission of the exact same finding ID
+                //    when no distinct replayable instance vector is introduced).
+                if let Some(exact) = cur_state.findings.get(&finding.id)
+                    && exact.status != FindingStatus::Rejected
+                {
+                    let cand_loc = instance_location_for_finding(&finding);
+                    let cand_hash = finding.verification.canonical_hash();
+                    let exact_loc = instance_location_for_finding(exact);
+                    let same_spec = !has_replayable_spec
+                        || (exact.verification.canonical_hash() == cand_hash
+                            && (exact.target == cand_loc || exact_loc == cand_loc));
+                    if same_spec {
+                        let reverify_id =
+                            (exact.status == FindingStatus::Candidate).then(|| exact.id.clone());
+                        return Ok((
+                            json!({
+                                "finding_id": exact.id,
+                                "deduplicated": true,
+                                "status": exact.status,
+                                "revision": cur_state.revision,
+                                "note": format!(
+                                    "Finding '{}' is already registered on the ledger; skipped duplicate creation.",
+                                    exact.id
+                                ),
+                            }),
+                            reverify_id,
+                        ));
+                    }
+                }
+
+                // 2. Proposal-Time Consolidation (`#84` + `#98`):
+                //    - Consolidates matching `root_cause_key` (including normalized `{id}` path templates
+                //      and same-app-family host aliases) AND same-vuln-concept findings across distinct
+                //      query/body parameters, concrete path IDs (`/items/101` vs `/items/202`), and
+                //      same-app-family host aliases (`https://app-a.corp.test/login` vs `https://app-b.corp.test/login`).
+                //    - Preserves `Signed` immutability (`appends_to = Some(signed_id)`) and `instances.len() < 64` cap.
+                let explicit_rck_primary = find_matching_root_cause_primary(&cur_state, &finding);
+                let surface_primary = if explicit_rck_primary.is_none() {
+                    find_matching_surface_primary(&cur_state, &finding)
+                } else {
+                    None
+                };
+                if let Some(primary) = explicit_rck_primary.or(surface_primary) {
+                    let matched_via_explicit_rck = explicit_rck_primary.is_some();
+                    if !has_replayable_spec && !matched_via_explicit_rck {
+                        let reverify_id = (primary.status == FindingStatus::Candidate)
+                            .then(|| primary.id.clone());
+                        return Ok((
+                            json!({
+                                "finding_id": primary.id,
+                                "deduplicated": true,
+                                "status": primary.status,
+                                "revision": cur_state.revision,
+                                "note": format!(
+                                    "Equivalent finding '{}' is already registered on the ledger; skipped duplicate creation.",
+                                    primary.id
+                                ),
+                            }),
+                            reverify_id,
+                        ));
+                    }
                     if primary.status == FindingStatus::Signed {
                         if !has_replayable_spec {
                             return Err(
@@ -5273,14 +5349,13 @@ impl ToolExecutor {
                                     .to_string(),
                             );
                         }
-                        // #84 Review #5: Deduplicate `Signed` `appends_to` retries — if an identical
-                        // `Candidate` with `appends_to == Some(signed_id)` and same `(target, root_cause_key)`
-                        // already exists, update/merge into it instead of creating duplicates!
                         if let Some(existing_pending) = cur_state.findings.values().find(|ex| {
                             ex.status == FindingStatus::Candidate
                                 && ex.appends_to.as_deref() == Some(primary.id.as_str())
                                 && ex.target == finding.target
-                                && ex.root_cause_key == finding.root_cause_key
+                                && (ex.root_cause_key == finding.root_cause_key
+                                    || ex.verification.canonical_hash()
+                                        == finding.verification.canonical_hash())
                         }) {
                             let existing_id = existing_pending.id.clone();
                             let add_hashes: BTreeSet<String> = finding
@@ -5352,9 +5427,11 @@ impl ToolExecutor {
                         );
                     }
                     let inst_location = instance_location_for_finding(&finding);
+                    let primary_inst_location = instance_location_for_finding(primary);
                     let spec_hash = finding.verification.canonical_hash();
                     let already_covered = (primary.verification.canonical_hash() == spec_hash
-                        && primary.target == inst_location)
+                        && (primary.target == inst_location
+                            || primary_inst_location == inst_location))
                         || primary.instances.iter().any(|inst| {
                             inst.location == inst_location
                                 && inst
@@ -5363,6 +5440,28 @@ impl ToolExecutor {
                                     .is_some_and(|s| s.canonical_hash() == spec_hash)
                         });
                     if already_covered {
+                        let add_hashes: BTreeSet<String> = finding
+                            .artifact_hashes
+                            .iter()
+                            .filter(|h| !primary.artifact_hashes.contains(*h))
+                            .cloned()
+                            .collect();
+                        let mut rev_out = cur_state.revision;
+                        if !add_hashes.is_empty() {
+                            let patch = holmes_kernel::FindingCurationPatch {
+                                finding_id: primary.id.clone(),
+                                add_artifact_hashes: add_hashes,
+                                ..holmes_kernel::FindingCurationPatch::default()
+                            };
+                            if let Ok(st) = store.curate_finding_cas(
+                                cur_state.revision,
+                                ActorRole::Curator,
+                                "auto-dedup",
+                                patch,
+                            ) {
+                                rev_out = st.revision;
+                            }
+                        }
                         let reverify_id = (primary.status == FindingStatus::Candidate)
                             .then(|| primary.id.clone());
                         return Ok((
@@ -5370,9 +5469,9 @@ impl ToolExecutor {
                                 "finding_id": primary.id,
                                 "deduplicated": true,
                                 "status": primary.status,
-                                "revision": cur_state.revision,
+                                "revision": rev_out,
                                 "note": format!(
-                                    "Exact same instance location & verification spec already recorded under root-cause finding '{}'.",
+                                    "Exact same instance location & verification spec already recorded under finding '{}'.",
                                     primary.id
                                 )
                             }),
@@ -5415,6 +5514,7 @@ impl ToolExecutor {
                         severity_candidate: Some(finding.severity_candidate),
                         proposed_by: ctx.actor_id.clone(),
                         proposed_at_revision: 0,
+                        proposed_at_ms: holmes_kernel::unix_millis(),
                         verifications: Vec::new(),
                     };
                     let state = store
@@ -5434,7 +5534,7 @@ impl ToolExecutor {
                             "instance_status": "unverified",
                             "revision": state.revision,
                             "note": format!(
-                                "Appended as Unverified child instance '{}' onto root-cause finding '{}'; queued independent instance verification.",
+                                "Appended as Unverified child instance '{}' onto primary finding '{}'; queued independent instance verification.",
                                 inst_id, primary.id
                             ),
                         }),
@@ -5493,6 +5593,91 @@ impl ToolExecutor {
             "curate_findings" => {
                 let res = self.execute_curate_findings(ctx, &args)?;
                 Ok((res, None))
+            }
+
+            "defer_direction" => {
+                let workstream = clip_utf8_bytes(&req_str(&args, "workstream")?, 240);
+                let reason = clip_utf8_bytes(&req_str(&args, "reason")?, 480);
+                let affected_scope = clip_utf8_bytes(&req_str(&args, "affected_scope")?, 480);
+                let kind: holmes_kernel::DeferralKind = match args.get("kind").cloned() {
+                    Some(v) if !v.is_null() => serde_json::from_value(v)
+                        .map_err(|e| format!("invalid deferral kind: {e}"))?,
+                    _ => holmes_kernel::DeferralKind::Deprioritized,
+                };
+                let resolved = args
+                    .get("resolved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let related_intent_ids: Vec<String> = opt_str_vec(&args, "related_intent_ids")
+                    .into_iter()
+                    .filter(|id| !id.trim().is_empty() && id.len() <= 128)
+                    .take(128)
+                    .collect();
+                let id = opt_str(&args, "id")
+                    .map(|raw| sanitize_slug_id(&raw, "def"))
+                    .unwrap_or_else(|| format!("def-{}", sanitize_slug_id(&workstream, "dir")));
+                let now = holmes_kernel::unix_millis();
+                let deferral = holmes_kernel::DeferredDirection {
+                    id: id.clone(),
+                    workstream: workstream.clone(),
+                    kind,
+                    reason: reason.clone(),
+                    affected_scope: affected_scope.clone(),
+                    related_intent_ids,
+                    actor: ctx.actor,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    resolved,
+                };
+                let state = store
+                    .record_deferred_direction(ctx.actor, &ctx.actor_id, deferral.clone())
+                    .map_err(|e| e.to_string())?;
+                let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
+                    case_id: state.case_id.clone(),
+                    revision: state.revision,
+                });
+                let mut chat_notified = false;
+                if !resolved {
+                    let chat_role = if ctx.actor == ActorRole::Lead {
+                        holmes_kernel::ChatRole::Lead
+                    } else {
+                        holmes_kernel::ChatRole::System
+                    };
+                    let notice_text = format!(
+                        "⏸ **【方向搁置/降级通告】**\n- **决定**：将「{}」标记为 `{}`（`{}`）\n- **原因**：{}\n- **影响范围**：{}\n如需立即恢复或优先推进该方向，请随时在对话中指示。",
+                        deferral.workstream,
+                        deferral.kind.zh_label(),
+                        deferral.kind.as_str(),
+                        deferral.reason,
+                        deferral.affected_scope
+                    );
+                    let msg = holmes_kernel::ChatMessage {
+                        id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                        role: chat_role,
+                        content: notice_text,
+                        steering: false,
+                        timestamp_ms: now,
+                        artifact_hashes: BTreeSet::new(),
+                    };
+                    if let Ok(st_chat) = store.record_chat(ctx.actor, &ctx.actor_id, msg.clone()) {
+                        let _ = self.broker.events().send(RuntimeEvent::ChatMessage {
+                            case_id: st_chat.case_id.clone(),
+                            message: msg,
+                        });
+                        chat_notified = true;
+                    }
+                }
+                Ok((
+                    json!({
+                        "deferred_id": id,
+                        "workstream": workstream,
+                        "kind": kind,
+                        "resolved": resolved,
+                        "operator_notified": chat_notified,
+                        "revision": state.revision,
+                    }),
+                    None,
+                ))
             }
 
             other => Err(format!("unknown tool '{other}'")),
@@ -5591,9 +5776,13 @@ fn instance_location_for_finding(f: &Finding) -> String {
     };
     if let Some(u) = ver_url
         && let Ok(parsed) = reqwest::Url::parse(u)
-        && parsed.path().trim_matches('/') != ""
     {
-        return clip_utf8_bytes(u, 250);
+        if parsed.path().trim_matches('/') != "" || parsed.query().is_some() {
+            return clip_utf8_bytes(u, 250);
+        }
+        if let Some(norm) = holmes_kernel::normalize_web_origin_url(u) {
+            return clip_utf8_bytes(&norm, 250);
+        }
     }
     clip_utf8_bytes(&f.target, 250)
 }
@@ -5663,8 +5852,9 @@ fn normalize_agent_root_cause_key(
         // `#94` Item 6: automatically strip any `/sub/path` on `origin://` keys down to canonical `origin://https://host#slug`.
         norm_orig
     } else {
-        let clean_path = parsed.path().trim_end_matches('/');
-        if clean_path.is_empty() {
+        let raw_path = parsed.path().trim_end_matches('/');
+        let clean_path = endpoint_path_template(raw_path);
+        if clean_path.is_empty() || clean_path == "/" {
             return Err(format!(
                 "`{prefix}` root_cause_key requires a non-empty `/path_prefix` before `#`"
             ));
@@ -5693,12 +5883,115 @@ fn find_matching_root_cause_primary<'a>(
         .filter(|ex| {
             if ex.status == FindingStatus::Signed {
                 ex.instances.len() < holmes_kernel::MAX_FINDING_INSTANCES
-                    && holmes_kernel::matches_same_root_cause(ex, cand)
+                    && holmes_kernel::matches_same_root_cause_in_state(Some(state), ex, cand)
             } else {
-                holmes_kernel::can_auto_append_to_primary(ex, cand)
+                holmes_kernel::can_auto_append_to_primary_in_state(Some(state), ex, cand)
                     && ex.instances.len() < holmes_kernel::MAX_FINDING_INSTANCES
             }
         })
+        .collect();
+    matches.sort_by(|a, b| {
+        finding_primary_rank(b)
+            .cmp(&finding_primary_rank(a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    matches.into_iter().next()
+}
+
+fn extract_finding_surface_signature(f: &Finding) -> Option<(String, String, String, String)> {
+    let origin = holmes_kernel::extract_single_finding_origin(f)?;
+    let seq_step = match &f.verification {
+        VerificationSpec::HttpSequence { steps } => steps.get(1).or_else(|| steps.first()),
+        _ => None,
+    };
+    let seq_sanitized = seq_step.map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url));
+    let (method_raw, raw_url) = match &f.verification {
+        VerificationSpec::HttpReplay { method, url, .. } => (method.as_str(), Some(url.as_str())),
+        VerificationSpec::HttpSequence { .. } => (
+            seq_step.map(|s| s.method.as_str()).unwrap_or("GET"),
+            seq_sanitized.as_deref(),
+        ),
+        VerificationSpec::BrowserCheck { start_url, .. } => ("GET", Some(start_url.as_str())),
+        _ => (
+            "GET",
+            (f.target.starts_with("http://") || f.target.starts_with("https://"))
+                .then_some(f.target.as_str()),
+        ),
+    };
+    let method = {
+        let m = method_raw.trim().to_ascii_uppercase();
+        if m.is_empty() { "GET".to_string() } else { m }
+    };
+    if let Some(u) = raw_url
+        && let Ok(parsed) = reqwest::Url::parse(u)
+    {
+        let trimmed_path = parsed.path().trim_end_matches('/');
+        if !trimmed_path.is_empty() {
+            let exact = trimmed_path.to_string();
+            let tpl = endpoint_path_template(&exact);
+            return Some((origin, method, exact, tpl));
+        } else if parsed.query().is_some() {
+            return Some((origin, method, "/".to_string(), "/".to_string()));
+        }
+    }
+    if let Some(route) =
+        extract_route_from_text(&f.title).or_else(|| extract_route_from_text(&f.summary))
+    {
+        let tpl = endpoint_path_template(&route);
+        return Some((origin, method, route, tpl));
+    }
+    None
+}
+
+fn matches_surface_consolidation(
+    state: &holmes_kernel::CaseState,
+    primary: &Finding,
+    cand: &Finding,
+) -> bool {
+    if primary.status == FindingStatus::Rejected
+        || primary.appends_to.is_some()
+        || primary.instances.len() >= holmes_kernel::MAX_FINDING_INSTANCES
+    {
+        return false;
+    }
+    let Some((orig_p, meth_p, exact_p, tpl_p)) = extract_finding_surface_signature(primary) else {
+        return false;
+    };
+    let Some((orig_c, meth_c, exact_c, tpl_c)) = extract_finding_surface_signature(cand) else {
+        return false;
+    };
+    if meth_p != meth_c || tpl_p != tpl_c || tpl_p.is_empty() {
+        return false;
+    }
+    if orig_p == orig_c {
+        if exact_p == exact_c {
+            return shares_vuln_concept(primary, cand);
+        }
+        // Parameterized path IDs sharing the same template (e.g. `/api/v1/items/101` vs `/api/v1/items/202`):
+        return (primary.class == cand.class
+            && !matches!(primary.class, FindingClass::Custom | FindingClass::WebApi))
+            || shares_concept_keyword_group(primary, cand);
+    }
+    // Cross-host-alias consolidation within the same app family (e.g. `https://app-a.corp.test/login`
+    // and `https://app-b.corp.test/login`, or `/api/v1/version` across host aliases, #98):
+    if tpl_p != "/"
+        && holmes_kernel::hosts_belong_to_same_app_family(Some(state), &orig_p, &orig_c)
+        && holmes_kernel::finding_classes_compatible_for_consolidation(primary.class, cand.class)
+    {
+        return (primary.class == cand.class && !matches!(primary.class, FindingClass::Custom))
+            || shares_concept_keyword_group(primary, cand);
+    }
+    false
+}
+
+fn find_matching_surface_primary<'a>(
+    state: &'a holmes_kernel::CaseState,
+    cand: &Finding,
+) -> Option<&'a Finding> {
+    let mut matches: Vec<&'a Finding> = state
+        .findings
+        .values()
+        .filter(|ex| ex.id != cand.id && matches_surface_consolidation(state, ex, cand))
         .collect();
     matches.sort_by(|a, b| {
         finding_primary_rank(b)
@@ -6883,8 +7176,15 @@ fn finding_primary_rank(f: &Finding) -> (u8, u8, u8, usize, usize) {
     )
 }
 
-fn is_deterministic_duplicate_finding(primary: &Finding, cand: &Finding) -> bool {
-    if holmes_kernel::matches_same_root_cause(primary, cand) {
+fn is_deterministic_duplicate_finding_in_state(
+    state: &holmes_kernel::CaseState,
+    primary: &Finding,
+    cand: &Finding,
+) -> bool {
+    if holmes_kernel::matches_same_root_cause_in_state(Some(state), primary, cand) {
+        return true;
+    }
+    if matches_surface_consolidation(state, primary, cand) {
         return true;
     }
     let Some(ep_a) = extract_specific_finding_endpoint(primary) else {
@@ -6899,9 +7199,6 @@ fn is_deterministic_duplicate_finding(primary: &Finding, cand: &Finding) -> bool
     if shares_concept_keyword_group(primary, cand) {
         return true;
     }
-    // Specific vulnerability classes on the exact same `(origin, route)` are safe to deduplicate,
-    // whereas catch-all classes (`WebApi`, `Custom`, `BusinessLogicFlaw`, `SensitiveDataExposure`)
-    // require shared concept keywords or let Phase-2 LLM Curator inspect semantically.
     primary.class == cand.class
         && !matches!(
             primary.class,
@@ -6944,7 +7241,7 @@ pub(crate) fn auto_merge_duplicate_findings_in_ledger(broker: &RuntimeBroker) ->
         }
         if let Some(prim) = primaries
             .iter()
-            .find(|p| is_deterministic_duplicate_finding(p, &cand))
+            .find(|p| is_deterministic_duplicate_finding_in_state(&state0, p, &cand))
         {
             if matches!(cand.status, FindingStatus::Verified | FindingStatus::Signed)
                 && prim.status == FindingStatus::Candidate

@@ -690,6 +690,7 @@ impl AssetProgramStore {
         )?;
         let name_str = name.into();
         ensure(!name_str.trim().is_empty(), "program name is required")?;
+        let targets = crate::model::expand_target_specs(targets)?;
         ensure(
             !targets.is_empty() && targets.len() <= MAX_CASE_TARGETS,
             "AssetProgram requires between 1 and 256 targets",
@@ -698,7 +699,7 @@ impl AssetProgramStore {
             validate_osint_hosts(hosts)?;
         }
         for raw_t in &targets {
-            raw_t.clone().normalize_user_input().validate()?;
+            raw_t.validate()?;
         }
         if self.exists(id) {
             return Err(Error::Conflict {
@@ -774,8 +775,13 @@ impl AssetProgramStore {
         if let Some(ref hosts) = osint_allowed_hosts {
             validate_osint_hosts(hosts)?;
         }
+        let targets = if targets.is_empty() {
+            targets
+        } else {
+            crate::model::expand_target_specs(targets)?
+        };
         for raw_t in &targets {
-            raw_t.clone().normalize_user_input().validate()?;
+            raw_t.validate()?;
         }
         if !self.exists(id) {
             ensure(
@@ -853,8 +859,12 @@ impl AssetProgramStore {
         if let Some(ignore_risk) = ignore_risk_approvals {
             prog.ignore_risk_approvals = ignore_risk;
         }
-        for raw_t in targets {
-            let t = raw_t.normalize_user_input();
+        let expanded_targets = if targets.is_empty() {
+            targets
+        } else {
+            crate::model::expand_target_specs(targets)?
+        };
+        for t in expanded_targets {
             t.validate()?;
             let raw_key = t.canonical_key();
             let has_equiv = prog.targets.contains_key(&raw_key)
@@ -896,8 +906,12 @@ impl AssetProgramStore {
                 prog.suppressed_target_keys.insert(k);
             }
         }
-        for raw_t in add {
-            let t = raw_t.normalize_user_input();
+        let expanded_add = if add.is_empty() {
+            add
+        } else {
+            crate::model::expand_target_specs(add)?
+        };
+        for t in expanded_add {
             t.validate()?;
             let raw_key = t.canonical_key();
             let has_equiv = prog.targets.contains_key(&raw_key)

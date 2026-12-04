@@ -63,24 +63,26 @@ pub use mind_palace::{
 pub use model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, AssetConfidence,
     AssetPromotionStatus, BoundaryPolicy, CaseOperationalState, ChatMessage, ChatRole,
-    CrystallizedTool, DenyRule, DiscoveredAsset, EndpointCoverageNode, EndpointMethodCoverage,
-    EndpointObservation, EndpointRoleOutcome, EndpointSignal, EndpointVectorCoverage,
-    ExecutionRecord, ExecutionStatus, Finding, FindingClass, FindingCurationPatch,
-    FindingGranularity, FindingInstance, FindingSignoff, FindingStatus, HttpSequenceStep,
-    ImportedTrafficSummary, InstanceVerificationStatus, MAX_ENDPOINT_NODES,
-    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES,
-    MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES, MAX_ROOT_CAUSE_KEY_BYTES,
-    OriginFaultSignature, ResolvedObjectIdSlot, RiskActionClass, RiskCoverageEntry,
-    RiskCoverageOutcome, RiskTier, SandboxMode, SeverityCandidate, TargetSpec, VerificationOutcome,
-    VerificationReceipt, VerificationSpec, WebIntelPolicy, WebIntelUsage,
-    can_auto_append_to_primary, canonical_origin_dedup_key, default_intel_fetch_allowed_hosts,
-    default_osint_allowed_hosts, endpoint_path_template, endpoint_vector, extract_finding_origins,
+    CrystallizedTool, DeferralKind, DeferredDirection, DenyRule, DiscoveredAsset,
+    EndpointCoverageNode, EndpointMethodCoverage, EndpointObservation, EndpointRoleOutcome,
+    EndpointSignal, EndpointVectorCoverage, ExecutionRecord, ExecutionStatus, Finding,
+    FindingClass, FindingCurationPatch, FindingGranularity, FindingInstance, FindingSignoff,
+    FindingStatus, HttpSequenceStep, ImportedTrafficSummary, InstanceVerificationStatus,
+    MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES,
+    MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES,
+    MAX_ROOT_CAUSE_KEY_BYTES, OriginFaultSignature, ResolvedObjectIdSlot, RiskActionClass,
+    RiskCoverageEntry, RiskCoverageOutcome, RiskTier, SandboxMode, SeverityCandidate, TargetSpec,
+    VerificationOutcome, VerificationReceipt, VerificationSpec, WebIntelPolicy, WebIntelUsage,
+    can_auto_append_to_primary, can_auto_append_to_primary_in_state, canonical_origin_dedup_key,
+    default_intel_fetch_allowed_hosts, default_osint_allowed_hosts, endpoint_path_template,
+    endpoint_vector, expand_cidr_or_ip_range_spec, expand_target_specs, extract_finding_origins,
     extract_single_finding_origin, extract_target_web_origins,
     finding_classes_compatible_for_consolidation, graphql_root_field,
+    hosts_belong_to_same_app_family, ipv4_range_to_minimal_cidrs, ipv6_range_to_minimal_cidrs,
     is_non_concrete_origin_target, is_static_asset_path, is_synthetic_role,
-    is_weak_structural_bac_needle, matches_same_root_cause, normalize_deny_rule,
-    normalize_web_origin_url, resolve_url_object_id_slot, rewrite_url_object_id,
-    sanitize_sequence_template_url, sentinel_matches_id_shape,
+    is_weak_structural_bac_needle, matches_same_root_cause, matches_same_root_cause_in_state,
+    normalize_deny_rule, normalize_web_origin_url, resolve_url_object_id_slot,
+    rewrite_url_object_id, sanitize_sequence_template_url, sentinel_matches_id_shape,
     substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
     upsert_target_deduping_origin, validate_root_cause_key,
 };
@@ -221,7 +223,7 @@ pub(crate) fn valid_text(value: &str, max: usize) -> bool {
     !trimmed.is_empty() && value.len() <= max
 }
 
-pub(crate) fn unix_millis() -> u64 {
+pub fn unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

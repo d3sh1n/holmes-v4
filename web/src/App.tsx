@@ -22,7 +22,12 @@ import {
 } from "./components/Icons";
 import { ProgramWorkbench, type ProgramTab } from "./components/ProgramWorkbench";
 import { getStoredLang, setStoredLang, t, type Lang } from "./i18n";
-import { formatTargetLabel, parseMcpArgs, parseTargetSpec } from "./targetUtils";
+import {
+  formatTargetLabel,
+  normalizeTargetInputPaste,
+  parseMcpArgs,
+  parseTargetSpecs,
+} from "./targetUtils";
 import type {
   AssetProgramOverview,
   CaseOverview,
@@ -436,21 +441,22 @@ export function App() {
 
   function handleAddStagedTarget() {
     setFormMsg(null);
-    const parsed = parseTargetSpec(newTargetKind, newTargetVal, newTargetId, {
+    const parsed = parseTargetSpecs(newTargetKind, newTargetVal, newTargetId, {
       aliasesRaw: newOrgAliases,
       icpOrAsn: newOrgIcp,
       excludeHostsRaw: newWildcardExcl,
     });
-    if (parsed.error || !parsed.target) {
+    if (parsed.error || !parsed.targets?.length) {
       setFormMsg(parsed.error || "Invalid target.");
       return;
     }
-    setStagedTargets((prev) => [...prev, parsed.target!]);
+    const addedCount = parsed.targets.length;
+    setStagedTargets((prev) => [...prev, ...parsed.targets!]);
     setNewTargetVal("");
     setNewOrgAliases("");
     setNewOrgIcp("");
     setNewWildcardExcl("");
-    setNewTargetId(`target-${stagedTargets.length + 2}`);
+    setNewTargetId(`target-${stagedTargets.length + addedCount + 1}`);
   }
 
   async function handleCreateProgram(e: React.FormEvent) {
@@ -458,16 +464,16 @@ export function App() {
     setFormMsg(null);
     const targets = [...stagedTargets];
     if (newTargetVal.trim()) {
-      const parsed = parseTargetSpec(newTargetKind, newTargetVal, newTargetId, {
+      const parsed = parseTargetSpecs(newTargetKind, newTargetVal, newTargetId, {
         aliasesRaw: newOrgAliases,
         icpOrAsn: newOrgIcp,
         excludeHostsRaw: newWildcardExcl,
       });
-      if (parsed.error || !parsed.target) {
+      if (parsed.error || !parsed.targets?.length) {
         setFormMsg(parsed.error || "Invalid target.");
         return;
       }
-      targets.push(parsed.target);
+      targets.push(...parsed.targets);
     }
     if (targets.length === 0) {
       setFormMsg(
@@ -1639,6 +1645,9 @@ export function App() {
                             className="input mono"
                             value={newTargetVal}
                             onChange={(e) => setNewTargetVal(e.target.value)}
+                            onPaste={(e) =>
+                              normalizeTargetInputPaste(e, newTargetVal, setNewTargetVal)
+                            }
                             placeholder={
                               newTargetKind === "organization"
                                 ? lang === "zh"
@@ -1646,7 +1655,9 @@ export function App() {
                                   : "e.g. Li Auto / Acme Corp"
                                 : newTargetKind === "domain_wildcard"
                                   ? "*.lixiangoa.com"
-                                  : "https://user-center-api.lixiangoa.com"
+                                  : newTargetKind === "cidr"
+                                    ? "192.168.1.10, 192.168.1.10-192.168.1.20, 10.0.0.0/24"
+                                    : "https://user-center-api.lixiangoa.com"
                             }
                           />
                         </div>

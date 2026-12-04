@@ -3894,6 +3894,7 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 severity_candidate: None,
                 proposed_by: "w2".into(),
                 proposed_at_revision: 0,
+                proposed_at_ms: 0,
                 verifications: Vec::new(),
             },
         )
@@ -3936,6 +3937,7 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 severity_candidate: Some(SeverityCandidate::Critical),
                 proposed_by: "w3".into(),
                 proposed_at_revision: 0,
+                proposed_at_ms: 0,
                 verifications: Vec::new(),
             },
         )
@@ -5143,6 +5145,7 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
                         severity_candidate: None,
                         proposed_by: "w1".into(),
                         proposed_at_revision: 0,
+                        proposed_at_ms: 0,
                         verifications: Vec::new(),
                     },
                     FindingInstance {
@@ -5155,6 +5158,7 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
                         severity_candidate: None,
                         proposed_by: "w2".into(),
                         proposed_at_revision: 0,
+                        proposed_at_ms: 0,
                         verifications: Vec::new(),
                     },
                 ],
@@ -5345,6 +5349,7 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
                     severity_candidate: None,
                     proposed_by: "w3".into(),
                     proposed_at_revision: 0,
+                    proposed_at_ms: 0,
                     verifications: Vec::new(),
                 }],
             },
@@ -6275,4 +6280,124 @@ async fn issue_93_server_browser_takeover_routes_e2e() {
     server.abort();
     cdp_srv.abort();
     target_srv.abort();
+}
+
+#[tokio::test]
+async fn issue_97_and_99_server_scope_range_api_and_deferred_report_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = "tok_97_99_server".to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_addr(addr);
+    let app = build_router(state.clone());
+    let base = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. POST /api/programs expands bare IP, unaligned IP range, and mixed list into minimal CIDRs (#97).
+    let create_prog = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "prog-range-97",
+            "name": "Range Program #97",
+            "description": "Mixed bare IP + range + CIDR",
+            "targets": [
+                { "kind": "cidr", "cidr": "10.0.0.1, 192.168.1.10 ~ 192.168.1.20\n172.16.0.0/24" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_prog.status(), reqwest::StatusCode::CREATED);
+    let prog_json: Value = create_prog.json().await.unwrap();
+    let targets_obj = prog_json["targets"].as_object().unwrap();
+    for k in [
+        "10.0.0.1/32",
+        "172.16.0.0/24",
+        "192.168.1.10/31",
+        "192.168.1.12/30",
+        "192.168.1.16/30",
+        "192.168.1.20/32",
+    ] {
+        assert!(
+            targets_obj.contains_key(k),
+            "missing '{k}' in {targets_obj:?}"
+        );
+    }
+
+    // 2. POST /api/cases + POST /api/cases/{id}/targets expands bare IPv6 and shorthand range (#97).
+    let create_case_resp = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-range-97",
+            "program_id": "prog-range-97",
+            "objective": "Scope #97 & Report #99 test",
+            "targets": [
+                { "kind": "cidr", "cidr": "2001:db8::1" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_case_resp.status(), reqwest::StatusCode::CREATED);
+
+    let add_targets_resp = client
+        .post(format!("{base}/api/cases/case-range-97/targets"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": 1,
+            "add": [
+                { "kind": "cidr", "cidr": "10.10.0.5-10.10.0.8" }
+            ],
+            "remove_keys": [],
+            "reason": "append range"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_targets_resp.status(), reqwest::StatusCode::OK);
+
+    let broker = state.ensure_live_broker("case-range-97").await.unwrap();
+    {
+        let st = broker.store().read_arc().unwrap();
+        assert!(st.targets.contains_key("2001:db8::1/128"));
+        assert!(st.targets.contains_key("10.10.0.5/32"));
+        assert!(st.targets.contains_key("10.10.0.6/31"));
+        assert!(st.targets.contains_key("10.10.0.8/32"));
+    }
+
+    // 3. Record a `DeferredDirection` and verify Markdown & JSON reports surface `被搁置方向` (#99).
+    broker
+        .store()
+        .record_deferred_direction(
+            holmes_kernel::ActorRole::Lead,
+            "lead-1",
+            holmes_kernel::DeferredDirection {
+                id: "def-cve-99".into(),
+                workstream: "主目标版本 → CVE 区间验证".into(),
+                kind: holmes_kernel::DeferralKind::Deprioritized,
+                reason: "优先处理已确认越权漏洞".into(),
+                affected_scope: "192.168.1.10/31".into(),
+                related_intent_ids: Vec::new(),
+                actor: holmes_kernel::ActorRole::Lead,
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+                resolved: false,
+            },
+        )
+        .unwrap();
+
+    let md = crate::report::markdown_report(&broker.store().read_arc().unwrap());
+    assert!(md.contains("被搁置方向") && md.contains("主目标版本 → CVE 区间验证"));
+    let js_str = crate::report::json_report(&broker.store().read_arc().unwrap());
+    let js_val: Value = serde_json::from_str(&js_str).unwrap();
+    assert_eq!(js_val["deferred_directions"][0]["id"], json!("def-cve-99"));
+
+    srv.abort();
 }

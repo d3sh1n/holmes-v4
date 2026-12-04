@@ -4204,6 +4204,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                 severity_candidate: Some(SeverityCandidate::High),
                 proposed_by: "worker-2".into(),
                 proposed_at_revision: 0,
+                proposed_at_ms: 0,
                 verifications: Vec::new(),
             },
         )
@@ -4319,6 +4320,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                     severity_candidate: None,
                     proposed_by: "worker-bulk".into(),
                     proposed_at_revision: 0,
+                    proposed_at_ms: 0,
                     verifications: Vec::new(),
                 },
             )
@@ -4346,6 +4348,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                     severity_candidate: None,
                     proposed_by: "worker-bulk".into(),
                     proposed_at_revision: 0,
+                    proposed_at_ms: 0,
                     verifications: Vec::new(),
                 },
             )
@@ -4417,6 +4420,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                     severity_candidate: None,
                     proposed_by: "worker-3".into(),
                     proposed_at_revision: 0,
+                    proposed_at_ms: 0,
                     verifications: Vec::new(),
                 },
             )
@@ -4803,6 +4807,7 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
                     severity_candidate: None,
                     proposed_by: "w1".into(),
                     proposed_at_revision: 0,
+                    proposed_at_ms: 0,
                     verifications: Vec::new(),
                 }],
             },
@@ -5695,6 +5700,7 @@ fn issue_90_web_intel_policy_fold_provenance_and_risk_fallback() {
         severity_candidate: Some(SeverityCandidate::High),
         proposed_by: "worker-2".into(),
         proposed_at_revision: 0,
+        proposed_at_ms: 0,
         verifications: Vec::new(),
     };
     assert!(
@@ -6520,6 +6526,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 severity_candidate: Some(SeverityCandidate::Low),
                 proposed_by: "w1".into(),
                 proposed_at_revision: 0,
+                proposed_at_ms: 0,
                 verifications: Vec::new(),
             },
         )
@@ -6642,6 +6649,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 severity_candidate: Some(SeverityCandidate::Medium),
                 proposed_by: "w2".into(),
                 proposed_at_revision: 0,
+                proposed_at_ms: 0,
                 verifications: Vec::new(),
             },
         )
@@ -6681,6 +6689,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 severity_candidate: Some(SeverityCandidate::High),
                 proposed_by: "w3".into(),
                 proposed_at_revision: 0,
+                proposed_at_ms: 0,
                 verifications: Vec::new(),
             },
         )
@@ -6780,6 +6789,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                         severity_candidate: None,
                         proposed_by: "w2".into(),
                         proposed_at_revision: 0,
+                        proposed_at_ms: 0,
                         verifications: Vec::new(),
                     },
                     FindingInstance {
@@ -6792,6 +6802,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                         severity_candidate: None,
                         proposed_by: "w3".into(),
                         proposed_at_revision: 0,
+                        proposed_at_ms: 0,
                         verifications: Vec::new(),
                     },
                 ],
@@ -6838,6 +6849,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                     severity_candidate: None,
                     proposed_by: "w1".into(),
                     proposed_at_revision: 0,
+                    proposed_at_ms: 0,
                     verifications: Vec::new(),
                 },
             )
@@ -6886,6 +6898,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                     severity_candidate: None,
                     proposed_by: "w2".into(),
                     proposed_at_revision: 0,
+                    proposed_at_ms: 0,
                     verifications: Vec::new(),
                 }],
             },
@@ -7591,4 +7604,129 @@ fn issue_83_kernel_evolution_store_unknown_replay_and_legitimate_script_allowlis
     );
     let audit_entries = evo.verify_audit_chain().unwrap();
     assert!(audit_entries.len() >= 4);
+}
+
+#[test]
+fn issue_97_bare_ip_unaligned_range_and_mixed_list_cidr_decomposition_and_replay_compat() {
+    use crate::model::{expand_cidr_or_ip_range_spec, expand_target_specs};
+    use crate::program::AssetProgramStore;
+
+    // 1. Bare IPv4 & IPv6 automatically normalize to /32 and /128.
+    assert_eq!(
+        expand_cidr_or_ip_range_spec("192.168.1.10").unwrap(),
+        vec!["192.168.1.10/32"]
+    );
+    assert_eq!(
+        expand_cidr_or_ip_range_spec("2001:db8::1").unwrap(),
+        vec!["2001:db8::1/128"]
+    );
+    assert_eq!(
+        expand_cidr_or_ip_range_spec("[2001:db8::1]").unwrap(),
+        vec!["2001:db8::1/128"]
+    );
+
+    // 2. Unaligned start-end / start~end / shorthand IPv4 & IPv6 ranges decompose into exact minimal CIDR cover.
+    let expected_10_20 = vec![
+        "192.168.1.10/31",
+        "192.168.1.12/30",
+        "192.168.1.16/30",
+        "192.168.1.20/32",
+    ];
+    for raw in [
+        "192.168.1.10-192.168.1.20",
+        "192.168.1.10 ~ 192.168.1.20",
+        "192.168.1.10-20",
+        "192.168.1.10, 192.168.1.11\n192.168.1.12 ~ 192.168.1.20",
+    ] {
+        assert_eq!(
+            expand_cidr_or_ip_range_spec(raw).unwrap(),
+            expected_10_20,
+            "failed on '{raw}'"
+        );
+    }
+    assert_eq!(
+        expand_cidr_or_ip_range_spec("2001:db8::1-2001:db8::5").unwrap(),
+        vec!["2001:db8::1/128", "2001:db8::2/127", "2001:db8::4/127",]
+    );
+    // Reversed range start > end is strictly rejected.
+    assert!(expand_cidr_or_ip_range_spec("192.168.1.20-192.168.1.10").is_err());
+
+    // 3. Mixed multiline / comma list across CaseStore and AssetProgramStore.
+    let temp = tempfile::tempdir().unwrap();
+    let pstore = AssetProgramStore::new(temp.path());
+    let prog = pstore
+        .create_or_update_with_risk(
+            "prog-97",
+            "Scope #97",
+            "Mixed IP/range/CIDR scope",
+            vec![
+                TargetSpec::DomainWildcard {
+                    pattern: "*.acme.test".into(),
+                    exclude_hosts: Vec::new(),
+                    notes: None,
+                },
+                TargetSpec::Cidr {
+                    cidr: "10.0.0.1, 192.168.1.10 ~ 192.168.1.20\n172.16.0.0/24".into(),
+                    notes: None,
+                },
+            ],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    for expected_key in [
+        "*.acme.test",
+        "10.0.0.1/32",
+        "172.16.0.0/24",
+        "192.168.1.10/31",
+        "192.168.1.12/30",
+        "192.168.1.16/30",
+        "192.168.1.20/32",
+    ] {
+        assert!(
+            prog.targets.contains_key(expected_key),
+            "missing '{expected_key}' in {:?}",
+            prog.targets.keys().collect::<Vec<_>>()
+        );
+    }
+
+    let cstore = CaseStore::new(temp.path().join("case-97"));
+    let st = cstore
+        .open_case(
+            "case-97",
+            "Scope #97 loopback",
+            vec![TargetSpec::Cidr {
+                cidr: "192.168.1.10-192.168.1.20".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    assert_eq!(st.targets.len(), 4);
+    assert!(st.is_network_in_scope("192.168.1.10", Some(443)));
+    assert!(st.is_network_in_scope("192.168.1.15", Some(443)));
+    assert!(st.is_network_in_scope("192.168.1.20", Some(443)));
+    assert!(!st.is_network_in_scope("192.168.1.9", Some(443)));
+    assert!(!st.is_network_in_scope("192.168.1.21", Some(443)));
+
+    let st2 = cstore
+        .update_targets_latest(
+            expand_target_specs(vec![TargetSpec::Cidr {
+                cidr: "2001:db8::1".into(),
+                notes: None,
+            }])
+            .unwrap(),
+            Vec::new(),
+            "add bare ipv6",
+        )
+        .unwrap();
+    assert!(st2.targets.contains_key("2001:db8::1/128"));
+
+    // Cold replay from disk succeeds losslessly.
+    let reloaded = CaseStore::new(temp.path().join("case-97"))
+        .read_arc()
+        .unwrap();
+    assert_eq!(reloaded.targets.len(), 5);
 }

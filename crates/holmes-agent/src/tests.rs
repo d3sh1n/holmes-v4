@@ -2020,6 +2020,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -2608,6 +2609,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -2841,6 +2843,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -3066,6 +3069,7 @@ async fn workspace_prefix_missing_read_strategist_noise_filter_and_mid_turn_chat
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -3264,6 +3268,7 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -3362,6 +3367,7 @@ async fn pause_queues_steering_and_resume_wakes_lead_immediately() {
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -3884,6 +3890,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -6854,6 +6861,7 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -9808,6 +9816,7 @@ async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_ab
             ablation: crate::AblationSwitches::default(),
             web_intel: None,
             disable_trace_rotation: false,
+            workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
         },
     )
     .await
@@ -14769,6 +14778,7 @@ async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_orig
             severity_candidate: None,
             proposed_by: "worker-1".into(),
             proposed_at_revision: 0,
+            proposed_at_ms: 0,
             verifications: Vec::new(),
         });
     }
@@ -14960,6 +14970,7 @@ async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_orig
                 severity_candidate: None,
                 proposed_by: "worker-1".into(),
                 proposed_at_revision: 0,
+                proposed_at_ms: 0,
                 verifications: Vec::new(),
             },
         )
@@ -16827,4 +16838,513 @@ async fn issue_93_intel_guard_synergy_and_native_browser_tools() {
     broker.shutdown_browser().await;
     cdp_srv.abort();
     http_srv.abort();
+}
+
+#[tokio::test]
+async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_aliases() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-98"));
+    store
+        .open_case(
+            "case-98",
+            "Issue #98 proposal-time consolidation across params, paths, and host aliases",
+            vec![
+                TargetSpec::DomainWildcard {
+                    pattern: "*.acme.test".into(),
+                    exclude_hosts: Vec::new(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "http://127.0.0.1:3333".into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "http://127.0.0.1:18080".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let mut arts = Vec::new();
+    for i in 0..10 {
+        let a = store
+            .store_artifact(
+                ActorRole::Worker,
+                "worker-1",
+                "application/json",
+                format!("ev-{i}"),
+                format!("{{\"sample\":{i}}}").as_bytes(),
+            )
+            .unwrap();
+        arts.push(a.hash);
+    }
+
+    let (ev_tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let w1 = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: None,
+    };
+
+    // 1. Multiple query parameters (`?q=` vs `?keyword=`) on the same endpoint consolidate into
+    //    1 primary Finding + 1 traceable instance, preserving both PoCs & artifact hashes!
+    let sqli_q = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-search-sqli-q",
+                "title": "SQL injection on /api/v1/search?q=",
+                "class": "injection",
+                "severity_candidate": "high",
+                "target": "https://app-a.acme.test/api/v1/search",
+                "summary": "Error-based SQLi in q parameter",
+                "impact": "DB read",
+                "artifact_hashes": [arts[0].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://app-a.acme.test/api/v1/search?q=1%27",
+                    "expect_status": 500,
+                    "expect_body_contains": "SQL syntax error near",
+                    "negative_control_url": "https://app-a.acme.test/api/v1/search?q=1"
+                }
+            }),
+        )
+        .await;
+    assert!(!sqli_q.is_error, "{}", sqli_q.content);
+
+    let sqli_kw = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-search-sqli-keyword",
+                "title": "SQL injection on /api/v1/search?keyword=",
+                "class": "injection",
+                "severity_candidate": "high",
+                "target": "https://app-a.acme.test/api/v1/search",
+                "summary": "Error-based SQLi in keyword parameter",
+                "impact": "DB read",
+                "artifact_hashes": [arts[1].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://app-a.acme.test/api/v1/search?keyword=1%27",
+                    "expect_status": 500,
+                    "expect_body_contains": "SQL syntax error near",
+                    "negative_control_url": "https://app-a.acme.test/api/v1/search?keyword=1"
+                }
+            }),
+        )
+        .await;
+    assert!(!sqli_kw.is_error, "{}", sqli_kw.content);
+    let sqli_kw_val: Value = serde_json::from_str(&sqli_kw.content).unwrap();
+    assert_eq!(sqli_kw_val["consolidated"], json!(true), "{sqli_kw_val}");
+    assert_eq!(sqli_kw_val["finding_id"], json!("finding-search-sqli-q"));
+
+    // 2. Multiple concrete path IDs (`/api/v1/orders/101` vs `/api/v1/orders/202`) consolidate!
+    let idor_101 = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-orders-idor-101",
+                "title": "IDOR on /api/v1/orders/101",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": "https://app-a.acme.test/api/v1/orders/101",
+                "summary": "Reads victim order 101",
+                "impact": "Cross-tenant PII",
+                "artifact_hashes": [arts[2].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://app-a.acme.test/api/v1/orders/101",
+                    "expect_status": 200,
+                    "expect_body_contains": "alice.victim@acme.test",
+                    "object_id_location": "path:3",
+                    "sentinel_object_id": "999999"
+                }
+            }),
+        )
+        .await;
+    assert!(!idor_101.is_error, "{}", idor_101.content);
+
+    let idor_202 = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-orders-idor-202",
+                "title": "IDOR on /api/v1/orders/202",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": "https://app-a.acme.test/api/v1/orders/202",
+                "summary": "Reads victim order 202",
+                "impact": "Cross-tenant PII",
+                "artifact_hashes": [arts[3].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://app-a.acme.test/api/v1/orders/202",
+                    "expect_status": 200,
+                    "expect_body_contains": "bob.victim@acme.test",
+                    "object_id_location": "path:3",
+                    "sentinel_object_id": "999998"
+                }
+            }),
+        )
+        .await;
+    assert!(!idor_202.is_error, "{}", idor_202.content);
+    let idor_202_val: Value = serde_json::from_str(&idor_202.content).unwrap();
+    assert_eq!(idor_202_val["consolidated"], json!(true), "{idor_202_val}");
+    assert_eq!(idor_202_val["finding_id"], json!("finding-orders-idor-101"));
+
+    // 3. Multiple host aliases of the same app (`https://portal-a.acme.test/login` &
+    //    `https://portal-b.acme.test/login` with `origin://` root_cause_key, AND `/api/v1/version`
+    //    across `portal-a` / `portal-b` / `portal-c` without root_cause_key) consolidate cleanly!
+    let login_a = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-login-leak-a",
+                "title": "Login page internal build metadata leak",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "low",
+                "granularity": "origin_config",
+                "root_cause_key": "origin://https://portal-a.acme.test#login-build-leak",
+                "target": "https://portal-a.acme.test/login",
+                "summary": "Exposes internal git SHA and env",
+                "impact": "Recon aid",
+                "artifact_hashes": [arts[4].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://portal-a.acme.test/login",
+                    "expect_status": 200,
+                    "expect_body_contains": "GIT_COMMIT=88aa11"
+                }
+            }),
+        )
+        .await;
+    assert!(!login_a.is_error, "{}", login_a.content);
+
+    let login_b = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-login-leak-b",
+                "title": "Login page internal build metadata leak on portal-b",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "low",
+                "granularity": "origin_config",
+                "root_cause_key": "origin://https://portal-b.acme.test#login-build-leak",
+                "target": "https://portal-b.acme.test/login",
+                "summary": "Same login metadata leak on alias B",
+                "impact": "Recon aid",
+                "artifact_hashes": [arts[5].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://portal-b.acme.test/login",
+                    "expect_status": 200,
+                    "expect_body_contains": "GIT_COMMIT=88aa11"
+                }
+            }),
+        )
+        .await;
+    assert!(!login_b.is_error, "{}", login_b.content);
+    let login_b_val: Value = serde_json::from_str(&login_b.content).unwrap();
+    assert_eq!(login_b_val["consolidated"], json!(true), "{login_b_val}");
+    assert_eq!(login_b_val["finding_id"], json!("finding-login-leak-a"));
+
+    // Also test N=2 host-alias instances without explicit `root_cause_key`:
+    for (idx, host_sub) in ["portal-a", "portal-b", "portal-c"].into_iter().enumerate() {
+        let out = exec
+            .execute(
+                &w1,
+                "propose_finding",
+                json!({
+                    "id": format!("finding-ver-leak-{host_sub}"),
+                    "title": format!("REST /api/v1/version disclosure on {host_sub}"),
+                    "class": "sensitive_data_exposure",
+                    "severity_candidate": "info",
+                    "target": format!("https://{host_sub}.acme.test/api/v1/version"),
+                    "summary": "Leaks Spring Boot & JVM patch version",
+                    "impact": "Fingerprinting",
+                    "artifact_hashes": [arts[6 + idx].clone()],
+                    "verification": {
+                        "kind": "http_replay",
+                        "method": "GET",
+                        "url": format!("https://{host_sub}.acme.test/api/v1/version"),
+                        "expect_status": 200,
+                        "expect_body_contains": "springBootVersion"
+                    }
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        if idx > 0 {
+            assert_eq!(v["consolidated"], json!(true), "{v}");
+            assert_eq!(v["finding_id"], json!("finding-ver-leak-portal-a"));
+        }
+    }
+
+    // 4. Distinct non-default ports (`:3333` vs `:18080`) MUST still remain separate (#84)!
+    for (port, art_h) in [(3333u16, &arts[8]), (18080u16, &arts[9])] {
+        let out = exec
+            .execute(
+                &w1,
+                "propose_finding",
+                json!({
+                    "id": format!("finding-port-{port}"),
+                    "title": "CORS reflection",
+                    "class": "web_api",
+                    "severity_candidate": "medium",
+                    "granularity": "origin_config",
+                    "root_cause_key": format!("origin://http://127.0.0.1:{port}#cors-reflect"),
+                    "target": format!("http://127.0.0.1:{port}/api/ping"),
+                    "summary": "CORS",
+                    "impact": "Read",
+                    "artifact_hashes": [art_h.clone()],
+                    "verification": {
+                        "kind": "http_replay",
+                        "method": "GET",
+                        "url": format!("http://127.0.0.1:{port}/api/ping"),
+                        "expect_status": 200,
+                        "expect_body_contains": "pong"
+                    }
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+
+    let final_st = store.read_arc().unwrap();
+    // 4 consolidated primaries + 2 distinct-port findings = 6 total findings!
+    assert_eq!(final_st.findings.len(), 6);
+
+    let sqli_primary = &final_st.findings["finding-search-sqli-q"];
+    assert_eq!(sqli_primary.instances.len(), 1);
+    assert_eq!(
+        sqli_primary.instances[0].location,
+        "https://app-a.acme.test/api/v1/search?keyword=1%27"
+    );
+    assert!(sqli_primary.instances[0].proposed_at_ms > 0);
+    assert!(sqli_primary.instances[0].proposed_at_revision > 0);
+    assert!(sqli_primary.instances[0].artifact_hashes.contains(&arts[1]));
+    assert!(sqli_primary.instances[0].verification.is_some());
+
+    let idor_primary = &final_st.findings["finding-orders-idor-101"];
+    assert_eq!(idor_primary.instances.len(), 1);
+    assert_eq!(
+        idor_primary.instances[0].location,
+        "https://app-a.acme.test/api/v1/orders/202"
+    );
+    assert!(idor_primary.instances[0].artifact_hashes.contains(&arts[3]));
+
+    let login_primary = &final_st.findings["finding-login-leak-a"];
+    assert_eq!(login_primary.instances.len(), 1);
+    assert_eq!(
+        login_primary.instances[0].location,
+        "https://portal-b.acme.test/login"
+    );
+
+    let ver_primary = &final_st.findings["finding-ver-leak-portal-a"];
+    assert_eq!(ver_primary.instances.len(), 2);
+    assert_eq!(
+        ver_primary.instances[0].location,
+        "https://portal-b.acme.test/api/v1/version"
+    );
+    assert_eq!(
+        ver_primary.instances[1].location,
+        "https://portal-c.acme.test/api/v1/version"
+    );
+}
+
+#[tokio::test]
+async fn issue_99_proactive_deferral_notice_stalled_cve_watchdog_and_lead_sitrep_section() {
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-99");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-99",
+            "Issue #99 proactive deferral & stalled CVE watchdog loopback",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://primary.corp.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // Seed an unclaimed CVE verification intent on the primary target.
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-primary-cve-check".into(),
+                title: "Verify NVD / CVE range matches for primary Spring & Nginx versions".into(),
+                description: "Match detected versions against CVE advisories and verify live PoC"
+                    .into(),
+                kind: IntentKind::Verify,
+                target: Some("https://primary.corp.test".into()),
+                priority: 120,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let (ev_tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let base_ts = store
+        .read_arc()
+        .unwrap()
+        .intent_activity_ms
+        .get("int-primary-cve-check")
+        .map(|&(_, last)| last)
+        .unwrap();
+
+    // 1. Automatic `> 4h` stalled workstream watchdog emits `Event::DirectionDeferred` +
+    //    proactive `ChatMessage` (with decision + reason + affected scope) without Operator query!
+    let simulated_now = base_ts + crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS + 60_000;
+    let emitted = crate::stall_guard::detect_and_notify_stalled_workstreams(
+        &broker,
+        simulated_now,
+        crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
+    );
+    assert_eq!(emitted.len(), 1, "expected stalled CVE workstream alert");
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.deferred_directions.len(), 1);
+        let def = st.deferred_directions.values().next().unwrap();
+        assert_eq!(def.kind, holmes_kernel::DeferralKind::Stalled);
+        assert!(!def.resolved);
+        assert!(def.workstream.contains("CVE"));
+        assert!(
+            st.chat_messages.iter().any(|m| {
+                m.role == holmes_kernel::ChatRole::System
+                    && m.content.contains("决定")
+                    && m.content.contains("原因")
+                    && m.content.contains("影响范围")
+                    && m.content.contains("int-primary-cve-check")
+            }),
+            "expected proactive system chat notice; got {:?}",
+            st.chat_messages
+        );
+    }
+
+    // Re-running watchdog immediately is idempotent (no duplicate spam).
+    assert!(
+        crate::stall_guard::detect_and_notify_stalled_workstreams(
+            &broker,
+            simulated_now + 10_000,
+            crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
+        )
+        .is_empty()
+    );
+
+    // 2. Explicit `defer_direction` call by Strategist/Lead records deferral + proactive chat notice!
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+    };
+    let defer_out = exec
+        .execute(
+            &strat_ctx,
+            "defer_direction",
+            json!({
+                "id": "def-graphql-deepdive",
+                "workstream": "GraphQL 深层批量导出权限矩阵",
+                "kind": "deprioritized",
+                "reason": "被主站未授权配置泄露与 SSO 绕过两条高危链路挤占并发槽位",
+                "affected_scope": "https://primary.corp.test/graphql (2 open intents)"
+            }),
+        )
+        .await;
+    assert!(!defer_out.is_error, "{}", defer_out.content);
+
+    // 3. Lead sitrep automatically includes the mandatory `### 被搁置方向` section even if the LLM omits it!
+    struct MockSitrepLead;
+    #[async_trait::async_trait]
+    impl crate::provider::LlmProvider for MockSitrepLead {
+        fn provider_name(&self) -> &str {
+            "mock-sitrep-lead"
+        }
+        async fn complete(
+            &self,
+            _req: crate::provider::ChatRequest,
+        ) -> crate::Result<crate::provider::LlmResponse> {
+            Ok(crate::provider::LlmResponse {
+                text: "当前阶段进展：已完成主站入口测绘与 SSO 会话校验。".into(),
+                tool_calls: Vec::new(),
+                usage: crate::provider::TokenUsage::default(),
+            })
+        }
+    }
+
+    let prov: Arc<dyn crate::provider::LlmProvider> = Arc::new(MockSitrepLead);
+    let mut cfg = crate::engine::MissionConfig::with_single_provider(prov, "mock");
+    cfg.enable_swarm = false;
+    cfg.enable_strategist = false;
+    let handle = crate::engine::MissionEngine::start(broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+    handle.send_chat("请汇报当前阶段战报").await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if store.read_arc().unwrap().chat_messages.iter().any(|m| {
+            m.role == holmes_kernel::ChatRole::Lead && m.content.contains("### 被搁置方向")
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Lead sitrep with ### 被搁置方向"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    handle
+        .stop_and_wait(std::time::Duration::from_secs(2))
+        .await;
+
+    let final_st = store.read_arc().unwrap();
+    let lead_msg = final_st
+        .chat_messages
+        .iter()
+        .rev()
+        .find(|m| m.role == holmes_kernel::ChatRole::Lead)
+        .unwrap();
+    assert!(
+        lead_msg.content.contains("### 被搁置方向"),
+        "{}",
+        lead_msg.content
+    );
+    assert!(
+        lead_msg.content.contains("GraphQL 深层批量导出权限矩阵")
+            && lead_msg.content.contains("CVE"),
+        "{}",
+        lead_msg.content
+    );
+
+    // 4. Cold replay of `events.jsonl` preserves all `deferred_directions` & chat notifications losslessly!
+    let cold_replayed = CaseStore::new(&case_dir).read_arc().unwrap();
+    assert_eq!(
+        cold_replayed.deferred_directions,
+        final_st.deferred_directions
+    );
 }

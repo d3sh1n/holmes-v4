@@ -122,6 +122,316 @@ export function parseMcpArgs(raw: string): { args: string[]; error?: string } {
 
 const DEFAULT_PLACEHOLDER_IDS = new Set(["", "target-1", "target-extra"]);
 
+function stripIpBrackets(raw: string): string {
+  const t = raw.trim();
+  return t.startsWith("[") && t.endsWith("]") ? t.slice(1, -1) : t;
+}
+
+function parseIpv4ToBigInt(raw: string): bigint | null {
+  const s = stripIpBrackets(raw);
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return null;
+  const parts = s.split(".");
+  let acc = 0n;
+  for (const p of parts) {
+    if (p.length > 1 && p.startsWith("0")) return null;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    acc = (acc << 8n) | BigInt(n);
+  }
+  return acc;
+}
+
+function formatBigIntToIpv4(val: bigint): string {
+  return `${(val >> 24n) & 255n}.${(val >> 16n) & 255n}.${(val >> 8n) & 255n}.${val & 255n}`;
+}
+
+function parseIpv6ToBigInt(raw: string): bigint | null {
+  const s = stripIpBrackets(raw).toLowerCase();
+  if (!s.includes(":")) return null;
+  const dblIdx = s.indexOf("::");
+  if (dblIdx !== -1 && s.indexOf("::", dblIdx + 2) !== -1) return null;
+
+  const parseGroups = (seg: string, allowTrailingV4: boolean): number[] | null => {
+    if (!seg) return [];
+    const pieces = seg.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < pieces.length; i++) {
+      const part = pieces[i];
+      if (!part) return null;
+      if (allowTrailingV4 && i === pieces.length - 1 && part.includes(".")) {
+        const v4 = parseIpv4ToBigInt(part);
+        if (v4 === null) return null;
+        groups.push(Number((v4 >> 16n) & 0xffffn), Number(v4 & 0xffffn));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+        groups.push(parseInt(part, 16));
+      }
+    }
+    return groups;
+  };
+
+  let fullGroups: number[];
+  if (dblIdx !== -1) {
+    const leftStr = s.slice(0, dblIdx);
+    const rightStr = s.slice(dblIdx + 2);
+    const left = parseGroups(leftStr, rightStr.length === 0);
+    const right = parseGroups(rightStr, true);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    fullGroups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    const parsed = parseGroups(s, true);
+    if (!parsed || parsed.length !== 8) return null;
+    fullGroups = parsed;
+  }
+
+  let acc = 0n;
+  for (const g of fullGroups) {
+    acc = (acc << 16n) | BigInt(g);
+  }
+  return acc;
+}
+
+function formatBigIntToIpv6(val: bigint): string {
+  const groups: number[] = [];
+  for (let i = 7; i >= 0; i--) {
+    groups.push(Number((val >> BigInt(i * 16)) & 0xffffn));
+  }
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) {
+        curStart = i;
+        curLen = 1;
+      } else {
+        curLen++;
+      }
+      if (curLen >= 2 && curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestStart === -1) {
+    return groups.map((g) => g.toString(16)).join(":");
+  }
+  const left = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+  const right = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+  return `${left}::${right}`;
+}
+
+function decomposeRangeToMinimalCidrs(
+  start: bigint,
+  end: bigint,
+  totalBits: 32 | 128
+): Array<[bigint, number]> {
+  const out: Array<[bigint, number]> = [];
+  let cur = start;
+  while (cur <= end) {
+    let alignBits = 0;
+    if (cur === 0n) {
+      alignBits = totalBits;
+    } else {
+      let tmp = cur;
+      while ((tmp & 1n) === 0n && alignBits < totalBits) {
+        alignBits++;
+        tmp >>= 1n;
+      }
+    }
+    const rem = end - cur + 1n;
+    let spanBits = 0;
+    let spanTmp = rem;
+    while (spanTmp > 1n && spanBits < totalBits) {
+      spanTmp >>= 1n;
+      spanBits++;
+    }
+    const hostBits = Math.min(alignBits, spanBits);
+    out.push([cur, totalBits - hostBits]);
+    cur += 1n << BigInt(hostBits);
+  }
+  return out;
+}
+
+function mergeBigIntIntervals(intervals: Array<[bigint, bigint]>): Array<[bigint, bigint]> {
+  if (intervals.length === 0) return [];
+  const sorted = [...intervals].sort((a, b) =>
+    a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0
+  );
+  const merged: Array<[bigint, bigint]> = [];
+  let [curS, curE] = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i];
+    if (s <= curE + 1n) {
+      if (e > curE) curE = e;
+    } else {
+      merged.push([curS, curE]);
+      curS = s;
+      curE = e;
+    }
+  }
+  merged.push([curS, curE]);
+  return merged;
+}
+
+function tokenizeCidrOrRangeList(raw: string): string[] {
+  const tokens: string[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    let line = rawLine.trim().replace(/^(?:•|\*|-)\s+/, "");
+    if (!line) continue;
+    line = line
+      .replace(/([^\s,;，；])[ \t]*([~–—-])[ \t]*([^\s,;，；])/g, "$1$2$3")
+      .replace(/[–—]/g, "-");
+    for (const part of line.split(/[\s,;，；]+/)) {
+      const p = part.trim();
+      if (p) tokens.push(p);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Expand bare IPs (`192.168.1.10`, `2001:db8::1`), explicit `start-end` / `start~end` ranges
+ * (`192.168.1.10-192.168.1.20`, `192.168.1.10-20`), standard CIDRs, or mixed multiline/comma
+ * lists into the minimal canonical CIDR list (#97).
+ */
+export function expandIpRangeOrCidrList(raw: string): string[] {
+  const tokens = tokenizeCidrOrRangeList(raw);
+  if (tokens.length === 0) {
+    throw new Error("CIDR or IP range value is required.");
+  }
+  const v4Intervals: Array<[bigint, bigint]> = [];
+  const v6Intervals: Array<[bigint, bigint]> = [];
+  const MAX_V4 = (1n << 32n) - 1n;
+  const MAX_V6 = (1n << 128n) - 1n;
+
+  for (const tok of tokens) {
+    const slashIdx = tok.indexOf("/");
+    if (slashIdx !== -1) {
+      const addrStr = tok.slice(0, slashIdx);
+      const prefStr = tok.slice(slashIdx + 1);
+      if (!/^\d{1,3}$/.test(prefStr)) {
+        throw new Error(`Invalid CIDR prefix '${prefStr}' in '${tok}'.`);
+      }
+      const prefix = Number(prefStr);
+      const v4 = parseIpv4ToBigInt(addrStr);
+      if (v4 !== null) {
+        if (prefix > 32) throw new Error(`IPv4 CIDR prefix out of range in '${tok}'.`);
+        const hostBits = BigInt(32 - prefix);
+        const mask = prefix === 0 ? 0n : (MAX_V4 << hostBits) & MAX_V4;
+        const start = v4 & mask;
+        const end = start | (~mask & MAX_V4);
+        v4Intervals.push([start, end]);
+        continue;
+      }
+      const v6 = parseIpv6ToBigInt(addrStr);
+      if (v6 !== null) {
+        if (prefix > 128) throw new Error(`IPv6 CIDR prefix out of range in '${tok}'.`);
+        const hostBits = BigInt(128 - prefix);
+        const mask = prefix === 0 ? 0n : (MAX_V6 << hostBits) & MAX_V6;
+        const start = v6 & mask;
+        const end = start | (~mask & MAX_V6);
+        v6Intervals.push([start, end]);
+        continue;
+      }
+      throw new Error(`Invalid CIDR IP '${addrStr}' in '${tok}'.`);
+    }
+
+    const rangeSepIdx = tok.includes("~") ? tok.indexOf("~") : tok.indexOf("-");
+    if (rangeSepIdx !== -1) {
+      const lhs = tok.slice(0, rangeSepIdx);
+      const rhs = tok.slice(rangeSepIdx + 1);
+      const v4Start = parseIpv4ToBigInt(lhs);
+      if (v4Start !== null) {
+        let v4End = parseIpv4ToBigInt(rhs);
+        if (v4End === null && /^\d{1,3}$/.test(rhs.trim())) {
+          const lastOctet = Number(rhs.trim());
+          if (lastOctet >= 0 && lastOctet <= 255) {
+            v4End = (v4Start & 0xffffff00n) | BigInt(lastOctet);
+          }
+        }
+        if (v4End === null) {
+          throw new Error(`Invalid IPv4 range end '${rhs}' in '${tok}'.`);
+        }
+        if (v4Start > v4End) {
+          throw new Error(`IP range start must be <= end in '${tok}'.`);
+        }
+        v4Intervals.push([v4Start, v4End]);
+        continue;
+      }
+      const v6Start = parseIpv6ToBigInt(lhs);
+      if (v6Start !== null) {
+        const v6End = parseIpv6ToBigInt(rhs);
+        if (v6End === null) {
+          throw new Error(`Invalid IPv6 range end '${rhs}' in '${tok}'.`);
+        }
+        if (v6Start > v6End) {
+          throw new Error(`IPv6 range start must be <= end in '${tok}'.`);
+        }
+        v6Intervals.push([v6Start, v6End]);
+        continue;
+      }
+      throw new Error(`Invalid IP range '${tok}'.`);
+    }
+
+    const v4 = parseIpv4ToBigInt(tok);
+    if (v4 !== null) {
+      v4Intervals.push([v4, v4]);
+      continue;
+    }
+    const v6 = parseIpv6ToBigInt(tok);
+    if (v6 !== null) {
+      v6Intervals.push([v6, v6]);
+      continue;
+    }
+    throw new Error(`Invalid IP address, start-end range, or CIDR '${tok}'.`);
+  }
+
+  const out: string[] = [];
+  for (const [s, e] of mergeBigIntIntervals(v4Intervals)) {
+    for (const [addr, prefix] of decomposeRangeToMinimalCidrs(s, e, 32)) {
+      out.push(`${formatBigIntToIpv4(addr)}/${prefix}`);
+    }
+  }
+  for (const [s, e] of mergeBigIntIntervals(v6Intervals)) {
+    for (const [addr, prefix] of decomposeRangeToMinimalCidrs(s, e, 128)) {
+      out.push(`${formatBigIntToIpv6(addr)}/${prefix}`);
+    }
+  }
+  return out;
+}
+
+function tryExpandIpRangeOrCidrList(raw: string): string[] | null {
+  try {
+    return expandIpRangeOrCidrList(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeTargetInputPaste(
+  e: { clipboardData: DataTransfer | null; preventDefault: () => void },
+  currentValue: string,
+  setValue: (next: string) => void
+): void {
+  const text = e.clipboardData?.getData("text");
+  if (!text || !/[\r\n]/.test(text)) return;
+  e.preventDefault();
+  const joined = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(", ");
+  if (!joined) return;
+  setValue(currentValue.trim() ? `${currentValue.trim()}, ${joined}` : joined);
+}
+
 export function parseTargetSpec(
   kind: TargetSpec["kind"],
   rawValue: string,
@@ -151,6 +461,8 @@ export function parseTargetSpec(
     ) {
       return "host_port";
     }
+    const autoCidrs = tryExpandIpRangeOrCidrList(val);
+    if (autoCidrs && autoCidrs.length === 1) return "cidr";
     return kind;
   })();
 
@@ -242,8 +554,14 @@ export function parseTargetSpec(
       }
       return { target: { kind: "host_port", host, port } };
     }
-    case "cidr":
-      return { target: { kind: "cidr", cidr: val } };
+    case "cidr": {
+      try {
+        const cidrs = expandIpRangeOrCidrList(val);
+        return { target: { kind: "cidr", cidr: cidrs.length === 1 ? cidrs[0] : val } };
+      } catch (e) {
+        return { error: (e as Error).message };
+      }
+    }
     case "repo_path":
       return {
         target: {
@@ -269,6 +587,37 @@ export function parseTargetSpec(
         },
       };
   }
+}
+
+export function parseTargetSpecs(
+  kind: TargetSpec["kind"],
+  rawValue: string,
+  targetId = "",
+  extra?: TargetExtraOptions
+): { targets?: TargetSpec[]; error?: string } {
+  const val = rawValue.trim();
+  if (!val) {
+    return { error: "Target value is required." };
+  }
+  if (kind === "cidr") {
+    try {
+      const cidrs = expandIpRangeOrCidrList(val);
+      return { targets: cidrs.map((cidr) => ({ kind: "cidr", cidr })) };
+    } catch (e) {
+      return { error: (e as Error).message };
+    }
+  }
+  if (kind === "organization" && !extra?.aliasesRaw?.trim() && !extra?.icpOrAsn?.trim()) {
+    const autoCidrs = tryExpandIpRangeOrCidrList(val);
+    if (autoCidrs && autoCidrs.length > 0) {
+      return { targets: autoCidrs.map((cidr) => ({ kind: "cidr", cidr })) };
+    }
+  }
+  const single = parseTargetSpec(kind, val, targetId, extra);
+  if (single.error || !single.target) {
+    return { error: single.error || "Invalid target." };
+  }
+  return { targets: [single.target] };
 }
 
 export function formatTargetLabel(spec: TargetSpec): string {

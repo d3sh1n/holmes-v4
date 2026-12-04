@@ -309,6 +309,20 @@ export interface FindingInstance {
   severity_candidate?: "critical" | "high" | "medium" | "low" | "info";
   proposed_by: string;
   proposed_at_revision: number;
+  proposed_at_ms?: number;
+}
+
+export interface DeferredDirection {
+  id: string;
+  workstream: string;
+  kind: "deprioritized" | "deferred" | "stalled";
+  reason: string;
+  affected_scope: string;
+  related_intent_ids?: string[];
+  actor: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  resolved: boolean;
 }
 
 export interface Finding {

@@ -7711,6 +7711,7 @@ async fn slice_a1_vault_isolation_legacy_migration_origin_pinning_intel_leak_gua
                     severity_candidate: Some(SeverityCandidate::Critical),
                     proposed_by: "worker-2".into(),
                     proposed_at_revision: 0,
+                    proposed_at_ms: 0,
                     verifications: Vec::new(),
                 }],
             },
@@ -7748,6 +7749,7 @@ async fn slice_a1_vault_isolation_legacy_migration_origin_pinning_intel_leak_gua
                 severity_candidate: Some(SeverityCandidate::Critical),
                 proposed_by: "worker-2".into(),
                 proposed_at_revision: 0,
+                proposed_at_ms: 0,
                 verifications: Vec::new(),
             },
         )

@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api, downloadTextFile, subscribeCaseStream } from "../api";
 import { t, type Lang } from "../i18n";
-import { formatTargetLabel, parseTargetSpec } from "../targetUtils";
+import {
+  formatTargetLabel,
+  normalizeTargetInputPaste,
+  parseTargetSpecs,
+} from "../targetUtils";
 import {
   DEFAULT_WEB_INTEL_POLICY,
   type AssetProgramOverview,
@@ -1219,12 +1223,12 @@ export function CaseWorkbench({
 
   async function handleAddTarget() {
     if (!snap) return;
-    const parsed = parseTargetSpec(addTargetKind, addTargetVal, addTargetId, {
+    const parsed = parseTargetSpecs(addTargetKind, addTargetVal, addTargetId, {
       aliasesRaw: addOrgAliases,
       icpOrAsn: addOrgIcp,
       excludeHostsRaw: addWildcardExcl,
     });
-    if (parsed.error || !parsed.target) {
+    if (parsed.error || !parsed.targets?.length) {
       setError(parsed.error || "Invalid target");
       return;
     }
@@ -1232,7 +1236,7 @@ export function CaseWorkbench({
       await api.updateTargets(
         caseId,
         snap.overview.revision,
-        [parsed.target],
+        parsed.targets,
         [],
         "Operator added target from Web Console"
       );
@@ -4840,6 +4844,9 @@ export function CaseWorkbench({
                       style={{ flex: "1 1 200px", minWidth: 160 }}
                       value={addTargetVal}
                       onChange={(e) => setAddTargetVal(e.target.value)}
+                      onPaste={(e) =>
+                        normalizeTargetInputPaste(e, addTargetVal, setAddTargetVal)
+                      }
                       placeholder={
                         addTargetKind === "organization"
                           ? lang === "zh"
@@ -4850,7 +4857,7 @@ export function CaseWorkbench({
                             : addTargetKind === "web_origin"
                               ? "https://api.target.local"
                               : addTargetKind === "cidr"
-                                ? "10.0.0.0/24"
+                                ? "192.168.1.10, 192.168.1.10-192.168.1.20, 10.0.0.0/24"
                                 : addTargetKind === "host_port"
                                   ? "10.0.0.5:8080"
                                   : "/path/to/target"

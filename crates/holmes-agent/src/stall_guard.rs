@@ -15,11 +15,12 @@
 //! is a ledger fact with hysteresis: it is released only by evidence — a new operator
 //! message, a policy or scope change, an operator note, a resume — never by time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use holmes_kernel::{
-    ActorRole, CaseState, CaseStore, ChatMessage, ChatRole, EndpointSignal, Event, EventQuery,
-    Intent, IntentStatus,
+    ActorRole, CaseOperationalState, CaseState, CaseStore, ChatMessage, ChatRole, DeferralKind,
+    DeferredDirection, EndpointSignal, Event, EventQuery, Intent, IntentStatus, sanitize_slug,
+    unix_millis,
 };
 use holmes_runtime::{RuntimeBroker, RuntimeEvent};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,11 @@ pub const TRIP_ATTEMPTS: usize = 3;
 pub const MIN_PROBES_PER_ATTEMPT: usize = 3;
 /// Prefix of the `outcome_summary` that marks an intent parked by the guard.
 pub const PARK_MARKER: &str = "[STALLGUARD]";
+/// Default wall-clock staleness threshold (`4 hours`) before an unclaimed open workstream
+/// (such as primary-target CVE verification displaced by higher-priority work) triggers a
+/// proactive Operator confirmation alert (`#99`).
+pub const DEFAULT_WORKSTREAM_STALL_NOTIFY_MS: u64 = 4 * 60 * 60 * 1000;
+const STALL_GUARD_DEFERRAL_ID: &str = "def-stall-guard-queue";
 const TRIPPED_MESSAGE: &str = "🛑 StallGuard tripped";
 const RELEASED_MESSAGE: &str = "🛑 StallGuard released";
 const RESUMED_NOTE: &str = "Resumed by StallGuard after operator input.";
@@ -561,8 +567,8 @@ fn edit_intent(
 }
 
 /// Park every Open, ready intent. Idempotent, and it never touches an intent a worker
-/// has claimed in the meantime.
-fn park_ready_intents(broker: &RuntimeBroker, state: &CaseState, reason: &str) -> usize {
+/// has claimed in the meantime. Returns the parked intent IDs.
+fn park_ready_intents(broker: &RuntimeBroker, state: &CaseState, reason: &str) -> Vec<String> {
     let ids: Vec<String> = state
         .intents
         .values()
@@ -583,7 +589,48 @@ fn park_ready_intents(broker: &RuntimeBroker, state: &CaseState, reason: &str) -
                 })
             })
         })
-        .count()
+        .collect()
+}
+
+fn record_stall_guard_deferral(
+    broker: &RuntimeBroker,
+    parked_ids: &[String],
+    reason: &str,
+    resolved: bool,
+) {
+    let now = unix_millis();
+    let preview = if parked_ids.is_empty() {
+        "ready intent queue".to_string()
+    } else {
+        let head: Vec<&str> = parked_ids.iter().take(6).map(String::as_str).collect();
+        format!(
+            "{} 个待执行 Intent（{}）",
+            parked_ids.len(),
+            head.join(", ")
+        )
+    };
+    let deferral = DeferredDirection {
+        id: STALL_GUARD_DEFERRAL_ID.to_string(),
+        workstream: "待执行任务队列（StallGuard 零产出熔断泊车）".to_string(),
+        kind: DeferralKind::Stalled,
+        reason: reason.chars().take(240).collect(),
+        affected_scope: preview.chars().take(240).collect(),
+        related_intent_ids: parked_ids.iter().take(64).cloned().collect(),
+        actor: ActorRole::Runtime,
+        created_at_ms: now,
+        updated_at_ms: now,
+        resolved,
+    };
+    if let Ok(st) =
+        broker
+            .store()
+            .record_deferred_direction(ActorRole::Runtime, "stall-guard", deferral)
+    {
+        let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+            case_id: st.case_id.clone(),
+            revision: st.revision,
+        });
+    }
 }
 
 fn release_parked_intents(broker: &RuntimeBroker, state: &CaseState) -> usize {
@@ -634,6 +681,13 @@ pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> Gua
             ..
         } => {
             let released = release_parked_intents(broker, &state);
+            if state
+                .deferred_directions
+                .get(STALL_GUARD_DEFERRAL_ID)
+                .is_some_and(|d| !d.resolved)
+            {
+                record_stall_guard_deferral(broker, &[], RESUMED_NOTE, true);
+            }
             system_reply(
                 broker,
                 format!(
@@ -648,6 +702,11 @@ pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> Gua
             release: None,
             ..
         } => {
+            let _ = park_ready_intents(
+                broker,
+                &state,
+                "the queue is parked pending operator input.",
+            );
             if missing_trip_notice {
                 // Self-heal if a prior process crashed between parking intents and writing the notice (#44.2).
                 system_reply(
@@ -657,11 +716,6 @@ pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> Gua
                     ),
                 );
             }
-            park_ready_intents(
-                broker,
-                &state,
-                "the queue is parked pending operator input.",
-            );
             GuardAction::Tripped
         }
         Verdict {
@@ -670,11 +724,23 @@ pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> Gua
             ..
         } => {
             let reason = stall_reason(streak);
-            let parked = park_ready_intents(broker, &state, &reason);
+            let parked_ids = park_ready_intents(broker, &state, &reason);
+            let parked = parked_ids.len();
+            record_stall_guard_deferral(broker, &parked_ids, &reason, false);
+            let scope_preview = if parked_ids.is_empty() {
+                "ready queue".to_string()
+            } else {
+                parked_ids
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             system_reply(
                 broker,
                 format!(
-                    "{TRIPPED_MESSAGE}: {reason} {parked} intent(s) are parked and no worker will probe until you respond. \
+                    "{TRIPPED_MESSAGE}: {reason} {parked} intent(s) are parked ({scope_preview}) and no worker will probe until you respond. \
                      Send a chat message with a new direction (scope, credentials, a specific hypothesis), change policy or targets, \
                      or resume the Case to release them."
                 ),
@@ -706,6 +772,13 @@ pub fn guard_while_idle(broker: &RuntimeBroker) -> GuardAction {
             ..
         } => {
             let released = release_parked_intents(broker, &state);
+            if state
+                .deferred_directions
+                .get(STALL_GUARD_DEFERRAL_ID)
+                .is_some_and(|d| !d.resolved)
+            {
+                record_stall_guard_deferral(broker, &[], RESUMED_NOTE, true);
+            }
             system_reply(
                 broker,
                 format!(
@@ -730,4 +803,271 @@ pub fn guard_while_idle(broker: &RuntimeBroker) -> GuardAction {
         }
         _ => GuardAction::Tripped,
     }
+}
+
+fn intent_mentions_cve_or_advisory(intent: &Intent) -> bool {
+    let hay = format!("{} {} {}", intent.id, intent.title, intent.description).to_ascii_lowercase();
+    hay.contains("cve")
+        || hay.contains("advisory")
+        || hay.contains("nvd")
+        || hay.contains("osv")
+        || hay.contains("版本漏洞")
+        || hay.contains("历史漏洞")
+        || hay.contains("已知漏洞")
+}
+
+struct WorkstreamBucket {
+    def_id: String,
+    workstream: String,
+    target_label: String,
+    is_cve: bool,
+    all_intent_ids: Vec<String>,
+    open_intent_ids: Vec<String>,
+    claimed_count: usize,
+}
+
+fn classify_intent_workstream(
+    state: &CaseState,
+    intent: &Intent,
+) -> (String, String, String, bool) {
+    let tgt = intent
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("primary");
+    let tgt_slug = {
+        let s = sanitize_slug(tgt);
+        if s.is_empty() {
+            "primary".to_string()
+        } else {
+            s.chars().take(48).collect()
+        }
+    };
+    if intent_mentions_cve_or_advisory(intent) {
+        return (
+            format!("def-stalled-cve-{tgt_slug}"),
+            format!("目标 `{tgt}` 的版本与已知 CVE 匹配验证"),
+            tgt.to_string(),
+            true,
+        );
+    }
+    if let Some(ref gid) = intent.goal_id
+        && let Some(goal) = state.goals.get(gid)
+    {
+        let g_slug: String = sanitize_slug(gid).chars().take(36).collect();
+        return (
+            format!("def-stalled-goal-{tgt_slug}-{g_slug}"),
+            format!("目标 `{tgt}` 下的规划方向「{}」", goal.title),
+            tgt.to_string(),
+            false,
+        );
+    }
+    (
+        format!("def-stalled-ws-{tgt_slug}"),
+        format!("目标 `{tgt}` 的已立项待测方向"),
+        tgt.to_string(),
+        false,
+    )
+}
+
+fn format_elapsed_zh(elapsed_ms: u64) -> String {
+    if elapsed_ms >= 3_600_000 {
+        format!("{:.1} 小时", elapsed_ms as f64 / 3_600_000.0)
+    } else if elapsed_ms >= 60_000 {
+        format!("{} 分钟", elapsed_ms / 60_000)
+    } else {
+        format!("{:.1} 秒", elapsed_ms as f64 / 1000.0)
+    }
+}
+
+/// Inspect active unclaimed `Open` / non-guard `Parked` workstreams (such as primary-target
+/// version->CVE verification) and proactively record `Event::DirectionDeferred` + notify the
+/// Operator via `ChatMessage` when a workstream produces zero new activity for `>= threshold_ms` (`#99`).
+pub fn detect_and_notify_stalled_workstreams(
+    broker: &RuntimeBroker,
+    now_ms: u64,
+    threshold_ms: u64,
+) -> Vec<DeferredDirection> {
+    if threshold_ms == 0 {
+        return Vec::new();
+    }
+    let Ok(state) = broker.store().read_arc() else {
+        return Vec::new();
+    };
+    if state.operational_state != CaseOperationalState::Active {
+        return Vec::new();
+    }
+
+    let mut buckets: BTreeMap<String, WorkstreamBucket> = BTreeMap::new();
+    for intent in state.intents.values() {
+        let (def_id, workstream, target_label, is_cve) = classify_intent_workstream(&state, intent);
+        let bucket = buckets
+            .entry(def_id.clone())
+            .or_insert_with(|| WorkstreamBucket {
+                def_id,
+                workstream,
+                target_label,
+                is_cve,
+                all_intent_ids: Vec::new(),
+                open_intent_ids: Vec::new(),
+                claimed_count: 0,
+            });
+        bucket.all_intent_ids.push(intent.id.clone());
+        match intent.status {
+            IntentStatus::Claimed => {
+                bucket.claimed_count += 1;
+            }
+            IntentStatus::Open => {
+                bucket.open_intent_ids.push(intent.id.clone());
+            }
+            IntentStatus::Parked if !is_guard_parked(intent) => {
+                bucket.open_intent_ids.push(intent.id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let global_latest_activity_ms = state
+        .executions
+        .values()
+        .map(|ex| ex.finished_at_ms.unwrap_or(ex.started_at_ms))
+        .chain(state.intent_activity_ms.values().map(|&(_, last)| last))
+        .chain(state.finding_proposed_at_ms.values().copied())
+        .max()
+        .unwrap_or(0);
+
+    let mut emitted = Vec::new();
+    for bucket in buckets.into_values() {
+        if bucket.open_intent_ids.is_empty() || bucket.claimed_count > 0 {
+            continue;
+        }
+        if state
+            .deferred_directions
+            .get(&bucket.def_id)
+            .is_some_and(|d| !d.resolved)
+        {
+            continue;
+        }
+        let open_set: BTreeSet<&str> = bucket.open_intent_ids.iter().map(String::as_str).collect();
+        let already_covered_by_explicit_deferral = state.deferred_directions.values().any(|d| {
+            !d.resolved
+                && (!d.related_intent_ids.is_empty()
+                    && open_set
+                        .iter()
+                        .all(|oid| d.related_intent_ids.iter().any(|rid| rid == oid)))
+        });
+        if already_covered_by_explicit_deferral {
+            continue;
+        }
+
+        let mut last_act_ms: u64 = bucket
+            .all_intent_ids
+            .iter()
+            .filter_map(|id| state.intent_activity_ms.get(id).map(|&(_, last)| last))
+            .max()
+            .unwrap_or(0);
+
+        let bucket_intent_set: BTreeSet<&str> =
+            bucket.all_intent_ids.iter().map(String::as_str).collect();
+        for ex in state.executions.values() {
+            if ex
+                .intent_id
+                .as_deref()
+                .is_some_and(|iid| bucket_intent_set.contains(iid))
+            {
+                last_act_ms = last_act_ms.max(ex.finished_at_ms.unwrap_or(ex.started_at_ms));
+            } else if bucket.is_cve {
+                let args_lc = ex.args_preview.to_ascii_lowercase();
+                if args_lc.contains("cve") {
+                    last_act_ms = last_act_ms.max(ex.finished_at_ms.unwrap_or(ex.started_at_ms));
+                }
+            }
+        }
+        if bucket.is_cve {
+            for f in state.findings.values() {
+                let hay = format!(
+                    "{} {} {} {}",
+                    f.id,
+                    f.title,
+                    f.summary,
+                    f.cwe.as_deref().unwrap_or("")
+                )
+                .to_ascii_lowercase();
+                if hay.contains("cve")
+                    && let Some(&f_ts) = state.finding_proposed_at_ms.get(&f.id)
+                {
+                    last_act_ms = last_act_ms.max(f_ts);
+                }
+            }
+        }
+
+        if last_act_ms == 0 || now_ms.saturating_sub(last_act_ms) < threshold_ms {
+            continue;
+        }
+
+        let elapsed_ms = now_ms.saturating_sub(last_act_ms);
+        let elapsed_desc = format_elapsed_zh(elapsed_ms);
+        let displaced = global_latest_activity_ms > last_act_ms;
+        let reason = if displaced {
+            format!(
+                "受其他更高优先级并发任务挤占调度槽位，该方向已持续 {elapsed_desc} 无新探测或验证产出"
+            )
+        } else {
+            format!("该已立项方向已持续 {elapsed_desc} 无新探测或验证产出")
+        };
+        let preview_ids: String = bucket
+            .open_intent_ids
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let affected_scope = format!(
+            "目标 `{}` 下共 {} 个未完成 Intent（{}{}）",
+            bucket.target_label,
+            bucket.open_intent_ids.len(),
+            preview_ids,
+            if bucket.open_intent_ids.len() > 5 {
+                ", …"
+            } else {
+                ""
+            }
+        );
+
+        let deferral = DeferredDirection {
+            id: bucket.def_id.clone(),
+            workstream: bucket.workstream.chars().take(200).collect(),
+            kind: DeferralKind::Stalled,
+            reason: reason.chars().take(240).collect(),
+            affected_scope: affected_scope.chars().take(240).collect(),
+            related_intent_ids: bucket.open_intent_ids.into_iter().take(64).collect(),
+            actor: ActorRole::Runtime,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            resolved: false,
+        };
+        if let Ok(st_after) = broker.store().record_deferred_direction(
+            ActorRole::Runtime,
+            "stall-watchdog",
+            deferral.clone(),
+        ) {
+            let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                case_id: st_after.case_id.clone(),
+                revision: st_after.revision,
+            });
+            system_reply(
+                broker,
+                format!(
+                    "⏰ **【方向长期停摆提醒 / 待确认】**\n- **决定**：将「{}」标记为 `{}`（`stalled`）\n- **原因**：{}\n- **影响范围**：{}\n请确认是否需要重新置顶继续推进该方向，或明确暂缓/放弃。",
+                    deferral.workstream,
+                    deferral.kind.zh_label(),
+                    deferral.reason,
+                    deferral.affected_scope
+                ),
+            );
+            emitted.push(deferral);
+        }
+    }
+    emitted
 }

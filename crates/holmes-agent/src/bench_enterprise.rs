@@ -2890,6 +2890,7 @@ pub async fn run_one(
             None
         },
         disable_trace_rotation: true,
+        workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
     };
 
     let started = Instant::now();

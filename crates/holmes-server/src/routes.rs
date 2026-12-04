@@ -357,11 +357,8 @@ async fn create_program(
     if !valid_case_id(&prog_id) {
         return Err(api_err(StatusCode::BAD_REQUEST, "invalid program id"));
     }
-    let targets: Vec<TargetSpec> = req
-        .targets
-        .into_iter()
-        .map(TargetSpec::normalize_user_input)
-        .collect();
+    let targets = holmes_kernel::expand_target_specs(req.targets)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     if targets.is_empty() {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
@@ -551,11 +548,12 @@ async fn post_program_targets(
     if !valid_case_id(&program_id) {
         return Err(api_err(StatusCode::BAD_REQUEST, "invalid program id"));
     }
-    let add: Vec<TargetSpec> = req
-        .add
-        .into_iter()
-        .map(TargetSpec::normalize_user_input)
-        .collect();
+    let add = if req.add.is_empty() {
+        req.add
+    } else {
+        holmes_kernel::expand_target_specs(req.add)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+    };
     let remove_keys = req.remove_keys;
     let prog = state
         .program_store()
@@ -1069,11 +1067,10 @@ async fn create_case(
     State(state): State<AppState>,
     Json(mut req): Json<CreateCaseReq>,
 ) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    req.targets = req
-        .targets
-        .into_iter()
-        .map(TargetSpec::normalize_user_input)
-        .collect();
+    if !req.targets.is_empty() {
+        req.targets = holmes_kernel::expand_target_specs(req.targets)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
     let case_id = match req.case_id.filter(|s| !s.trim().is_empty()) {
         Some(custom) => {
             if !valid_case_id(&custom) {
@@ -2654,6 +2651,7 @@ async fn start_mission(
         },
         web_intel,
         disable_trace_rotation: false,
+        workstream_stall_notify_ms: holmes_agent::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
     };
 
     // Stop and wait for any previous mission BEFORE starting the new one so two MissionEngines never overlap (#48.3).
@@ -3140,11 +3138,12 @@ async fn post_targets(
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
     let _ = req.expected_revision;
-    let add: Vec<TargetSpec> = req
-        .add
-        .into_iter()
-        .map(TargetSpec::normalize_user_input)
-        .collect();
+    let add = if req.add.is_empty() {
+        req.add
+    } else {
+        holmes_kernel::expand_target_specs(req.add)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+    };
     let updated = broker
         .store()
         .update_targets_latest(add, req.remove_keys, req.reason)

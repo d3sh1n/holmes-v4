@@ -3,7 +3,7 @@
 //! and multi-domain verifiable security findings.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -239,17 +239,13 @@ impl TargetSpec {
                         notes,
                     };
                 }
-                if let Some((addr_s, pref_s)) = trimmed.split_once('/')
-                    && let Ok(ip) = addr_s.parse::<IpAddr>()
-                    && let Ok(prefix) = pref_s.parse::<u8>()
+                if let Ok(expanded) = expand_cidr_or_ip_range_spec(trimmed)
+                    && expanded.len() == 1
                 {
-                    let max_p = if ip.is_ipv4() { 32 } else { 128 };
-                    if prefix <= max_p {
-                        return Self::Cidr {
-                            cidr: trimmed.to_string(),
-                            notes,
-                        };
-                    }
+                    return Self::Cidr {
+                        cidr: expanded.into_iter().next().unwrap_or_default(),
+                        notes,
+                    };
                 }
                 if !trimmed.contains(char::is_whitespace)
                     && !trimmed.contains('/')
@@ -267,7 +263,8 @@ impl TargetSpec {
                             port: Some(p),
                             protocol: None,
                         };
-                    } else if let Some((h, port_s)) = trimmed.rsplit_once(':')
+                    } else if trimmed.parse::<IpAddr>().is_err()
+                        && let Some((h, port_s)) = trimmed.rsplit_once(':')
                         && !h.contains(':')
                         && !h.is_empty()
                         && h.len() <= 253
@@ -288,6 +285,17 @@ impl TargetSpec {
                     icp_or_asn,
                     notes,
                 }
+            }
+            Self::Cidr { cidr, notes } => {
+                if let Ok(expanded) = expand_cidr_or_ip_range_spec(&cidr)
+                    && expanded.len() == 1
+                {
+                    return Self::Cidr {
+                        cidr: expanded.into_iter().next().unwrap_or(cidr),
+                        notes,
+                    };
+                }
+                Self::Cidr { cidr, notes }
             }
             other => other,
         }
@@ -480,17 +488,23 @@ impl TargetSpec {
                 }
             }
             Self::Cidr { cidr, notes } => {
-                let (addr_str, prefix_str) = cidr.split_once('/').ok_or_else(|| {
-                    crate::Error::Denied(format!("invalid CIDR '{cidr}': missing /prefix"))
-                })?;
-                let ip: IpAddr = addr_str
-                    .parse()
-                    .map_err(|_| crate::Error::Denied(format!("invalid CIDR IP '{addr_str}'")))?;
-                let prefix: u8 = prefix_str.parse().map_err(|_| {
-                    crate::Error::Denied(format!("invalid CIDR prefix '{prefix_str}'"))
-                })?;
-                let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
-                ensure(prefix <= max_prefix, "CIDR prefix out of range")?;
+                let trimmed = cidr.trim();
+                if let Some((addr_str, prefix_str)) = trimmed.split_once('/') {
+                    let ip: IpAddr = strip_ip_brackets(addr_str).parse().map_err(|_| {
+                        crate::Error::Denied(format!("invalid CIDR IP '{addr_str}'"))
+                    })?;
+                    let prefix: u8 = prefix_str.parse().map_err(|_| {
+                        crate::Error::Denied(format!("invalid CIDR prefix '{prefix_str}'"))
+                    })?;
+                    let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+                    ensure(prefix <= max_prefix, "CIDR prefix out of range")?;
+                } else {
+                    let _: IpAddr = strip_ip_brackets(trimmed).parse().map_err(|_| {
+                        crate::Error::Denied(format!(
+                            "invalid CIDR or IP '{cidr}': expected IP, start-end range, or IP/prefix"
+                        ))
+                    })?;
+                }
                 if let Some(n) = notes {
                     ensure(n.len() <= MAX_SUMMARY_BYTES, "target notes exceed limit")?;
                 }
@@ -714,11 +728,407 @@ impl DiscoveredAsset {
     }
 }
 
+fn strip_ip_brackets(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(t)
+}
+
+/// Decompose an inclusive IPv4 address interval `[start..=end]` into the exact minimal
+/// aligned CIDR cover (`#97`).
+pub fn ipv4_range_to_minimal_cidrs(start: u32, end: u32) -> Vec<(Ipv4Addr, u8)> {
+    let mut out = Vec::new();
+    if start > end {
+        return out;
+    }
+    let mut cur = u64::from(start);
+    let end_u64 = u64::from(end);
+    while cur <= end_u64 {
+        let align_bits = if cur == 0 {
+            32
+        } else {
+            (cur as u32).trailing_zeros().min(32)
+        };
+        let rem_count = end_u64 - cur + 1;
+        let span_bits = (63 - rem_count.leading_zeros()).min(32);
+        let host_bits = align_bits.min(span_bits) as u8;
+        let prefix = 32 - host_bits;
+        out.push((Ipv4Addr::from(cur as u32), prefix));
+        cur += 1u64 << host_bits;
+    }
+    out
+}
+
+/// Decompose an inclusive IPv6 address interval `[start..=end]` into the exact minimal
+/// aligned CIDR cover (`#97`).
+pub fn ipv6_range_to_minimal_cidrs(start: u128, end: u128) -> Vec<(Ipv6Addr, u8)> {
+    let mut out = Vec::new();
+    if start > end {
+        return out;
+    }
+    if start == 0 && end == u128::MAX {
+        out.push((Ipv6Addr::UNSPECIFIED, 0));
+        return out;
+    }
+    let mut cur = start;
+    loop {
+        let align_bits = if cur == 0 {
+            128
+        } else {
+            cur.trailing_zeros().min(128)
+        };
+        let diff = end - cur;
+        let span_bits = if diff == u128::MAX {
+            128
+        } else {
+            let rem_count = diff + 1;
+            127 - rem_count.leading_zeros()
+        };
+        let host_bits = align_bits.min(span_bits) as u8;
+        let prefix = 128 - host_bits;
+        out.push((Ipv6Addr::from(cur), prefix));
+        let step_minus_one = if host_bits == 0 {
+            0u128
+        } else {
+            (1u128 << host_bits) - 1
+        };
+        if end - cur <= step_minus_one {
+            break;
+        }
+        cur += step_minus_one + 1;
+    }
+    out
+}
+
+fn merge_u32_intervals(mut intervals: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged = Vec::with_capacity(intervals.len());
+    let (mut cur_s, mut cur_e) = intervals[0];
+    for &(s, e) in &intervals[1..] {
+        if cur_e == u32::MAX || s <= cur_e + 1 {
+            cur_e = cur_e.max(e);
+        } else {
+            merged.push((cur_s, cur_e));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    merged.push((cur_s, cur_e));
+    merged
+}
+
+fn merge_u128_intervals(mut intervals: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged = Vec::with_capacity(intervals.len());
+    let (mut cur_s, mut cur_e) = intervals[0];
+    for &(s, e) in &intervals[1..] {
+        if cur_e == u128::MAX || s <= cur_e + 1 {
+            cur_e = cur_e.max(e);
+        } else {
+            merged.push((cur_s, cur_e));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    merged.push((cur_s, cur_e));
+    merged
+}
+
+fn tokenize_cidr_or_range_list(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for line in raw.lines() {
+        let mut clean_line = line.trim();
+        for bullet in ["• ", "* ", "- "] {
+            if let Some(rest) = clean_line.strip_prefix(bullet) {
+                clean_line = rest.trim_start();
+                break;
+            }
+        }
+        if clean_line.is_empty() {
+            continue;
+        }
+        // Collapse inline spaces around `-` / `~` / `–` / `—` range operators so
+        // `"192.168.1.10 ~ 192.168.1.20"` stays one range token before splitting delimiters.
+        let chars: Vec<char> = clean_line.chars().collect();
+        let mut collapsed = String::with_capacity(clean_line.len());
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == ' ' || c == '\t' {
+                let mut j = i;
+                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                    j += 1;
+                }
+                if j < chars.len() && matches!(chars[j], '-' | '~' | '–' | '—') {
+                    let sep = chars[j];
+                    let mut k = j + 1;
+                    while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
+                        k += 1;
+                    }
+                    if !collapsed.is_empty()
+                        && !collapsed.ends_with([',', ';', '，', '；', ' '])
+                        && k < chars.len()
+                    {
+                        collapsed.push(sep);
+                        i = k;
+                        continue;
+                    }
+                }
+                collapsed.push(' ');
+                i = j;
+                continue;
+            }
+            if matches!(c, '-' | '~' | '–' | '—') {
+                collapsed.push(if c == '~' { '~' } else { '-' });
+                let mut k = i + 1;
+                while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+            collapsed.push(c);
+            i += 1;
+        }
+        for part in
+            collapsed.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；'))
+        {
+            let p = part.trim();
+            if !p.is_empty() {
+                tokens.push(p.to_string());
+            }
+        }
+    }
+    tokens
+}
+
+/// Parse bare IPs (`192.168.1.10`, `2001:db8::1`), explicit `start-end` / `start~end` ranges
+/// (`192.168.1.10-192.168.1.20`, `192.168.1.10-20`, `2001:db8::1-2001:db8::5`), standard CIDRs
+/// (`10.0.0.0/24`), or multi-line / comma-separated mixed lists into the minimal canonical CIDR
+/// list (`#97`).
+pub fn expand_cidr_or_ip_range_spec(raw: &str) -> Result<Vec<String>> {
+    let tokens = tokenize_cidr_or_range_list(raw);
+    ensure(
+        !tokens.is_empty(),
+        "CIDR / IP range specification cannot be empty",
+    )?;
+    let mut v4_intervals: Vec<(u32, u32)> = Vec::new();
+    let mut v6_intervals: Vec<(u128, u128)> = Vec::new();
+
+    for tok in tokens {
+        if let Some((addr_s, pref_s)) = tok.split_once('/') {
+            let ip: IpAddr = strip_ip_brackets(addr_s)
+                .parse()
+                .map_err(|_| crate::Error::Denied(format!("invalid CIDR IP '{addr_s}'")))?;
+            let prefix: u8 = pref_s
+                .parse()
+                .map_err(|_| crate::Error::Denied(format!("invalid CIDR prefix '{pref_s}'")))?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    ensure(prefix <= 32, "CIDR prefix out of range")?;
+                    let mask = if prefix == 0 {
+                        0u32
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    let start = u32::from(v4) & mask;
+                    let end = start | !mask;
+                    v4_intervals.push((start, end));
+                }
+                IpAddr::V6(v6) => {
+                    ensure(prefix <= 128, "CIDR prefix out of range")?;
+                    let mask = if prefix == 0 {
+                        0u128
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    let start = u128::from(v6) & mask;
+                    let end = start | !mask;
+                    v6_intervals.push((start, end));
+                }
+            }
+        } else if let Some((lhs_raw, rhs_raw)) = tok.split_once('~').or_else(|| tok.split_once('-'))
+        {
+            let lhs = strip_ip_brackets(lhs_raw);
+            let rhs = strip_ip_brackets(rhs_raw);
+            let start_ip: IpAddr = lhs.parse().map_err(|_| {
+                crate::Error::Denied(format!("invalid range start IP '{lhs}' in '{tok}'"))
+            })?;
+            match start_ip {
+                IpAddr::V4(v4_start) => {
+                    let v4_end: Ipv4Addr = if let Ok(full) = rhs.parse::<Ipv4Addr>() {
+                        full
+                    } else if let Ok(last_octet) = rhs.parse::<u8>() {
+                        let [a, b, c, _] = v4_start.octets();
+                        Ipv4Addr::new(a, b, c, last_octet)
+                    } else {
+                        return Err(crate::Error::Denied(format!(
+                            "invalid IPv4 range end '{rhs}' in '{tok}'"
+                        )));
+                    };
+                    let s = u32::from(v4_start);
+                    let e = u32::from(v4_end);
+                    ensure(
+                        s <= e,
+                        format!("IP range start '{v4_start}' must be <= end '{v4_end}'"),
+                    )?;
+                    v4_intervals.push((s, e));
+                }
+                IpAddr::V6(v6_start) => {
+                    let v6_end: Ipv6Addr = rhs.parse().map_err(|_| {
+                        crate::Error::Denied(format!("invalid IPv6 range end '{rhs}' in '{tok}'"))
+                    })?;
+                    let s = u128::from(v6_start);
+                    let e = u128::from(v6_end);
+                    ensure(
+                        s <= e,
+                        format!("IPv6 range start '{v6_start}' must be <= end '{v6_end}'"),
+                    )?;
+                    v6_intervals.push((s, e));
+                }
+            }
+        } else {
+            let ip: IpAddr = strip_ip_brackets(&tok).parse().map_err(|_| {
+                crate::Error::Denied(format!("invalid CIDR, bare IP, or IP range token '{tok}'"))
+            })?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    let v = u32::from(v4);
+                    v4_intervals.push((v, v));
+                }
+                IpAddr::V6(v6) => {
+                    let v = u128::from(v6);
+                    v6_intervals.push((v, v));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (s, e) in merge_u32_intervals(v4_intervals) {
+        for (addr, prefix) in ipv4_range_to_minimal_cidrs(s, e) {
+            out.push(format!("{addr}/{prefix}"));
+        }
+    }
+    for (s, e) in merge_u128_intervals(v6_intervals) {
+        for (addr, prefix) in ipv6_range_to_minimal_cidrs(s, e) {
+            out.push(format!("{addr}/{prefix}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Normalize user-supplied `TargetSpec` entries and expand/coalesce bare IPs, `start-end` IP
+/// ranges, and mixed multiline/comma-separated CIDR lists into minimal canonical `TargetSpec::Cidr`
+/// entries (`#97`).
+pub fn expand_target_specs(specs: Vec<TargetSpec>) -> Result<Vec<TargetSpec>> {
+    let mut expanded_raw: Vec<TargetSpec> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match spec {
+            TargetSpec::Cidr { cidr, notes } => {
+                let cidrs = expand_cidr_or_ip_range_spec(&cidr)?;
+                for c in cidrs {
+                    expanded_raw.push(TargetSpec::Cidr {
+                        cidr: c,
+                        notes: notes.clone(),
+                    });
+                }
+            }
+            TargetSpec::Organization {
+                id,
+                name,
+                aliases,
+                icp_or_asn,
+                notes,
+            } => {
+                if aliases.is_empty()
+                    && icp_or_asn.is_none()
+                    && let Ok(cidrs) = expand_cidr_or_ip_range_spec(&name)
+                {
+                    for c in cidrs {
+                        expanded_raw.push(TargetSpec::Cidr {
+                            cidr: c,
+                            notes: notes.clone(),
+                        });
+                    }
+                } else {
+                    expanded_raw.push(
+                        TargetSpec::Organization {
+                            id,
+                            name,
+                            aliases,
+                            icp_or_asn,
+                            notes,
+                        }
+                        .normalize_user_input(),
+                    );
+                }
+            }
+            other => expanded_raw.push(other.normalize_user_input()),
+        }
+    }
+
+    // Coalesce sibling `TargetSpec::Cidr` entries that share identical `notes` (`None` with `None`, etc.)
+    // so e.g. `[Cidr("192.168.1.10"), Cidr("192.168.1.11"), Cidr("192.168.1.12-20")]` collapses into
+    // the exact minimal CIDR set while preserving non-CIDR target ordering.
+    let mut cidr_groups: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+    let mut group_order: Vec<Option<String>> = Vec::new();
+    let mut slots: Vec<Option<TargetSpec>> = Vec::with_capacity(expanded_raw.len());
+
+    for item in expanded_raw {
+        match item {
+            TargetSpec::Cidr { cidr, notes } => {
+                if !cidr_groups.contains_key(&notes) {
+                    group_order.push(notes.clone());
+                    slots.push(None); // placeholder where this notes-group's coalesced CIDRs will be emitted
+                }
+                cidr_groups.entry(notes).or_default().push(cidr);
+            }
+            non_cidr => slots.push(Some(non_cidr)),
+        }
+    }
+
+    let mut group_iter = group_order.into_iter();
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            Some(non_cidr) => out.push(non_cidr),
+            None => {
+                if let Some(notes_key) = group_iter.next()
+                    && let Some(raw_list) = cidr_groups.remove(&notes_key)
+                {
+                    let merged_cidrs = expand_cidr_or_ip_range_spec(&raw_list.join(","))?;
+                    for c in merged_cidrs {
+                        out.push(TargetSpec::Cidr {
+                            cidr: c,
+                            notes: notes_key.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
-    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
-        return false;
+    let trimmed = cidr.trim();
+    let Some((net_str, prefix_str)) = trimmed.split_once('/') else {
+        return strip_ip_brackets(trimmed)
+            .parse::<IpAddr>()
+            .is_ok_and(|net_ip| net_ip == ip);
     };
-    let (Ok(net_ip), Ok(prefix)) = (net_str.parse::<IpAddr>(), prefix_str.parse::<u32>()) else {
+    let (Ok(net_ip), Ok(prefix)) = (
+        strip_ip_brackets(net_str).parse::<IpAddr>(),
+        prefix_str.parse::<u32>(),
+    ) else {
         return false;
     };
     match (ip, net_ip) {
@@ -2988,7 +3398,11 @@ pub enum InstanceVerificationStatus {
     NeedsRepair,
 }
 
-/// Affected symptom/route instance consolidated under a root-cause `Finding` (`#84`).
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Affected symptom/route instance consolidated under a root-cause `Finding` (`#84`, `#98`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct FindingInstance {
     pub id: String,
@@ -3004,8 +3418,90 @@ pub struct FindingInstance {
     pub proposed_by: String,
     #[serde(default)]
     pub proposed_at_revision: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub proposed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verifications: Vec<VerificationReceipt>,
+}
+
+/// Structured classification of a deprioritized, deferred, or stalled testing direction (`#99`).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferralKind {
+    #[default]
+    Deprioritized,
+    Deferred,
+    Stalled,
+}
+
+impl DeferralKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deprioritized => "deprioritized",
+            Self::Deferred => "deferred",
+            Self::Stalled => "stalled",
+        }
+    }
+
+    pub fn zh_label(self) -> &'static str {
+        match self {
+            Self::Deprioritized => "优先级降级",
+            Self::Deferred => "暂缓推迟",
+            Self::Stalled => "长期停摆待确认",
+        }
+    }
+}
+
+/// Ledger-tracked record of a testing direction explicitly deprioritized/deferred by an agent
+/// or flagged by the runtime stall watchdog (`#99`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeferredDirection {
+    pub id: String,
+    pub workstream: String,
+    #[serde(default)]
+    pub kind: DeferralKind,
+    pub reason: String,
+    pub affected_scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_intent_ids: Vec<String>,
+    pub actor: ActorRole,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub resolved: bool,
+}
+
+impl DeferredDirection {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "deferred direction id is invalid")?;
+        ensure(
+            valid_text(&self.workstream, 256),
+            "deferred direction workstream must be non-empty and <= 256 bytes",
+        )?;
+        ensure(
+            valid_text(&self.reason, MAX_SUMMARY_BYTES),
+            "deferred direction reason must be non-empty and <= 512 bytes",
+        )?;
+        ensure(
+            valid_text(&self.affected_scope, MAX_SUMMARY_BYTES),
+            "deferred direction affected_scope must be non-empty and <= 512 bytes",
+        )?;
+        ensure(
+            self.related_intent_ids.len() <= 128,
+            "deferred direction related_intent_ids exceeds 128 limit",
+        )?;
+        for iid in &self.related_intent_ids {
+            ensure(
+                valid_id(iid),
+                "deferred direction related intent id is invalid",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl FindingInstance {
@@ -3451,16 +3947,21 @@ pub fn validate_root_cause_key(
             )?;
         }
         FindingGranularity::NamespacePolicy | FindingGranularity::SharedAsset => {
-            let path = parsed.path();
+            let decoded_path = parsed
+                .path()
+                .replace("%7B", "{")
+                .replace("%7b", "{")
+                .replace("%7D", "}")
+                .replace("%7d", "}");
             ensure(
-                path.starts_with('/')
-                    && path.len() > 1
-                    && !path.ends_with('/')
-                    && !path.contains("..")
-                    && !path.contains("//"),
+                decoded_path.starts_with('/')
+                    && decoded_path.len() > 1
+                    && !decoded_path.ends_with('/')
+                    && !decoded_path.contains("..")
+                    && !decoded_path.contains("//"),
                 "ns:// and asset:// root_cause_key must include a normalized non-empty path prefix",
             )?;
-            let expected_url_part = format!("{norm_origin}{path}");
+            let expected_url_part = format!("{norm_origin}{decoded_path}");
             ensure(
                 url_part == expected_url_part,
                 "ns:// or asset:// root_cause_key URL part is not in canonical form",
@@ -3501,9 +4002,107 @@ pub fn finding_classes_compatible_for_consolidation(a: FindingClass, b: FindingC
     is_auth_boundary(a) && is_auth_boundary(b)
 }
 
-/// True iff `primary` and `candidate` share an identical, valid non-`EndpointLogic` root cause
-/// on the exact same single Web Origin with compatible `FindingClass`es (`#84`).
-pub fn matches_same_root_cause(primary: &Finding, candidate: &Finding) -> bool {
+/// True when `orig_a` and `orig_b` represent either the exact same Web Origin, `http` vs `https`
+/// on the exact same hostname and default ports, or two in-scope host aliases sharing the same
+/// registrable apex domain and explicit port (`#98`, preserving `#84` distinct-port isolation).
+pub fn hosts_belong_to_same_app_family(
+    state: Option<&crate::state::CaseState>,
+    orig_a: &str,
+    orig_b: &str,
+) -> bool {
+    let (Some(na), Some(nb)) = (
+        normalize_web_origin_url(orig_a),
+        normalize_web_origin_url(orig_b),
+    ) else {
+        return false;
+    };
+    if na == nb {
+        return true;
+    }
+    let (Ok(pa), Ok(pb)) = (Url::parse(&na), Url::parse(&nb)) else {
+        return false;
+    };
+    // Distinct explicit non-default ports (e.g. `:3333` vs `:18080`) NEVER belong to the same app family (#84).
+    if pa.port() != pb.port() {
+        return false;
+    }
+    let (Some(ha_raw), Some(hb_raw)) = (pa.host_str(), pb.host_str()) else {
+        return false;
+    };
+    let ha = ha_raw
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let hb = hb_raw
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if ha == hb {
+        return true;
+    }
+    if ha.parse::<IpAddr>().is_ok()
+        || hb.parse::<IpAddr>().is_ok()
+        || !ha.contains('.')
+        || !hb.contains('.')
+    {
+        return false;
+    }
+    let apex_a = crate::program::extract_apex_domain(&ha);
+    let apex_b = crate::program::extract_apex_domain(&hb);
+    if apex_a.is_empty() || apex_a != apex_b {
+        return false;
+    }
+    if let Some(st) = state
+        && !st.targets.is_empty()
+    {
+        if st.is_host_excluded(&ha) || st.is_host_excluded(&hb) {
+            return false;
+        }
+        let port_a = pa.port_or_known_default();
+        let port_b = pb.port_or_known_default();
+        if !st.is_network_in_scope(&ha, port_a) || !st.is_network_in_scope(&hb, port_b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_root_cause_key_parts(key: &str) -> Option<(&str, String, String, &str)> {
+    let (scheme, rest) = if let Some(r) = key.strip_prefix("origin://") {
+        ("origin://", r)
+    } else if let Some(r) = key.strip_prefix("ns://") {
+        ("ns://", r)
+    } else if let Some(r) = key.strip_prefix("asset://") {
+        ("asset://", r)
+    } else {
+        return None;
+    };
+    let (url_part, slug) = rest.split_once('#')?;
+    if slug.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(url_part).ok()?;
+    let norm_origin = normalize_web_origin_url(url_part)?;
+    let path_tpl = if scheme == "origin://" {
+        String::new()
+    } else {
+        let decoded = parsed
+            .path()
+            .replace("%7B", "{")
+            .replace("%7b", "{")
+            .replace("%7D", "}")
+            .replace("%7d", "}");
+        endpoint_path_template(decoded.trim_end_matches('/'))
+    };
+    Some((scheme, norm_origin, path_tpl, slug))
+}
+
+/// State-aware root-cause equivalence across same origin or same-app-family host aliases (`#84`, `#98`).
+pub fn matches_same_root_cause_in_state(
+    state: Option<&crate::state::CaseState>,
+    primary: &Finding,
+    candidate: &Finding,
+) -> bool {
     if primary.status == FindingStatus::Rejected || primary.appends_to.is_some() {
         return false;
     }
@@ -3516,7 +4115,13 @@ pub fn matches_same_root_cause(primary: &Finding, candidate: &Finding) -> bool {
     let (Some(k_prim), Some(k_cand)) = (&primary.root_cause_key, &candidate.root_cause_key) else {
         return false;
     };
-    if k_prim != k_cand {
+    let (Some((sch_p, rck_orig_p, path_p, slug_p)), Some((sch_c, rck_orig_c, path_c, slug_c))) = (
+        parse_root_cause_key_parts(k_prim),
+        parse_root_cause_key_parts(k_cand),
+    ) else {
+        return false;
+    };
+    if sch_p != sch_c || path_p != path_c || slug_p != slug_c {
         return false;
     }
     let (Some(orig_prim), Some(orig_cand)) = (
@@ -3525,20 +4130,37 @@ pub fn matches_same_root_cause(primary: &Finding, candidate: &Finding) -> bool {
     ) else {
         return false;
     };
-    if orig_prim != orig_cand {
+    if !hosts_belong_to_same_app_family(state, &orig_prim, &orig_cand)
+        || !hosts_belong_to_same_app_family(state, &rck_orig_p, &rck_orig_c)
+    {
         return false;
     }
     finding_classes_compatible_for_consolidation(primary.class, candidate.class)
 }
 
-/// True iff `candidate` may be automatically appended into `primary.instances` without violating
-/// `Signed` immutability, `EndpointLogic` isolation, or the 64-instance cap (`#84`).
-pub fn can_auto_append_to_primary(primary: &Finding, candidate: &Finding) -> bool {
+/// True iff `primary` and `candidate` share an identical, valid non-`EndpointLogic` root cause
+/// on the same Web Origin or same-app-family host alias with compatible `FindingClass`es (`#84`, `#98`).
+pub fn matches_same_root_cause(primary: &Finding, candidate: &Finding) -> bool {
+    matches_same_root_cause_in_state(None, primary, candidate)
+}
+
+/// State-aware check for whether `candidate` may be automatically appended into `primary.instances` (`#84`, `#98`).
+pub fn can_auto_append_to_primary_in_state(
+    state: Option<&crate::state::CaseState>,
+    primary: &Finding,
+    candidate: &Finding,
+) -> bool {
     matches!(
         primary.status,
         FindingStatus::Candidate | FindingStatus::Verified
     ) && primary.instances.len() < MAX_FINDING_INSTANCES
-        && matches_same_root_cause(primary, candidate)
+        && matches_same_root_cause_in_state(state, primary, candidate)
+}
+
+/// True iff `candidate` may be automatically appended into `primary.instances` without violating
+/// `Signed` immutability, `EndpointLogic` isolation, or the 64-instance cap (`#84`).
+pub fn can_auto_append_to_primary(primary: &Finding, candidate: &Finding) -> bool {
+    can_auto_append_to_primary_in_state(None, primary, candidate)
 }
 
 /// Resolved object-identifier slot inside an `HttpReplay` URL (`#87` Truth Gate #2 Gate B).

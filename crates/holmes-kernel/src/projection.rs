@@ -592,6 +592,20 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
                 &tuning_digest[..tuning_digest.len().min(12)]
             ),
         ),
+        Event::DirectionDeferred { deferral } => (
+            deferral.id.clone(),
+            Some(deferral.affected_scope.clone()),
+            format!(
+                "[{}] {}: {}",
+                if deferral.resolved {
+                    "resolved"
+                } else {
+                    deferral.kind.as_str()
+                },
+                deferral.workstream,
+                deferral.reason
+            ),
+        ),
         Event::Unknown => (
             String::new(),
             None,
@@ -1951,6 +1965,28 @@ impl CaseState {
                     f.id,
                     f.target,
                     clip_utf8(&f.title, 90)
+                ));
+            }
+        }
+
+        let unresolved_deferrals: Vec<&crate::model::DeferredDirection> = self
+            .deferred_directions
+            .values()
+            .filter(|d| !d.resolved)
+            .collect();
+        if !unresolved_deferrals.is_empty() {
+            lines.push(
+                "Deferred / Stalled Directions (MUST be disclosed in Lead sitreps; confirm with Operator to resume or drop):"
+                    .into(),
+            );
+            for d in unresolved_deferrals.into_iter().take(12) {
+                lines.push(format!(
+                    "- [{}] `{}` — {}: {} (scope: {})",
+                    d.kind.as_str(),
+                    d.id,
+                    clip_utf8(&d.workstream, 80),
+                    clip_utf8(&d.reason, 100),
+                    clip_utf8(&d.affected_scope, 80),
                 ));
             }
         }

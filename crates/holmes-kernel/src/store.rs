@@ -551,10 +551,7 @@ impl CaseStore {
         program_name: Option<String>,
         focus_targets: Vec<String>,
     ) -> Result<Arc<CaseState>> {
-        let targets: Vec<TargetSpec> = targets
-            .into_iter()
-            .map(TargetSpec::normalize_user_input)
-            .collect();
+        let targets = crate::model::expand_target_specs(targets)?;
         self.append_event(
             0,
             ActorRole::Operator,
@@ -599,10 +596,11 @@ impl CaseStore {
         remove_keys: Vec<String>,
         reason: impl Into<String>,
     ) -> Result<Arc<CaseState>> {
-        let add: Vec<TargetSpec> = add
-            .into_iter()
-            .map(TargetSpec::normalize_user_input)
-            .collect();
+        let add = if add.is_empty() {
+            add
+        } else {
+            crate::model::expand_target_specs(add)?
+        };
         self.append_event(
             expected_revision,
             ActorRole::Operator,
@@ -621,10 +619,11 @@ impl CaseStore {
         remove_keys: Vec<String>,
         reason: impl Into<String>,
     ) -> Result<Arc<CaseState>> {
-        let add: Vec<TargetSpec> = add
-            .into_iter()
-            .map(TargetSpec::normalize_user_input)
-            .collect();
+        let add = if add.is_empty() {
+            add
+        } else {
+            crate::model::expand_target_specs(add)?
+        };
         self.append_latest(
             ActorRole::Operator,
             "operator",
@@ -1064,6 +1063,15 @@ impl CaseStore {
         dead_end: DeadEnd,
     ) -> Result<Arc<CaseState>> {
         self.append_latest(actor, actor_id, Event::DeadEndRecorded { dead_end })
+    }
+
+    pub fn record_deferred_direction(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        deferral: crate::model::DeferredDirection,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(actor, actor_id, Event::DirectionDeferred { deferral })
     }
 
     pub fn propose_finding(
