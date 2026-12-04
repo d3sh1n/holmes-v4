@@ -97,6 +97,7 @@ export const api = {
     auto_promote_high_confidence_assets?: boolean;
     osint_allowed_hosts?: string[];
     web_intel?: WebIntelPolicy;
+    ignore_risk_approvals?: boolean;
   }) =>
     request<AssetProgram>("/api/programs", {
       method: "POST",
@@ -115,6 +116,7 @@ export const api = {
       auto_promote_high_confidence_assets?: boolean;
       osint_allowed_hosts?: string[];
       web_intel?: WebIntelPolicy;
+      ignore_risk_approvals?: boolean;
     }
   ) =>
     request<AssetProgram>(`/api/programs/${encodeURIComponent(programId)}`, {
@@ -186,6 +188,7 @@ export const api = {
     auto_promote_high_confidence_assets?: boolean;
     osint_allowed_hosts?: string[];
     web_intel?: WebIntelPolicy;
+    ignore_risk_approvals?: boolean;
     initial_goals?: Array<{
       id?: string;
       parent_id?: string;
@@ -343,7 +346,9 @@ export const api = {
     replace_approved_patterns = false,
     base_policy?: BoundaryPolicy
   ) =>
-    request<{ revision: number }>(`/api/cases/${encodeURIComponent(caseId)}/policy`, {
+    request<{ revision: number; auto_approved_count?: number }>(
+      `/api/cases/${encodeURIComponent(caseId)}/policy`,
+      {
       method: "PATCH",
       body: JSON.stringify({
         expected_revision,

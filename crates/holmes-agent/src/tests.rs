@@ -2969,7 +2969,14 @@ async fn workspace_prefix_missing_read_strategist_noise_filter_and_mid_turn_chat
     assert!(!rd.is_error);
     let rd_json: serde_json::Value = serde_json::from_str(&rd.content).unwrap();
     assert_eq!(rd_json["exists"], json!(true));
-    assert!(rd_json["content"].as_str().unwrap().contains("Bearer tok1"));
+    let rd_content = rd_json["content"].as_str().unwrap();
+    assert!(rd_content.contains("user_a"), "{rd_content}");
+    assert!(
+        !rd_content.contains("tok1"),
+        "workspace auth_profiles.json projection must redact secret tokens: {rd_content}"
+    );
+    let vault_raw = std::fs::read_to_string(store.vault_auth_profiles_path()).unwrap();
+    assert!(vault_raw.contains("Bearer tok1"), "{vault_raw}");
 
     // 2. Strategist cognitive signature ignores noisy `ArtifactRegistered` revisions and changes
     //    only when cognitive Attack Graph state mutates.
@@ -5971,6 +5978,7 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
         granularity: holmes_kernel::FindingGranularity::EndpointLogic,
         root_cause_key: None,
         appends_to: None,
+        base_severity_candidate: None,
         instances: Vec::new(),
     };
 
@@ -11415,6 +11423,7 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -14487,5 +14496,521 @@ async fn opencode_protocol_and_stream_degeneration_guards_work() {
     let streamed = resp_acc.finish_checked("oc", false).unwrap();
     assert_eq!(streamed.tool_calls[0].name, "dns_lookup");
     assert_eq!(streamed.tool_calls[0].arguments["domain"], "example.com");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_origin_dedup_and_curator_pause_watermark()
+ {
+    use holmes_kernel::{
+        Finding, FindingClass, FindingGranularity, FindingInstance, InstanceVerificationStatus,
+        SeverityCandidate, VerificationOutcome, VerificationReceipt, VerificationSpec,
+    };
+
+    // Mock target server returning 401 on `/unauth`, HTML password form on `/login`, and 200 JSON profile on `/api/me`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin_a = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let (status, ct, body) = if first.contains("/unauth") {
+                    (
+                        "401 Unauthorized",
+                        "application/json",
+                        r#"{"error":"unauthorized"}"#,
+                    )
+                } else if first.contains("/login") {
+                    (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><body><form><input type="password" name="pwd"></form></body></html>"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"user_id":42,"role":"member","tenant":"acme"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-slice-a1-agent"));
+    // Include equivalent WebOrigin (`https://10.88.0.1`) + HostPort (`10.88.0.1:443`) to test #94 Item 6 baseline dedup!
+    store
+        .open_case(
+            "case-slice-a1-agent",
+            "Verify Slice A1 agent guards",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: origin_a.clone(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://10.88.0.1".into(),
+                    notes: None,
+                },
+                TargetSpec::HostPort {
+                    host: "10.88.0.1".into(),
+                    port: Some(443),
+                    protocol: Some("tcp".into()),
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (ev_tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let w1 = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: None,
+    };
+
+    // 1. #94 Item 6: `ensure_origin_baseline_intents` seeds ONLY 2 baseline intents (`origin_a` + `https://10.88.0.1`),
+    //    never duplicating `https://10.88.0.1` and `10.88.0.1:443`!
+    let seeded_cnt = crate::engine::ensure_origin_baseline_intents(&broker);
+    assert_eq!(
+        seeded_cnt, 2,
+        "expected 2 deduplicated origin baseline intents"
+    );
+    assert_eq!(
+        crate::engine::ensure_origin_baseline_intents(&broker),
+        0,
+        "second call must be idempotent"
+    );
+    for iid in store
+        .read_arc()
+        .unwrap()
+        .intents
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        let mut it = store.read_arc().unwrap().intents[&iid].clone();
+        it.status = IntentStatus::Completed;
+        store.upsert_intent(ActorRole::Lead, "lead-1", it).unwrap();
+    }
+
+    // 2. #94 Item 9 + #95 Step 1: `save_auth_profile` verification & concrete origin guard!
+    let res_401 = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_runtime::HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin_a}/unauth"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let res_login_html = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_runtime::HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin_a}/login"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let res_me_ok = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_runtime::HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin_a}/api/me"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2a. Without `proof_artifact_hash` (or with 401 / login HTML): `verified == false`, concrete `target == origin_a`,
+    //     real `secret` stored in `vault/auth_profiles.json`, redacted in `workspace/auth_profiles.json`!
+    for bad_proof in [
+        None,
+        Some(res_401.artifact_hash.clone()),
+        Some(res_login_html.artifact_hash.clone()),
+    ] {
+        let mut args = json!({
+            "name": "member_unverified",
+            "allowed_origins": [origin_a.clone()],
+            "bearer": "UnverifiedJwtToken_12345",
+            "username": "bob@acme.test",
+            "secret": "BobPlainPassword_888"
+        });
+        if let Some(h) = bad_proof {
+            args["proof_artifact_hash"] = Value::String(h);
+        }
+        let out = exec.execute(&w1, "save_auth_profile", args).await;
+        assert!(!out.is_error, "{}", out.content);
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(v["verified"], json!(false), "must stay unverified: {v}");
+        let prim = &store.read_arc().unwrap().primitives["prim-auth-member_unverified"];
+        assert!(!prim.verified);
+        assert_eq!(
+            prim.target, origin_a,
+            "must record concrete origin target, never `*`"
+        );
+    }
+    let ws_proj =
+        std::fs::read_to_string(store.workspace_dir().join("auth_profiles.json")).unwrap();
+    assert!(
+        !ws_proj.contains("UnverifiedJwtToken_12345") && !ws_proj.contains("BobPlainPassword_888")
+    );
+    let vault_raw = std::fs::read_to_string(store.vault_auth_profiles_path()).unwrap();
+    assert!(
+        vault_raw.contains("UnverifiedJwtToken_12345")
+            && vault_raw.contains("BobPlainPassword_888")
+    );
+
+    // 2b. With valid in-scope 200 JSON profile artifact: `verified == true`!
+    let ok_save = exec
+        .execute(
+            &w1,
+            "save_auth_profile",
+            json!({
+                "name": "member_verified",
+                "origin": origin_a.clone(),
+                "bearer": "VerifiedJwtToken_99999",
+                "role_tier": "user",
+                "proof_artifact_hash": res_me_ok.artifact_hash.clone()
+            }),
+        )
+        .await;
+    assert!(!ok_save.is_error, "{}", ok_save.content);
+    let ok_v: Value = serde_json::from_str(&ok_save.content).unwrap();
+    assert_eq!(ok_v["verified"], json!(true));
+    let prim_ok = &store.read_arc().unwrap().primitives["prim-auth-member_verified"];
+    assert!(prim_ok.verified);
+    assert_eq!(prim_ok.target, origin_a);
+
+    // 3. #84 Review #5: Full-64 primary `propose_finding` cleanly falls back to standalone `Finding`,
+    //    AND `Signed` `appends_to` retries deduplicate instead of creating duplicate pending candidates!
+    let rck_full = format!("origin://{origin_a}#full-cap-test");
+    let base_spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("{origin_a}/api/me"),
+        headers: Default::default(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("member".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: Default::default(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    let mut full_instances = Vec::with_capacity(64);
+    for idx in 0..64 {
+        full_instances.push(FindingInstance {
+            id: format!("cap-inst-{idx}"),
+            location: format!("GET {origin_a}/api/cap/{idx}"),
+            symptom: "cors".into(),
+            artifact_hashes: [res_me_ok.artifact_hash.clone()].into(),
+            verification: None,
+            status: InstanceVerificationStatus::Unverified,
+            severity_candidate: None,
+            proposed_by: "worker-1".into(),
+            proposed_at_revision: 0,
+            verifications: Vec::new(),
+        });
+    }
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-primary-64".into(),
+                title: "Full 64 primary".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: None,
+                target: format!("{origin_a}/api/cap-root"),
+                summary: "full".into(),
+                impact: "read".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [res_me_ok.artifact_hash.clone()].into(),
+                verification: base_spec.clone(),
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some(rck_full.clone()),
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: full_instances,
+            },
+        )
+        .unwrap();
+
+    let fallback_out = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "f-overflow-65",
+                "title": "65th route on same root cause",
+                "class": "web_api",
+                "severity_candidate": "medium",
+                "granularity": "origin_config",
+                "root_cause_key": rck_full,
+                "target": format!("{origin_a}/api/cap/65"),
+                "summary": "65th",
+                "impact": "read",
+                "artifact_hashes": [res_me_ok.artifact_hash.clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin_a}/api/cap/65"),
+                    "expect_status": 200,
+                    "expect_body_contains": "member"
+                }
+            }),
+        )
+        .await;
+    assert!(!fallback_out.is_error, "{}", fallback_out.content);
+    let fb_json: Value = serde_json::from_str(&fallback_out.content).unwrap();
+    assert!(
+        !fb_json
+            .get("consolidated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "when primary has 64 instances, propose_finding must fall back to standalone Finding: {fb_json}"
+    );
+    assert_eq!(fb_json["finding_id"], json!("f-overflow-65"), "{fb_json}");
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .findings
+            .contains_key("f-overflow-65")
+    );
+
+    // Create + Verify + Sign `f-signed-root`, then retry proposing same `(target, root_cause_key)` twice -> deduplicates!
+    let rck_signed = format!("origin://{origin_a}#signed-dedup");
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-signed-root".into(),
+                title: "Signed root".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: None,
+                target: format!("{origin_a}/api/signed-root"),
+                summary: "signed".into(),
+                impact: "read".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [res_me_ok.artifact_hash.clone()].into(),
+                verification: base_spec.clone(),
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some(rck_signed.clone()),
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "v1",
+            VerificationReceipt {
+                id: "vr-signed-root".into(),
+                finding_id: "f-signed-root".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(base_spec.canonical_hash()),
+                outcome: VerificationOutcome::Verified,
+                summary: "ok".into(),
+                repair_hint: None,
+                artifact_hashes: [res_me_ok.artifact_hash.clone()].into(),
+                verified_at_ms: 1,
+            },
+        )
+        .unwrap();
+    store
+        .sign_finding_latest("f-signed-root", true, "approved")
+        .unwrap();
+
+    for retry_id in ["f-signed-cand-1", "f-signed-cand-2"] {
+        let out = exec
+            .execute(
+                &w1,
+                "propose_finding",
+                json!({
+                    "id": retry_id,
+                    "title": "New route for signed root",
+                    "class": "web_api",
+                    "severity_candidate": "medium",
+                    "granularity": "origin_config",
+                    "root_cause_key": rck_signed.clone(),
+                    "target": format!("{origin_a}/api/new-signed-route"),
+                    "summary": "s",
+                    "impact": "i",
+                    "artifact_hashes": [res_me_ok.artifact_hash.clone()],
+                    "verification": {
+                        "kind": "http_replay",
+                        "method": "GET",
+                        "url": format!("{origin_a}/api/me"),
+                        "expect_status": 200,
+                        "expect_body_contains": "member"
+                    }
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+    let st_dedup = store.read_arc().unwrap();
+    let pending_for_signed: Vec<_> = st_dedup
+        .findings
+        .values()
+        .filter(|f| f.appends_to.as_deref() == Some("f-signed-root"))
+        .collect();
+    assert_eq!(
+        pending_for_signed.len(),
+        1,
+        "retrying identical (target, root_cause_key) against Signed root must deduplicate into 1 pending appends_to candidate"
+    );
+    drop(st_dedup);
+
+    // 4. #84 Review #6: Persistent `curator_watermark.json`, instance revision tracking, and immediate `Pause` abort!
+    let prev_max_rev = crate::engine::max_case_finding_or_instance_rev(&store.read_arc().unwrap());
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "worker-1",
+            "f-overflow-65",
+            FindingInstance {
+                id: "inst-bump-rev".into(),
+                location: format!("GET {origin_a}/api/bump"),
+                symptom: "bump".into(),
+                artifact_hashes: [res_me_ok.artifact_hash.clone()].into(),
+                verification: None,
+                status: InstanceVerificationStatus::NeedsRepair,
+                severity_candidate: None,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+    let next_max_rev = crate::engine::max_case_finding_or_instance_rev(&store.read_arc().unwrap());
+    assert!(
+        next_max_rev > prev_max_rev,
+        "appending a child instance must advance max_case_finding_or_instance_rev ({prev_max_rev} -> {next_max_rev})"
+    );
+    assert_eq!(
+        crate::engine::should_trigger_auto_curator(&store.read_arc().unwrap(), prev_max_rev),
+        Some(next_max_rev)
+    );
+
+    let logs_dir = store.logs_dir();
+    crate::engine::save_curator_watermark(
+        &logs_dir,
+        &crate::engine::CuratorWatermark {
+            last_curated_finding_rev: next_max_rev,
+            runs_done: 2,
+        },
+    );
+    let loaded_wm = crate::engine::load_curator_watermark(&logs_dir).unwrap();
+    assert_eq!(loaded_wm.last_curated_finding_rev, next_max_rev);
+    assert_eq!(loaded_wm.runs_done, 2);
+
+    // Automated Curator (`is_auto = true`): Turn 0 pauses the Case during tool execution -> Turn 1 MUST NOT fire!
+    let llm_turns = Arc::new(AtomicUsize::new(0));
+    let llm_turns_cb = Arc::clone(&llm_turns);
+    let store_pause = store.clone();
+    let curator_provider = ScriptedProvider::new(
+        "curator-pause-mock",
+        vec![
+            Box::new(move |_| {
+                llm_turns_cb.fetch_add(1, Ordering::SeqCst);
+                let rev = store_pause.read_arc().unwrap().revision;
+                store_pause
+                    .append_event(
+                        rev,
+                        ActorRole::Operator,
+                        "operator",
+                        holmes_kernel::Event::CasePaused {
+                            reason: "operator paused mid-curator".into(),
+                        },
+                    )
+                    .unwrap();
+                LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc-cur-1".into(),
+                        name: "read_blackboard".into(),
+                        arguments: json!({}),
+                    }],
+                    usage: TokenUsage::default(),
+                }
+            }),
+            Box::new(move |_| {
+                panic!("Auto-Curator MUST abort immediately before Turn 2 when Case is Paused!");
+            }),
+        ],
+    );
+    let verifier_inflight = Arc::new(AtomicUsize::new(0));
+    let abort_res = crate::engine::run_curator_pass_internal(
+        broker.clone(),
+        curator_provider,
+        "mock-curator".into(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        true,
+        Some(Arc::clone(&verifier_inflight)),
+    )
+    .await;
+    assert!(
+        abort_res.is_err(),
+        "expected Pause abort Err, got {abort_res:?}"
+    );
+    assert_eq!(llm_turns.load(Ordering::SeqCst), 1);
+    assert_eq!(verifier_inflight.load(Ordering::SeqCst), 0);
+
     srv.abort();
 }

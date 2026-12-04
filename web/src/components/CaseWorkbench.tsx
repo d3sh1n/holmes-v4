@@ -939,6 +939,49 @@ export function CaseWorkbench({
     }
   }
 
+  async function handleToggleIgnoreRiskQuick(nextEnabled: boolean) {
+    if (!snap) return;
+    setError(null);
+    try {
+      const latestSnap = await api.getCase(caseId);
+      const nextPolicy: BoundaryPolicy = {
+        ...latestSnap.state.policy,
+        ignore_risk_approvals: nextEnabled,
+      };
+      const res = await api.updatePolicy(
+        caseId,
+        latestSnap.overview.revision,
+        nextPolicy,
+        `Operator ${nextEnabled ? "enabled" : "disabled"} Ignore Risk mode`,
+        false,
+        latestSnap.state.policy
+      );
+      if (!policyDirtyRef.current) {
+        setPolicyDraft(nextPolicy);
+        policyBaseRef.current = nextPolicy;
+      } else {
+        setPolicyDraft((prev) =>
+          prev ? { ...prev, ignore_risk_approvals: nextEnabled } : nextPolicy
+        );
+      }
+      const autoCount = res.auto_approved_count ?? 0;
+      if (nextEnabled && autoCount > 0) {
+        flashNotice(
+          lang === "zh"
+            ? `${t(lang, "ignoreRiskEnabledNotice")}（已自动放行 ${autoCount} 项挂起请求）`
+            : `${t(lang, "ignoreRiskEnabledNotice")} (${autoCount} pending request(s) auto-approved)`
+        );
+      } else {
+        flashNotice(
+          nextEnabled ? t(lang, "ignoreRiskEnabledNotice") : t(lang, "ignoreRiskDisabledNotice")
+        );
+      }
+      await refresh();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
   async function handleApprove(reqId: string, mode: "once" | "pattern" | "deny", summary: string) {
     if (!snap || approvingIds[reqId] || Date.now() < approvalCooldownUntilRef.current) return;
     setApprovingIds((prev) => ({ ...prev, [reqId]: true }));
@@ -1298,6 +1341,7 @@ export function CaseWorkbench({
   const webIntelEnabled = Boolean(
     (policyDraft ?? snap.state.policy).web_intel?.enabled
   );
+  const ignoreRiskEnabled = Boolean(snap.state.policy.ignore_risk_approvals);
 
   return (
     <div className="wb-root">
@@ -1517,6 +1561,19 @@ export function CaseWorkbench({
                 <IconSquare size={12} />
                 {t(lang, "stopMission")}
               </button>
+            )}
+            <span className="wb-divider-v" />
+            <Switch
+              size="sm"
+              checked={ignoreRiskEnabled}
+              onChange={(next) => void handleToggleIgnoreRiskQuick(next)}
+              label={t(lang, "ignoreRiskShort")}
+              title={t(lang, "ignoreRiskHint")}
+            />
+            {ignoreRiskEnabled && (
+              <span className="badge b-amber mono" title={t(lang, "ignoreRiskHint")}>
+                AUTO
+              </span>
             )}
           </div>
 
@@ -4193,6 +4250,19 @@ export function CaseWorkbench({
                     <span>
                       {t(lang, "approvalsTitle")} ({pendingApprovals.length})
                     </span>
+                    {pendingApprovals.length > 0 && !ignoreRiskEnabled && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-amber"
+                        title={t(lang, "ignoreRiskHint")}
+                        onClick={() => void handleToggleIgnoreRiskQuick(true)}
+                      >
+                        <IconCheck size={13} />
+                        {lang === "zh"
+                          ? "开启忽略风险并全部放行"
+                          : "Enable Ignore Risk & Approve All"}
+                      </button>
+                    )}
                   </h3>
                   {pendingApprovals.length === 0 ? (
                     <div className="empty">{t(lang, "noPendingApprovals")}</div>
@@ -4489,7 +4559,38 @@ export function CaseWorkbench({
                         </button>
                       </div>
                     </h3>
-                    <div className="policy-grid">
+                    <div
+                      className="policy-item"
+                      style={{
+                        marginBottom: 12,
+                        flexWrap: "wrap",
+                        gap: 8,
+                        borderColor: policyDraft.ignore_risk_approvals
+                          ? "rgba(245, 158, 11, 0.35)"
+                          : undefined,
+                      }}
+                    >
+                      <Switch
+                        checked={Boolean(policyDraft.ignore_risk_approvals)}
+                        onChange={(checked) =>
+                          updatePolicyDraft({
+                            ...policyDraft,
+                            ignore_risk_approvals: checked,
+                          })
+                        }
+                        label={t(lang, "ignoreRiskLabel")}
+                        title={t(lang, "ignoreRiskHint")}
+                      />
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        {t(lang, "ignoreRiskHint")}
+                      </span>
+                    </div>
+                    <div
+                      className="policy-grid"
+                      style={
+                        policyDraft.ignore_risk_approvals ? { opacity: 0.55 } : undefined
+                      }
+                    >
                       {RISK_ACTION_CLASSES.map((cls) => (
                         <div key={cls} className="policy-item">
                           <span className="mono" style={{ fontSize: 12 }}>

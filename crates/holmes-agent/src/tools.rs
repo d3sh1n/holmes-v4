@@ -695,7 +695,7 @@ impl ToolExecutor {
         if allow_propose {
             defs.push(ToolDefinition {
                 name: "save_auth_profile".into(),
-                description: "Controlled Credential Vault API: save or update an authenticated test role (`user_a`, `user_b`, `admin`, etc.) in `workspace/auth_profiles.json` using canonical schema (preserving all other roles) and automatically register an `auth_session` Primitive so `auth_diff_probe`, `http_request(auth_profile=...)`, and `Parked` intents can use it immediately. ALWAYS use `save_auth_profile` instead of manually editing `auth_profiles.json` with `fs_write`!".into(),
+                description: "Controlled Credential Vault API: save or update an authenticated test role (`user_a`, `user_b`, `admin`, etc.) in the Case Credential Vault (syncing only redacted metadata to `workspace/auth_profiles.json`), pin its `allowed_origins`, and register an `auth_session` Primitive (`verified=true` when `proof_artifact_hash` cites a live target-measured authenticated HTTP response). ALWAYS use `save_auth_profile` instead of manually editing `auth_profiles.json` with `fs_write`!".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -703,9 +703,20 @@ impl ToolExecutor {
                         "header_name": { "type": "string", "description": "Primary auth header name (e.g. 'Cookie' or 'Authorization')" },
                         "header_value": { "type": "string", "description": "Primary auth header value (e.g. 'SESSION=...; token=...' or 'Bearer eyJ...')" },
                         "headers": { "type": "object", "description": "Optional additional headers required alongside the session (e.g. {'X-Tenant-Id': '10001'})" },
+                        "allowed_origins": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Origin-Pinning allowlist of normalized Web Origins (e.g. ['https://app.example.com']) that may receive this profile's credentials"
+                        },
+                        "origin": { "type": "string", "description": "Single Web Origin alias when `allowed_origins` is omitted" },
+                        "username": { "type": "string", "description": "Optional login username/account/email" },
+                        "secret": { "type": "string", "description": "Optional login password/secret stored strictly in the out-of-workspace vault" },
+                        "login_url": { "type": "string", "description": "Optional login endpoint URL" },
+                        "role_tier": { "type": "string", "enum": ["anon", "user", "admin", "cross_tenant"], "description": "Optional privilege tier" },
+                        "proof_artifact_hash": { "type": "string", "description": "BLAKE3 artifact hash of a live in-scope authenticated HTTP exchange proving this session works (`status < 500`, non-401/403, non-anonymous)" },
                         "notes": { "type": "string", "description": "Optional principal/userId/tenantId note for multi-account IDOR tracking" }
                     },
-                    "required": ["role", "header_name", "header_value"]
+                    "required": ["role"]
                 }),
             });
         }
@@ -1024,7 +1035,7 @@ impl ToolExecutor {
                 == Some(true);
             let err_msg = if hit_max_tokens {
                 format!(
-                    "Tool '{tool_name}' JSON arguments were truncated because generation hit the `max_tokens` output limit (`finish_reason=\"length\"`: {parse_err}). 因输出超限被截断，请勿原样重发超大参数：请拆小 `http_batch`，或先用 `fs_write` 将脚本落盘（一次性运行直接传 `fs_write(..., run_now_args=[...])`，通用工具再用 `crystallize_tool(source_path=...)` 注册）。"
+                    "Malformed or truncated JSON arguments for tool '{tool_name}' because generation hit the `max_tokens` output limit (`finish_reason=\"length\"`: {parse_err}). 因输出超限被截断，请勿原样重发超大参数：请拆小 `http_batch`，或先用 `fs_write` 将脚本落盘（一次性运行直接传 `fs_write(..., run_now_args=[...])`，通用工具再用 `crystallize_tool(source_path=...)` 注册）。"
                 )
             } else {
                 format!(
@@ -2186,7 +2197,7 @@ impl ToolExecutor {
                         }
                     }
                     if let Some(profile) = &role {
-                        apply_auth_profile(&self.broker, profile, &mut headers)?;
+                        apply_auth_profile_for_url(&self.broker, profile, url, &mut headers)?;
                     }
                     let body = match request.get("body") {
                         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
@@ -2513,7 +2524,7 @@ impl ToolExecutor {
                 }
                 let used_profile = opt_str(&args, "auth_profile");
                 if let Some(ref prof) = used_profile {
-                    apply_auth_profile(&self.broker, prof, &mut headers)?;
+                    apply_auth_profile_for_url(&self.broker, prof, &url, &mut headers)?;
                 }
                 // Accept both raw string bodies AND JSON objects/arrays directly!
                 let body = match args.get("body") {
@@ -2675,33 +2686,28 @@ impl ToolExecutor {
                     let incoming_val: Value = serde_json::from_str(&content).map_err(|e| {
                         format!("refused invalid JSON write to `auth_profiles.json` ({e}); call `save_auth_profile(role=..., header_name=..., header_value=...)` instead!")
                     })?;
-                    let merged_arr = merge_and_normalize_auth_profiles_value(
-                        self.broker
-                            .fs_read("auth_profiles.json", None, None)
-                            .ok()
-                            .as_deref(),
-                        &incoming_val,
-                    )?;
-                    let pretty = serde_json::to_string_pretty(&merged_arr).map_err(|e| {
+                    let normalized = holmes_runtime::normalize_vault_profiles_json(&incoming_val)
+                        .map_err(|e| format!("refused invalid `auth_profiles.json` ({e}); call `save_auth_profile` instead!"))?;
+                    let pretty = serde_json::to_string_pretty(&normalized).map_err(|e| {
                         format!("failed to serialize normalized auth_profiles.json: {e}")
                     })?;
                     let meta = self
                         .broker
-                        .fs_write(
-                            ctx.actor,
-                            &ctx.actor_id,
-                            "auth_profiles.json",
-                            pretty.as_bytes(),
-                        )
+                        .write_vault_auth_profiles(ctx.actor, &ctx.actor_id, &pretty, false)
                         .map_err(|e| e.to_string())?;
+                    let profiles_count = self
+                        .broker
+                        .ensure_vault_synced()
+                        .map(|v| v.len())
+                        .unwrap_or(normalized.len());
                     return Ok((
                         json!({
                             "path": "auth_profiles.json",
                             "mode": "normalized_vault_merge",
-                            "profiles_count": merged_arr.as_array().map(|a| a.len()).unwrap_or(0),
+                            "profiles_count": profiles_count,
                             "artifact_hash": meta.hash,
                             "bytes": meta.byte_len,
-                            "note": "Normalized into canonical JSON array preserving existing roles. Prefer `save_auth_profile` directly."
+                            "note": "Stored real credentials in externalized Case vault (`vault/auth_profiles.json`) and wrote redacted metadata projection to `workspace/auth_profiles.json`. Prefer `save_auth_profile` directly."
                         }),
                         None,
                     ));
@@ -2845,14 +2851,38 @@ impl ToolExecutor {
             }
 
             "save_auth_profile" => {
-                let role = sanitize_slug_id(&req_str(&args, "role")?, "role");
-                let header_name = req_str(&args, "header_name")?.trim().to_string();
-                let header_value = req_str(&args, "header_value")?.trim().to_string();
-                if header_name.is_empty() || header_value.is_empty() {
-                    return Err("`header_name` and `header_value` cannot be empty".into());
+                let raw_role = opt_str(&args, "role")
+                    .or_else(|| opt_str(&args, "name"))
+                    .or_else(|| opt_str(&args, "id"))
+                    .ok_or_else(|| "missing string argument 'role'".to_string())?;
+                let role = sanitize_slug_id(&raw_role, "role");
+                let mut header_name = opt_str(&args, "header_name").unwrap_or_default();
+                let mut header_value = opt_str(&args, "header_value").unwrap_or_default();
+                if header_name.is_empty() && header_value.is_empty() {
+                    if let Some(bearer) = opt_str(&args, "bearer") {
+                        header_name = "Authorization".into();
+                        header_value = if bearer.len() >= 7
+                            && bearer[..7].eq_ignore_ascii_case("bearer ")
+                        {
+                            bearer
+                        } else {
+                            format!("Bearer {}", bearer.trim())
+                        };
+                    } else if let Some(cookie) = opt_str(&args, "cookie") {
+                        header_name = "Cookie".into();
+                        header_value = cookie;
+                    }
                 }
+                let secret_opt = opt_str(&args, "secret");
+                let username_opt = opt_str(&args, "username");
+                let login_url_opt = opt_str(&args, "login_url");
+                let role_tier_opt = opt_str(&args, "role_tier");
+                let source_opt = opt_str(&args, "source");
+
                 let mut hdr_map = serde_json::Map::new();
-                hdr_map.insert(header_name.clone(), Value::String(header_value.clone()));
+                if !header_name.is_empty() && !header_value.is_empty() {
+                    hdr_map.insert(header_name.clone(), Value::String(header_value.clone()));
+                }
                 if let Some(extra) = args.get("headers").and_then(Value::as_object) {
                     for (k, v) in extra {
                         if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
@@ -2860,57 +2890,241 @@ impl ToolExecutor {
                         }
                     }
                 }
+                if hdr_map.is_empty() && secret_opt.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(
+                        "`save_auth_profile` requires either (`header_name` + `header_value`), `headers`, or `secret`"
+                            .into(),
+                    );
+                }
+
+                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                let mut allowed_origins: Vec<String> = Vec::new();
+                let push_ao = |allowed_origins: &mut Vec<String>, raw: &str| {
+                    if let Some(norm) = holmes_runtime::normalize_origin_entry(raw)
+                        && !allowed_origins.contains(&norm)
+                    {
+                        allowed_origins.push(norm);
+                    }
+                };
+                for raw_ao in opt_str_vec(&args, "allowed_origins") {
+                    push_ao(&mut allowed_origins, &raw_ao);
+                }
+                if let Some(s) = opt_str(&args, "allowed_origins") {
+                    for tok in s.split([',', ';', ' ']) {
+                        push_ao(&mut allowed_origins, tok);
+                    }
+                }
+                for alias_key in ["origin", "target_origin"] {
+                    if let Some(s) = opt_str(&args, alias_key) {
+                        push_ao(&mut allowed_origins, &s);
+                    }
+                }
+                if allowed_origins.is_empty()
+                    && let Some(ref lu) = login_url_opt
+                {
+                    push_ao(&mut allowed_origins, lu);
+                }
+
+                // Evaluate `proof_artifact_hash` (`#94` Item 9): non-Operator `verified = true`
+                // ONLY when citing an in-scope target-measured HTTP artifact with status `< 500`,
+                // non-401/403, not matching `OriginResponseBaseline` uniform fault, and not an
+                // anonymous/failed auth response (`telemetry::is_anonymous_or_failed_auth_response`).
+                let mut valid_proof_hash: Option<String> = None;
+                let mut proof_origin: Option<String> = None;
+                let mut is_verified = ctx.actor == ActorRole::Operator;
+                if let Some(raw_proof) = opt_str(&args, "proof_artifact_hash") {
+                    let resolved = resolve_artifact_hashes(&cur_state, [raw_proof].into());
+                    if let Some(ph) = resolved.into_iter().next()
+                        && cur_state.is_target_measured_artifact(&ph)
+                        && let Ok(bytes) = store.read_artifact(&ph)
+                        && let Ok(art_val) = serde_json::from_slice::<Value>(&bytes)
+                        && let (Some(req_v), Some(resp_v)) =
+                            (art_val.get("request"), art_val.get("response"))
+                        && let Some(req_url) = req_v.get("url").and_then(Value::as_str)
+                        && let Some(status_u64) = resp_v.get("status").and_then(Value::as_u64)
+                        && let Ok(parsed_u) = url::Url::parse(req_url)
+                        && let Some(host_s) = parsed_u.host_str()
+                    {
+                        let clean_host = host_s.trim_matches(['[', ']']).to_ascii_lowercase();
+                        let port_opt = parsed_u.port_or_known_default();
+                        let status = status_u64 as u16;
+                        let norm_req_orig = holmes_runtime::normalize_origin_entry(req_url);
+                        if cur_state.is_network_in_scope(&clean_host, port_opt)
+                            && status > 0
+                            && status < 500
+                            && !matches!(status, 401 | 403 | 407 | 429)
+                        {
+                            let mut resp_hdrs = BTreeMap::new();
+                            if let Some(hm) = resp_v.get("headers").and_then(Value::as_object) {
+                                for (hk, hv) in hm {
+                                    if let Some(hs) = hv.as_str() {
+                                        resp_hdrs.insert(hk.clone(), hs.to_string());
+                                    }
+                                }
+                            }
+                            let body_str = resp_v
+                                .get("body")
+                                .or_else(|| resp_v.get("body_preview"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let body_len = resp_v
+                                .get("body_len")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(body_str.len() as u64);
+                            let hits_fault_baseline = norm_req_orig
+                                .as_deref()
+                                .is_some_and(|o| cur_state.matches_origin_fault_baseline(o, status, body_len));
+                            let origin_matches_allowlist = allowed_origins.is_empty()
+                                || norm_req_orig
+                                    .as_deref()
+                                    .is_some_and(|o| allowed_origins.iter().any(|ao| ao == o));
+                            if !hits_fault_baseline
+                                && origin_matches_allowlist
+                                && !holmes_runtime::is_anonymous_or_failed_auth_response(
+                                    status, &resp_hdrs, body_str,
+                                )
+                                && holmes_runtime::detect_waf_or_ratelimit(
+                                    status, &resp_hdrs, body_str,
+                                )
+                                .is_none()
+                                && holmes_runtime::detect_spa_soft_404(
+                                    status,
+                                    parsed_u.path(),
+                                    &resp_hdrs,
+                                    body_str,
+                                )
+                                .is_none()
+                            {
+                                is_verified = true;
+                                valid_proof_hash = Some(ph);
+                                proof_origin = norm_req_orig;
+                            }
+                        }
+                    }
+                }
+
+                if allowed_origins.is_empty() {
+                    if let Some(po) = proof_origin {
+                        allowed_origins.push(po);
+                    } else if let Some(ref iid) = ctx.active_intent_id
+                        && let Some(it) = cur_state.intents.get(iid)
+                        && let Some(ref it_tgt) = it.target
+                    {
+                        let it_origins = holmes_kernel::extract_target_web_origins(it_tgt);
+                        if it_origins.len() == 1 {
+                            allowed_origins.extend(it_origins);
+                        }
+                    }
+                }
+                let case_concrete_origins: BTreeSet<String> = cur_state
+                    .targets
+                    .values()
+                    .filter_map(holmes_kernel::canonical_origin_dedup_key)
+                    .collect();
+                if allowed_origins.is_empty() && case_concrete_origins.len() == 1 {
+                    allowed_origins.extend(case_concrete_origins.iter().cloned());
+                }
+
+                let prim_target = if let Some(first_ao) = allowed_origins.first() {
+                    first_ao.clone()
+                } else if let Some(first_case_orig) = case_concrete_origins.iter().next() {
+                    first_case_orig.clone()
+                } else {
+                    "*".to_string()
+                };
+
                 let notes = opt_str(&args, "notes").unwrap_or_default();
-                let single_entry = json!([{
-                    "id": role,
-                    "role": role,
-                    "header_name": header_name,
-                    "header_value": header_value,
-                    "headers": hdr_map,
-                    "notes": notes,
-                }]);
-                let merged_arr = merge_and_normalize_auth_profiles_value(
-                    self.broker
-                        .fs_read("auth_profiles.json", None, None)
-                        .ok()
-                        .as_deref(),
-                    &single_entry,
-                )?;
-                let pretty = serde_json::to_string_pretty(&merged_arr)
-                    .map_err(|e| format!("failed to serialize auth_profiles.json: {e}"))?;
+                let mut entry_obj = serde_json::Map::new();
+                entry_obj.insert("id".into(), Value::String(role.clone()));
+                entry_obj.insert("role".into(), Value::String(role.clone()));
+                if !header_name.is_empty() {
+                    entry_obj.insert("header_name".into(), Value::String(header_name.clone()));
+                }
+                if !header_value.is_empty() {
+                    entry_obj.insert("header_value".into(), Value::String(header_value));
+                }
+                if !hdr_map.is_empty() {
+                    entry_obj.insert("headers".into(), Value::Object(hdr_map));
+                }
+                if !allowed_origins.is_empty() {
+                    entry_obj.insert(
+                        "allowed_origins".into(),
+                        Value::Array(
+                            allowed_origins
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+                if let Some(u) = username_opt {
+                    entry_obj.insert("username".into(), Value::String(u));
+                }
+                if let Some(sec) = secret_opt {
+                    entry_obj.insert("secret".into(), Value::String(sec));
+                }
+                if let Some(lu) = login_url_opt {
+                    entry_obj.insert("login_url".into(), Value::String(lu));
+                }
+                if let Some(rt) = role_tier_opt {
+                    entry_obj.insert("role_tier".into(), Value::String(rt));
+                }
+                let eff_source = source_opt.unwrap_or_else(|| {
+                    if ctx.actor == ActorRole::Operator {
+                        "operator".into()
+                    } else {
+                        ctx.actor_id.clone()
+                    }
+                });
+                entry_obj.insert("source".into(), Value::String(eff_source));
+                entry_obj.insert("verified".into(), Value::Bool(is_verified));
+                entry_obj.insert("notes".into(), Value::String(notes));
+
                 let meta = self
                     .broker
-                    .fs_write(
-                        ctx.actor,
-                        &ctx.actor_id,
-                        "auth_profiles.json",
-                        pretty.as_bytes(),
-                    )
+                    .save_vault_auth_profile(ctx.actor, &ctx.actor_id, &Value::Object(entry_obj))
                     .map_err(|e| e.to_string())?;
-                if let Ok(_cur_state) = store.read_arc() {
-                    let prim = Primitive {
-                        id: format!("prim-auth-{role}"),
-                        kind: "auth_session".into(),
-                        target: "*".into(),
-                        summary: format!(
-                            "Authenticated credential profile `{role}` ({header_name}) stored in `workspace/auth_profiles.json`"
-                        ),
-                        conditions: Vec::new(),
-                        artifact_hashes: [meta.hash.clone()].into_iter().collect(),
-                        reusable_tool_id: None,
-                        verified: true,
-                        recorded_at_revision: 0,
-                        ..Primitive::default()
-                    };
-                    let _ = store.record_primitive(ctx.actor, &ctx.actor_id, prim);
+
+                let mut prim_arts: BTreeSet<String> = [meta.hash.clone()].into_iter().collect();
+                if let Some(ph) = valid_proof_hash {
+                    prim_arts.insert(ph);
                 }
+                let label_kind = if !header_name.is_empty() {
+                    header_name
+                } else {
+                    "vault_credentials".into()
+                };
+                let prim = Primitive {
+                    id: format!("prim-auth-{role}"),
+                    kind: "auth_session".into(),
+                    target: prim_target.clone(),
+                    summary: format!(
+                        "Credential profile `{role}` ({label_kind}, verified={is_verified}) stored in externalized Case vault for `{prim_target}`"
+                    ),
+                    conditions: Vec::new(),
+                    artifact_hashes: prim_arts,
+                    reusable_tool_id: None,
+                    verified: is_verified,
+                    recorded_at_revision: 0,
+                    ..Primitive::default()
+                };
+                let _ = store.record_primitive(ctx.actor, &ctx.actor_id, prim);
+
                 let all_roles = list_auth_profile_names(&self.broker);
                 Ok((
                     json!({
                         "saved_role": role,
+                        "allowed_origins": allowed_origins,
+                        "primitive_target": prim_target,
+                        "verified": is_verified,
                         "active_roles": all_roles,
                         "artifact_hash": meta.hash,
-                        "note": "Stored in canonical `auth_profiles.json` array and bridged `auth_session` capability."
+                        "note": if is_verified {
+                            "Stored in externalized Case vault (`vault/auth_profiles.json`), synced redacted projection to `workspace/auth_profiles.json`, and bridged verified `auth_session` capability."
+                        } else {
+                            "Stored in externalized Case vault (`vault/auth_profiles.json`) with `verified: false` (pass `proof_artifact_hash` of a live authenticated HTTP response to promote `verified: true`)."
+                        }
                     }),
                     None,
                 ))
@@ -4247,6 +4461,7 @@ impl ToolExecutor {
                     root_cause_key: None,
                     appends_to: None,
                     instances: Vec::new(),
+                    base_severity_candidate: Some(severity),
                 };
                 if let Some(ref raw_k) = raw_root_cause_key {
                     let single_orig = holmes_kernel::extract_single_finding_origin(&finding);
@@ -4279,6 +4494,60 @@ impl ToolExecutor {
                                 "verification is required when proposing an `appends_to` candidate for an Operator-Signed finding."
                                     .to_string(),
                             );
+                        }
+                        // #84 Review #5: Deduplicate `Signed` `appends_to` retries — if an identical
+                        // `Candidate` with `appends_to == Some(signed_id)` and same `(target, root_cause_key)`
+                        // already exists, update/merge into it instead of creating duplicates!
+                        if let Some(existing_pending) = cur_state.findings.values().find(|ex| {
+                            ex.status == FindingStatus::Candidate
+                                && ex.appends_to.as_deref() == Some(primary.id.as_str())
+                                && ex.target == finding.target
+                                && ex.root_cause_key == finding.root_cause_key
+                        }) {
+                            let existing_id = existing_pending.id.clone();
+                            let add_hashes: BTreeSet<String> = finding
+                                .artifact_hashes
+                                .iter()
+                                .filter(|h| !existing_pending.artifact_hashes.contains(*h))
+                                .cloned()
+                                .collect();
+                            let add_prims: BTreeSet<String> = finding
+                                .primitive_ids
+                                .iter()
+                                .filter(|p| !existing_pending.primitive_ids.contains(*p))
+                                .cloned()
+                                .collect();
+                            let mut rev_out = cur_state.revision;
+                            if !add_hashes.is_empty() || !add_prims.is_empty() {
+                                let patch = holmes_kernel::FindingCurationPatch {
+                                    finding_id: existing_id.clone(),
+                                    add_artifact_hashes: add_hashes,
+                                    add_primitive_ids: add_prims,
+                                    ..holmes_kernel::FindingCurationPatch::default()
+                                };
+                                if let Ok(st) = store.curate_finding_cas(
+                                    cur_state.revision,
+                                    ActorRole::Curator,
+                                    "auto-dedup",
+                                    patch,
+                                ) {
+                                    rev_out = st.revision;
+                                }
+                            }
+                            return Ok((
+                                json!({
+                                    "finding_id": existing_id,
+                                    "status": "candidate",
+                                    "deduplicated": true,
+                                    "appends_to": primary.id,
+                                    "revision": rev_out,
+                                    "note": format!(
+                                        "Deduplicated retry onto existing pending `appends_to` candidate '{}' for Signed root cause '{}'.",
+                                        existing_id, primary.id
+                                    )
+                                }),
+                                Some(existing_id),
+                            ));
                         }
                         finding.appends_to = Some(primary.id.clone());
                         let state = store
@@ -4646,7 +4915,15 @@ fn find_matching_root_cause_primary<'a>(
     let mut matches: Vec<&'a Finding> = state
         .findings
         .values()
-        .filter(|ex| holmes_kernel::matches_same_root_cause(ex, cand))
+        .filter(|ex| {
+            if ex.status == FindingStatus::Signed {
+                ex.instances.len() < holmes_kernel::MAX_FINDING_INSTANCES
+                    && holmes_kernel::matches_same_root_cause(ex, cand)
+            } else {
+                holmes_kernel::can_auto_append_to_primary(ex, cand)
+                    && ex.instances.len() < holmes_kernel::MAX_FINDING_INSTANCES
+            }
+        })
         .collect();
     matches.sort_by(|a, b| {
         finding_primary_rank(b)
@@ -4967,7 +5244,12 @@ fn normalize_verification_spec_json(
                     .cloned()
                     .and_then(|h| serde_json::from_value(h).ok())
                     .unwrap_or_default();
-                let _ = apply_auth_profile(broker, &prof, &mut hdrs);
+                let u_str = obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or(target_raw)
+                    .to_string();
+                apply_auth_profile_for_url(broker, &prof, &u_str, &mut hdrs)?;
                 obj.insert(
                     "headers".into(),
                     serde_json::to_value(hdrs).unwrap_or_else(|_| json!({})),
@@ -4999,7 +5281,12 @@ fn normalize_verification_spec_json(
                             .cloned()
                             .and_then(|h| serde_json::from_value(h).ok())
                             .unwrap_or_default();
-                        let _ = apply_auth_profile(broker, &prof, &mut hdrs);
+                        let step_u = sobj
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(holmes_kernel::sanitize_sequence_template_url)
+                            .unwrap_or_else(|| target_raw.to_string());
+                        apply_auth_profile_for_url(broker, &prof, &step_u, &mut hdrs)?;
                         sobj.insert(
                             "headers".into(),
                             serde_json::to_value(hdrs).unwrap_or_else(|_| json!({})),
@@ -5043,7 +5330,12 @@ fn normalize_verification_spec_json(
                     .cloned()
                     .and_then(|h| serde_json::from_value(h).ok())
                     .unwrap_or_default();
-                let _ = apply_auth_profile(broker, &prof, &mut hdrs);
+                let start_u = obj
+                    .get("start_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or(target_raw)
+                    .to_string();
+                apply_auth_profile_for_url(broker, &prof, &start_u, &mut hdrs)?;
                 obj.insert(
                     "headers".into(),
                     serde_json::to_value(hdrs).unwrap_or_else(|_| json!({})),
@@ -6103,125 +6395,39 @@ fn parse_discovered_target(
     Ok(target)
 }
 
-/// Load `workspace/auth_profiles.json` and inject headers for `profile_name`
-/// (`"none"` / `"unauth"` strips Cookie & Authorization for clean negative-control probes).
-fn apply_auth_profile(
+/// Resolve `profile_name` from the externalized Case Credential Vault with HTTP Origin Pinning
+/// (`#95` Step 1; `"none"` / `"unauth"` strips Cookie & Authorization for negative controls).
+fn apply_auth_profile_for_url(
     broker: &RuntimeBroker,
     profile_name: &str,
+    target_url: &str,
     headers: &mut BTreeMap<String, String>,
 ) -> std::result::Result<(), String> {
-    let trimmed = profile_name.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    if trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("unauth")
-        || trimmed.eq_ignore_ascii_case("anonymous")
-    {
-        headers.retain(|k, _| {
-            !k.eq_ignore_ascii_case("cookie")
-                && !k.eq_ignore_ascii_case("authorization")
-                && !k.eq_ignore_ascii_case("x-token")
-                && !k.eq_ignore_ascii_case("x-access-token")
-        });
-        return Ok(());
-    }
-
-    let raw = broker
-        .fs_read("auth_profiles.json", None, None)
-        .map_err(|_| {
-            format!(
-                "workspace/auth_profiles.json not found while resolving auth_profile '{trimmed}'"
-            )
-        })?;
-    let parsed: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("invalid JSON in auth_profiles.json: {e}"))?;
-
-    // Format 1: Web Console array `[{"id":"user_a","role":"user_a","header_name":"Cookie","header_value":"..."}]`
-    if let Some(arr) = parsed.as_array() {
-        let mut matched = false;
-        for entry in arr {
-            let id_match = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case(trimmed));
-            let role_match = entry
-                .get("role")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case(trimmed));
-            if id_match || role_match {
-                if let (Some(hn), Some(hv)) = (
-                    entry.get("header_name").and_then(Value::as_str),
-                    entry.get("header_value").and_then(Value::as_str),
-                ) {
-                    headers.insert(hn.to_string(), hv.to_string());
-                    matched = true;
-                }
-                if let Some(hmap) = entry.get("headers").and_then(Value::as_object) {
-                    for (k, v) in hmap {
-                        if let Some(s) = v.as_str() {
-                            headers.insert(k.clone(), s.to_string());
-                            matched = true;
-                        }
-                    }
-                }
-            }
-        }
-        if matched {
-            return Ok(());
-        }
-    }
-
-    // Format 2: Object map `{"user_a": {"Cookie": "...", "Authorization": "..."}}` (ignore `_`-prefixed metadata!)
-    if let Some(obj) = parsed.as_object()
-        && !trimmed.starts_with('_')
-        && let Some((_, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
-    {
-        if let Some(s) = val.as_str() {
-            headers.insert("Cookie".into(), s.to_string());
-            return Ok(());
-        }
-        if let Some(sub) = val.as_object() {
-            if let (Some(hn), Some(hv)) = (
-                sub.get("header_name").and_then(Value::as_str),
-                sub.get("header_value").and_then(Value::as_str),
-            ) && !hn.trim().is_empty()
-                && !hv.trim().is_empty()
-            {
-                headers.insert(hn.to_string(), hv.to_string());
-            }
-            if let Some(hmap) = sub.get("headers").and_then(Value::as_object) {
-                for (hk, hv) in hmap {
-                    if let Some(s) = hv.as_str().filter(|s| !s.trim().is_empty()) {
-                        headers.insert(hk.clone(), s.to_string());
-                    }
-                }
-            }
-            for (k, v) in sub {
-                if k.starts_with('_')
-                    || k.eq_ignore_ascii_case("notes")
-                    || k.eq_ignore_ascii_case("id")
-                    || k.eq_ignore_ascii_case("role")
-                    || k.eq_ignore_ascii_case("headers")
-                    || k.eq_ignore_ascii_case("header_name")
-                    || k.eq_ignore_ascii_case("header_value")
-                {
-                    continue;
-                }
-                if let Some(s) = v.as_str() {
-                    headers.insert(k.clone(), s.to_string());
-                }
-            }
-            return Ok(());
-        }
-    }
-
-    Err(format!(
-        "auth_profile '{trimmed}' not found in workspace/auth_profiles.json"
-    ))
+    let state = broker.store().read_arc().map_err(|e| e.to_string())?;
+    broker
+        .resolve_auth_profile_headers_for_url(profile_name, target_url, &state, headers)
+        .map_err(|e| e.to_string())
 }
 
 fn list_auth_profile_names(broker: &RuntimeBroker) -> Vec<String> {
+    if let Ok(entries) = broker.ensure_vault_synced()
+        && !entries.is_empty()
+    {
+        let mut names = Vec::new();
+        for entry in &entries {
+            if let Some(r) = entry
+                .get("role")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('_'))
+                && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(r))
+            {
+                names.push(r.to_string());
+            }
+        }
+        return names;
+    }
     let Ok(raw) = broker.fs_read("auth_profiles.json", None, None) else {
         return Vec::new();
     };
@@ -7518,10 +7724,29 @@ fn sync_chrome_hook_session_to_case(
         if primary_hv.is_empty() {
             continue;
         }
+        let mut dom_origins: Vec<String> = Vec::new();
+        if let Some(po) = holmes_runtime::normalize_origin_entry(current_page_url)
+            && po.contains(dom)
+        {
+            dom_origins.push(po);
+        }
+        if let Some(origins_arr) = storage.get("origins").and_then(Value::as_array) {
+            for orig in origins_arr {
+                if let Some(os) = orig.get("origin").and_then(Value::as_str)
+                    && let Some(no) = holmes_runtime::normalize_origin_entry(os)
+                    && no.contains(dom)
+                    && !dom_origins.contains(&no)
+                {
+                    dom_origins.push(no);
+                }
+            }
+        }
         entries.push(json!({
             "id": prof_id,
             "role": prof_id,
             "domain": dom,
+            "allowed_origins": dom_origins,
+            "source": "chrome-hook",
             "header_name": primary_hn,
             "header_value": primary_hv,
             "headers": hdr_map,
@@ -7532,18 +7757,14 @@ fn sync_chrome_hook_session_to_case(
         return None;
     }
 
-    // Upsert into `workspace/auth_profiles.json` always using canonical JSON Array schema!
-    let existing_raw = broker.fs_read("auth_profiles.json", None, None).ok();
+    // Upsert into externalized Case vault (`vault/auth_profiles.json`) + redacted workspace projection!
     let incoming_entry = Value::Array(entries);
-    let updated_json =
-        merge_and_normalize_auth_profiles_value(existing_raw.as_deref(), &incoming_entry)
-            .unwrap_or(incoming_entry);
-    if let Ok(pretty) = serde_json::to_string_pretty(&updated_json) {
-        let _ = broker.fs_write(
+    if let Ok(pretty) = serde_json::to_string_pretty(&incoming_entry) {
+        let _ = broker.write_vault_auth_profiles(
             ActorRole::Runtime,
             "chrome-hook-sync",
-            "auth_profiles.json",
-            pretty.as_bytes(),
+            &pretty,
+            false,
         );
     }
 
@@ -7710,7 +7931,7 @@ async fn execute_web_surface_probe(
     let probe_role = opt_str(args, "auth_profile");
     let mut base_headers = BTreeMap::new();
     if let Some(prof) = &probe_role {
-        apply_auth_profile(broker, prof, &mut base_headers)?;
+        apply_auth_profile_for_url(broker, prof, &origin_str, &mut base_headers)?;
     }
     let max_scripts = args
         .get("max_scripts")
@@ -9616,7 +9837,7 @@ async fn execute_auth_diff_probe(
     let mut matrix = Vec::new();
     for prof in &profiles {
         let mut h = base_headers.clone();
-        apply_auth_profile(broker, prof, &mut h)?;
+        apply_auth_profile_for_url(broker, prof, &url, &mut h)?;
         let res = broker
             .http_request(
                 ctx.actor,

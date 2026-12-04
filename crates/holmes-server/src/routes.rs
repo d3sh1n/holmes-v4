@@ -688,8 +688,9 @@ async fn write_program_shared_file(
                     if !is_child {
                         continue;
                     }
-                    let case_auth = dir.join("workspace/auth_profiles.json");
-                    if let Ok(raw_child) = std::fs::read_to_string(&case_auth)
+                    let child_store = CaseStore::new(&dir);
+                    let _ = holmes_runtime::ensure_case_vault_synced(&child_store);
+                    if let Some(raw_child) = holmes_runtime::read_vault_file_raw(&dir)
                         && !raw_child.trim().is_empty()
                         && let Ok(with_child) =
                             crate::merge_auth_profiles_json(Some(&raw_child), &acc)
@@ -778,22 +779,53 @@ async fn write_program_shared_file(
             }
         }
         for broker in child_brokers {
-            let to_write = if let Some(role) = delete_role_clean
-                && req.filename == "auth_profiles.json"
-            {
-                let Ok(cur_case_auth) = broker.fs_read("auth_profiles.json", None, None) else {
+            if req.filename == "auth_profiles.json" {
+                if let Some(role) = delete_role_clean {
+                    let _ = broker.delete_vault_auth_profile_role(
+                        ActorRole::Operator,
+                        "operator",
+                        role,
+                    );
                     continue;
-                };
-                crate::remove_auth_profile_by_role(Some(&cur_case_auth), role)
-                    .unwrap_or_else(|_| final_content.clone())
-            } else {
-                final_content.clone()
-            };
+                }
+                if let Ok(meta) = broker.write_vault_auth_profiles(
+                    ActorRole::Operator,
+                    "operator",
+                    &final_content,
+                    req.replace,
+                ) && has_creds
+                {
+                    if let Ok(updated) = broker.store().record_primitive(
+                        ActorRole::Operator,
+                        "operator",
+                        holmes_kernel::Primitive {
+                            id: "prim-vault-auth".into(),
+                            kind: "auth_session".into(),
+                            target: "*".into(),
+                            summary: format!(
+                                "Operator supplied shared AssetProgram '{program_id}' credentials in auth_profiles.json"
+                            ),
+                            conditions: Vec::new(),
+                            artifact_hashes: [meta.hash].into(),
+                            reusable_tool_id: None,
+                            verified: true,
+                            recorded_at_revision: 0,
+                            ..holmes_kernel::Primitive::default()
+                        },
+                    ) {
+                        let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                            case_id: updated.case_id.clone(),
+                            revision: updated.revision,
+                        });
+                    }
+                }
+                continue;
+            }
             if let Ok(meta) = broker.fs_write(
                 ActorRole::Operator,
                 "operator",
                 &req.filename,
-                to_write.as_bytes(),
+                final_content.as_bytes(),
             ) && has_creds
             {
                 if let Ok(updated) = broker.store().record_primitive(
@@ -1197,14 +1229,23 @@ async fn create_case(
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    // Copy shared AssetProgram auth_profiles.json & RECON_STATE.md into the new Case workspace if available.
+    // Copy shared AssetProgram auth_profiles.json (into externalized `vault/` + redacted projection)
+    // & RECON_STATE.md into the new Case workspace if available (`#95` Step 1).
     for shared_name in ["auth_profiles.json", "RECON_STATE.md"] {
         if let Some(shared_content) = pstore.read_shared_file(&resolved_prog_id, shared_name)
             && !shared_content.trim().is_empty()
         {
-            let ws = dir.join("workspace");
-            let _ = std::fs::create_dir_all(&ws);
-            let _ = std::fs::write(ws.join(shared_name), shared_content.as_bytes());
+            if shared_name == "auth_profiles.json" {
+                let _ = holmes_runtime::persist_case_vault_and_projection(
+                    &store,
+                    &shared_content,
+                    true,
+                );
+            } else {
+                let ws = dir.join("workspace");
+                let _ = std::fs::create_dir_all(&ws);
+                let _ = std::fs::write(ws.join(shared_name), shared_content.as_bytes());
+            }
         }
     }
 
@@ -1628,48 +1669,55 @@ async fn write_workspace_file(
     } else if norm_path.eq_ignore_ascii_case("auth_profiles.json")
         && let Some(role) = delete_role_clean
     {
-        let existing_case = broker.fs_read("auth_profiles.json", None, None).ok();
-        let next_json = crate::remove_auth_profile_by_role(existing_case.as_deref(), role)
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-        broker.fs_write(
-            ActorRole::Operator,
-            "operator",
-            "auth_profiles.json",
-            next_json.as_bytes(),
-        )
+        match broker.delete_vault_auth_profile_role(ActorRole::Operator, "operator", role) {
+            Ok(Some(m)) => Ok(m),
+            Ok(None) => broker
+                .store()
+                .store_artifact(
+                    ActorRole::Operator,
+                    "operator",
+                    "application/json",
+                    "workspace:auth_profiles.json",
+                    b"[]",
+                )
+                .map_err(holmes_runtime::RuntimeError::from),
+            Err(e) => Err(e),
+        }
     } else if norm_path.eq_ignore_ascii_case("auth_profiles.json") && !req.replace {
-        // Non-destructively merge incoming profiles onto BOTH local Case vault and Program vault (#4).
-        let existing_case = broker.fs_read("auth_profiles.json", None, None).ok();
+        // Non-destructively merge incoming profiles onto BOTH local Case vault and Program vault (#4, #95).
+        let _ = crate::parse_auth_profiles_list(&req.content)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        let existing_case = broker.read_vault_auth_profiles_raw();
         let existing_prog = prog_id_opt.as_deref().and_then(|pid| {
             state
                 .program_store()
                 .read_shared_file(pid, "auth_profiles.json")
         });
-        let base = match (existing_prog.as_deref(), existing_case.as_deref()) {
-            (Some(p), Some(c)) => crate::merge_auth_profiles_json(Some(p), c).ok(),
-            (Some(p), None) => Some(p.to_string()),
-            (None, Some(c)) => Some(c.to_string()),
-            (None, None) => None,
-        };
-        let merged = crate::merge_auth_profiles_json(base.as_deref(), &req.content)
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-        broker.fs_write(
-            ActorRole::Operator,
-            "operator",
-            "auth_profiles.json",
-            merged.as_bytes(),
-        )
+        let mut base_entries: Vec<Value> = Vec::new();
+        for seed in [existing_prog.as_deref(), existing_case.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(seed)
+                && let Ok(next) = holmes_runtime::merge_vault_profiles(&base_entries, &val, false)
+            {
+                base_entries = next;
+            }
+        }
+        let incoming_val: Value = serde_json::from_str(req.content.trim())
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let merged_entries =
+            holmes_runtime::merge_vault_profiles(&base_entries, &incoming_val, false)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        let merged = serde_json::to_string_pretty(&merged_entries)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        broker.write_vault_auth_profiles(ActorRole::Operator, "operator", &merged, true)
     } else if norm_path.eq_ignore_ascii_case("auth_profiles.json") && req.replace {
         let parsed = crate::parse_auth_profiles_list(&req.content)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         let normalized = serde_json::to_string_pretty(&parsed)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-        broker.fs_write(
-            ActorRole::Operator,
-            "operator",
-            "auth_profiles.json",
-            normalized.as_bytes(),
-        )
+        broker.write_vault_auth_profiles(ActorRole::Operator, "operator", &normalized, true)
     } else if norm_path.eq_ignore_ascii_case("RECON_STATE.md") && !req.replace {
         let existing_case = broker.fs_read("RECON_STATE.md", None, None).ok();
         let merged = crate::merge_recon_markdown_three_way(
@@ -1703,8 +1751,15 @@ async fn write_workspace_file(
         } else {
             "RECON_STATE.md"
         };
+        let latest_shared_opt = if canonical_shared == "auth_profiles.json" {
+            broker
+                .read_vault_auth_profiles_raw()
+                .or_else(|| Some("[]".to_string()))
+        } else {
+            broker.fs_read(canonical_shared, None, None).ok()
+        };
         if let Some(pid) = st.program_id.as_deref()
-            && let Ok(latest_txt) = broker.fs_read(canonical_shared, None, None)
+            && let Some(latest_txt) = latest_shared_opt
         {
             let pstore = state.program_store();
             if canonical_shared == "auth_profiles.json"
@@ -1716,7 +1771,7 @@ async fn write_workspace_file(
                     let _ = pstore.write_shared_file(pid, "auth_profiles.json", &cleaned_prog);
                 }
                 // Also remove the deleted role from sibling Cases in the same Program so `/api/overview`
-                // upward merge never resurrects it (#67.3)!
+                // upward merge never resurrects it (#67.3, #95)!
                 for (sib_id, sib_dir) in state.list_case_dirs() {
                     if sib_id == id {
                         continue;
@@ -1729,20 +1784,11 @@ async fn write_workspace_file(
                         continue;
                     }
                     if let Some(sib_broker) = state.ensure_live_broker(&sib_id).await {
-                        let Ok(cur_sib) = sib_broker.fs_read("auth_profiles.json", None, None)
-                        else {
-                            continue;
-                        };
-                        if let Ok(cleaned_sib) =
-                            crate::remove_auth_profile_by_role(Some(&cur_sib), role)
-                        {
-                            let _ = sib_broker.fs_write(
-                                ActorRole::Operator,
-                                "operator",
-                                "auth_profiles.json",
-                                cleaned_sib.as_bytes(),
-                            );
-                        }
+                        let _ = sib_broker.delete_vault_auth_profile_role(
+                            ActorRole::Operator,
+                            "operator",
+                            role,
+                        );
                     }
                 }
             } else {
@@ -2055,6 +2101,8 @@ async fn get_case_trace(
                     .as_deref()
                     .and_then(|pid| pstore.read_shared_file(pid, "RECON_STATE.md"))
             });
+        let trace_store = CaseStore::new(&dir);
+        let _ = holmes_runtime::ensure_case_vault_synced(&trace_store);
         let auth_profiles = std::fs::read_to_string(dir.join("workspace/auth_profiles.json"))
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -2062,6 +2110,12 @@ async fn get_case_trace(
                 prog_id_opt
                     .as_deref()
                     .and_then(|pid| pstore.read_shared_file(pid, "auth_profiles.json"))
+                    .and_then(|raw| {
+                        let val: Value = serde_json::from_str(raw.trim()).ok()?;
+                        let entries = holmes_runtime::normalize_vault_profiles_json(&val).ok()?;
+                        let proj = holmes_runtime::build_redacted_projection_array(&entries);
+                        serde_json::to_string_pretty(&proj).ok()
+                    })
             });
 
         json!({
@@ -3180,7 +3234,30 @@ fn anonymize_url_path_template(raw_url_or_target: &str) -> String {
     let path = if let Ok(u) = url::Url::parse(trimmed) {
         u.path().to_string()
     } else if trimmed.starts_with('/') {
-        trimmed.split('?').next().unwrap_or(trimmed).to_string()
+        trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or(trimmed)
+            .split('?')
+            .next()
+            .unwrap_or(trimmed)
+            .to_string()
+    } else if let Some(extracted) = trimmed.split_whitespace().find_map(|tok| {
+        let clean = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';'
+            )
+        });
+        if clean.starts_with("http://") || clean.starts_with("https://") {
+            url::Url::parse(clean).ok().map(|u| u.path().to_string())
+        } else if clean.starts_with('/') && clean.len() > 1 {
+            Some(clean.split('?').next().unwrap_or(clean).to_string())
+        } else {
+            None
+        }
+    }) {
+        extracted
     } else {
         return "<target-endpoint>".into();
     };
@@ -3497,7 +3574,12 @@ async fn sign_finding(
         );
         let safe_signal = anonymize_url_path_template(&finding.target);
         let mut signals = vec![safe_signal];
-        for inst in finding.instances.iter().take(7) {
+        for inst in finding
+            .instances
+            .iter()
+            .filter(|i| i.status == holmes_kernel::InstanceVerificationStatus::Verified)
+            .take(7)
+        {
             let tmpl = anonymize_url_path_template(&inst.location);
             if !tmpl.is_empty() && !signals.contains(&tmpl) {
                 signals.push(tmpl);
@@ -3647,6 +3729,22 @@ async fn verify_finding_instance(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let cur = broker
+        .store()
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let finding = cur
+        .findings
+        .get(&fid)
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "finding not found"))?;
+    if finding.status == holmes_kernel::FindingStatus::Signed {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            format!(
+                "finding `{fid}` is already Operator-Signed and frozen against instance re-verification"
+            ),
+        ));
+    }
     let verifier_id = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
     let receipt = broker
         .run_instance_verification(&verifier_id, None, &fid, &inst_id)
@@ -3684,6 +3782,22 @@ async fn confirm_finding_append(
             "finding does not have a pending `appends_to` target",
         ));
     };
+    let primary = cur.findings.get(target_signed_id).ok_or_else(|| {
+        api_err(
+            StatusCode::NOT_FOUND,
+            format!("target primary finding `{target_signed_id}` not found"),
+        )
+    })?;
+    if primary.status == holmes_kernel::FindingStatus::Signed
+        && cand.status != holmes_kernel::FindingStatus::Verified
+    {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            format!(
+                "candidate finding `{fid}` must be independently Verified before appending onto Signed finding `{target_signed_id}`"
+            ),
+        ));
+    }
     let reason = req
         .reason
         .map(|s| s.trim().to_string())

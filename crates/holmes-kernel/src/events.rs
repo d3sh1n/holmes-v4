@@ -12,7 +12,8 @@ use crate::mind_palace::EpisodicCard;
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, ChatMessage,
     CrystallizedTool, DiscoveredAsset, EndpointObservation, ExecutionRecord, Finding,
-    FindingCurationPatch, TargetSpec, VerificationReceipt,
+    FindingCurationPatch, ImportedTrafficSummary, RiskCoverageEntry, TargetSpec,
+    VerificationReceipt,
 };
 
 /// One tamper-evident line in `events.jsonl`.
@@ -273,6 +274,30 @@ pub enum Event {
     EpisodicCardImported {
         card: EpisodicCard,
     },
+
+    // --- #94 & #95 Taint, Baseline Calibration, Risk Coverage & Traffic Import ---
+    IntelTaintPropagated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent_id: Option<String>,
+        reason: String,
+    },
+    OriginBaselineCalibrated {
+        origin: String,
+        status: u16,
+        body_len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    RiskCoverageRecorded {
+        entry: RiskCoverageEntry,
+    },
+    TrafficImported {
+        entries: Vec<ImportedTrafficSummary>,
+    },
 }
 
 impl Event {
@@ -317,6 +342,10 @@ impl Event {
             Self::FindingInstanceDetached { .. } => "finding_instance_detached",
             Self::MindPalaceLinked { .. } => "mind_palace_linked",
             Self::EpisodicCardImported { .. } => "episodic_card_imported",
+            Self::IntelTaintPropagated { .. } => "intel_taint_propagated",
+            Self::OriginBaselineCalibrated { .. } => "origin_baseline_calibrated",
+            Self::RiskCoverageRecorded { .. } => "risk_coverage_recorded",
+            Self::TrafficImported { .. } => "traffic_imported",
         }
     }
 }

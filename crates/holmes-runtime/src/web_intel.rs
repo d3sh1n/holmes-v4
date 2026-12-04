@@ -112,25 +112,29 @@ pub struct IntelGuard {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntelGuardCacheKey {
     revision: u64,
+    vault_file: (u64, u64, u32),
     credentials_file: (u64, u64, u32),
 }
 
 impl IntelGuardCacheKey {
     pub fn cache_key(state: &CaseState, store: &CaseStore) -> Self {
-        let credentials_file = std::fs::metadata(store.workspace_dir().join("auth_profiles.json"))
-            .map(|meta| {
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs(), d.subsec_nanos()))
-                    .unwrap_or((0, 0));
-                (meta.len(), modified.0, modified.1)
-            })
-            .unwrap_or((0, 0, 0));
+        let stat_tuple = |p: &std::path::Path| -> (u64, u64, u32) {
+            std::fs::metadata(p)
+                .map(|meta| {
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs(), d.subsec_nanos()))
+                        .unwrap_or((0, 0));
+                    (meta.len(), modified.0, modified.1)
+                })
+                .unwrap_or((0, 0, 0))
+        };
         Self {
             revision: state.revision,
-            credentials_file,
+            vault_file: stat_tuple(&store.directory().join("vault/auth_profiles.json")),
+            credentials_file: stat_tuple(&store.workspace_dir().join("auth_profiles.json")),
         }
     }
 }
@@ -397,30 +401,46 @@ impl IntelGuard {
             out.push("asset program name", name, 4);
         }
 
-        // Credential vault. `workspace/auth_profiles.json` already carries the AssetProgram's
-        // shared profiles once they were copied into the Case.
-        let vault_path = store.workspace_dir().join("auth_profiles.json");
-        let mut vault_text = String::new();
-        if let Ok(file) = crate::sandbox::open_nofollow_read(&vault_path) {
-            // The vault is small; the cap keeps a stray large file out of memory.
-            let _ = file
-                .take(MAX_VAULT_BYTES as u64)
-                .read_to_string(&mut vault_text);
-        }
-        if let Ok(Value::Array(profiles)) = serde_json::from_str::<Value>(&vault_text) {
-            for profile in &profiles {
-                let Some(obj) = profile.as_object() else {
-                    continue;
-                };
-                for (key, value) in obj {
-                    let secret_field = key == "header_value"
-                        || (is_sensitive_json_key_name(key)
-                            && !key.eq_ignore_ascii_case("header_name"));
-                    if !secret_field {
-                        continue;
-                    }
-                    if let Some(text) = value.as_str() {
-                        out.push_credential(text);
+        // Credential vault (`<case_dir>/vault/auth_profiles.json`, plus any unmigrated
+        // legacy `workspace/auth_profiles.json` entries).
+        for vault_path in [
+            store.directory().join("vault/auth_profiles.json"),
+            store.workspace_dir().join("auth_profiles.json"),
+        ] {
+            let mut vault_text = String::new();
+            if let Ok(file) = crate::sandbox::open_nofollow_read(&vault_path) {
+                let _ = file
+                    .take(MAX_VAULT_BYTES as u64)
+                    .read_to_string(&mut vault_text);
+            }
+            if let Ok(parsed_val) = serde_json::from_str::<Value>(&vault_text) {
+                for lit in holmes_kernel::extract_auth_profiles_secret_literals(
+                    &parsed_val,
+                    INTEL_GUARD_MIN_SECRET_BYTES,
+                ) {
+                    out.push_credential(&lit);
+                }
+                if let Value::Array(profiles) = &parsed_val {
+                    for profile in profiles {
+                        let Some(obj) = profile.as_object() else {
+                            continue;
+                        };
+                        for (key, value) in obj {
+                            let secret_field = key == "header_value"
+                                || key == "secret"
+                                || (is_sensitive_json_key_name(key)
+                                    && !key.eq_ignore_ascii_case("header_name")
+                                    && !key.eq_ignore_ascii_case("secret_fingerprint"));
+                            if !secret_field {
+                                continue;
+                            }
+                            if let Some(text) = value.as_str()
+                                && !text.contains("<redacted>")
+                                && !text.contains("...")
+                            {
+                                out.push_credential(text);
+                            }
+                        }
                     }
                 }
             }
@@ -962,6 +982,25 @@ impl RuntimeBroker {
         }
         Some(
             "external intel has been ingested on this Case, so non-Operator command execution is disabled in a sandbox that can reach the network. Extract a harmless HTTP verification vector and use http_request / http_sequence, switch the sandbox to an offline Docker image, or have the Operator set web_intel.allow_local_exec_after_intel.".into(),
+        )
+    }
+
+    /// Scoped `#94` Item 1 refusal reason: blocks command execution ONLY when `(actor_id, intent_id)`
+    /// is tainted by external web intel, leaving independent Swarm Workers on untainted intents unblocked.
+    pub fn web_intel_exec_gate_reason_for(
+        &self,
+        state: &CaseState,
+        actor: ActorRole,
+        actor_id: &str,
+        intent_id: Option<&str>,
+    ) -> Option<String> {
+        if actor == ActorRole::Operator
+            || !state.web_intel_exec_gate_active_for(actor, actor_id, intent_id)
+        {
+            return None;
+        }
+        Some(
+            "external intel has been ingested in this actor/intent context, so non-Operator command execution is disabled in a sandbox that can reach the network. Extract a harmless HTTP verification vector and use http_request / http_sequence, switch the sandbox to an offline Docker image, or have the Operator set web_intel.allow_local_exec_after_intel.".into(),
         )
     }
 

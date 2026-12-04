@@ -536,6 +536,50 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
             None,
             format!("[{:?}] {}", card.class, card.title),
         ),
+        Event::IntelTaintPropagated {
+            actor_id,
+            intent_id,
+            reason,
+        } => (
+            intent_id
+                .clone()
+                .or_else(|| actor_id.clone())
+                .unwrap_or_default(),
+            None,
+            format!("intel taint propagated: {reason}"),
+        ),
+        Event::OriginBaselineCalibrated {
+            origin,
+            status,
+            body_len,
+            note,
+            ..
+        } => (
+            origin.clone(),
+            Some(origin.clone()),
+            format!(
+                "calibrated baseline HTTP {status} ({body_len}B){}",
+                note.as_deref()
+                    .map(|n| format!(": {n}"))
+                    .unwrap_or_default()
+            ),
+        ),
+        Event::RiskCoverageRecorded { entry: cov } => {
+            artifacts.extend(cov.artifact_hashes.iter().cloned());
+            (
+                cov.canonical_key(),
+                Some(cov.surface_key.clone()),
+                format!(
+                    "[{:?}] {} #{}: {}",
+                    cov.outcome, cov.surface_key, cov.risk_area, cov.reason
+                ),
+            )
+        }
+        Event::TrafficImported { entries } => (
+            String::new(),
+            entries.first().map(|e| e.origin.clone()),
+            format!("imported {} traffic endpoint observations", entries.len()),
+        ),
     };
 
     EventRecordView {

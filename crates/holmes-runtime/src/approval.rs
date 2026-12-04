@@ -49,6 +49,30 @@ impl ApprovalHub {
             }
         };
 
+        // Race-free check: if the operator concurrently enabled `ignore_risk_approvals` right as
+        // this request was appended, resolve it immediately instead of parking (#ignore-risk).
+        if state.policy.ignore_risk_approvals {
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.remove(&req_id);
+            }
+            if let Ok(resolved) = store.resolve_approval_latest(
+                &req_id,
+                ApprovalDecision::ApprovedOnce,
+                Some("Auto-approved: Ignore Risk mode is active".into()),
+            ) {
+                let _ = events.send(RuntimeEvent::ApprovalDecided {
+                    case_id: resolved.case_id.clone(),
+                    request_id: req_id,
+                    decision: ApprovalDecision::ApprovedOnce,
+                });
+                let _ = events.send(RuntimeEvent::CaseUpdated {
+                    case_id: resolved.case_id.clone(),
+                    revision: resolved.revision,
+                });
+            }
+            return Ok(ApprovalDecision::ApprovedOnce);
+        }
+
         let _ = events.send(RuntimeEvent::ApprovalPending {
             case_id: state.case_id.clone(),
             request,
@@ -194,5 +218,68 @@ impl ApprovalHub {
 
     pub fn active_waiters(&self) -> usize {
         self.pending.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Auto-approve all currently pending `ApprovalRequest`s on this Case (invoked when the
+    /// operator enables `ignore_risk_approvals` mid-run), waking every live waiter in place
+    /// with `ApprovalDecision::ApprovedOnce` and expiring any orphaned stale entries.
+    pub fn approve_all_pending(
+        &self,
+        store: &CaseStore,
+        events: &broadcast::Sender<RuntimeEvent>,
+        note: &str,
+    ) -> usize {
+        let Ok(snap) = store.read_arc() else {
+            return 0;
+        };
+        let pending_ids: Vec<String> = snap
+            .approvals
+            .values()
+            .filter(|r| r.status == holmes_kernel::ApprovalStatus::Pending)
+            .map(|r| r.id.clone())
+            .collect();
+        let mut approved_count = 0usize;
+        for req_id in pending_ids {
+            let has_waiter = self
+                .pending
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.contains_key(&req_id));
+            if has_waiter {
+                if let Ok(state) = store.resolve_approval_latest(
+                    &req_id,
+                    ApprovalDecision::ApprovedOnce,
+                    Some(note.to_string()),
+                ) {
+                    let sender = self
+                        .pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.remove(&req_id));
+                    if let Some(tx) = sender {
+                        let _ = tx.send(ApprovalDecision::ApprovedOnce);
+                    }
+                    let _ = events.send(RuntimeEvent::ApprovalDecided {
+                        case_id: state.case_id.clone(),
+                        request_id: req_id,
+                        decision: ApprovalDecision::ApprovedOnce,
+                    });
+                    let _ = events.send(RuntimeEvent::CaseUpdated {
+                        case_id: state.case_id.clone(),
+                        revision: state.revision,
+                    });
+                    approved_count += 1;
+                }
+            } else if let Ok(updated) = store.expire_approval(
+                &req_id,
+                "stale pending approval expired (no active runtime waiter)",
+            ) {
+                let _ = events.send(RuntimeEvent::CaseUpdated {
+                    case_id: updated.case_id.clone(),
+                    revision: updated.revision,
+                });
+            }
+        }
+        approved_count
     }
 }

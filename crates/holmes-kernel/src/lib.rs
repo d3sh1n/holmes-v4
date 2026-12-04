@@ -27,6 +27,7 @@ pub mod mind_palace;
 pub mod model;
 pub mod program;
 pub mod projection;
+pub mod redact;
 pub mod state;
 pub mod store;
 
@@ -52,19 +53,22 @@ pub use model::{
     EndpointObservation, EndpointRoleOutcome, EndpointSignal, EndpointVectorCoverage,
     ExecutionRecord, ExecutionStatus, Finding, FindingClass, FindingCurationPatch,
     FindingGranularity, FindingInstance, FindingSignoff, FindingStatus, HttpSequenceStep,
-    InstanceVerificationStatus, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
-    MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS, MAX_ROOT_CAUSE_KEY_BYTES, ResolvedObjectIdSlot,
-    RiskActionClass, RiskTier, SandboxMode, SeverityCandidate, TargetSpec, VerificationOutcome,
+    ImportedTrafficSummary, InstanceVerificationStatus, MAX_ENDPOINT_NODES,
+    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES,
+    MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES, MAX_ROOT_CAUSE_KEY_BYTES,
+    OriginFaultSignature, ResolvedObjectIdSlot, RiskActionClass, RiskCoverageEntry,
+    RiskCoverageOutcome, RiskTier, SandboxMode, SeverityCandidate, TargetSpec, VerificationOutcome,
     VerificationReceipt, VerificationSpec, WebIntelPolicy, WebIntelUsage,
-    can_auto_append_to_primary, default_intel_fetch_allowed_hosts, default_osint_allowed_hosts,
-    endpoint_path_template, endpoint_vector, extract_finding_origins,
+    can_auto_append_to_primary, canonical_origin_dedup_key, default_intel_fetch_allowed_hosts,
+    default_osint_allowed_hosts, endpoint_path_template, endpoint_vector, extract_finding_origins,
     extract_single_finding_origin, extract_target_web_origins,
     finding_classes_compatible_for_consolidation, graphql_root_field,
     is_non_concrete_origin_target, is_static_asset_path, is_synthetic_role,
     is_weak_structural_bac_needle, matches_same_root_cause, normalize_deny_rule,
     normalize_web_origin_url, resolve_url_object_id_slot, rewrite_url_object_id,
     sanitize_sequence_template_url, sentinel_matches_id_shape,
-    substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id, validate_root_cause_key,
+    substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
+    upsert_target_deduping_origin, validate_root_cause_key,
 };
 pub use program::{
     AssetProgram, AssetProgramOverview, AssetProgramStore, derive_program_seed_from_case,
@@ -74,6 +78,13 @@ pub use projection::{
     AnchorView, AttackGraphEdge, AttackGraphNode, AttackGraphView, BlackboardView, CaseOverview,
     EndpointCoverageFilter, EndpointCoverageView, EventQuery, EventQueryPage, EventRecordView,
     ScopedContextLens,
+};
+pub use redact::{
+    extract_auth_profiles_secret_literals, harvest_case_vault_secret_literals,
+    is_sensitive_header_name, is_sensitive_json_key_name, json_secret_kv_regex,
+    looks_like_inline_auth_token, mask_header_value, mask_token_atom,
+    redact_inline_credentials_in_text, redact_with_extra_secrets, scrub_extra_secrets,
+    scrub_extra_secrets_in_value,
 };
 pub use state::CaseState;
 pub use store::CaseStore;

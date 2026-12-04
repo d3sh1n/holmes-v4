@@ -179,11 +179,11 @@ impl AppState {
             if let Ok(program) = pstore.load(&pid) {
                 Self::record_program_name(&dir, &st, &program);
             }
-            // Non-destructively merge Case `auth_profiles.json` (array or legacy object format)
-            // upward into Program shared vault (`#4`).
-            let case_auth = dir.join("workspace/auth_profiles.json");
-            if case_auth.is_file()
-                && let Ok(raw) = fs::read_to_string(&case_auth)
+            // Migrate any legacy cleartext `workspace/auth_profiles.json` into `<case_dir>/vault/`
+            // first, then non-destructively merge real Case vault profiles upward into Program
+            // shared vault (`#4`, `#95` Step 1).
+            let _ = holmes_runtime::ensure_case_vault_synced(&store);
+            if let Some(raw) = holmes_runtime::read_vault_file_raw(&dir)
                 && !raw.trim().is_empty()
             {
                 let existing_prog_auth = pstore.read_shared_file(&pid, "auth_profiles.json");

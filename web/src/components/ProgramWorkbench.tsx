@@ -132,6 +132,7 @@ export function ProgramWorkbench({
   // `#90`: web-intel policy of the Case about to be spawned; starts from the program default.
   const [webIntel, setWebIntel] = useState<WebIntelPolicy | null>(null);
   const [webIntelAsDefault, setWebIntelAsDefault] = useState(false);
+  const [spawnIgnoreRisk, setSpawnIgnoreRisk] = useState<boolean | null>(null);
 
   // Add Scope target state
   const [addKind, setAddKind] = useState<TargetSpec["kind"]>("domain_wildcard");
@@ -201,6 +202,7 @@ export function ProgramWorkbench({
     setNewCaseId("");
     setNewObj("");
     setExtraTargetVal("");
+    setSpawnIgnoreRisk(null);
     void refresh();
   }, [programId, refresh]);
 
@@ -358,6 +360,7 @@ export function ProgramWorkbench({
       newSandbox === "docker"
         ? { mode: "docker", image: dockerImg, network_enabled: true }
         : { mode: "local_workspace" };
+    const effectiveIgnoreRisk = spawnIgnoreRisk ?? Boolean(program.ignore_risk_approvals);
     setSpawningCase(true);
     try {
       const created = await api.createCase({
@@ -370,6 +373,7 @@ export function ProgramWorkbench({
         max_concurrent_workers: Math.max(1, Math.min(8, newWorkers || 2)),
         initial_goals: buildPresetGoals(goalPreset),
         web_intel: webIntel ?? undefined,
+        ignore_risk_approvals: effectiveIgnoreRisk,
       });
       if (webIntelAsDefault && webIntel) {
         await api.patchProgram(program.id, {
@@ -379,6 +383,7 @@ export function ProgramWorkbench({
           auto_promote_high_confidence_assets: program.auto_promote_high_confidence_assets,
           osint_allowed_hosts: program.osint_allowed_hosts,
           web_intel: webIntel,
+          ignore_risk_approvals: program.ignore_risk_approvals,
         });
       }
       await onProgramMutated();
@@ -558,6 +563,32 @@ export function ProgramWorkbench({
               {overview.findings_verified}/{overview.findings_total} {t(lang, "colFindings")}
             </span>
             <span className="wb-divider-v" />
+            <Switch
+              size="sm"
+              checked={Boolean(program.ignore_risk_approvals)}
+              onChange={async (next) => {
+                try {
+                  await api.patchProgram(program.id, {
+                    name: program.name,
+                    description: program.description,
+                    targets: Object.values(program.targets),
+                    auto_promote_high_confidence_assets: program.auto_promote_high_confidence_assets,
+                    osint_allowed_hosts: program.osint_allowed_hosts,
+                    web_intel: program.web_intel,
+                    ignore_risk_approvals: next,
+                  });
+                  flash(
+                    next ? t(lang, "ignoreRiskEnabledNotice") : t(lang, "ignoreRiskDisabledNotice")
+                  );
+                  await refresh();
+                  await onProgramMutated();
+                } catch (e) {
+                  setError((e as Error).message);
+                }
+              }}
+              label={t(lang, "ignoreRiskShort")}
+              title={t(lang, "ignoreRiskHint")}
+            />
             <Switch
               size="sm"
               checked={includeSecretsExport}
@@ -850,6 +881,15 @@ export function ProgramWorkbench({
                     />
                   </div>
                 )}
+
+                <div className="row" style={{ marginTop: 10 }}>
+                  <Switch
+                    checked={spawnIgnoreRisk ?? Boolean(program.ignore_risk_approvals)}
+                    onChange={(next) => setSpawnIgnoreRisk(next)}
+                    label={t(lang, "ignoreRiskLabel")}
+                    title={t(lang, "ignoreRiskHint")}
+                  />
+                </div>
 
                 <div style={{ marginTop: 12 }}>
                   <button className="btn btn-primary" type="submit" disabled={spawningCase}>

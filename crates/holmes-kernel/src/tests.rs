@@ -260,6 +260,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         granularity: crate::model::FindingGranularity::EndpointLogic,
         root_cause_key: None,
         appends_to: None,
+        base_severity_candidate: None,
         instances: Vec::new(),
     };
     assert!(
@@ -302,6 +303,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         granularity: crate::model::FindingGranularity::EndpointLogic,
         root_cause_key: None,
         appends_to: None,
+        base_severity_candidate: None,
         instances: Vec::new(),
     };
     let state = store
@@ -422,6 +424,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         granularity: crate::model::FindingGranularity::EndpointLogic,
         root_cause_key: None,
         appends_to: None,
+        base_severity_candidate: None,
         instances: Vec::new(),
     };
     let state = store
@@ -2604,6 +2607,7 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
         granularity: crate::model::FindingGranularity::EndpointLogic,
         root_cause_key: None,
         appends_to: None,
+        base_severity_candidate: None,
         instances: Vec::new(),
     };
     store
@@ -2962,6 +2966,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 granularity: crate::model::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -4070,6 +4075,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
         granularity: gran,
         root_cause_key: rck.map(ToOwned::to_owned),
         appends_to: None,
+        base_severity_candidate: None,
         instances: Vec::new(),
     };
 
@@ -4786,6 +4792,7 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
                 granularity: FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: vec![FindingInstance {
                     id: "inst-0".into(),
                     location: "POST http://127.0.0.1:18888/v1/join".into(),
@@ -5315,6 +5322,7 @@ fn intel_finding(id: &str, hashes: &[String], script_hash: &str) -> Finding {
         granularity: FindingGranularity::EndpointLogic,
         root_cause_key: None,
         appends_to: None,
+        base_severity_candidate: None,
         instances: Vec::new(),
     }
 }
@@ -6171,5 +6179,1176 @@ fn issue_91_cross_origin_gap_isolation_reverse_unbridging_program_cleanup_and_to
         lens_tools.first().map(|t| t.id.as_str()),
         Some("sni-probe"),
         "reused foundational tool must rank #1 ahead of newer 0-reuse scripts (#91 Item 8)"
+    );
+}
+
+#[test]
+fn ignore_risk_approvals_auto_passes_destructive_and_intel_gates_while_preserving_scope_deny() {
+    let mut pol = BoundaryPolicy::default();
+    assert_eq!(
+        pol.evaluate_risk(RiskActionClass::ExploitDelivery, None),
+        RiskTier::Approve
+    );
+    assert_eq!(
+        pol.evaluate_risk(RiskActionClass::DestructiveOp, None),
+        RiskTier::Deny
+    );
+
+    pol.ignore_risk_approvals = true;
+    for cls in [
+        RiskActionClass::LocalAnalysis,
+        RiskActionClass::OsintQuery,
+        RiskActionClass::NetworkRead,
+        RiskActionClass::NetworkWrite,
+        RiskActionClass::ExploitDelivery,
+        RiskActionClass::CredentialUse,
+        RiskActionClass::DestructiveOp,
+    ] {
+        assert_eq!(
+            pol.evaluate_risk(cls, None),
+            RiskTier::Auto,
+            "{cls:?} must auto-pass when ignore_risk_approvals is enabled"
+        );
+    }
+    assert_eq!(
+        pol.evaluate_risk(RiskActionClass::OutOfScopeEgress, None),
+        RiskTier::Deny,
+        "OutOfScopeEgress must STILL be strictly denied"
+    );
+
+    let mut st = crate::CaseState {
+        case_id: "case-ignore-risk".into(),
+        has_ingested_external_intel: true,
+        policy: BoundaryPolicy::authorized_assessment_default(),
+        ..crate::CaseState::default()
+    };
+    assert_eq!(
+        st.evaluate_risk(RiskActionClass::NetworkWrite, None),
+        RiskTier::Approve
+    );
+    assert!(st.web_intel_exec_gate_active());
+
+    st.policy.ignore_risk_approvals = true;
+    assert_eq!(
+        st.evaluate_risk(RiskActionClass::NetworkWrite, None),
+        RiskTier::Auto
+    );
+    assert_eq!(
+        st.evaluate_risk(RiskActionClass::CredentialUse, None),
+        RiskTier::Auto
+    );
+    assert_eq!(
+        st.evaluate_risk(RiskActionClass::DestructiveOp, None),
+        RiskTier::Auto
+    );
+    assert_eq!(
+        st.evaluate_risk(RiskActionClass::OutOfScopeEgress, None),
+        RiskTier::Deny
+    );
+    assert!(
+        !st.web_intel_exec_gate_active(),
+        "post-intel local exec gate must yield when ignore_risk_approvals is enabled"
+    );
+}
+
+#[test]
+fn slice_a1_kernel_redactor_closes_all_6_credential_gaps_and_preserves_false_positive_exclusions() {
+    use crate::redact::{
+        extract_auth_profiles_secret_literals, harvest_case_vault_secret_literals,
+        is_sensitive_header_name, is_sensitive_json_key_name, redact_inline_credentials_in_text,
+        redact_with_extra_secrets,
+    };
+
+    // 1. False-positive exclusions must remain untouched.
+    assert!(!is_sensitive_json_key_name("author"));
+    assert!(!is_sensitive_json_key_name("token_type"));
+    assert!(!is_sensitive_json_key_name("login_url"));
+    assert!(!is_sensitive_json_key_name("password_policy"));
+    assert!(!is_sensitive_json_key_name("secret_doc"));
+    assert!(!is_sensitive_json_key_name("key_owner"));
+    assert!(!is_sensitive_header_name("X-Keyboard-Layout"));
+    assert!(!is_sensitive_header_name("X-Assigned-To"));
+
+    // Arbitrary X-*-Token / X-*-Key / X-*-Secret headers ARE sensitive.
+    assert!(is_sensitive_header_name("AUTHORIZATION"));
+    assert!(is_sensitive_header_name("X-Access-Token"));
+    assert!(is_sensitive_header_name("X-Quiz-Token"));
+    assert!(is_sensitive_header_name("X-Internal-Key"));
+    assert!(is_sensitive_header_name("X-Webhook-Secret"));
+
+    let raw = "\
+Prose check: Uses Basic auth and Bearer token with {\"author\":\"alice\",\"token_type\":\"Bearer\",\"login_url\":\"https://sso.example/login\",\"password_policy\":\"min12\",\"secret_doc\":\"readme\",\"key_owner\":\"secops\"}.
+Gap 1 URLs: http://admin:S3cretUrlPass@10.0.0.5/x https://u:p@host.test/a postgres://dbuser:PgSuperPass99@10.0.0.5/db redis://:RedisPass77@10.0.0.5:6379/0
+Gap 2 parens/brackets: (password=hunter2) and [api_key=secret123]
+Gap 3 headers:
+AUTHORIZATION: Token sk_live_AbCdEfGhIj123456
+X-Access-Token: tok_9876543210abcdef
+X-Quiz-Token: quizSecretValue888
+X-Service-Key: svcKeyMaterial999
+X-Signing-Secret: sigSecretMaterial111
+X-Keyboard-Layout: qwerty
+X-Assigned-To: sec-team
+Gap 4 bare cloud/API keys: AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE sk_live_4eC39HqLyjWDarjtT1zdp7dc ghp_1234567890abcdefghijklmnopqrstuv
+Gap 5 spaced/quoted/env assignments: secret = \"value123456\", password = 'hunter222', DB_PASSWORD=supersecret";
+
+    let redacted = redact_inline_credentials_in_text(raw);
+    for leaked in [
+        "S3cretUrlPass",
+        ":p@host.test",
+        "PgSuperPass99",
+        "RedisPass77",
+        "hunter2",
+        "secret123",
+        "sk_live_AbCdEfGhIj123456",
+        "tok_9876543210abcdef",
+        "quizSecretValue888",
+        "svcKeyMaterial999",
+        "sigSecretMaterial111",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIAIOSFODNN7EXAMPLE",
+        "sk_live_4eC39HqLyjWDarjtT1zdp7dc",
+        "ghp_1234567890abcdefghijklmnopqrstuv",
+        "value123456",
+        "hunter222",
+        "supersecret",
+    ] {
+        assert!(
+            !redacted.contains(leaked),
+            "credential literal `{leaked}` leaked in redacted text:\n{redacted}"
+        );
+    }
+
+    // False-positive prose and safe metadata must survive intact!
+    for safe in [
+        "Uses Basic auth and Bearer token",
+        "\"author\":\"alice\"",
+        "\"token_type\":\"Bearer\"",
+        "\"login_url\":\"https://sso.example/login\"",
+        "\"password_policy\":\"min12\"",
+        "\"secret_doc\":\"readme\"",
+        "\"key_owner\":\"secops\"",
+        "X-Keyboard-Layout: qwerty",
+        "X-Assigned-To: sec-team",
+        "http://admin:",
+        "@10.0.0.5/x",
+    ] {
+        assert!(
+            redacted.contains(safe),
+            "false-positive redaction stripped safe text `{safe}`:\n{redacted}"
+        );
+    }
+
+    // Gap 6: dynamic vault dictionary scrubbing (`redact_with_extra_secrets` + vault harvesting).
+    let temp = tempfile::tempdir().unwrap();
+    let vault_dir = temp.path().join("vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+    let vault_json = r#"[{"id":"admin_1","role":"admin_1","header_name":"Cookie","header_value":"oa_sid=VaultDynamicCookie998877","secret":"VaultLoginPass_ZZZ111"}]"#;
+    fs::write(vault_dir.join("auth_profiles.json"), vault_json).unwrap();
+    let vault_val: serde_json::Value = serde_json::from_str(vault_json).unwrap();
+    let extracted = extract_auth_profiles_secret_literals(&vault_val, 4);
+    assert!(
+        extracted
+            .iter()
+            .any(|s| s.contains("VaultDynamicCookie998877"))
+    );
+    assert!(
+        extracted
+            .iter()
+            .any(|s| s.contains("VaultLoginPass_ZZZ111"))
+    );
+    let harvested = harvest_case_vault_secret_literals(temp.path(), 4);
+    let scrubbed = redact_with_extra_secrets(
+        "Observed session VaultDynamicCookie998877 and password VaultLoginPass_ZZZ111 in notes",
+        &harvested,
+    );
+    assert!(!scrubbed.contains("VaultDynamicCookie998877"), "{scrubbed}");
+    assert!(!scrubbed.contains("VaultLoginPass_ZZZ111"), "{scrubbed}");
+}
+
+#[test]
+fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_lock_and_detach_recompute()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-84-guards"));
+    store
+        .open_case(
+            "case-84-guards",
+            "Verify #84 Review #2, #3, #5, #8 Kernel invariants",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://api.guard84.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+
+    let art1 = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "a1",
+            b"{\"ok\":1}",
+        )
+        .unwrap();
+    let art2 = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w2",
+            "application/json",
+            "a2",
+            b"{\"ok\":2}",
+        )
+        .unwrap();
+    let art3 = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w3",
+            "application/json",
+            "a3",
+            b"{\"ok\":3}",
+        )
+        .unwrap();
+
+    let mk_spec = |path: &str| VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("https://api.guard84.test{path}"),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("ok".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+
+    // Propose a Candidate Info finding.
+    let spec_root = mk_spec("/v1/info");
+    let spec_root_hash = spec_root.canonical_hash();
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w1",
+            Finding {
+                id: "f-parent".into(),
+                title: "CORS baseline".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Info,
+                cwe: None,
+                target: "https://api.guard84.test/v1/info".into(),
+                summary: "Reflects Origin".into(),
+                impact: "Read".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art1.hash.clone()].into(),
+                verification: spec_root,
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    // Review #2a: Candidate parent CANNOT be escalated by Verifier/Curator before parent is Verified!
+    let cand_esc_err = store
+        .append_latest(
+            ActorRole::Verifier,
+            "v1",
+            Event::FindingSeverityEscalated {
+                finding_id: "f-parent".into(),
+                instance_id: "inst-x".into(),
+                from: SeverityCandidate::Info,
+                to: SeverityCandidate::Low,
+                reason: "premature instance escalation".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(cand_esc_err, Error::Denied(ref msg) if msg.contains("Candidate")),
+        "{cand_esc_err:?}"
+    );
+
+    // Verify `f-parent` (`Info`).
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "v1",
+            VerificationReceipt {
+                id: "vr-parent".into(),
+                finding_id: "f-parent".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(spec_root_hash),
+                outcome: VerificationOutcome::Verified,
+                summary: "Verified parent".into(),
+                repair_hint: None,
+                artifact_hashes: [art1.hash.clone()].into(),
+                verified_at_ms: 10,
+            },
+        )
+        .unwrap();
+
+    // Review #2b: Verifier cannot jump > +1 rank (`Info -> High`), but +1 (`Info -> Low`) succeeds!
+    let inst_low_spec = mk_spec("/v1/low");
+    let inst_low_hash = inst_low_spec.canonical_hash();
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "w1",
+            "f-parent",
+            FindingInstance {
+                id: "inst-low".into(),
+                location: "GET https://api.guard84.test/v1/low".into(),
+                symptom: "low".into(),
+                artifact_hashes: [art1.hash.clone()].into(),
+                verification: Some(inst_low_spec),
+                status: InstanceVerificationStatus::Unverified,
+                severity_candidate: Some(SeverityCandidate::Low),
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+    store
+        .verify_finding_instance(
+            ActorRole::Verifier,
+            "v1",
+            "f-parent",
+            "inst-low",
+            VerificationReceipt {
+                id: "vr-low".into(),
+                finding_id: "f-parent".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(inst_low_hash),
+                outcome: VerificationOutcome::Verified,
+                summary: "low ok".into(),
+                repair_hint: None,
+                artifact_hashes: [art1.hash.clone()].into(),
+                verified_at_ms: 10,
+            },
+        )
+        .unwrap();
+    let jump_err = store
+        .append_latest(
+            ActorRole::Verifier,
+            "v1",
+            Event::FindingSeverityEscalated {
+                finding_id: "f-parent".into(),
+                instance_id: "inst-low".into(),
+                from: SeverityCandidate::Info,
+                to: SeverityCandidate::High,
+                reason: "uncurated jump".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(jump_err, Error::Denied(ref msg) if msg.contains("+1")),
+        "{jump_err:?}"
+    );
+
+    store
+        .append_latest(
+            ActorRole::Verifier,
+            "v1",
+            Event::FindingSeverityEscalated {
+                finding_id: "f-parent".into(),
+                instance_id: "inst-low".into(),
+                from: SeverityCandidate::Info,
+                to: SeverityCandidate::Low,
+                reason: "step +1".into(),
+            },
+        )
+        .unwrap();
+    let st_after_step = store.read_arc().unwrap();
+    assert_eq!(
+        st_after_step.findings["f-parent"].severity_candidate,
+        SeverityCandidate::Low
+    );
+    assert_eq!(
+        st_after_step.findings["f-parent"].base_severity_candidate,
+        Some(SeverityCandidate::Info)
+    );
+    drop(st_after_step);
+
+    // Review #5: On a Verified finding with `root_cause_key == None`, Curator MAY fill in None -> Some,
+    // and once Some is set, Curator CANNOT overwrite `root_cause_key` or `granularity`!
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .curate_finding_cas(
+            rev,
+            ActorRole::Curator,
+            "curator-1",
+            FindingCurationPatch {
+                finding_id: "f-parent".into(),
+                granularity: Some(FindingGranularity::OriginConfig),
+                root_cause_key: Some("origin://https://api.guard84.test#cors-reflect".into()),
+                ..FindingCurationPatch::default()
+            },
+        )
+        .unwrap();
+    let rev = store.read_arc().unwrap().revision;
+    let overwrite_err = store
+        .curate_finding_cas(
+            rev,
+            ActorRole::Curator,
+            "curator-1",
+            FindingCurationPatch {
+                finding_id: "f-parent".into(),
+                root_cause_key: Some("origin://https://api.guard84.test#different-key".into()),
+                ..FindingCurationPatch::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(overwrite_err, Error::Denied(ref msg) if msg.contains("root_cause_key")),
+        "{overwrite_err:?}"
+    );
+
+    // Change `inst-low` to `Low` or remember `inst-low` had `Some(SeverityCandidate::High)` — wait! Let's check:
+    // inst-low had `Some(SeverityCandidate::Low)` on the instance so after detaching `inst-high`, max(base Info, inst-low Low, inst-med Medium) == Medium!
+    // instance, then detach the `High` instance -> parent recomputes down to `Medium`!
+    let inst_med_spec = mk_spec("/v1/med");
+    let inst_med_hash = inst_med_spec.canonical_hash();
+    let inst_high_spec = mk_spec("/v1/high");
+    let inst_high_hash = inst_high_spec.canonical_hash();
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "w2",
+            "f-parent",
+            FindingInstance {
+                id: "inst-med".into(),
+                location: "GET https://api.guard84.test/v1/med".into(),
+                symptom: "med".into(),
+                artifact_hashes: [art2.hash.clone()].into(),
+                verification: Some(inst_med_spec),
+                status: InstanceVerificationStatus::Unverified,
+                severity_candidate: Some(SeverityCandidate::Medium),
+                proposed_by: "w2".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+    store
+        .verify_finding_instance(
+            ActorRole::Verifier,
+            "v1",
+            "f-parent",
+            "inst-med",
+            VerificationReceipt {
+                id: "vr-med".into(),
+                finding_id: "f-parent".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(inst_med_hash),
+                outcome: VerificationOutcome::Verified,
+                summary: "med ok".into(),
+                repair_hint: None,
+                artifact_hashes: [art2.hash.clone()].into(),
+                verified_at_ms: 11,
+            },
+        )
+        .unwrap();
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "w3",
+            "f-parent",
+            FindingInstance {
+                id: "inst-high".into(),
+                location: "GET https://api.guard84.test/v1/high".into(),
+                symptom: "high".into(),
+                artifact_hashes: [art3.hash.clone()].into(),
+                verification: Some(inst_high_spec),
+                status: InstanceVerificationStatus::Unverified,
+                severity_candidate: Some(SeverityCandidate::High),
+                proposed_by: "w3".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+    store
+        .verify_finding_instance(
+            ActorRole::Verifier,
+            "v1",
+            "f-parent",
+            "inst-high",
+            VerificationReceipt {
+                id: "vr-high".into(),
+                finding_id: "f-parent".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(inst_high_hash),
+                outcome: VerificationOutcome::Verified,
+                summary: "high ok".into(),
+                repair_hint: None,
+                artifact_hashes: [art3.hash.clone()].into(),
+                verified_at_ms: 12,
+            },
+        )
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Curator,
+            "curator-1",
+            Event::FindingSeverityEscalated {
+                finding_id: "f-parent".into(),
+                instance_id: "inst-high".into(),
+                from: SeverityCandidate::Low,
+                to: SeverityCandidate::High,
+                reason: "Curator promoted to High for inst-high".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-parent"].severity_candidate,
+        SeverityCandidate::High
+    );
+
+    store
+        .detach_finding_instance(
+            None,
+            ActorRole::Operator,
+            "operator",
+            "f-parent",
+            "inst-high",
+            "f-detached-high",
+            "split high route",
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-parent"].severity_candidate,
+        SeverityCandidate::Medium,
+        "detaching inst-high must recompute parent severity from base (Info) + remaining Verified inst-med (Medium)"
+    );
+
+    // Review #3: Merging a duplicate Finding that has child instances preserves ALL child instances
+    // + artifact_hashes, AND rejects exceeding 64 instances!
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w2",
+            Finding {
+                id: "f-dup-with-kids".into(),
+                title: "Duplicate CORS group".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Low,
+                cwe: None,
+                target: "https://api.guard84.test/v1/dup-root".into(),
+                summary: "dup".into(),
+                impact: "dup".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art2.hash.clone()].into(),
+                verification: mk_spec("/v1/dup-root"),
+                status: FindingStatus::Candidate,
+                proposed_by: "w2".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some("origin://https://api.guard84.test#cors-reflect".into()),
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: vec![
+                    FindingInstance {
+                        id: "kid-1".into(),
+                        location: "GET https://api.guard84.test/v1/kid-1".into(),
+                        symptom: "kid 1".into(),
+                        artifact_hashes: [art3.hash.clone()].into(),
+                        verification: Some(mk_spec("/v1/kid-1")),
+                        status: InstanceVerificationStatus::Unverified,
+                        severity_candidate: None,
+                        proposed_by: "w2".into(),
+                        proposed_at_revision: 0,
+                        verifications: Vec::new(),
+                    },
+                    FindingInstance {
+                        id: "kid-2".into(),
+                        location: "GET https://api.guard84.test/v1/kid-2".into(),
+                        symptom: "kid 2".into(),
+                        artifact_hashes: [art3.hash.clone()].into(),
+                        verification: Some(mk_spec("/v1/kid-2")),
+                        status: InstanceVerificationStatus::Unverified,
+                        severity_candidate: None,
+                        proposed_by: "w3".into(),
+                        proposed_at_revision: 0,
+                        verifications: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .curate_finding_cas(
+            rev,
+            ActorRole::Curator,
+            "curator-1",
+            FindingCurationPatch {
+                finding_id: "f-dup-with-kids".into(),
+                merged_into: Some("f-parent".into()),
+                archive_reason: Some("consolidate with kids".into()),
+                ..FindingCurationPatch::default()
+            },
+        )
+        .unwrap();
+    let st_merged = store.read_arc().unwrap();
+    let parent = &st_merged.findings["f-parent"];
+    // inst-low + inst-med + merged-f-dup-with-kids + kid-1 + kid-2 = 5 instances!
+    assert_eq!(parent.instances.len(), 5);
+    assert!(parent.instances.iter().any(|i| i.id == "kid-1"));
+    assert!(parent.instances.iter().any(|i| i.id == "kid-2"));
+    assert!(parent.artifact_hashes.contains(&art3.hash));
+    drop(st_merged);
+
+    // Fill `f-parent` to 63 instances, then attempt merging a finding with 1 child (= +2 instances -> 65 > 64) -> Denied!
+    for idx in 0..58 {
+        store
+            .append_finding_instance(
+                ActorRole::Worker,
+                "w1",
+                "f-parent",
+                FindingInstance {
+                    id: format!("fill-{idx}"),
+                    location: format!("GET https://api.guard84.test/v1/fill/{idx}"),
+                    symptom: "fill".into(),
+                    artifact_hashes: [art1.hash.clone()].into(),
+                    verification: None,
+                    status: InstanceVerificationStatus::Unverified,
+                    severity_candidate: None,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-parent"]
+            .instances
+            .len(),
+        63
+    );
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w2",
+            Finding {
+                id: "f-overflow".into(),
+                title: "Overflow merge".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Low,
+                cwe: None,
+                target: "https://api.guard84.test/v1/over".into(),
+                summary: "over".into(),
+                impact: "over".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art1.hash.clone()].into(),
+                verification: mk_spec("/v1/over"),
+                status: FindingStatus::Candidate,
+                proposed_by: "w2".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some("origin://https://api.guard84.test#cors-reflect".into()),
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: vec![FindingInstance {
+                    id: "over-kid-1".into(),
+                    location: "GET https://api.guard84.test/v1/over-kid".into(),
+                    symptom: "over kid".into(),
+                    artifact_hashes: [art1.hash.clone()].into(),
+                    verification: None,
+                    status: InstanceVerificationStatus::Unverified,
+                    severity_candidate: None,
+                    proposed_by: "w2".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+    let rev = store.read_arc().unwrap().revision;
+    let over_err = store
+        .curate_finding_cas(
+            rev,
+            ActorRole::Curator,
+            "curator-1",
+            FindingCurationPatch {
+                finding_id: "f-overflow".into(),
+                merged_into: Some("f-parent".into()),
+                archive_reason: Some("would exceed 64".into()),
+                ..FindingCurationPatch::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(over_err, Error::Denied(ref msg) if msg.contains("64")),
+        "{over_err:?}"
+    );
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-parent"]
+            .instances
+            .len(),
+        63
+    );
+}
+
+#[test]
+fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_risk_coverage_and_traffic_import()
+ {
+    use crate::WEB_SEARCH_TOOL;
+    use crate::model::{
+        EndpointObservation, EndpointSignal, ImportedTrafficSummary, RiskCoverageEntry,
+        RiskCoverageOutcome, canonical_origin_dedup_key,
+    };
+
+    // 1. #94 Item 6: Equivalent WebOrigin / HostPort deduplication across CaseState & AssetProgramStore.
+    assert_eq!(
+        canonical_origin_dedup_key(&TargetSpec::WebOrigin {
+            origin: "https://10.0.0.8".into(),
+            notes: None
+        }),
+        canonical_origin_dedup_key(&TargetSpec::HostPort {
+            host: "10.0.0.8".into(),
+            port: Some(443),
+            protocol: Some("tcp".into()),
+        })
+    );
+    assert_eq!(
+        canonical_origin_dedup_key(&TargetSpec::WebOrigin {
+            origin: "http://10.0.0.8".into(),
+            notes: None
+        }),
+        canonical_origin_dedup_key(&TargetSpec::HostPort {
+            host: "10.0.0.8".into(),
+            port: Some(80),
+            protocol: Some("tcp".into()),
+        })
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let pstore = AssetProgramStore::new(temp.path().join("programs"));
+    let prog = pstore
+        .create_or_update(
+            "prog-dedup",
+            "Dedup Program",
+            "",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://10.0.0.8".into(),
+                    notes: Some("tls web".into()),
+                },
+                TargetSpec::HostPort {
+                    host: "10.0.0.8".into(),
+                    port: Some(443),
+                    protocol: Some("tcp".into()),
+                },
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        prog.targets.len(),
+        1,
+        "https://10.0.0.8 and 10.0.0.8:443 must deduplicate to 1 canonical WebOrigin target: {:?}",
+        prog.targets
+    );
+
+    let case_dir = temp.path().join("case-94-95");
+    let store = CaseStore::new(&case_dir);
+    let mut pol = BoundaryPolicy::default();
+    pol.web_intel = WebIntelPolicy {
+        enabled: true,
+        ..WebIntelPolicy::default()
+    };
+    store
+        .open_case(
+            "case-94-95",
+            "Verify #94 & #95 Kernel invariants",
+            vec![
+                TargetSpec::HostPort {
+                    host: "10.0.0.8".into(),
+                    port: Some(443),
+                    protocol: Some("tcp".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://10.0.0.8".into(),
+                    notes: Some("merged note".into()),
+                },
+            ],
+            pol,
+        )
+        .unwrap();
+    assert_eq!(store.read_arc().unwrap().targets.len(), 1);
+
+    // 2. #94 Item 1: Scoped intel taint (`worker-1` on `intent-a` tainted; `worker-2` on `intent-b` unblocked!)
+    let intel_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/json",
+            "intel",
+            b"{}",
+        )
+        .unwrap();
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-intel-1".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: WEB_SEARCH_TOOL.into(),
+            target: None,
+            args_preview: "CVE-2025-9999".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [intel_art.hash].into(),
+            started_at_ms: 1_000,
+            finished_at_ms: Some(1_100),
+            intent_id: Some("intent-a".into()),
+            error: None,
+            endpoint: None,
+            intel_usage: Some(WebIntelUsage {
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                search_calls: 1,
+                derived_allowed_urls: Vec::new(),
+            }),
+        })
+        .unwrap();
+    let st_taint = store.read_arc().unwrap();
+    assert!(st_taint.has_ingested_external_intel);
+    assert!(st_taint.intel_tainted_actors.contains("worker-1"));
+    assert!(st_taint.intel_tainted_intents.contains("intent-a"));
+    assert!(st_taint.web_intel_exec_gate_active_for(
+        ActorRole::Worker,
+        "worker-1",
+        Some("intent-a")
+    ));
+    assert!(!st_taint.web_intel_exec_gate_active_for(
+        ActorRole::Worker,
+        "worker-2",
+        Some("intent-b")
+    ));
+    drop(st_taint);
+
+    store
+        .propagate_intel_taint(
+            ActorRole::Runtime,
+            "runtime-1",
+            Some("worker-3".into()),
+            Some("intent-child".into()),
+            "lineage handoff from intent-a",
+        )
+        .unwrap();
+    assert!(store.read_arc().unwrap().web_intel_exec_gate_active_for(
+        ActorRole::Worker,
+        "worker-3",
+        Some("intent-child")
+    ));
+
+    // 3. #94 Item 1: Proxy-correlated target measurement for `shell_exec`!
+    // 3a. Target-less `shell_exec` without proxy traffic is NOT target-measured.
+    let uncorr_shell_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-2",
+            "application/json",
+            "sh0",
+            b"{\"uncorr\":1}",
+        )
+        .unwrap();
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-sh-uncorr".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-2".into(),
+            tool: "shell_exec".into(),
+            target: None,
+            args_preview: "echo local-only".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [uncorr_shell_art.hash.clone()].into(),
+            started_at_ms: 5_000,
+            finished_at_ms: Some(5_050),
+            intent_id: Some("intent-b".into()),
+            error: None,
+            endpoint: None,
+            intel_usage: None,
+        })
+        .unwrap();
+    assert!(
+        !store
+            .read_arc()
+            .unwrap()
+            .target_measured_artifacts
+            .contains(&uncorr_shell_art.hash)
+    );
+
+    // 3b. Target-less `shell_exec` overlapping within ±500ms with an in-scope `proxy_http` exchange IS target-measured!
+    let corr_shell_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-2",
+            "application/json",
+            "sh1",
+            b"{\"corr\":1}",
+        )
+        .unwrap();
+    let proxy_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "egress-proxy",
+            "application/vnd.holmes.http+json",
+            "px1",
+            b"{\"proxy\":1}",
+        )
+        .unwrap();
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-sh-corr".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-2".into(),
+            tool: "shell_exec".into(),
+            target: None,
+            args_preview: "curl -sk https://10.0.0.8/api/v1/health".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [corr_shell_art.hash.clone()].into(),
+            started_at_ms: 10_000,
+            finished_at_ms: Some(10_200),
+            intent_id: Some("intent-b".into()),
+            error: None,
+            endpoint: None,
+            intel_usage: None,
+        })
+        .unwrap();
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-px-corr".into(),
+            actor: ActorRole::Runtime,
+            actor_id: "egress-proxy".into(),
+            tool: "proxy_http".into(),
+            target: Some("10.0.0.8".into()),
+            args_preview: "GET https://10.0.0.8/api/v1/health".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(200),
+            artifact_hashes: [proxy_art.hash.clone()].into(),
+            started_at_ms: 10_050,
+            finished_at_ms: Some(10_120),
+            intent_id: None,
+            error: None,
+            endpoint: None,
+            intel_usage: None,
+        })
+        .unwrap();
+    let st_corr = store.read_arc().unwrap();
+    assert!(st_corr.target_measured_artifacts.contains(&proxy_art.hash));
+    assert!(
+        st_corr
+            .target_measured_artifacts
+            .contains(&corr_shell_art.hash),
+        "shell_exec overlapping ±500ms with in-scope proxy_http must enter target_measured_artifacts"
+    );
+    drop(st_corr);
+
+    // 4. #94 Item 9: Uniform 500 + 6835B across >= 3 distinct paths auto-clusters into `Soft500`!
+    for path in ["/p1", "/p2", "/p3", "/p4"] {
+        store
+            .append_latest(
+                ActorRole::Runtime,
+                "runtime-1",
+                Event::EndpointsObserved {
+                    observations: vec![EndpointObservation {
+                        method: "GET".into(),
+                        origin: "https://10.0.0.8".into(),
+                        path: path.into(),
+                        path_template: path.into(),
+                        role: "anon".into(),
+                        vector: String::new(),
+                        status: Some(500),
+                        signal: EndpointSignal::ServerError,
+                        content_type: Some("text/html".into()),
+                        body_len: 6835,
+                        actor: ActorRole::Worker,
+                        execution_id: None,
+                        artifact_hash: None,
+                        intent_id: None,
+                        on_wire: true,
+                        observed_at_ms: 20_000,
+                    }],
+                    source: "http_request".into(),
+                },
+            )
+            .unwrap();
+    }
+    let st_soft = store.read_arc().unwrap();
+    assert!(
+        !st_soft.origin_fault_baselines["https://10.0.0.8"].is_empty(),
+        "3+ identical (500, 6835B) paths must auto-register an OriginFaultSignature"
+    );
+    let node_p4 = &st_soft.endpoints["https://10.0.0.8/p4"];
+    assert_eq!(
+        node_p4.methods["GET"].vectors[""].roles["anon"].signal,
+        EndpointSignal::Soft500,
+        "matching uniform 500 response must downgrade from ServerError to Soft500"
+    );
+    drop(st_soft);
+
+    // 5. #95 Step 2 & Step 3: `RiskCoverageRecorded` provenance guard + `FindingProposed` auto-Reported + `TrafficImported` (`on_wire = false`).
+    let bad_cov = store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "worker-2",
+            RiskCoverageEntry {
+                surface_key: "https://10.0.0.8|GET|/api/v1/health".into(),
+                risk_area: "idor".into(),
+                outcome: RiskCoverageOutcome::RuledOut,
+                reason: "tested without target evidence".into(),
+                artifact_hashes: [uncorr_shell_art.hash.clone()].into(),
+                finding_id: None,
+                recorded_by: "worker-2".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(bad_cov, Error::Denied(_)), "{bad_cov:?}");
+
+    store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "worker-2",
+            RiskCoverageEntry {
+                surface_key: "https://10.0.0.8|GET|/api/v1/health".into(),
+                risk_area: "idor".into(),
+                outcome: RiskCoverageOutcome::NoIssueObserved,
+                reason: "Health endpoint returns static version JSON with no object IDs".into(),
+                artifact_hashes: [corr_shell_art.hash.clone()].into(),
+                finding_id: None,
+                recorded_by: "worker-2".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    // Proposing a Finding automatically records `RiskCoverageOutcome::Reported`!
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-2",
+            Finding {
+                id: "f-cov-auto".into(),
+                title: "Broken Access Control on /api/v1/orders/7".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::High,
+                cwe: None,
+                target: "https://10.0.0.8/api/v1/orders/7".into(),
+                summary: "Cross-tenant order read".into(),
+                impact: "Order disclosure".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [corr_shell_art.hash].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: "https://10.0.0.8/api/v1/orders/7".into(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("order".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-2".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    store
+        .import_traffic(
+            ActorRole::Operator,
+            "operator",
+            vec![ImportedTrafficSummary {
+                method: "POST".into(),
+                origin: "https://10.0.0.8".into(),
+                path: "/api/v2/checkout".into(),
+                path_template: String::new(),
+                role: "vip".into(),
+                vector: "body:coupon".into(),
+                status: Some(200),
+                content_type: Some("application/json".into()),
+                body_len: 128,
+                source_label: Some("burp-export.har".into()),
+            }],
+        )
+        .unwrap();
+
+    let st_final = store.read_arc().unwrap();
+    assert!(
+        st_final
+            .risk_coverage
+            .values()
+            .any(|e| e.outcome == RiskCoverageOutcome::Reported
+                && e.finding_id.as_deref() == Some("f-cov-auto"))
+    );
+    let imported_node = &st_final.endpoints["https://10.0.0.8/api/v2/checkout"];
+    assert!(
+        !imported_node.methods["POST"].vectors["body:coupon"].roles["vip"].on_wire,
+        "imported traffic must fold with on_wire = false"
+    );
+    let rev_before_reopen = st_final.revision;
+    drop(st_final);
+
+    // Cold replay from `events.jsonl` must match live state!
+    let reopened = CaseStore::new(&case_dir).read_arc().unwrap();
+    assert_eq!(reopened.revision, rev_before_reopen);
+    assert!(reopened.intel_tainted_actors.contains("worker-3"));
+    assert_eq!(reopened.risk_coverage.len(), 2);
+    assert!(
+        !reopened.endpoints["https://10.0.0.8/api/v2/checkout"].methods["POST"].vectors
+            ["body:coupon"]
+            .roles["vip"]
+            .on_wire
     );
 }

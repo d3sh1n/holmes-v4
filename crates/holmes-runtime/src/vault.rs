@@ -1,0 +1,1282 @@
+//! Externalized Origin-Pinned Credential Vault (`#95` Step 1 + `#94` Item 9).
+//!
+//! Security model:
+//! 1. Real Case credentials live at `<case_dir>/vault/auth_profiles.json` (`0o700` dir, `0o600`
+//!    file, `O_NOFOLLOW` symlink rejection), outside `<case_dir>/workspace/` so neither LLM
+//!    `fs_read` nor `LocalWorkspaceSandbox` / Docker bind-mounts expose cleartext tokens/secrets.
+//! 2. `<case_dir>/workspace/auth_profiles.json` holds ONLY a redacted read-only metadata
+//!    projection (`id`, `role`, `role_tier`, `allowed_origins`, `username_hint`, `auth_kind`,
+//!    `has_login_credentials`, `status`, `verified`, `secret_fingerprint`, `notes`, plus any
+//!    non-sensitive routing headers).
+//! 3. Seamless Legacy Migration: if `<case_dir>/workspace/auth_profiles.json` ever contains
+//!    unmasked secrets, they are non-destructively merged into `vault/auth_profiles.json` and
+//!    replaced in-place with the redacted projection.
+//! 4. HTTP Origin Pinning (`profile_allows_target_origin`): credentials with `allowed_origins`
+//!    are injected ONLY onto matching normalized Web Origins; legacy entries without
+//!    `allowed_origins` are restricted to in-scope Case hosts sharing a registrable apex domain
+//!    (or exact in-scope IP) with Case targets.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use holmes_kernel::{
+    CaseState, CaseStore, TargetSpec, extract_auth_profiles_secret_literals,
+    is_sensitive_header_name, is_sensitive_json_key_name, normalize_web_origin_url,
+    redact_inline_credentials_in_text,
+};
+use serde_json::{Map, Value};
+use url::Url;
+use uuid::Uuid;
+
+use crate::sandbox::open_nofollow_read;
+use crate::{Result, RuntimeError};
+
+const MAX_VAULT_FILE_BYTES: u64 = 1024 * 1024;
+const SECOND_LEVEL_PUBLIC_LABELS: [&str; 7] = ["com", "net", "org", "gov", "edu", "ac", "co"];
+
+pub fn is_masked_secret_placeholder(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed.is_empty()
+        || trimmed.contains("<redacted>")
+        || trimmed.contains("...")
+        || trimmed == "***"
+}
+
+fn mask_username_hint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((local, dom)) = trimmed.split_once('@') {
+        let lchars: Vec<char> = local.chars().collect();
+        let masked_local = match lchars.len() {
+            0 => "***".to_string(),
+            1 => format!("{}***", lchars[0]),
+            _ => format!("{}{}***", lchars[0], lchars[1]),
+        };
+        return format!("{masked_local}@{dom}");
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    match chars.len() {
+        0 => String::new(),
+        1 | 2 => format!("{}***", chars[0]),
+        _ => format!("{}{}***{}", chars[0], chars[1], chars[chars.len() - 1]),
+    }
+}
+
+pub fn infer_role_tier(role: &str, explicit: Option<&str>) -> String {
+    if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let lc = exp.to_ascii_lowercase();
+        if matches!(lc.as_str(), "anon" | "user" | "admin" | "cross_tenant") {
+            return lc;
+        }
+    }
+    let lc = role.trim().to_ascii_lowercase();
+    if matches!(
+        lc.as_str(),
+        "none" | "anon" | "anonymous" | "unauth" | "guest"
+    ) {
+        "anon".to_string()
+    } else if lc.contains("admin") || lc.contains("root") || lc.contains("super") {
+        "admin".to_string()
+    } else if lc.contains("cross")
+        || lc.ends_with("_b")
+        || lc.contains("tenant_b")
+        || lc.contains("org_b")
+        || lc.contains("victim")
+    {
+        "cross_tenant".to_string()
+    } else {
+        "user".to_string()
+    }
+}
+
+pub fn normalize_origin_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed.contains('*') {
+        return None;
+    }
+    if let Some(norm) = normalize_web_origin_url(trimmed) {
+        return Some(norm);
+    }
+    if trimmed.contains("://")
+        && let Ok(mut parsed) = Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some()
+    {
+        parsed.set_path("");
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return normalize_web_origin_url(parsed.as_str());
+    }
+    None
+}
+
+fn extract_allowed_origins_from_obj(obj: &Map<String, Value>) -> Vec<String> {
+    let mut origins = Vec::new();
+    let push_orig = |origins: &mut Vec<String>, s: &str| {
+        if let Some(norm) = normalize_origin_entry(s)
+            && !origins.contains(&norm)
+        {
+            origins.push(norm);
+        }
+    };
+    if let Some(arr) = obj.get("allowed_origins").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_orig(&mut origins, s);
+            }
+        }
+    } else if let Some(s) = obj.get("allowed_origins").and_then(Value::as_str) {
+        for tok in s.split([',', ';', ' ']) {
+            push_orig(&mut origins, tok);
+        }
+    }
+    for single_key in ["origin", "target_origin"] {
+        if let Some(s) = obj.get(single_key).and_then(Value::as_str) {
+            push_orig(&mut origins, s);
+        }
+    }
+    if origins.is_empty()
+        && let Some(login_u) = obj.get("login_url").and_then(Value::as_str)
+    {
+        push_orig(&mut origins, login_u);
+    }
+    origins
+}
+
+fn profile_entry_role(obj: &Map<String, Value>) -> Option<String> {
+    for k in ["role", "id", "name"] {
+        if let Some(s) = obj
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('_'))
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// True when `val` contains any unmasked credential material or legacy object-map syntax that
+/// belongs in `<case_dir>/vault/auth_profiles.json` rather than `workspace/auth_profiles.json`.
+pub fn json_contains_unmasked_auth_secrets(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            if map.is_empty() {
+                return false;
+            }
+            // Any legacy object map (`{"user_a": ...}` or single profile with secret fields)
+            // needs canonicalization into `vault/auth_profiles.json` + redacted array projection.
+            true
+        }
+        Value::Array(arr) => arr.iter().any(|item| {
+            let Some(obj) = item.as_object() else {
+                return false;
+            };
+            for sk in [
+                "header_value",
+                "bearer",
+                "cookies",
+                "secret",
+                "password",
+                "token",
+                "access_token",
+            ] {
+                if let Some(s) = obj.get(sk).and_then(Value::as_str)
+                    && !is_masked_secret_placeholder(s)
+                {
+                    return true;
+                }
+            }
+            if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
+                for (hk, hv) in hmap {
+                    if is_sensitive_header_name(hk)
+                        && let Some(s) = hv.as_str()
+                        && !is_masked_secret_placeholder(s)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if let Some(u) = obj.get("username").and_then(Value::as_str)
+                && !u.trim().is_empty()
+            {
+                return true;
+            }
+            false
+        }),
+        _ => false,
+    }
+}
+
+/// Normalize arbitrary JSON (`[...]`, `{ "user_a": ... }`, `{ "profiles": ... }`, or single role
+/// object) into canonical vault profile objects.
+pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Value>, String> {
+    fn normalize_single_obj(default_role: Option<&str>, obj: &Map<String, Value>) -> Option<Value> {
+        let role = profile_entry_role(obj).or_else(|| {
+            default_role
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('_'))
+                .map(ToOwned::to_owned)
+        })?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&role)
+            .to_string();
+
+        let mut hdr_map = Map::new();
+        if let Some(sub) = obj.get("headers").and_then(Value::as_object) {
+            for (k, v) in sub {
+                if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                    hdr_map.insert(k.clone(), Value::String(s.to_string()));
+                }
+            }
+        }
+        let mut hn = obj
+            .get("header_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut hv = obj
+            .get("header_value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let bearer = obj
+            .get("bearer")
+            .or_else(|| obj.get("token"))
+            .or_else(|| obj.get("access_token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cookies = obj
+            .get("cookies")
+            .or_else(|| obj.get("cookie"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if let Some(ref b) = bearer
+            && !is_masked_secret_placeholder(b)
+        {
+            let auth_v = if b.starts_with("Bearer ") || b.starts_with("bearer ") {
+                b.clone()
+            } else {
+                format!("Bearer {b}")
+            };
+            hdr_map
+                .entry("Authorization".to_string())
+                .or_insert_with(|| Value::String(auth_v.clone()));
+            if hn.is_empty() {
+                hn = "Authorization".to_string();
+                hv = auth_v;
+            }
+        }
+        if let Some(ref c) = cookies
+            && !is_masked_secret_placeholder(c)
+        {
+            hdr_map
+                .entry("Cookie".to_string())
+                .or_insert_with(|| Value::String(c.clone()));
+            if hn.is_empty() {
+                hn = "Cookie".to_string();
+                hv = c.clone();
+            }
+        }
+
+        // Legacy flat header entries directly inside `{ "user_a": { "Cookie": "sid=1", "X-Custom": "2" } }`.
+        for (k, v) in obj {
+            if k.starts_with('_')
+                || matches!(
+                    k.as_str(),
+                    "id" | "role"
+                        | "name"
+                        | "role_tier"
+                        | "allowed_origins"
+                        | "origin"
+                        | "target_origin"
+                        | "domain"
+                        | "username"
+                        | "username_hint"
+                        | "account"
+                        | "email"
+                        | "user_id"
+                        | "userId"
+                        | "org_id"
+                        | "orgId"
+                        | "tenant_id"
+                        | "tenantId"
+                        | "secret"
+                        | "password"
+                        | "login_url"
+                        | "source"
+                        | "status"
+                        | "verified"
+                        | "auth_kind"
+                        | "has_login_credentials"
+                        | "secret_fingerprint"
+                        | "headers"
+                        | "header_name"
+                        | "header_value"
+                        | "bearer"
+                        | "token"
+                        | "access_token"
+                        | "cookies"
+                        | "cookie"
+                        | "notes"
+                )
+            {
+                continue;
+            }
+            if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                hdr_map
+                    .entry(k.clone())
+                    .or_insert_with(|| Value::String(s.to_string()));
+            }
+        }
+
+        if !hn.is_empty() && !hv.is_empty() && !is_masked_secret_placeholder(&hv) {
+            hdr_map
+                .entry(hn.clone())
+                .or_insert_with(|| Value::String(hv.clone()));
+        } else if (hn.is_empty() || hv.is_empty())
+            && let Some((fk, fv)) = hdr_map
+                .iter()
+                .find(|(k, _)| is_sensitive_header_name(k))
+                .or_else(|| hdr_map.iter().next())
+            && let Some(fs) = fv.as_str()
+        {
+            hn = fk.clone();
+            hv = fs.to_string();
+        }
+
+        let allowed_origins = extract_allowed_origins_from_obj(obj);
+        let role_tier = infer_role_tier(&role, obj.get("role_tier").and_then(Value::as_str));
+        let username = obj
+            .get("username")
+            .or_else(|| obj.get("account"))
+            .or_else(|| obj.get("email"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let secret = obj
+            .get("secret")
+            .or_else(|| obj.get("password"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_masked_secret_placeholder(s))
+            .map(ToOwned::to_owned);
+        let login_url = obj
+            .get("login_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let source = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let status = match obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("expired") => "expired".to_string(),
+            _ => "active".to_string(),
+        };
+        let verified = obj
+            .get("verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let notes = obj
+            .get("notes")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let mut out = Map::new();
+        out.insert("id".into(), Value::String(id));
+        out.insert("role".into(), Value::String(role.clone()));
+        out.insert("name".into(), Value::String(role));
+        out.insert("role_tier".into(), Value::String(role_tier));
+        out.insert(
+            "allowed_origins".into(),
+            Value::Array(allowed_origins.into_iter().map(Value::String).collect()),
+        );
+        if !hn.is_empty() {
+            out.insert("header_name".into(), Value::String(hn));
+        }
+        if !hv.is_empty() && !is_masked_secret_placeholder(&hv) {
+            out.insert("header_value".into(), Value::String(hv));
+        }
+        if let Some(b) = bearer.filter(|s| !is_masked_secret_placeholder(s)) {
+            out.insert("bearer".into(), Value::String(b));
+        }
+        if let Some(c) = cookies.filter(|s| !is_masked_secret_placeholder(s)) {
+            out.insert("cookies".into(), Value::String(c));
+        }
+        if !hdr_map.is_empty() {
+            // Strip any masked header values from vault storage so we don't overwrite real ones.
+            hdr_map.retain(|k, v| {
+                v.as_str().is_some_and(|s| {
+                    !is_sensitive_header_name(k) || !is_masked_secret_placeholder(s)
+                })
+            });
+            if !hdr_map.is_empty() {
+                out.insert("headers".into(), Value::Object(hdr_map));
+            }
+        }
+        if let Some(u) = username {
+            out.insert("username".into(), Value::String(u));
+        }
+        if let Some(sec) = secret {
+            out.insert("secret".into(), Value::String(sec));
+        }
+        if let Some(lu) = login_url {
+            out.insert("login_url".into(), Value::String(lu));
+        }
+        if let Some(src) = source {
+            out.insert("source".into(), Value::String(src));
+        }
+        out.insert("status".into(), Value::String(status));
+        out.insert("verified".into(), Value::Bool(verified));
+        out.insert("notes".into(), Value::String(notes));
+
+        // Preserve auxiliary non-secret identity anchor fields (`email`, `orgId`, `tenantId`, `domain`).
+        for aux in [
+            "email",
+            "user_id",
+            "userId",
+            "org_id",
+            "orgId",
+            "tenant_id",
+            "tenantId",
+            "domain",
+        ] {
+            if !out.contains_key(aux)
+                && let Some(v) = obj
+                    .get(aux)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                out.insert(aux.into(), Value::String(v.to_string()));
+            }
+        }
+        Some(Value::Object(out))
+    }
+
+    match val {
+        Value::Array(arr) => {
+            let mut out = Vec::new();
+            for item in arr {
+                if let Some(obj) = item.as_object()
+                    && let Some(norm) = normalize_single_obj(None, obj)
+                {
+                    out.push(norm);
+                }
+            }
+            Ok(out)
+        }
+        Value::Object(map) => {
+            if profile_entry_role(map).is_some()
+                && (map.contains_key("header_value")
+                    || map.contains_key("headers")
+                    || map.contains_key("bearer")
+                    || map.contains_key("cookies")
+                    || map.contains_key("secret")
+                    || map.contains_key("allowed_origins")
+                    || map.contains_key("secret_fingerprint"))
+            {
+                return Ok(normalize_single_obj(None, map).into_iter().collect());
+            }
+            let mut out = Vec::new();
+            for (k, v) in map {
+                let r = k.trim();
+                if r.is_empty() || r.starts_with('_') {
+                    continue;
+                }
+                if matches!(
+                    r.to_ascii_lowercase().as_str(),
+                    "profiles" | "roles" | "accounts"
+                ) && (v.is_array() || v.is_object())
+                {
+                    out.extend(normalize_vault_profiles_json(v)?);
+                    continue;
+                }
+                match v {
+                    Value::String(tok) if !tok.trim().is_empty() => {
+                        let mut synth = Map::new();
+                        if tok.contains('=') {
+                            synth.insert("header_name".into(), Value::String("Cookie".into()));
+                            synth.insert("header_value".into(), Value::String(tok.clone()));
+                        } else {
+                            let bv = if tok.starts_with("Bearer ") || tok.starts_with("bearer ") {
+                                tok.clone()
+                            } else {
+                                format!("Bearer {tok}")
+                            };
+                            synth.insert(
+                                "header_name".into(),
+                                Value::String("Authorization".into()),
+                            );
+                            synth.insert("header_value".into(), Value::String(bv));
+                        }
+                        if let Some(norm) = normalize_single_obj(Some(r), &synth) {
+                            out.push(norm);
+                        }
+                    }
+                    Value::Object(sub) => {
+                        if let Some(norm) = normalize_single_obj(Some(r), sub) {
+                            out.push(norm);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("auth_profiles.json must be a JSON array or role object".into()),
+    }
+}
+
+fn entry_has_real_secret(obj: &Map<String, Value>) -> bool {
+    for k in ["header_value", "bearer", "cookies", "secret"] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str)
+            && !is_masked_secret_placeholder(s)
+        {
+            return true;
+        }
+    }
+    if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
+        for (hk, hv) in hmap {
+            if is_sensitive_header_name(hk)
+                && let Some(s) = hv.as_str()
+                && !is_masked_secret_placeholder(s)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Merge `incoming_raw` onto `existing_vault` (`replace = false` preserves all existing roles;
+/// `replace = true` keeps only roles in `incoming`, while still preserving existing vault secrets
+/// for any role whose incoming payload came from a redacted projection).
+pub fn merge_vault_profiles(
+    existing_vault: &[Value],
+    incoming_val: &Value,
+    replace: bool,
+) -> std::result::Result<Vec<Value>, String> {
+    let incoming_entries = normalize_vault_profiles_json(incoming_val)?;
+    let merge_role_pair = |prev: &Map<String, Value>, next: &Map<String, Value>| -> Value {
+        let mut merged = prev.clone();
+        for meta_key in [
+            "id",
+            "role",
+            "name",
+            "role_tier",
+            "status",
+            "verified",
+            "notes",
+            "login_url",
+            "source",
+            "username",
+            "domain",
+        ] {
+            if let Some(v) = next.get(meta_key) {
+                let skip_empty_str =
+                    v.as_str().is_some_and(|s| s.trim().is_empty()) && meta_key != "notes";
+                if !skip_empty_str {
+                    merged.insert(meta_key.to_string(), v.clone());
+                }
+            }
+        }
+        if let Some(ao) = next.get("allowed_origins").and_then(Value::as_array)
+            && !ao.is_empty()
+        {
+            merged.insert("allowed_origins".into(), Value::Array(ao.clone()));
+        }
+        if entry_has_real_secret(next) {
+            for sec_k in ["header_name", "header_value", "bearer", "cookies", "secret"] {
+                if let Some(v) = next.get(sec_k) {
+                    merged.insert(sec_k.to_string(), v.clone());
+                } else if matches!(sec_k, "header_value" | "bearer" | "cookies")
+                    && next.contains_key("header_value")
+                {
+                    // Replace stale auth mechanism when new real header_value is supplied.
+                    if sec_k != "header_value" {
+                        merged.remove(sec_k);
+                    }
+                }
+            }
+            if let Some(next_hdrs) = next.get("headers").and_then(Value::as_object) {
+                merged.insert("headers".into(), Value::Object(next_hdrs.clone()));
+            }
+        } else if let Some(next_hdrs) = next.get("headers").and_then(Value::as_object) {
+            // Merge non-sensitive header updates while preserving sensitive vault headers!
+            let mut combined = merged
+                .get("headers")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            combined.retain(|k, _| is_sensitive_header_name(k));
+            for (k, v) in next_hdrs {
+                if !is_sensitive_header_name(k) {
+                    combined.insert(k.clone(), v.clone());
+                }
+            }
+            if !combined.is_empty() {
+                merged.insert("headers".into(), Value::Object(combined));
+            }
+        }
+        Value::Object(merged)
+    };
+
+    if replace {
+        let mut result = Vec::with_capacity(incoming_entries.len());
+        for inc in incoming_entries {
+            let Some(inc_obj) = inc.as_object() else {
+                continue;
+            };
+            let Some(role) = profile_entry_role(inc_obj) else {
+                continue;
+            };
+            if let Some(prev_obj) = existing_vault
+                .iter()
+                .filter_map(Value::as_object)
+                .find(|p| profile_entry_role(p).is_some_and(|pr| pr.eq_ignore_ascii_case(&role)))
+            {
+                result.push(merge_role_pair(prev_obj, inc_obj));
+            } else {
+                result.push(inc);
+            }
+        }
+        return Ok(result);
+    }
+
+    let mut result = existing_vault.to_vec();
+    for inc in incoming_entries {
+        let Some(inc_obj) = inc.as_object() else {
+            continue;
+        };
+        let Some(role) = profile_entry_role(inc_obj) else {
+            continue;
+        };
+        if let Some(slot) = result.iter_mut().find(|e| {
+            e.as_object()
+                .and_then(profile_entry_role)
+                .is_some_and(|pr| pr.eq_ignore_ascii_case(&role))
+        }) {
+            if let Some(prev_obj) = slot.as_object() {
+                *slot = merge_role_pair(prev_obj, inc_obj);
+            } else {
+                *slot = inc;
+            }
+        } else {
+            result.push(inc);
+        }
+    }
+    Ok(result)
+}
+
+fn infer_auth_kind_and_fingerprint(obj: &Map<String, Value>) -> (String, String) {
+    let mut secret_parts: Vec<String> = Vec::new();
+    let mut kind = String::new();
+
+    if let Some(hv) = obj
+        .get("header_value")
+        .and_then(Value::as_str)
+        .filter(|s| !is_masked_secret_placeholder(s))
+    {
+        secret_parts.push(hv.to_string());
+        let hn_lc = obj
+            .get("header_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let hv_lc = hv.trim_start().to_ascii_lowercase();
+        kind = if hn_lc == "cookie" {
+            "cookie".into()
+        } else if hv_lc.starts_with("bearer ") {
+            "bearer".into()
+        } else if hv_lc.starts_with("basic ") {
+            "basic".into()
+        } else if hn_lc.contains("key") {
+            "api_key".into()
+        } else {
+            "custom_header".into()
+        };
+    }
+    if let Some(b) = obj
+        .get("bearer")
+        .and_then(Value::as_str)
+        .filter(|s| !is_masked_secret_placeholder(s))
+    {
+        secret_parts.push(b.to_string());
+        if kind.is_empty() {
+            kind = "bearer".into();
+        }
+    }
+    if let Some(c) = obj
+        .get("cookies")
+        .and_then(Value::as_str)
+        .filter(|s| !is_masked_secret_placeholder(s))
+    {
+        secret_parts.push(c.to_string());
+        if kind.is_empty() {
+            kind = "cookie".into();
+        }
+    }
+    if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
+        for (hk, hv) in hmap {
+            if is_sensitive_header_name(hk)
+                && let Some(s) = hv.as_str()
+                && !is_masked_secret_placeholder(s)
+            {
+                secret_parts.push(format!("{hk}:{s}"));
+                if kind.is_empty() {
+                    let hk_lc = hk.to_ascii_lowercase();
+                    let sv_lc = s.trim_start().to_ascii_lowercase();
+                    kind = if hk_lc == "cookie" {
+                        "cookie".into()
+                    } else if sv_lc.starts_with("bearer ") {
+                        "bearer".into()
+                    } else if sv_lc.starts_with("basic ") {
+                        "basic".into()
+                    } else if hk_lc.contains("key") {
+                        "api_key".into()
+                    } else {
+                        "custom_header".into()
+                    };
+                }
+            }
+        }
+    }
+    if let Some(sec) = obj
+        .get("secret")
+        .and_then(Value::as_str)
+        .filter(|s| !is_masked_secret_placeholder(s))
+    {
+        secret_parts.push(format!("secret:{sec}"));
+        if kind.is_empty() {
+            kind = "credentials_only".into();
+        }
+    }
+    if kind.is_empty() {
+        kind = obj
+            .get("auth_kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none")
+            .to_string();
+    }
+    let fingerprint = if !secret_parts.is_empty() {
+        let joined = secret_parts.join("|");
+        blake3::hash(joined.as_bytes()).to_hex()[..8].to_string()
+    } else {
+        obj.get("secret_fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    (kind, fingerprint)
+}
+
+/// Build the safe, cleartext-free metadata projection written to `workspace/auth_profiles.json`
+/// and returned by `fs_read("auth_profiles.json")`.
+pub fn build_redacted_projection_array(vault_entries: &[Value]) -> Value {
+    let mut projected = Vec::with_capacity(vault_entries.len());
+    for item in vault_entries {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(role) = profile_entry_role(obj) else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&role);
+        let role_tier = infer_role_tier(&role, obj.get("role_tier").and_then(Value::as_str));
+        let allowed_origins = extract_allowed_origins_from_obj(obj);
+        let username_hint = obj
+            .get("username")
+            .and_then(Value::as_str)
+            .map(mask_username_hint)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("username_hint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let has_login_credentials = obj
+            .get("secret")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !is_masked_secret_placeholder(s))
+            || obj
+                .get("has_login_credentials")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "active" | "expired"))
+            .unwrap_or("active");
+        let verified = obj
+            .get("verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (auth_kind, secret_fingerprint) = infer_auth_kind_and_fingerprint(obj);
+        let raw_notes = obj.get("notes").and_then(Value::as_str).unwrap_or("");
+        let safe_notes = redact_inline_credentials_in_text(raw_notes);
+
+        let mut safe_non_sensitive_headers = Map::new();
+        if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
+            for (hk, hv) in hmap {
+                if !is_sensitive_header_name(hk)
+                    && !is_sensitive_json_key_name(hk)
+                    && let Some(s) = hv.as_str()
+                {
+                    let red = redact_inline_credentials_in_text(s);
+                    if red == s && !s.contains("<redacted>") {
+                        safe_non_sensitive_headers.insert(hk.clone(), Value::String(s.to_string()));
+                    }
+                }
+            }
+        }
+
+        let mut entry = Map::new();
+        entry.insert("id".into(), Value::String(id.to_string()));
+        entry.insert("role".into(), Value::String(role));
+        entry.insert("role_tier".into(), Value::String(role_tier));
+        entry.insert(
+            "allowed_origins".into(),
+            Value::Array(allowed_origins.into_iter().map(Value::String).collect()),
+        );
+        entry.insert(
+            "username_hint".into(),
+            match username_hint {
+                Some(h) => Value::String(h),
+                None => Value::Null,
+            },
+        );
+        entry.insert("auth_kind".into(), Value::String(auth_kind));
+        entry.insert(
+            "has_login_credentials".into(),
+            Value::Bool(has_login_credentials),
+        );
+        entry.insert("status".into(), Value::String(status.to_string()));
+        entry.insert("verified".into(), Value::Bool(verified));
+        entry.insert(
+            "secret_fingerprint".into(),
+            Value::String(secret_fingerprint),
+        );
+        entry.insert("notes".into(), Value::String(safe_notes));
+        if !safe_non_sensitive_headers.is_empty() {
+            entry.insert("headers".into(), Value::Object(safe_non_sensitive_headers));
+        }
+        projected.push(Value::Object(entry));
+    }
+    Value::Array(projected)
+}
+
+fn ensure_private_vault_dir(case_dir: &Path) -> Result<PathBuf> {
+    let vault_dir = case_dir.join("vault");
+    if let Ok(meta) = fs::symlink_metadata(&vault_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(RuntimeError::Denied(format!(
+            "vault directory '{}' cannot be a symlink",
+            vault_dir.display()
+        )));
+    }
+    fs::create_dir_all(&vault_dir)?;
+    let meta = fs::symlink_metadata(&vault_dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(RuntimeError::Denied(format!(
+            "vault path '{}' is not a real directory",
+            vault_dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(RuntimeError::Denied(
+                "vault directory must be owned by current user".into(),
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(&vault_dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(vault_dir)
+}
+
+pub fn read_vault_file_raw(case_dir: &Path) -> Option<String> {
+    let path = case_dir.join("vault/auth_profiles.json");
+    if !path.exists() {
+        return None;
+    }
+    let file = open_nofollow_read(&path).ok()?;
+    let mut buf = String::new();
+    file.take(MAX_VAULT_FILE_BYTES)
+        .read_to_string(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
+pub fn write_vault_file_atomic(case_dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let vault_dir = ensure_private_vault_dir(case_dir)?;
+    let dest = vault_dir.join("auth_profiles.json");
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(RuntimeError::Denied(format!(
+            "refusing to overwrite symlink '{}'",
+            dest.display()
+        )));
+    }
+    let tmp = vault_dir.join(format!(
+        ".auth_profiles.tmp.{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_data()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RuntimeError::Io(err));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RuntimeError::Io(err));
+    }
+    Ok(dest)
+}
+
+fn write_workspace_projection_atomic(ws_dir: &Path, projected_json: &str) -> Result<()> {
+    fs::create_dir_all(ws_dir)?;
+    let dest = ws_dir.join("auth_profiles.json");
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(RuntimeError::Denied(format!(
+            "refusing to overwrite symlink '{}'",
+            dest.display()
+        )));
+    }
+    let tmp = ws_dir.join(format!(
+        ".auth_profiles.proj.tmp.{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp)?;
+    if let Err(err) = file
+        .write_all(projected_json.as_bytes())
+        .and_then(|_| file.sync_data())
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(RuntimeError::Io(err));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RuntimeError::Io(err));
+    }
+    Ok(())
+}
+
+/// Seamless Legacy Migration: inspect `workspace/auth_profiles.json`; if it holds any unmasked
+/// credentials, merge them into `vault/auth_profiles.json` and rewrite `workspace/auth_profiles.json`
+/// with the redacted projection. Returns the current canonical vault entries.
+pub fn ensure_case_vault_synced(store: &CaseStore) -> Result<Vec<Value>> {
+    let case_dir = store.directory();
+    let ws_dir = store.workspace_dir();
+    let ws_auth = ws_dir.join("auth_profiles.json");
+
+    let existing_vault: Vec<Value> = read_vault_file_raw(case_dir)
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| normalize_vault_profiles_json(&v).ok())
+        .unwrap_or_default();
+
+    if ws_auth.exists()
+        && let Ok(wf) = open_nofollow_read(&ws_auth)
+    {
+        let mut ws_text = String::new();
+        let _ = wf.take(MAX_VAULT_FILE_BYTES).read_to_string(&mut ws_text);
+        if let Ok(ws_val) = serde_json::from_str::<Value>(&ws_text)
+            && json_contains_unmasked_auth_secrets(&ws_val)
+            && let Ok(merged) = merge_vault_profiles(&existing_vault, &ws_val, false)
+        {
+            let vault_pretty = serde_json::to_vec_pretty(&merged)?;
+            write_vault_file_atomic(case_dir, &vault_pretty)?;
+            let projected =
+                serde_json::to_string_pretty(&build_redacted_projection_array(&merged))?;
+            write_workspace_projection_atomic(&ws_dir, &projected)?;
+            return Ok(merged);
+        }
+    } else if !existing_vault.is_empty() && !ws_auth.exists() {
+        let projected =
+            serde_json::to_string_pretty(&build_redacted_projection_array(&existing_vault))?;
+        let _ = write_workspace_projection_atomic(&ws_dir, &projected);
+    }
+
+    Ok(existing_vault)
+}
+
+/// Write or merge `raw_json` into `<case_dir>/vault/auth_profiles.json` and sync the redacted
+/// read-only projection to `<case_dir>/workspace/auth_profiles.json`. Returns `(vault_entries, projected_json)`.
+pub fn persist_case_vault_and_projection(
+    store: &CaseStore,
+    raw_json: &str,
+    replace: bool,
+) -> Result<(Vec<Value>, String)> {
+    let existing = ensure_case_vault_synced(store)?;
+    let incoming_val: Value = serde_json::from_str(raw_json.trim())
+        .map_err(|e| RuntimeError::Denied(format!("invalid JSON in auth_profiles.json: {e}")))?;
+    let merged =
+        merge_vault_profiles(&existing, &incoming_val, replace).map_err(RuntimeError::Denied)?;
+    let vault_pretty = serde_json::to_vec_pretty(&merged)?;
+    write_vault_file_atomic(store.directory(), &vault_pretty)?;
+    let projected_val = build_redacted_projection_array(&merged);
+    let projected_str = serde_json::to_string_pretty(&projected_val)?;
+    write_workspace_projection_atomic(&store.workspace_dir(), &projected_str)?;
+    Ok((merged, projected_str))
+}
+
+/// Remove `role_to_delete` from `<case_dir>/vault/auth_profiles.json` and update `workspace/auth_profiles.json`
+/// without creating empty files on Cases that never had an `auth_profiles.json`.
+pub fn delete_case_vault_role(store: &CaseStore, role_to_delete: &str) -> Result<Option<String>> {
+    let target = role_to_delete.trim();
+    if target.is_empty() {
+        return Err(RuntimeError::Denied(
+            "role_to_delete cannot be empty".into(),
+        ));
+    }
+    let vault_path = store.vault_auth_profiles_path();
+    let ws_path = store.workspace_dir().join("auth_profiles.json");
+    if !vault_path.exists() && !ws_path.exists() {
+        return Ok(None);
+    }
+    let mut entries = ensure_case_vault_synced(store)?;
+    entries.retain(|e| {
+        !e.as_object()
+            .and_then(profile_entry_role)
+            .is_some_and(|r| r.eq_ignore_ascii_case(target))
+    });
+    let vault_pretty = serde_json::to_vec_pretty(&entries)?;
+    write_vault_file_atomic(store.directory(), &vault_pretty)?;
+    let projected_str = serde_json::to_string_pretty(&build_redacted_projection_array(&entries))?;
+    write_workspace_projection_atomic(&store.workspace_dir(), &projected_str)?;
+    Ok(Some(projected_str))
+}
+
+pub fn extract_vault_secret_literals(store: &CaseStore) -> Vec<String> {
+    let Ok(entries) = ensure_case_vault_synced(store) else {
+        return holmes_kernel::harvest_case_vault_secret_literals(store.directory(), 6);
+    };
+    extract_auth_profiles_secret_literals(&Value::Array(entries), 6)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Origin Pinning (`#95` Step 1)
+// ---------------------------------------------------------------------------
+
+fn registrable_apex(host: &str) -> Option<String> {
+    let clean = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean.parse::<IpAddr>().is_ok() || clean == "localhost" {
+        return None;
+    }
+    let labels: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let keep = if labels.len() >= 3
+        && labels[labels.len() - 1].len() == 2
+        && SECOND_LEVEL_PUBLIC_LABELS.contains(&labels[labels.len() - 2])
+    {
+        3
+    } else {
+        2
+    };
+    let start = labels.len().saturating_sub(keep);
+    Some(labels[start..].join("."))
+}
+
+/// Verify that `profile` is permitted to inject credentials onto `target_url` (`#95` Step 1):
+/// - Non-empty `allowed_origins`: normalized `target_url` Web Origin MUST match an entry in `allowed_origins`.
+/// - Empty `allowed_origins` (legacy entry): target `(host, port)` MUST be in Case Scope AND share
+///   the same registrable apex domain (or exact in-scope IP / single-label host) as Case targets.
+pub fn profile_allows_target_origin(
+    profile: &Value,
+    target_url: &str,
+    state: &CaseState,
+) -> std::result::Result<(), String> {
+    let Some(obj) = profile.as_object() else {
+        return Err("Origin-Pinning denied: malformed vault auth_profile entry".into());
+    };
+    let role = profile_entry_role(obj).unwrap_or_else(|| "unknown".into());
+    let Some(target_origin) = normalize_origin_entry(target_url) else {
+        return Err(format!(
+            "Origin-Pinning denied: target URL '{target_url}' does not have a valid HTTP(S) Web Origin"
+        ));
+    };
+    let allowed_origins = extract_allowed_origins_from_obj(obj);
+    if !allowed_origins.is_empty() {
+        if allowed_origins.iter().any(|ao| ao == &target_origin) {
+            return Ok(());
+        }
+        return Err(format!(
+            "Origin-Pinning denied: auth_profile '{role}' is pinned to {:?} and cannot send credentials to '{target_origin}'",
+            allowed_origins
+        ));
+    }
+
+    // Legacy fallback (`allowed_origins` empty): must be in Case Scope AND share registrable apex.
+    let parsed = Url::parse(target_url.trim())
+        .map_err(|e| format!("Origin-Pinning denied: invalid target URL '{target_url}': {e}"))?;
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "Origin-Pinning denied: target URL is missing host".to_string())?;
+    let clean_host = host_raw
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let port = parsed.port_or_known_default();
+
+    if !state.is_network_in_scope(&clean_host, port) {
+        return Err(format!(
+            "Origin-Pinning denied: legacy auth_profile '{role}' cannot be sent to out-of-scope target '{target_origin}'"
+        ));
+    }
+
+    if let Some(target_apex) = registrable_apex(&clean_host) {
+        let mut case_apexes = BTreeSet::new();
+        for t in state.targets.values() {
+            match t {
+                TargetSpec::WebOrigin { .. }
+                | TargetSpec::HostPort { .. }
+                | TargetSpec::DomainWildcard { .. } => {
+                    if let Some(h) = t.primary_host()
+                        && let Some(ap) = registrable_apex(&h)
+                    {
+                        case_apexes.insert(ap);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !case_apexes.contains(&target_apex) {
+            return Err(format!(
+                "Origin-Pinning denied: legacy auth_profile '{role}' target '{clean_host}' (apex '{target_apex}') does not match any Case target registrable domain"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+pub fn extract_profile_headers(profile: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = profile.as_object() else {
+        return out;
+    };
+    if let (Some(hn), Some(hv)) = (
+        obj.get("header_name").and_then(Value::as_str),
+        obj.get("header_value").and_then(Value::as_str),
+    ) && !hn.trim().is_empty()
+        && !is_masked_secret_placeholder(hv)
+    {
+        out.insert(hn.trim().to_string(), hv.trim().to_string());
+    }
+    if let Some(b) = obj
+        .get("bearer")
+        .and_then(Value::as_str)
+        .filter(|s| !is_masked_secret_placeholder(s))
+    {
+        let auth_val = if b.trim().starts_with("Bearer ") || b.trim().starts_with("bearer ") {
+            b.trim().to_string()
+        } else {
+            format!("Bearer {}", b.trim())
+        };
+        out.entry("Authorization".to_string()).or_insert(auth_val);
+    }
+    if let Some(c) = obj
+        .get("cookies")
+        .and_then(Value::as_str)
+        .filter(|s| !is_masked_secret_placeholder(s))
+    {
+        out.entry("Cookie".to_string())
+            .or_insert_with(|| c.trim().to_string());
+    }
+    if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
+        for (k, v) in hmap {
+            if let Some(s) = v.as_str().filter(|s| !is_masked_secret_placeholder(s)) {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn find_vault_profile_by_name<'a>(entries: &'a [Value], name: &str) -> Option<&'a Value> {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    entries.iter().find(|entry| {
+        let Some(obj) = entry.as_object() else {
+            return false;
+        };
+        obj.get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(needle))
+            || obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(needle))
+            || obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(needle))
+    })
+}

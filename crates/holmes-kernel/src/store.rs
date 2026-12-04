@@ -62,6 +62,18 @@ impl CaseStore {
         self.directory.join("workspace")
     }
 
+    pub fn vault_dir(&self) -> PathBuf {
+        self.directory.join("vault")
+    }
+
+    pub fn vault_auth_profiles_path(&self) -> PathBuf {
+        self.vault_dir().join("auth_profiles.json")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.directory.join("logs")
+    }
+
     fn lock_path(&self) -> PathBuf {
         self.directory.join(".lock")
     }
@@ -1330,6 +1342,66 @@ impl CaseStore {
         let card: EpisodicCard =
             MindPalaceStore::new(dir).resolve_card_for_case(&state.case_id, entry_id)?;
         self.append_latest(actor, actor_id, Event::EpisodicCardImported { card })
+    }
+
+    pub fn propagate_intel_taint(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        tainted_actor_id: Option<String>,
+        tainted_intent_id: Option<String>,
+        reason: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::IntelTaintPropagated {
+                actor_id: tainted_actor_id,
+                intent_id: tainted_intent_id,
+                reason: reason.into(),
+            },
+        )
+    }
+
+    pub fn calibrate_origin_baseline(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        origin: impl Into<String>,
+        status: u16,
+        body_len: u64,
+        body_contains: Option<String>,
+        note: Option<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OriginBaselineCalibrated {
+                origin: origin.into(),
+                status,
+                body_len,
+                body_contains,
+                note,
+            },
+        )
+    }
+
+    pub fn record_risk_coverage(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        entry: crate::model::RiskCoverageEntry,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(actor, actor_id, Event::RiskCoverageRecorded { entry })
+    }
+
+    pub fn import_traffic(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        entries: Vec<crate::model::ImportedTrafficSummary>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(actor, actor_id, Event::TrafficImported { entries })
     }
 }
 

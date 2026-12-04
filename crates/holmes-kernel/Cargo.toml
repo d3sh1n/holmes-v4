@@ -9,6 +9,7 @@ description = "Holmes v4 AI-native security research kernel: append-only evidenc
 blake3 = "1"
 fs2 = "0.4"
 libc = "0.2"
+regex = "1"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

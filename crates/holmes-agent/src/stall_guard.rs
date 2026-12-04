@@ -155,7 +155,10 @@ fn http_added_nothing(broker: &RuntimeBroker, content: &str) -> bool {
     };
     if matches!(
         observation.signal,
-        EndpointSignal::WafBlock | EndpointSignal::Soft404 | EndpointSignal::Denied
+        EndpointSignal::WafBlock
+            | EndpointSignal::Soft404
+            | EndpointSignal::Soft500
+            | EndpointSignal::Denied
     ) {
         return true;
     }

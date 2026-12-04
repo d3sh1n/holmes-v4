@@ -413,6 +413,7 @@ async fn multi_domain_verification_runner_promotes_verified_and_falsifies_fake_f
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -465,6 +466,7 @@ async fn multi_domain_verification_runner_promotes_verified_and_falsifies_fake_f
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -1292,6 +1294,7 @@ async fn verifier_replays_state_changing_requests_only_with_approval() {
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -2237,6 +2240,7 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -2330,6 +2334,7 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -2378,6 +2383,7 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -2811,6 +2817,7 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -2861,6 +2868,7 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -2911,6 +2919,7 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -3222,6 +3231,7 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -3305,6 +3315,7 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -3653,6 +3664,7 @@ async fn wave2_round3_plaintext_connect_smuggle_sms_unicode_xss_marker_and_opena
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -3823,6 +3835,7 @@ async fn issue_85_verifier_blocks_bac_error_status_and_ignored_path_id_while_ver
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -4118,6 +4131,7 @@ async fn issue_87_verifier_fail_closed_sentinel_error_diff_and_declaration_first
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -4675,6 +4689,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -5125,6 +5140,7 @@ async fn issue_89_error_diff_gate_b_no_conflict_wire_query_bytes_oob_inconclusiv
                     granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                     root_cause_key: None,
                     appends_to: None,
+                    base_severity_candidate: None,
                     instances: Vec::new(),
                 },
             )
@@ -6348,6 +6364,7 @@ async fn issue_90_web_intel_guard_transport_redirects_budget_and_exec_gate() {
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -7290,4 +7307,496 @@ fn issue_91_telemetry_rejects_failed_jira_login_and_flask_itsdangerous_csrf_cook
 
 fn rev_after_retry_expected(r: u64) -> u64 {
     r
+}
+
+#[tokio::test]
+async fn slice_a1_vault_isolation_legacy_migration_origin_pinning_intel_leak_guard_and_verifier_guards()
+ {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Origin A: echoes Authorization header so we verify vault credential injection!
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let origin_a = format!("http://{addr_a}");
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_a_srv = Arc::clone(&hits_a);
+    let srv_a = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener_a.accept().await else {
+                break;
+            };
+            let h = Arc::clone(&hits_a_srv);
+            tokio::spawn(async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let saw_auth = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("none")
+                    .trim()
+                    .to_string();
+                let body = format!("ORIGIN_A_OK|{saw_auth}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Origin B: distinct in-scope origin (`:port_b`) whose packet counter MUST stay 0 on cross-origin profile use!
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let origin_b = format!("http://{addr_b}");
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let hits_b_srv = Arc::clone(&hits_b);
+    let srv_b = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener_b.accept().await else {
+                break;
+            };
+            hits_b_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    // Intel standin server: counts packets so we verify vault secrets never leave the box!
+    let listener_intel = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let intel_addr = listener_intel.local_addr().unwrap();
+    let intel_standin = format!("http://{intel_addr}");
+    let intel_hits = Arc::new(AtomicUsize::new(0));
+    let intel_hits_srv = Arc::clone(&intel_hits);
+    let srv_intel = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener_intel.accept().await else {
+                break;
+            };
+            intel_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"vulns":[{"id":"GHSA-9999-8888-7777","summary":"Public advisory"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-vault-95");
+    let store = CaseStore::new(&case_dir);
+    let mut pol = BoundaryPolicy::authorized_assessment_default();
+    pol.web_intel = holmes_kernel::WebIntelPolicy {
+        enabled: true,
+        allow_local_exec_after_intel: false,
+        ..Default::default()
+    };
+    store
+        .open_case(
+            "case-vault-95",
+            "Verify #95 vault isolation, origin pinning, #94 scoped taint, and #84 verifier guards",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: origin_a.clone(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: origin_b.clone(),
+                    notes: None,
+                },
+            ],
+            pol,
+        )
+        .unwrap();
+
+    // 1. Seed legacy cleartext `workspace/auth_profiles.json` BEFORE initializing RuntimeBroker!
+    let ws_dir = store.workspace_dir();
+    fs::create_dir_all(&ws_dir).unwrap();
+    let legacy_cleartext = serde_json::json!([{
+        "id": "portal_user",
+        "role": "portal_user",
+        "allowed_origins": [origin_a.clone()],
+        "header_name": "Authorization",
+        "header_value": "Bearer S3cretVaultTok999",
+        "username": "alice@corp.test",
+        "secret": "MyVaultLoginPass777",
+        "verified": true,
+        "headers": {
+            "X-Tenant-Route": "acme-west"
+        }
+    }]);
+    fs::write(
+        ws_dir.join("auth_profiles.json"),
+        serde_json::to_vec_pretty(&legacy_cleartext).unwrap(),
+    )
+    .unwrap();
+
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    for host in ["api.osv.dev", "api.github.com", "services.nvd.nist.gov"] {
+        broker.set_web_intel_test_endpoint(host, &intel_standin);
+    }
+
+    // Verify `vault/auth_profiles.json` exists with 0700 / 0600 Unix permissions & holds real secrets!
+    let vault_path = store.vault_auth_profiles_path();
+    assert!(vault_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(store.vault_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "vault dir must be 0700, got {dir_mode:o}");
+        assert_eq!(
+            file_mode, 0o600,
+            "vault file must be 0600, got {file_mode:o}"
+        );
+    }
+    let raw_vault = fs::read_to_string(&vault_path).unwrap();
+    assert!(raw_vault.contains("S3cretVaultTok999") && raw_vault.contains("MyVaultLoginPass777"));
+
+    // Verify `fs_read("auth_profiles.json")` AND `exec_shell("cat auth_profiles.json")` see ZERO cleartext secrets!
+    let projected = broker.fs_read("auth_profiles.json", None, None).unwrap();
+    assert!(!projected.contains("S3cretVaultTok999"), "{projected}");
+    assert!(!projected.contains("MyVaultLoginPass777"), "{projected}");
+    assert!(!projected.contains("alice@corp.test"), "{projected}");
+    let proj_val: serde_json::Value = serde_json::from_str(&projected).unwrap();
+    assert_eq!(proj_val[0]["role"], "portal_user");
+    assert_eq!(proj_val[0]["auth_kind"], "bearer");
+    assert_eq!(proj_val[0]["has_login_credentials"], true);
+    assert_eq!(proj_val[0]["username_hint"], "al***@corp.test");
+    assert_eq!(proj_val[0]["headers"]["X-Tenant-Route"], "acme-west");
+
+    let sh_cat = broker
+        .exec_shell(
+            ActorRole::Worker,
+            "worker-clean",
+            ShellExecRequest {
+                command: "cat".into(),
+                args: vec!["auth_profiles.json".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: 5,
+                action_class: RiskActionClass::LocalAnalysis,
+                target: None,
+                intent_id: None,
+                session_slot: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!sh_cat.stdout_preview.contains("S3cretVaultTok999"));
+    assert!(!sh_cat.stdout_preview.contains("MyVaultLoginPass777"));
+
+    // Direct shell attempt to read `../vault/auth_profiles.json` MUST be strictly Denied!
+    let sh_escape = broker
+        .exec_shell(
+            ActorRole::Worker,
+            "worker-clean",
+            ShellExecRequest {
+                command: "cat".into(),
+                args: vec!["../vault/auth_profiles.json".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: 5,
+                action_class: RiskActionClass::LocalAnalysis,
+                target: None,
+                intent_id: None,
+                session_slot: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(sh_escape, RuntimeError::Denied(_)),
+        "{sh_escape:?}"
+    );
+
+    // 2. HTTP Origin Pinning: allowed on `origin_a`, strictly blocked with 0 packets sent on `origin_b`!
+    let ok_a = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-clean",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin_a}/api/me"),
+                auth_role: Some("portal_user".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        ok_a.body_preview.contains("Bearer S3cretVaultTok999"),
+        "Origin A must receive injected vault token: {}",
+        ok_a.body_preview
+    );
+
+    let cross_err = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-clean",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin_b}/api/me"),
+                auth_role: Some("portal_user".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cross_err, RuntimeError::Denied(ref m) if m.contains("Origin-Pinning") || m.contains("Origin Pinning")),
+        "{cross_err:?}"
+    );
+    assert_eq!(
+        hits_b.load(Ordering::SeqCst),
+        0,
+        "Cross-origin HTTP request must be blocked pre-flight with 0 network packets sent to origin_b!"
+    );
+
+    // 3. #90 + #95: Vault `secret` & `header_value` are blocked by `web_search` IntelGuard with 0 packets sent!
+    for leaked_q in ["MyVaultLoginPass777", "S3cretVaultTok999"] {
+        let leak_err = broker
+            .web_intel_free_key_search(
+                ActorRole::Worker,
+                "worker-1",
+                &StructuredIntelQuery {
+                    query: format!("pkg-{leaked_q} 1.0.0"),
+                    ecosystem: Some("PyPI".into()),
+                    package: Some(format!("pkg-{leaked_q}")),
+                    version: Some("1.0.0".into()),
+                    cve_id: None,
+                },
+                Some("intent-intel"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(leak_err, RuntimeError::Denied(_)), "{leak_err:?}");
+    }
+    assert_eq!(
+        intel_hits.load(Ordering::SeqCst),
+        0,
+        "IntelGuard must block vault secret exfiltration before opening any outbound socket!"
+    );
+
+    // 4. #94 Scoped Intel Exec Gate: `worker-1` on `intent-intel` ingests clean advisory -> blocked on shell_exec,
+    //    while `worker-2` on `intent-clean` remains 100% unblocked!
+    let clean_intel = broker
+        .web_intel_free_key_search(
+            ActorRole::Worker,
+            "worker-1",
+            &StructuredIntelQuery {
+                query: "Werkzeug 3.0.1".into(),
+                ecosystem: Some("PyPI".into()),
+                package: Some("Werkzeug".into()),
+                version: Some("3.0.1".into()),
+                cve_id: None,
+            },
+            Some("intent-intel"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(clean_intel.get("artifact_hash").is_some(), "{clean_intel}");
+
+    let w1_blocked = broker
+        .exec_shell(
+            ActorRole::Worker,
+            "worker-1",
+            ShellExecRequest {
+                command: "echo".into(),
+                args: vec!["blocked".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: 5,
+                action_class: RiskActionClass::LocalAnalysis,
+                target: None,
+                intent_id: Some("intent-intel".into()),
+                session_slot: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(w1_blocked, RuntimeError::Denied(ref m) if m.contains("allow_local_exec_after_intel")),
+        "{w1_blocked:?}"
+    );
+
+    let w2_ok = broker
+        .exec_shell(
+            ActorRole::Worker,
+            "worker-2",
+            ShellExecRequest {
+                command: "echo".into(),
+                args: vec!["worker2-unblocked".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: 5,
+                action_class: RiskActionClass::LocalAnalysis,
+                target: None,
+                intent_id: Some("intent-clean".into()),
+                session_slot: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(w2_ok.exit_code, Some(0));
+    assert!(w2_ok.stdout_preview.contains("worker2-unblocked"));
+
+    // 5. #84 Review #2 & #6 in RuntimeBroker:
+    //    - Instance verification on Candidate parent does NOT escalate severity;
+    //    - Instance verification on Verified Info parent with Critical instance clamps to +1 (Low);
+    //    - Background verification refuses live traffic when Case is Paused!
+    let spec_v = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("{origin_a}/check"),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("ORIGIN_A_OK".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-2",
+            Finding {
+                id: "f-rt-sev".into(),
+                title: "Info header issue".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Info,
+                cwe: None,
+                target: format!("{origin_a}/check"),
+                summary: "s".into(),
+                impact: "i".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [ok_a.artifact_hash.clone()].into(),
+                verification: spec_v.clone(),
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-2".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::OriginConfig,
+                root_cause_key: Some(format!("origin://{origin_a}#hdr-issue")),
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: vec![holmes_kernel::FindingInstance {
+                    id: "inst-crit-1".into(),
+                    location: format!("GET {origin_a}/check-1"),
+                    symptom: "crit claim".into(),
+                    artifact_hashes: [ok_a.artifact_hash.clone()].into(),
+                    verification: Some(spec_v.clone()),
+                    status: holmes_kernel::InstanceVerificationStatus::Unverified,
+                    severity_candidate: Some(SeverityCandidate::Critical),
+                    proposed_by: "worker-2".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+    // Candidate parent: verifying child instance MUST NOT escalate Candidate parent!
+    let r_inst1 = broker
+        .run_instance_verification("v-rt-1", None, "f-rt-sev", "inst-crit-1")
+        .await
+        .unwrap();
+    assert_eq!(r_inst1.outcome, VerificationOutcome::Verified);
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-rt-sev"].severity_candidate,
+        SeverityCandidate::Info
+    );
+
+    // Verify parent (`Info`), append second `Critical` instance, verify it -> clamps to `Low` (+1)!
+    broker
+        .run_verification("v-rt-1", None, "f-rt-sev")
+        .await
+        .unwrap();
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "worker-2",
+            "f-rt-sev",
+            holmes_kernel::FindingInstance {
+                id: "inst-crit-2".into(),
+                location: format!("GET {origin_a}/check-2"),
+                symptom: "crit claim 2".into(),
+                artifact_hashes: [ok_a.artifact_hash.clone()].into(),
+                verification: Some(spec_v),
+                status: holmes_kernel::InstanceVerificationStatus::Unverified,
+                severity_candidate: Some(SeverityCandidate::Critical),
+                proposed_by: "worker-2".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+    broker
+        .run_instance_verification("v-rt-2", None, "f-rt-sev", "inst-crit-2")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-rt-sev"].severity_candidate,
+        SeverityCandidate::Low,
+        "Verifier instance escalation on Info parent must clamp to +1 rank (Low)"
+    );
+
+    // Pause Case -> background verification refuses with 0 new network hits!
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .append_event(
+            rev,
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::Event::CasePaused {
+                reason: "operator pause".into(),
+            },
+        )
+        .unwrap();
+    let hits_before_pause_bg = hits_a.load(Ordering::SeqCst);
+    let bg_err = broker
+        .run_background_verification("v-bg", None, "f-rt-sev")
+        .await
+        .unwrap_err();
+    assert!(matches!(bg_err, RuntimeError::Denied(_)), "{bg_err:?}");
+    let bg_inst_err = broker
+        .run_background_instance_verification("v-bg", None, "f-rt-sev", "inst-crit-2")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bg_inst_err, RuntimeError::Denied(_)),
+        "{bg_inst_err:?}"
+    );
+    assert_eq!(hits_a.load(Ordering::SeqCst), hits_before_pause_bg);
+
+    srv_a.abort();
+    srv_b.abort();
+    srv_intel.abort();
 }

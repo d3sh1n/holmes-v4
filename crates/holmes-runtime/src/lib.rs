@@ -20,6 +20,7 @@ pub mod proxy;
 pub mod redaction;
 pub mod sandbox;
 pub mod telemetry;
+pub mod vault;
 pub mod web_fetch;
 pub mod web_intel;
 
@@ -47,6 +48,15 @@ pub use sandbox::{
 };
 pub use telemetry::{
     HttpTelemetryOutcome, detect_spa_soft_404, detect_waf_or_ratelimit, harvest_http_telemetry,
+    is_anonymous_or_failed_auth_response,
+};
+pub use vault::{
+    build_redacted_projection_array, delete_case_vault_role, ensure_case_vault_synced,
+    extract_profile_headers, extract_vault_secret_literals, find_vault_profile_by_name,
+    infer_role_tier, is_masked_secret_placeholder, json_contains_unmasked_auth_secrets,
+    merge_vault_profiles, normalize_origin_entry, normalize_vault_profiles_json,
+    persist_case_vault_and_projection, profile_allows_target_origin, read_vault_file_raw,
+    write_vault_file_atomic,
 };
 pub use web_fetch::{
     CrossHostRedirect, WebFetchRequest, WebFetchResponse, html_to_markdown, normalize_intel_url,

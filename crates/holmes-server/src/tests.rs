@@ -1302,7 +1302,17 @@ async fn asset_program_mounts_multiple_cases_and_shares_scope_vault_and_cognitio
     assert!(shared_snap.contains("pm-sso@v1"));
     assert!(shared_snap.contains("prim-jwt-leak"));
     assert!(shared_snap.contains("waf:sqli:gateway"));
-    assert!(shared_snap.contains("oa_sso=tok123"));
+    assert!(
+        shared_snap.contains("emp_a") && !shared_snap.contains("oa_sso=tok123"),
+        "LLM prompt context must contain redacted role metadata without cleartext cookies (#95): {shared_snap}"
+    );
+    assert!(
+        broker2
+            .read_vault_auth_profiles_raw()
+            .unwrap()
+            .contains("oa_sso=tok123"),
+        "Case 2 externalized vault must inherit Case 1 shared credentials (#95)"
+    );
 
     server.abort();
 }
@@ -1561,6 +1571,7 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -1625,6 +1636,7 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -2717,6 +2729,7 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -2765,6 +2778,7 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -3363,6 +3377,7 @@ async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_gua
                 granularity: holmes_kernel::FindingGranularity::EndpointLogic,
                 root_cause_key: None,
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -3822,6 +3837,7 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                     "origin://https://api.internal-corp.test:3333#cors-reflection".into(),
                 ),
                 appends_to: None,
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
@@ -4039,8 +4055,8 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 remediation: None,
                 hypothesis_id: None,
                 primitive_ids: BTreeSet::new(),
-                artifact_hashes: [ver_art.hash].into(),
-                verification: spec_root,
+                artifact_hashes: [ver_art.hash.clone()].into(),
+                verification: spec_root.clone(),
                 status: FindingStatus::Candidate,
                 proposed_by: "w4".into(),
                 proposed_at_revision: 0,
@@ -4051,10 +4067,42 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                     "origin://https://api.internal-corp.test:3333#cors-reflection".into(),
                 ),
                 appends_to: Some("f-root-cors".into()),
+                base_severity_candidate: None,
                 instances: Vec::new(),
             },
         )
         .unwrap();
+    // Review #4: unverified Candidate cannot be appended onto a Signed finding (`409 Conflict`).
+    let unverified_append = client
+        .post(format!(
+            "{base}/api/cases/case-report-84/findings/f-pending-append/confirm-append"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unverified_append.status().as_u16(), 409);
+
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "v-append",
+            holmes_kernel::VerificationReceipt {
+                id: "vr-pending-append".into(),
+                finding_id: "f-pending-append".into(),
+                verifier_id: "v-append".into(),
+                verifier_model: None,
+                verification_hash: Some(spec_root.canonical_hash()),
+                outcome: holmes_kernel::VerificationOutcome::Verified,
+                summary: "Verified /v1/teams CORS reflection".into(),
+                repair_hint: None,
+                artifact_hashes: [ver_art.hash].into(),
+                verified_at_ms: 1,
+            },
+        )
+        .unwrap();
+
     let confirm_resp: Value = client
         .post(format!(
             "{base}/api/cases/case-report-84/findings/f-pending-append/confirm-append"
@@ -4159,6 +4207,7 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
         granularity: holmes_kernel::FindingGranularity::EndpointLogic,
         root_cause_key: None,
         appends_to: None,
+        base_severity_candidate: None,
         instances: Vec::new(),
     };
 
@@ -4880,5 +4929,484 @@ async fn ignore_risk_program_inheritance_and_live_pending_approval_auto_drain() 
         .expect("DestructiveOp must auto-pass when ignore_risk_approvals is true");
     assert_eq!(ok_res.exit_code, Some(0));
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_nested_merge_and_mind_palace_verified_filter()
+ {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use holmes_kernel::{
+        ActorRole, CaseStore, Finding, FindingClass, FindingGranularity, FindingInstance,
+        FindingStatus, InstanceVerificationStatus, MindPalaceSearchQuery, MindPalaceStore,
+        SeverityCandidate, VerificationOutcome, VerificationReceipt, VerificationSpec,
+    };
+
+    // Mock target counting incoming connections so we prove 0 packets are sent on Signed instance `/verify`!
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_origin = format!("http://{target_addr}");
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_srv = Arc::clone(&target_hits);
+    let target_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = target_listener.accept().await else {
+                break;
+            };
+            target_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let mp_dir = state.mind_palace_dir();
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Create Case via REST & store Operator credentials via `/workspace/file` (`auth_profiles.json`).
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": "case-slice-a1-srv",
+                "objective": "Verify Slice A1 server redaction, vault, Signed 409, nested merge, and Mind Palace signals",
+                "targets": [{ "kind": "web_origin", "origin": target_origin.clone() }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-slice-a1-srv/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "auth_profiles.json",
+                "content": serde_json::to_string(&json!([{
+                    "role": "corp_admin",
+                    "allowed_origins": [target_origin.clone()],
+                    "header_name": "Cookie",
+                    "header_value": "corp_sid=VaultTopSecretToken_XYZ987",
+                    "secret": "VaultMasterPass_QWE456"
+                }])).unwrap()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Workspace read & `/trace` MUST return redacted projection, while `<case_dir>/vault/auth_profiles.json` holds secrets!
+    let ws_file: Value = client
+        .get(format!(
+            "{base}/api/cases/case-slice-a1-srv/workspace/file?path=auth_profiles.json"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_txt = ws_file["content"].as_str().unwrap();
+    assert!(ws_txt.contains("corp_admin") && !ws_txt.contains("VaultTopSecretToken_XYZ987"));
+    assert!(!ws_txt.contains("VaultMasterPass_QWE456"));
+
+    let trace_v: Value = client
+        .get(format!("{base}/api/cases/case-slice-a1-srv/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trace_auth = trace_v["auth_profiles"].as_str().unwrap();
+    assert!(
+        trace_auth.contains("corp_admin") && !trace_auth.contains("VaultTopSecretToken_XYZ987")
+    );
+
+    let store = CaseStore::new(temp.path().join("case-slice-a1-srv"));
+    assert!(
+        std::fs::read_to_string(store.vault_auth_profiles_path())
+            .unwrap()
+            .contains("VaultTopSecretToken_XYZ987")
+    );
+
+    // 2. Propose Finding + Verified & Unverified child instances containing ALL 6 `#84` Review #1 credential patterns + vault secret!
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "ev",
+            b"{\"ok\":true}",
+        )
+        .unwrap();
+    let mut spec_hdrs = BTreeMap::new();
+    spec_hdrs.insert("X-Quiz-Token".into(), "SpecQuizHeaderSecret_999".into());
+    let root_spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("{target_origin}/v1/root"),
+        headers: spec_hdrs,
+        body: Some("DB_PASSWORD=supersecret".into()),
+        expect_status: Some(200),
+        expect_body_contains: Some("ok".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    let root_spec_hash = root_spec.canonical_hash();
+    let inst_ver_spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("{target_origin}/v1/verified-item/42"),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("ok".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    let inst_ver_hash = inst_ver_spec.canonical_hash();
+    let rck = format!("origin://{target_origin}#cors-credentialed");
+
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w1",
+            Finding {
+                id: "f-a1-root".into(),
+                title: "Origin-wide CORS reflection".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-942".into()),
+                target: format!("{target_origin}/v1/root"),
+                summary: "Uses Basic auth and Bearer token with {\"author\":\"bob\",\"login_url\":\"https://sso.test/login\"}; leaked http://admin:S3cretUrlPass@10.0.0.5/x and postgres://dbu:PgPass99@10.0.0.5/db and redis://:RedisPass77@10.0.0.5:6379 plus VaultTopSecretToken_XYZ987".into(),
+                impact: "Exposed (password=hunter2), [api_key=secret123], AUTHORIZATION: Token sk_live_AbCdEfGhIj123456, X-Access-Token: tok_9876543210abcdef, AKIAIOSFODNN7EXAMPLE, ghp_1234567890abcdefghijklmnopqrstuv".into(),
+                remediation: Some("Rotate secret = \"value123456\", password = 'hunter222', DB_PASSWORD=supersecret, and VaultMasterPass_QWE456 immediately.".into()),
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: root_spec,
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some(rck.clone()),
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: vec![
+                    FindingInstance {
+                        id: "inst-ver-1".into(),
+                        location: format!("GET {target_origin}/v1/verified-item/42 (http://u:InstUrlPass88@10.0.0.5/p)"),
+                        symptom: "Leaked X-Quiz-Token: InstQuizSecret77 and ASIAIOSFODNN7EXAMPLE".into(),
+                        artifact_hashes: [art.hash.clone()].into(),
+                        verification: Some(inst_ver_spec.clone()),
+                        status: InstanceVerificationStatus::Unverified,
+                        severity_candidate: None,
+                        proposed_by: "w1".into(),
+                        proposed_at_revision: 0,
+                        verifications: Vec::new(),
+                    },
+                    FindingInstance {
+                        id: "inst-unver-2".into(),
+                        location: format!("GET {target_origin}/v1/unverified-rumor/99"),
+                        symptom: "Unverified rumor with [api_key=unverSecret55]".into(),
+                        artifact_hashes: [art.hash.clone()].into(),
+                        verification: Some(inst_ver_spec.clone()),
+                        status: InstanceVerificationStatus::Unverified,
+                        severity_candidate: None,
+                        proposed_by: "w2".into(),
+                        proposed_at_revision: 0,
+                        verifications: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "v1",
+            VerificationReceipt {
+                id: "vr-a1-root".into(),
+                finding_id: "f-a1-root".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(root_spec_hash),
+                outcome: VerificationOutcome::Verified,
+                summary: "Verified root".into(),
+                repair_hint: None,
+                artifact_hashes: [art.hash.clone()].into(),
+                verified_at_ms: 1,
+            },
+        )
+        .unwrap();
+    store
+        .verify_finding_instance(
+            ActorRole::Verifier,
+            "v1",
+            "f-a1-root",
+            "inst-ver-1",
+            VerificationReceipt {
+                id: "vr-a1-inst1".into(),
+                finding_id: "f-a1-root".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(inst_ver_hash),
+                outcome: VerificationOutcome::Verified,
+                summary: "Verified inst-ver-1".into(),
+                repair_hint: None,
+                artifact_hashes: [art.hash.clone()].into(),
+                verified_at_ms: 2,
+            },
+        )
+        .unwrap();
+
+    // Check default exports across MD, JSON, and SARIF: ZERO leaked secrets!
+    for fmt in ["md", "json", "sarif"] {
+        let body = client
+            .get(format!(
+                "{base}/api/cases/case-slice-a1-srv/report?format={fmt}"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for secret in [
+            "S3cretUrlPass",
+            "PgPass99",
+            "RedisPass77",
+            "VaultTopSecretToken_XYZ987",
+            "VaultMasterPass_QWE456",
+            "hunter2",
+            "secret123",
+            "sk_live_AbCdEfGhIj123456",
+            "tok_9876543210abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "ghp_1234567890abcdefghijklmnopqrstuv",
+            "value123456",
+            "hunter222",
+            "supersecret",
+            "SpecQuizHeaderSecret_999",
+            "InstUrlPass88",
+            "InstQuizSecret77",
+            "unverSecret55",
+        ] {
+            assert!(
+                !body.contains(secret),
+                "format={fmt} leaked `{secret}`:\n{body}"
+            );
+        }
+        assert!(
+            body.contains("Uses Basic auth and Bearer token"),
+            "format={fmt} over-redacted safe prose"
+        );
+    }
+
+    // 3. Sign `f-a1-root` -> Review #8: Mind Palace `signals` MUST include Verified `/v1/verified-item`
+    //    and MUST NOT include Unverified `/v1/unverified-rumor`!
+    let rev_sign = store.read_arc().unwrap().revision;
+    let sign_res: Value = client
+        .post(format!(
+            "{base}/api/cases/case-slice-a1-srv/findings/f-a1-root/sign"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": rev_sign,
+            "approved": true,
+            "reason": "Operator signoff"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sign_res["mind_palace_published"], json!(true));
+
+    let mp_store = MindPalaceStore::new(&mp_dir);
+    let mp_hits = mp_store
+        .search_for_case("case-slice-a1-srv", &MindPalaceSearchQuery::default())
+        .unwrap()
+        .hits;
+    assert_eq!(mp_hits.len(), 1);
+    let card: holmes_kernel::EpisodicCard = mp_store
+        .resolve_card_for_case("case-slice-a1-srv", &mp_hits[0].id)
+        .unwrap();
+    assert!(
+        card.signals.iter().any(|s| s.contains("/v1/verified-item")),
+        "Verified instance template missing from Mind Palace signals: {:?}",
+        card.signals
+    );
+    assert!(
+        !card.signals.iter().any(|s| s.contains("unverified-rumor")),
+        "Unverified instance leaked into Mind Palace signals: {:?}",
+        card.signals
+    );
+
+    // 4. Review #4: `POST .../instances/{inst_id}/verify` on Signed finding returns `409 Conflict`
+    //    pre-flight with ZERO network packets sent to `target_srv`!
+    let hits_before = target_hits.load(Ordering::SeqCst);
+    let signed_inst_verify = client
+        .post(format!(
+            "{base}/api/cases/case-slice-a1-srv/findings/f-a1-root/instances/inst-unver-2/verify"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_inst_verify.status().as_u16(), 409);
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        hits_before,
+        "Signed instance /verify must return 409 pre-flight without sending any network request!"
+    );
+
+    // 5. Review #3 & #4: `confirm-append` onto Signed finding preserves nested child instances once Verified!
+    let cand_spec = inst_ver_spec.clone();
+    let cand_spec_hash = cand_spec.canonical_hash();
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w3",
+            Finding {
+                id: "f-cand-with-nested".into(),
+                title: "CORS on /v1/billing".into(),
+                class: FindingClass::WebApi,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: None,
+                target: format!("{target_origin}/v1/billing"),
+                summary: "billing".into(),
+                impact: "read".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: cand_spec,
+                status: FindingStatus::Candidate,
+                proposed_by: "w3".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some(rck),
+                appends_to: Some("f-a1-root".into()),
+                base_severity_candidate: None,
+                instances: vec![FindingInstance {
+                    id: "inst-nested-child-1".into(),
+                    location: format!("GET {target_origin}/v1/billing/invoices"),
+                    symptom: "nested child".into(),
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verification: None,
+                    status: InstanceVerificationStatus::Unverified,
+                    severity_candidate: None,
+                    proposed_by: "w3".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+    // Unverified candidate -> 409 Conflict!
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/cases/case-slice-a1-srv/findings/f-cand-with-nested/confirm-append"
+            ))
+            .bearer_auth(&token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        409
+    );
+
+    // Verify candidate -> confirm-append succeeds (200) and preserves BOTH `merged-f-cand-with-nested` AND `inst-nested-child-1`!
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "v1",
+            VerificationReceipt {
+                id: "vr-cand-nested".into(),
+                finding_id: "f-cand-with-nested".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(cand_spec_hash),
+                outcome: VerificationOutcome::Verified,
+                summary: "Verified candidate".into(),
+                repair_hint: None,
+                artifact_hashes: [art.hash].into(),
+                verified_at_ms: 3,
+            },
+        )
+        .unwrap();
+    let confirm_ok = client
+        .post(format!(
+            "{base}/api/cases/case-slice-a1-srv/findings/f-cand-with-nested/confirm-append"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm_ok.status().as_u16(), 200);
+    let root_after = &store.read_arc().unwrap().findings["f-a1-root"];
+    // inst-ver-1 + inst-unver-2 + merged-f-cand-with-nested + inst-nested-child-1 = 4 instances!
+    assert_eq!(root_after.instances.len(), 4);
+    assert!(
+        root_after
+            .instances
+            .iter()
+            .any(|i| i.id == "inst-nested-child-1"),
+        "confirm-append must preserve nested child instances!"
+    );
+
+    target_srv.abort();
     server.abort();
 }

@@ -393,6 +393,7 @@ dependencies = [
  "blake3",
  "fs2",
  "libc",
+ "regex",
  "schemars",
  "serde",
  "serde_json",

@@ -27,9 +27,13 @@ use crate::model::{
     DiscoveredAsset, EndpointCoverageNode, EndpointObservation, EndpointSignal, ExecutionRecord,
     ExecutionStatus, Finding, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
     InstanceVerificationStatus, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
-    MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS, RiskActionClass, RiskTier, SandboxMode,
-    TargetSpec, VerificationOutcome, extract_single_finding_origin, is_static_asset_path,
-    is_valid_http_approval_pattern, validate_root_cause_key,
+    MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS,
+    MAX_RISK_COVERAGE_ENTRIES, OriginFaultSignature, RiskActionClass, RiskCoverageEntry,
+    RiskCoverageOutcome, RiskTier, SandboxMode, SeverityCandidate, TargetSpec, VerificationOutcome,
+    VerificationSpec, canonical_origin_dedup_key, endpoint_path_template,
+    extract_single_finding_origin, is_non_concrete_origin_target, is_static_asset_path,
+    is_valid_http_approval_pattern, normalize_web_origin_url, upsert_target_deduping_origin,
+    validate_root_cause_key,
 };
 use crate::{
     Error, MAX_CASE_FINDINGS, MAX_CASE_TARGETS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure,
@@ -114,6 +118,12 @@ pub struct CaseState {
     /// execution gate stay in force for the rest of the Case.
     #[serde(default)]
     pub has_ingested_external_intel: bool,
+    /// Intents that directly executed or consumed external web intelligence (`#94` Item 1).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub intel_tainted_intents: BTreeSet<String>,
+    /// Actor IDs that directly executed or consumed external web intelligence (`#94` Item 1).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub intel_tainted_actors: BTreeSet<String>,
     /// Artifacts produced by in-scope target measurement (folded at `ExecutionRecorded`).
     #[serde(default, skip_serializing)]
     pub target_measured_artifacts: BTreeSet<String>,
@@ -123,6 +133,16 @@ pub struct CaseState {
     /// Subset of `allowed_intel_fetch_urls` granted by a redirect. These never grant another hop.
     #[serde(default)]
     pub derived_intel_fetch_urls: BTreeSet<String>,
+
+    // --- #94 Item 9: Origin Fault / Soft-500 Baseline ---
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_fault_baselines: BTreeMap<String, Vec<OriginFaultSignature>>,
+    #[serde(default, skip_serializing)]
+    pub origin_5xx_clusters: BTreeMap<(String, u16, u64), BTreeSet<String>>,
+
+    // --- #95 Step 2: 2D Empirical Risk Coverage Ledger ---
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub risk_coverage: BTreeMap<String, RiskCoverageEntry>,
 
     // --- Risk Gate #1 ---
     pub approvals: BTreeMap<String, ApprovalRequest>,
@@ -176,9 +196,14 @@ impl Default for CaseState {
             web_searches_used: 0,
             web_fetches_used: 0,
             has_ingested_external_intel: false,
+            intel_tainted_intents: BTreeSet::new(),
+            intel_tainted_actors: BTreeSet::new(),
             target_measured_artifacts: BTreeSet::new(),
             allowed_intel_fetch_urls: BTreeSet::new(),
             derived_intel_fetch_urls: BTreeSet::new(),
+            origin_fault_baselines: BTreeMap::new(),
+            origin_5xx_clusters: BTreeMap::new(),
+            risk_coverage: BTreeMap::new(),
             approvals: BTreeMap::new(),
             chat_messages: Vec::new(),
             product_models: BTreeMap::new(),
@@ -260,6 +285,9 @@ impl CaseState {
                         | Event::FindingSigned { .. }
                         | Event::FindingCurated { .. }
                         | Event::FindingInstanceDetached { .. }
+                        | Event::RiskCoverageRecorded { .. }
+                        | Event::TrafficImported { .. }
+                        | Event::OriginBaselineCalibrated { .. }
                 );
             // A program rename reaches stopped Cases as well: its name is leak-guard data.
             let program_relink_on_stopped =
@@ -314,7 +342,7 @@ impl CaseState {
                         raw_target.validate()?;
                         raw_target.clone()
                     };
-                    map.insert(target.canonical_key(), target);
+                    upsert_target_deduping_origin(&mut map, target);
                 }
                 self.initialized = true;
                 self.case_id = case_id.clone();
@@ -393,11 +421,12 @@ impl CaseState {
                         raw_target.validate()?;
                         raw_target.clone()
                     };
-                    let key = target.canonical_key();
+                    let raw_key = target.canonical_key();
+                    let (eff_key, _) = upsert_target_deduping_origin(&mut next, target);
                     if !is_program_sync {
-                        self.suppressed_target_keys.remove(&key);
+                        self.suppressed_target_keys.remove(&raw_key);
+                        self.suppressed_target_keys.remove(&eff_key);
                     }
-                    next.insert(key, target);
                 }
                 ensure(
                     (is_replay || !next.is_empty()) && next.len() <= MAX_CASE_TARGETS,
@@ -413,9 +442,26 @@ impl CaseState {
                 } else {
                     asset.validate()?;
                 }
+                if let Some(dedup_orig) = canonical_origin_dedup_key(&stored.target)
+                    && matches!(stored.target, TargetSpec::HostPort { .. })
+                    && let Some(eq_web) = self
+                        .targets
+                        .values()
+                        .find(|ex| {
+                            matches!(ex, TargetSpec::WebOrigin { .. })
+                                && canonical_origin_dedup_key(ex).as_deref()
+                                    == Some(dedup_orig.as_str())
+                        })
+                        .cloned()
+                {
+                    stored.target = eq_web;
+                }
                 stored.discovered_by = entry.actor_id.clone();
                 stored.discovered_at_revision = entry.revision;
                 let key = stored.target.canonical_key();
+                let suppressed = self.suppressed_target_keys.contains(&key)
+                    || canonical_origin_dedup_key(&stored.target)
+                        .is_some_and(|dk| self.suppressed_target_keys.contains(&dk));
                 let excluded = self.is_target_excluded(&stored.target);
                 let covered_by_wildcard = stored.target.primary_host().is_some_and(|h| {
                     self.targets.values().any(|t| {
@@ -423,8 +469,13 @@ impl CaseState {
                             && t.matches_network(&h, None)
                     })
                 });
-                let can_insert =
-                    self.targets.contains_key(&key) || self.targets.len() < MAX_CASE_TARGETS;
+                let has_equiv_target = self.targets.contains_key(&key)
+                    || canonical_origin_dedup_key(&stored.target).is_some_and(|dk| {
+                        self.targets
+                            .values()
+                            .any(|ex| canonical_origin_dedup_key(ex).as_deref() == Some(&dk))
+                    });
+                let can_insert = has_equiv_target || self.targets.len() < MAX_CASE_TARGETS;
 
                 if excluded {
                     stored.status = AssetPromotionStatus::Rejected;
@@ -433,7 +484,7 @@ impl CaseState {
                     );
                 } else if stored.target.is_network_target()
                     && can_insert
-                    && !self.suppressed_target_keys.contains(&key)
+                    && !suppressed
                     && (covered_by_wildcard
                         || (self.policy.auto_promote_high_confidence_assets
                             && stored.confidence == AssetConfidence::High))
@@ -444,7 +495,9 @@ impl CaseState {
                     } else {
                         "auto-promoted: high-confidence OSINT attribution".into()
                     });
-                    self.targets.insert(key, stored.target.clone());
+                    let (_, eff_target) =
+                        upsert_target_deduping_origin(&mut self.targets, stored.target.clone());
+                    stored.target = eff_target;
                 } else {
                     stored.status = AssetPromotionStatus::Pending;
                     stored.decision_reason = None;
@@ -473,12 +526,21 @@ impl CaseState {
                     if !is_replay {
                         existing.target.validate()?;
                     }
+                    let has_equiv = self.targets.contains_key(&key)
+                        || canonical_origin_dedup_key(&existing.target).is_some_and(|dk| {
+                            self.targets
+                                .values()
+                                .any(|ex| canonical_origin_dedup_key(ex).as_deref() == Some(&dk))
+                        });
                     ensure(
-                        self.targets.contains_key(&key) || self.targets.len() < MAX_CASE_TARGETS,
+                        has_equiv || self.targets.len() < MAX_CASE_TARGETS,
                         "Case target limit (256) reached",
                     )?;
                     self.suppressed_target_keys.remove(&key);
-                    self.targets.insert(key, existing.target.clone());
+                    let (eff_key, eff_target) =
+                        upsert_target_deduping_origin(&mut self.targets, existing.target.clone());
+                    self.suppressed_target_keys.remove(&eff_key);
+                    existing.target = eff_target;
                     existing.status = AssetPromotionStatus::Promoted;
                     existing.decision_reason = Some(reason.clone());
                 } else {
@@ -600,7 +662,8 @@ impl CaseState {
                     } else {
                         "runtime"
                     };
-                    self.fold_endpoint_observation(observation, entry.revision, provenance);
+                    let classified_obs = self.classify_and_cluster_origin_fault(observation);
+                    self.fold_endpoint_observation(&classified_obs, entry.revision, provenance);
                 }
             }
 
@@ -621,7 +684,8 @@ impl CaseState {
                     observation.validate()?;
                 }
                 for observation in observations {
-                    self.fold_endpoint_observation(&observation, entry.revision, source);
+                    let classified = self.classify_and_cluster_origin_fault(observation);
+                    self.fold_endpoint_observation(&classified, entry.revision, source);
                 }
             }
 
@@ -1370,6 +1434,7 @@ impl CaseState {
                 stored.proposed_at_revision = entry.revision;
                 stored.verifications.clear();
                 stored.signoff = None;
+                stored.base_severity_candidate = Some(stored.severity_candidate);
                 for inst in &mut stored.instances {
                     inst.status = InstanceVerificationStatus::Unverified;
                     inst.verifications.clear();
@@ -1377,6 +1442,7 @@ impl CaseState {
                         inst.proposed_at_revision = entry.revision;
                     }
                 }
+                self.auto_record_finding_risk_coverage(&stored, &entry.actor_id, entry.revision);
                 self.findings.insert(stored.id.clone(), stored);
             }
 
@@ -1432,7 +1498,7 @@ impl CaseState {
                         primary_id != &patch.finding_id,
                         "finding cannot be merged into itself",
                     )?;
-                    let primary_status = self
+                    let primary_snapshot = self
                         .findings
                         .get(primary_id)
                         .ok_or_else(|| {
@@ -1440,7 +1506,8 @@ impl CaseState {
                                 "merge target finding '{primary_id}' does not exist"
                             ))
                         })?
-                        .status;
+                        .clone();
+                    let primary_status = primary_snapshot.status;
                     ensure(
                         primary_status != FindingStatus::Rejected,
                         format!("merge target finding '{primary_id}' is already Rejected"),
@@ -1497,26 +1564,33 @@ impl CaseState {
                         proposed_at_revision: existing.proposed_at_revision,
                         verifications: existing.verifications.clone(),
                     });
-                    if let Some(primary) = self.findings.get_mut(primary_id) {
-                        for h in dup_hashes
-                            .into_iter()
-                            .chain(patch.add_artifact_hashes.iter().cloned())
-                        {
-                            if primary.artifact_hashes.len() < crate::MAX_ARTIFACT_REFS {
-                                primary.artifact_hashes.insert(h);
-                            }
-                        }
-                        primary.primitive_ids.extend(dup_prims);
-                        primary
-                            .primitive_ids
-                            .extend(patch.add_primitive_ids.iter().cloned());
-                        if let Some(inst) = merged_inst
-                            && primary.instances.len() < MAX_FINDING_INSTANCES
-                            && !primary.instances.iter().any(|i| i.id == inst.id)
-                        {
-                            primary.instances.push(inst);
+
+                    // #84 Review #3: Preserve BOTH `merged_inst` AND all child `existing.instances`,
+                    // and reject merges that would exceed `MAX_FINDING_INSTANCES` (64) instead of dropping!
+                    let mut seen_ids: BTreeSet<String> = primary_snapshot
+                        .instances
+                        .iter()
+                        .map(|i| i.id.clone())
+                        .collect();
+                    let mut to_append: Vec<FindingInstance> = Vec::new();
+                    if let Some(inst) = merged_inst
+                        && seen_ids.insert(inst.id.clone())
+                    {
+                        to_append.push(inst);
+                    }
+                    for child_inst in &existing.instances {
+                        if seen_ids.insert(child_inst.id.clone()) {
+                            to_append.push(child_inst.clone());
                         }
                     }
+                    if !is_replay {
+                        ensure(
+                            primary_snapshot.instances.len() + to_append.len()
+                                <= MAX_FINDING_INSTANCES,
+                            "merging would exceed maximum limit of 64 finding instances",
+                        )?;
+                    }
+
                     let reason = patch
                         .archive_reason
                         .clone()
@@ -1526,6 +1600,32 @@ impl CaseState {
                         valid_text(&reason, MAX_SUMMARY_BYTES),
                         "archive_reason is invalid",
                     )?;
+
+                    if let Some(primary) = self.findings.get_mut(primary_id) {
+                        for h in dup_hashes
+                            .into_iter()
+                            .chain(patch.add_artifact_hashes.iter().cloned())
+                            .chain(
+                                existing
+                                    .instances
+                                    .iter()
+                                    .flat_map(|i| i.artifact_hashes.iter().cloned()),
+                            )
+                        {
+                            if primary.artifact_hashes.len() < crate::MAX_ARTIFACT_REFS {
+                                primary.artifact_hashes.insert(h);
+                            }
+                        }
+                        primary.primitive_ids.extend(dup_prims);
+                        primary
+                            .primitive_ids
+                            .extend(patch.add_primitive_ids.iter().cloned());
+                        for inst in to_append {
+                            if primary.instances.len() < MAX_FINDING_INSTANCES {
+                                primary.instances.push(inst);
+                            }
+                        }
+                    }
                     if let Some(dup) = self.findings.get_mut(&patch.finding_id) {
                         dup.status = FindingStatus::Rejected;
                         dup.appends_to = None;
@@ -1606,15 +1706,41 @@ impl CaseState {
                         }
                         validate_root_cause_key(key, Some(next_gran), single_orig.as_deref())?;
                     }
+                    // #84 Review #5: On a `Verified` finding, non-Operator actors may fill in a
+                    // missing `None -> Some` `root_cause_key` (with compatible `granularity`), but
+                    // can NEVER overwrite an existing `root_cause_key` or alter `granularity`!
                     if !is_replay
                         && entry.actor != ActorRole::Operator
                         && existing.status == FindingStatus::Verified
-                        && let Some(new_sev) = patch.severity_candidate
                     {
-                        ensure(
-                            new_sev == existing.severity_candidate,
-                            "cannot directly alter severity_candidate of an independently Verified finding via FindingCurated; escalate via FindingSeverityEscalated from a Verified instance or Operator review",
-                        )?;
+                        if existing.root_cause_key.is_some() {
+                            if let Some(new_gran) = patch.granularity {
+                                ensure(
+                                    new_gran == existing.granularity,
+                                    "cannot overwrite granularity of an independently Verified finding with an established root_cause_key",
+                                )?;
+                            }
+                            if let Some(ref new_rck) = patch.root_cause_key {
+                                ensure(
+                                    Some(new_rck.as_str()) == existing.root_cause_key.as_deref(),
+                                    "cannot overwrite root_cause_key of an independently Verified finding",
+                                )?;
+                            }
+                        } else if let Some(new_gran) = patch.granularity
+                            && new_gran != existing.granularity
+                        {
+                            ensure(
+                                existing.granularity == FindingGranularity::EndpointLogic
+                                    && patch.root_cause_key.is_some(),
+                                "cannot alter granularity of an independently Verified finding unless filling in its initial root_cause_key",
+                            )?;
+                        }
+                        if let Some(new_sev) = patch.severity_candidate {
+                            ensure(
+                                new_sev == existing.severity_candidate,
+                                "cannot directly alter severity_candidate of an independently Verified finding via FindingCurated; escalate via FindingSeverityEscalated from a Verified instance or Operator review",
+                            )?;
+                        }
                     }
                     if let Some(f) = self.findings.get_mut(&patch.finding_id) {
                         if let Some(ref t) = patch.title {
@@ -1625,6 +1751,7 @@ impl CaseState {
                         }
                         if let Some(sev) = patch.severity_candidate {
                             f.severity_candidate = sev;
+                            f.base_severity_candidate = Some(sev);
                         }
                         if let Some(ref cwe) = patch.cwe {
                             f.cwe = Some(cwe.clone());
@@ -1719,6 +1846,17 @@ impl CaseState {
                         }
                         VerificationOutcome::Inconclusive => {}
                     }
+                }
+                let finding_snap = finding.clone();
+                if matches!(
+                    finding_snap.status,
+                    FindingStatus::Verified | FindingStatus::Signed
+                ) {
+                    self.auto_record_finding_risk_coverage(
+                        &finding_snap,
+                        &entry.actor_id,
+                        entry.revision,
+                    );
                 }
             }
 
@@ -1903,8 +2041,11 @@ impl CaseState {
                 reason,
             } => {
                 ensure(
-                    matches!(entry.actor, ActorRole::Verifier | ActorRole::Operator),
-                    "only an independent Verifier or Operator may escalate finding severity",
+                    matches!(
+                        entry.actor,
+                        ActorRole::Verifier | ActorRole::Curator | ActorRole::Operator
+                    ),
+                    "only an independent Verifier, Curator, or Operator may escalate finding severity",
                 )?;
                 ensure(
                     valid_text(reason, MAX_SUMMARY_BYTES),
@@ -1924,6 +2065,14 @@ impl CaseState {
                     ));
                 }
                 if !is_replay {
+                    if finding.status == FindingStatus::Candidate
+                        && entry.actor != ActorRole::Operator
+                    {
+                        return Err(Error::Denied(
+                            "Candidate parent finding cannot be escalated by an instance before parent itself is Verified"
+                                .into(),
+                        ));
+                    }
                     ensure(
                         finding.severity_candidate == *from,
                         format!(
@@ -1935,6 +2084,15 @@ impl CaseState {
                         to.severity_rank() > finding.severity_candidate.severity_rank(),
                         "severity_candidate escalation must be strictly monotonic (only increase severity)",
                     )?;
+                    if entry.actor == ActorRole::Verifier {
+                        let base_sev = finding
+                            .base_severity_candidate
+                            .unwrap_or(finding.severity_candidate);
+                        ensure(
+                            to.severity_rank() <= base_sev.severity_rank().saturating_add(1),
+                            "Verifier severity escalation is capped at +1 severity rank above base parent severity",
+                        )?;
+                    }
                     let inst = finding
                         .instances
                         .iter()
@@ -1948,6 +2106,9 @@ impl CaseState {
                         inst.status == InstanceVerificationStatus::Verified,
                         "only an independently Verified instance may escalate parent finding severity",
                     )?;
+                }
+                if finding.base_severity_candidate.is_none() {
+                    finding.base_severity_candidate = Some(*from);
                 }
                 finding.severity_candidate = *to;
             }
@@ -2005,7 +2166,32 @@ impl CaseState {
                                 "unknown instance '{instance_id}' on finding '{finding_id}'"
                             ))
                         })?;
-                    parent.instances.remove(idx)
+                    let removed = parent.instances.remove(idx);
+                    // #84 Review #8: If parent's `severity_candidate` had been escalated above
+                    // `base_severity_candidate`, recompute from `base` + remaining `Verified` instances!
+                    if let Some(base_sev) = parent.base_severity_candidate
+                        && parent.severity_candidate.severity_rank() > base_sev.severity_rank()
+                    {
+                        let max_rem_verified_rank = if parent.status == FindingStatus::Candidate {
+                            0
+                        } else {
+                            parent
+                                .instances
+                                .iter()
+                                .filter(|i| i.status == InstanceVerificationStatus::Verified)
+                                .filter_map(|i| {
+                                    i.severity_candidate.map(SeverityCandidate::severity_rank)
+                                })
+                                .max()
+                                .unwrap_or(0)
+                        };
+                        let next_rank = base_sev
+                            .severity_rank()
+                            .max(max_rem_verified_rank)
+                            .min(parent.severity_candidate.severity_rank());
+                        parent.severity_candidate = SeverityCandidate::from_rank(next_rank);
+                    }
+                    removed
                 };
                 let detached_status = if inst.status == InstanceVerificationStatus::Verified
                     && !inst.verifications.is_empty()
@@ -2014,6 +2200,11 @@ impl CaseState {
                 } else {
                     FindingStatus::Candidate
                 };
+                let detached_sev = inst.severity_candidate.unwrap_or_else(|| {
+                    parent_snapshot
+                        .base_severity_candidate
+                        .unwrap_or(parent_snapshot.severity_candidate)
+                });
                 let detached = Finding {
                     id: new_finding_id.clone(),
                     title: clip_utf8_state(
@@ -2021,9 +2212,7 @@ impl CaseState {
                         256,
                     ),
                     class: parent_snapshot.class,
-                    severity_candidate: inst
-                        .severity_candidate
-                        .unwrap_or(parent_snapshot.severity_candidate),
+                    severity_candidate: detached_sev,
                     cwe: parent_snapshot.cwe.clone(),
                     target: inst.location,
                     summary: inst.symptom,
@@ -2042,6 +2231,7 @@ impl CaseState {
                     root_cause_key: None,
                     appends_to: None,
                     instances: Vec::new(),
+                    base_severity_candidate: Some(detached_sev),
                 };
                 self.findings.insert(detached.id.clone(), detached);
             }
@@ -2061,6 +2251,164 @@ impl CaseState {
             Event::EpisodicCardImported { card } => {
                 card.validate()?;
                 self.imported_cards.insert(card.id.clone(), card.clone());
+            }
+
+            Event::IntelTaintPropagated {
+                actor_id,
+                intent_id,
+                reason,
+            } => {
+                ensure(
+                    valid_text(reason, MAX_SUMMARY_BYTES),
+                    "intel taint reason is invalid",
+                )?;
+                self.has_ingested_external_intel = true;
+                if let Some(aid) = actor_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    ensure(valid_id(aid), "intel_tainted actor_id is invalid")?;
+                    self.intel_tainted_actors.insert(aid.to_string());
+                }
+                if let Some(iid) = intent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ensure(valid_id(iid), "intel_tainted intent_id is invalid")?;
+                    self.intel_tainted_intents.insert(iid.to_string());
+                }
+            }
+
+            Event::OriginBaselineCalibrated {
+                origin,
+                status,
+                body_len,
+                body_contains,
+                note,
+            } => {
+                let norm_origin = match normalize_web_origin_url(origin) {
+                    Some(o) => o,
+                    None if is_replay => origin.trim().to_string(),
+                    None => {
+                        return Err(Error::Denied(
+                            "origin_baseline_calibrated requires a valid bare http(s) origin"
+                                .into(),
+                        ));
+                    }
+                };
+                if !is_replay {
+                    ensure(
+                        (400..=599).contains(status),
+                        "origin_baseline_calibrated status must be in 400..=599",
+                    )?;
+                    if let Some(bc) = body_contains {
+                        ensure(
+                            bc.len() <= MAX_SUMMARY_BYTES,
+                            "origin_baseline_calibrated body_contains exceeds 512 bytes",
+                        )?;
+                    }
+                    if let Some(n) = note {
+                        ensure(
+                            n.len() <= MAX_SUMMARY_BYTES,
+                            "origin_baseline_calibrated note exceeds 512 bytes",
+                        )?;
+                    }
+                }
+                let fp = body_contains
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("calibrated:{status}:{body_len}"));
+                let sigs = self
+                    .origin_fault_baselines
+                    .entry(norm_origin.clone())
+                    .or_default();
+                if let Some(existing) = sigs
+                    .iter_mut()
+                    .find(|s| s.status == *status && s.body_len == *body_len)
+                {
+                    existing.body_fingerprint = fp;
+                    existing.calibrated_by_ai = entry.actor != ActorRole::Operator;
+                    if note.is_some() {
+                        existing.note = note.clone();
+                    }
+                } else if sigs.len() < 32 {
+                    sigs.push(OriginFaultSignature {
+                        origin: norm_origin,
+                        status: *status,
+                        body_len: *body_len,
+                        body_fingerprint: fp,
+                        sample_paths: BTreeSet::new(),
+                        calibrated_by_ai: entry.actor != ActorRole::Operator,
+                        note: note.clone(),
+                    });
+                }
+            }
+
+            Event::RiskCoverageRecorded { entry: cov } => {
+                if !is_replay {
+                    cov.validate()?;
+                } else {
+                    ensure(
+                        !cov.surface_key.trim().is_empty() && !cov.risk_area.trim().is_empty(),
+                        "risk_coverage surface_key and risk_area are required",
+                    )?;
+                }
+                for h in &cov.artifact_hashes {
+                    ensure(
+                        self.artifacts.contains_key(h),
+                        format!("risk_coverage cites unregistered artifact '{h}'"),
+                    )?;
+                }
+                if !is_replay && entry.actor != ActorRole::Operator {
+                    if matches!(
+                        cov.outcome,
+                        RiskCoverageOutcome::NoIssueObserved | RiskCoverageOutcome::RuledOut
+                    ) {
+                        ensure(
+                            !cov.reason.trim().is_empty(),
+                            "NoIssueObserved and RuledOut require a non-empty reason",
+                        )?;
+                        ensure(
+                            cov.artifact_hashes
+                                .iter()
+                                .any(|h| self.is_target_measured_artifact(h)),
+                            "NoIssueObserved and RuledOut require at least one target-measured artifact_hash",
+                        )?;
+                    }
+                }
+                let key = cov.canonical_key();
+                if !is_replay && !self.risk_coverage.contains_key(&key) {
+                    ensure(
+                        self.risk_coverage.len() < MAX_RISK_COVERAGE_ENTRIES,
+                        "Case risk_coverage limit (2048) reached",
+                    )?;
+                }
+                let mut stored = cov.clone();
+                stored.surface_key = stored.surface_key.trim().to_string();
+                stored.risk_area = stored.risk_area.trim().to_ascii_lowercase();
+                if stored.recorded_by.trim().is_empty() {
+                    stored.recorded_by = entry.actor_id.clone();
+                }
+                stored.updated_at_revision = entry.revision;
+                self.risk_coverage.insert(key, stored);
+            }
+
+            Event::TrafficImported { entries } => {
+                ensure(
+                    !entries.is_empty() && entries.len() <= MAX_IMPORTED_TRAFFIC_ENTRIES,
+                    "traffic_imported must carry between 1 and 500 entries",
+                )?;
+                if !is_replay {
+                    for item in entries {
+                        item.validate()?;
+                    }
+                }
+                for item in entries {
+                    let obs = item.to_endpoint_observation(entry.actor, entry.timestamp_ms);
+                    if obs.validate().is_ok() {
+                        self.fold_endpoint_observation(&obs, entry.revision, "traffic_import");
+                    }
+                }
             }
         }
 
@@ -2250,6 +2598,9 @@ impl CaseState {
     /// approval again unless the Operator accepted that risk explicitly.
     pub fn evaluate_risk(&self, class: RiskActionClass, pattern_key: Option<&str>) -> RiskTier {
         let tier = self.policy.evaluate_risk(class, pattern_key);
+        if self.policy.ignore_risk_approvals {
+            return tier;
+        }
         if tier == RiskTier::Auto
             && self.has_ingested_external_intel
             && !self.policy.web_intel.allow_auto_write_after_intel
@@ -2264,12 +2615,55 @@ impl CaseState {
         }
     }
 
+    /// True when `(actor_id, intent_id)` has directly ingested or been tainted by external web intel (`#94` Item 1).
+    pub fn is_context_intel_tainted(&self, actor_id: &str, intent_id: Option<&str>) -> bool {
+        let actor_hit =
+            !actor_id.trim().is_empty() && self.intel_tainted_actors.contains(actor_id.trim());
+        let intent_hit = intent_id
+            .map(str::trim)
+            .is_some_and(|iid| !iid.is_empty() && self.intel_tainted_intents.contains(iid));
+        if actor_hit || intent_hit {
+            return true;
+        }
+        // Fallback when `has_ingested_external_intel` was set synthetically without per-actor tracking.
+        self.has_ingested_external_intel
+            && self.intel_tainted_actors.is_empty()
+            && self.intel_tainted_intents.is_empty()
+    }
+
+    /// Scoped `#90` / `#94` host-side execution gate: blocks `shell_exec` / `crystallize_tool` ONLY
+    /// for actors or intents tainted by external web intel, leaving independent Swarm Workers on
+    /// untainted intents unblocked!
+    pub fn web_intel_exec_gate_active_for(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        intent_id: Option<&str>,
+    ) -> bool {
+        if actor == ActorRole::Operator
+            || self.policy.web_intel.allow_local_exec_after_intel
+            || self.policy.ignore_risk_approvals
+            || !self.is_context_intel_tainted(actor_id, intent_id)
+        {
+            return false;
+        }
+        match self.policy.sandbox {
+            SandboxMode::LocalWorkspace => true,
+            SandboxMode::Docker {
+                network_enabled, ..
+            } => network_enabled,
+        }
+    }
+
     /// True while the `#90` host-side execution gate is in force: external intel has been
     /// ingested and the sandbox can reach the network from the Operator's own machine (a
     /// `LocalWorkspace`, or a Docker sandbox with networking on), so untrusted PoC code must
     /// not run there without an explicit risk acceptance.
     pub fn web_intel_exec_gate_active(&self) -> bool {
-        if !self.has_ingested_external_intel || self.policy.web_intel.allow_local_exec_after_intel {
+        if !self.has_ingested_external_intel
+            || self.policy.web_intel.allow_local_exec_after_intel
+            || self.policy.ignore_risk_approvals
+        {
             return false;
         }
         match self.policy.sandbox {
@@ -2286,8 +2680,157 @@ impl CaseState {
             .is_some_and(|key| self.derived_intel_fetch_urls.contains(&key))
     }
 
-    /// Fold the `#90` intel counters, target-evidence index and fetch permissions carried by
-    /// one execution record. Derived from the ledger only: no in-memory state is involved.
+    /// True when `(origin, status, body_len)` hits a calibrated or auto-clustered uniform fault
+    /// signature (`OriginResponseBaseline` / `Soft500`, `#94` Item 9).
+    pub fn matches_origin_fault_baseline(&self, origin: &str, status: u16, body_len: u64) -> bool {
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        self.origin_fault_baselines
+            .get(&norm_origin)
+            .is_some_and(|sigs| {
+                sigs.iter()
+                    .any(|s| s.status == status && (s.body_len == 0 || s.body_len == body_len))
+            })
+    }
+
+    fn classify_and_cluster_origin_fault(
+        &mut self,
+        obs: &EndpointObservation,
+    ) -> EndpointObservation {
+        let Some(status) = obs.status else {
+            return obs.clone();
+        };
+        if status < 500 {
+            return obs.clone();
+        }
+        let norm_origin =
+            normalize_web_origin_url(&obs.origin).unwrap_or_else(|| obs.origin.trim().to_string());
+        if obs.on_wire && obs.body_len > 0 {
+            let cluster_key = (norm_origin.clone(), status, obs.body_len);
+            if self.origin_5xx_clusters.contains_key(&cluster_key)
+                || self.origin_5xx_clusters.len() < 512
+            {
+                let paths = self.origin_5xx_clusters.entry(cluster_key).or_default();
+                if paths.len() < 16 {
+                    paths.insert(obs.path.clone());
+                }
+                if paths.len() >= 3 {
+                    let sample_copy = paths.clone();
+                    let sigs = self
+                        .origin_fault_baselines
+                        .entry(norm_origin.clone())
+                        .or_default();
+                    if let Some(existing_sig) = sigs
+                        .iter_mut()
+                        .find(|s| s.status == status && s.body_len == obs.body_len)
+                    {
+                        for sp in sample_copy {
+                            if existing_sig.sample_paths.len() < 16 {
+                                existing_sig.sample_paths.insert(sp);
+                            }
+                        }
+                    } else if sigs.len() < 32 {
+                        sigs.push(OriginFaultSignature {
+                            origin: norm_origin.clone(),
+                            status,
+                            body_len: obs.body_len,
+                            body_fingerprint: format!("auto:{status}:{}", obs.body_len),
+                            sample_paths: sample_copy,
+                            calibrated_by_ai: false,
+                            note: Some(format!(
+                                "Auto-clustered uniform HTTP {status} ({}B) across >=3 distinct paths",
+                                obs.body_len
+                            )),
+                        });
+                    }
+                    // Retroactively upgrade matching `ServerError` observations on the same origin.
+                    for node in self.endpoints.values_mut() {
+                        if node.origin == norm_origin {
+                            for mc in node.methods.values_mut() {
+                                for vc in mc.vectors.values_mut() {
+                                    for ro in vc.roles.values_mut() {
+                                        if ro.status == Some(status)
+                                            && ro.last_body_len == obs.body_len
+                                            && ro.signal == EndpointSignal::ServerError
+                                        {
+                                            ro.signal = EndpointSignal::Soft500;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.matches_origin_fault_baseline(&norm_origin, status, obs.body_len)
+            && !matches!(
+                obs.signal,
+                EndpointSignal::Denied | EndpointSignal::WafBlock
+            )
+        {
+            let mut next = obs.clone();
+            next.signal = EndpointSignal::Soft500;
+            return next;
+        }
+        obs.clone()
+    }
+
+    fn auto_record_finding_risk_coverage(
+        &mut self,
+        finding: &Finding,
+        actor_id: &str,
+        revision: u64,
+    ) {
+        if is_non_concrete_origin_target(&finding.target) {
+            return;
+        }
+        let surface_opt: Option<String> = if finding.granularity
+            != FindingGranularity::EndpointLogic
+            && let Some(ref rck) = finding.root_cause_key
+            && let Some((url_part, _)) = rck.split_once('#')
+        {
+            Some(url_part.to_string())
+        } else if let VerificationSpec::HttpReplay { method, url, .. } = &finding.verification
+            && let Ok(parsed) = url::Url::parse(url)
+            && let Some(orig) = normalize_web_origin_url(url)
+        {
+            Some(format!(
+                "{} {orig}{}",
+                method.trim().to_ascii_uppercase(),
+                endpoint_path_template(parsed.path())
+            ))
+        } else {
+            extract_single_finding_origin(finding)
+        };
+        let Some(surface_key) = surface_opt.filter(|s| valid_text(s, 256) && !s.contains('#'))
+        else {
+            return;
+        };
+        let risk_area = serde_json::to_value(finding.class)
+            .ok()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "custom".into());
+        let cov = RiskCoverageEntry {
+            surface_key,
+            risk_area,
+            outcome: RiskCoverageOutcome::Reported,
+            reason: clip_utf8_state(&finding.title, MAX_SUMMARY_BYTES),
+            artifact_hashes: finding.artifact_hashes.iter().take(8).cloned().collect(),
+            finding_id: Some(finding.id.clone()),
+            recorded_by: actor_id.to_string(),
+            updated_at_revision: revision,
+        };
+        let key = cov.canonical_key();
+        if self.risk_coverage.contains_key(&key)
+            || self.risk_coverage.len() < MAX_RISK_COVERAGE_ENTRIES
+        {
+            self.risk_coverage.insert(key, cov);
+        }
+    }
+
+    /// Fold the `#90` / `#94` intel counters, scoped taint sets, proxy-correlated target-evidence
+    /// index, and fetch permissions carried by one execution record.
     fn fold_intel_execution(&mut self, record: &ExecutionRecord, actor: ActorRole) {
         let is_intel_tool = matches!(
             record.tool.as_str(),
@@ -2305,6 +2848,18 @@ impl CaseState {
             }
             if is_intel_tool {
                 self.has_ingested_external_intel = true;
+                let aid = record.actor_id.trim();
+                if !aid.is_empty() {
+                    self.intel_tainted_actors.insert(aid.to_string());
+                }
+                if let Some(iid) = record
+                    .intent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.intel_tainted_intents.insert(iid.to_string());
+                }
             }
             let in_scope = record
                 .target
@@ -2313,6 +2868,62 @@ impl CaseState {
             if in_scope && is_target_measurement_tool(&record.tool, actor) {
                 self.target_measured_artifacts
                     .extend(record.artifact_hashes.iter().cloned());
+                // If a `proxy_http` / `proxy_connect` record arrives during or right after an
+                // active `shell_exec` / `run_crystallized_tool`, correlate its artifacts cleanly!
+                if matches!(record.tool.as_str(), "proxy_http" | "proxy_connect") {
+                    let p_start = record.started_at_ms;
+                    let p_end = record.finished_at_ms.unwrap_or(record.started_at_ms);
+                    let correlated_hashes: Vec<String> = self
+                        .executions
+                        .values()
+                        .filter(|ex| {
+                            ex.id != record.id
+                                && ex.status == ExecutionStatus::Succeeded
+                                && matches!(
+                                    ex.tool.as_str(),
+                                    "shell_exec" | "run_crystallized_tool"
+                                )
+                                && {
+                                    let win_s = ex.started_at_ms.saturating_sub(500);
+                                    let win_e = ex
+                                        .finished_at_ms
+                                        .unwrap_or(ex.started_at_ms)
+                                        .saturating_add(500);
+                                    p_start <= win_e && p_end >= win_s
+                                }
+                        })
+                        .flat_map(|ex| ex.artifact_hashes.iter().cloned())
+                        .collect();
+                    self.target_measured_artifacts.extend(correlated_hashes);
+                }
+            } else if matches!(record.tool.as_str(), "shell_exec" | "run_crystallized_tool") {
+                let win_start = record.started_at_ms.saturating_sub(500);
+                let win_end = record
+                    .finished_at_ms
+                    .unwrap_or(record.started_at_ms)
+                    .saturating_add(500);
+                let has_proxy_correlation = self.executions.values().any(|ex| {
+                    ex.id != record.id
+                        && ex.status == ExecutionStatus::Succeeded
+                        && matches!(ex.tool.as_str(), "proxy_http" | "proxy_connect")
+                        && ex
+                            .target
+                            .as_deref()
+                            .is_some_and(|t| self.execution_target_in_scope(t))
+                        && {
+                            let p_start = ex.started_at_ms;
+                            let p_end = ex.finished_at_ms.unwrap_or(ex.started_at_ms);
+                            p_start <= win_end && p_end >= win_start
+                        }
+                });
+                if (in_scope
+                    && !self
+                        .is_context_intel_tainted(&record.actor_id, record.intent_id.as_deref()))
+                    || has_proxy_correlation
+                {
+                    self.target_measured_artifacts
+                        .extend(record.artifact_hashes.iter().cloned());
+                }
             }
             if let Some(usage) = &record.intel_usage {
                 for url in &usage.derived_allowed_urls {

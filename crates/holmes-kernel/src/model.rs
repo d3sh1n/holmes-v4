@@ -1096,6 +1096,12 @@ pub struct BoundaryPolicy {
     /// Off unless the Operator opts in; missing on ledgers written before it existed.
     #[serde(default)]
     pub web_intel: WebIntelPolicy,
+    /// Operator risk-acceptance override: when `true`, automatically passes every Risk Gate #1
+    /// tier (including `ExploitDelivery`, `DestructiveOp`, `NetworkWrite`, `CredentialUse`,
+    /// Verifier non-idempotent replays, and `#90` post-intel fallbacks), while STILL strictly
+    /// enforcing authorized target Scope (`OutOfScopeEgress` = `Deny`) and explicit `deny_rules`.
+    #[serde(default)]
+    pub ignore_risk_approvals: bool,
 }
 
 fn default_max_workers() -> u32 {
@@ -1324,6 +1330,7 @@ impl Default for BoundaryPolicy {
             upstream_proxy: None,
             deny_rules: Vec::new(),
             web_intel: WebIntelPolicy::default(),
+            ignore_risk_approvals: false,
         }
     }
 }
@@ -1583,6 +1590,12 @@ impl BoundaryPolicy {
     /// Resolve effective risk tier for an action class and optional pattern key
     /// (e.g. `POST https://app.test/api/orders`).
     pub fn evaluate_risk(&self, class: RiskActionClass, pattern_key: Option<&str>) -> RiskTier {
+        if self.ignore_risk_approvals {
+            return match class {
+                RiskActionClass::OutOfScopeEgress => RiskTier::Deny,
+                _ => RiskTier::Auto,
+            };
+        }
         let base = self.risk_rules.get(&class).copied().unwrap_or(match class {
             RiskActionClass::LocalAnalysis
             | RiskActionClass::OsintQuery
@@ -1728,6 +1741,8 @@ pub enum EndpointSignal {
     ServerError,
     /// 200 with an SPA catch-all HTML shell (not a real endpoint response).
     Soft404,
+    /// Uniform 5xx application fault baseline across >=3 distinct paths (`#94` Item 9).
+    Soft500,
     /// WAF / rate-limit block page.
     WafBlock,
     /// Never sent: scope, policy, or an operator ban refused it.
@@ -1954,6 +1969,7 @@ impl EndpointCoverageNode {
                         EndpointSignal::Denied
                             | EndpointSignal::Discovered
                             | EndpointSignal::Soft404
+                            | EndpointSignal::Soft500
                             | EndpointSignal::TransportError
                     )
                 })
@@ -2883,6 +2899,16 @@ impl SeverityCandidate {
             Self::Critical => 5,
         }
     }
+
+    pub fn from_rank(rank: u8) -> Self {
+        match rank {
+            0 | 1 => Self::Info,
+            2 => Self::Low,
+            3 => Self::Medium,
+            4 => Self::High,
+            _ => Self::Critical,
+        }
+    }
 }
 
 /// Root-cause remediation granularity under the Single-Fix Principle (`#84`).
@@ -3061,6 +3087,10 @@ pub struct Finding {
     pub appends_to: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instances: Vec<FindingInstance>,
+    /// Pre-escalation parent `severity_candidate` so `FindingInstanceDetached` can accurately
+    /// recompute severity when an escalating child instance is detached (`#84` Review #8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_severity_candidate: Option<SeverityCandidate>,
 }
 
 impl Finding {
@@ -4033,4 +4063,313 @@ pub fn substitute_fallback_random_sentinel_url(
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// #94 Item 8: Equivalent `WebOrigin` / `HostPort` Canonical Dedup Key
+// ---------------------------------------------------------------------------
+
+/// Maps equivalent `WebOrigin` and HTTP/HTTPS `HostPort` targets to a shared normalized
+/// Web Origin string (`#94` Item 8):
+/// - `WebOrigin("https://foo.com")` and `HostPort { host: "foo.com", port: Some(443) }` -> `"https://foo.com"`
+/// - `WebOrigin("http://foo.com")` and `HostPort { host: "foo.com", port: Some(80) }` -> `"http://foo.com"`
+pub fn canonical_origin_dedup_key(target: &TargetSpec) -> Option<String> {
+    match target {
+        TargetSpec::WebOrigin { origin, .. } => normalize_web_origin_url(origin),
+        TargetSpec::HostPort {
+            host,
+            port,
+            protocol,
+        } => {
+            let clean_host = host.trim().trim_matches(['[', ']']);
+            if clean_host.is_empty() {
+                return None;
+            }
+            let url_host = if clean_host.contains(':') {
+                format!("[{clean_host}]")
+            } else {
+                clean_host.to_string()
+            };
+            let proto_lc = protocol
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match (port, proto_lc.as_str()) {
+                (Some(443), "" | "https" | "http" | "tls" | "ssl" | "tcp") => {
+                    normalize_web_origin_url(&format!("https://{url_host}"))
+                }
+                (Some(80), "" | "http" | "tcp") => {
+                    normalize_web_origin_url(&format!("http://{url_host}"))
+                }
+                (Some(p), "https" | "tls" | "ssl") if *p > 0 => {
+                    normalize_web_origin_url(&format!("https://{url_host}:{p}"))
+                }
+                (Some(p), "http") if *p > 0 => {
+                    normalize_web_origin_url(&format!("http://{url_host}:{p}"))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Insert `incoming` into `targets` while deduplicating equivalent `WebOrigin` and `HostPort`
+/// representations (`https://host` == `host:443`, `http://host` == `host:80`) and auto-coercing
+/// `HostPort` into `WebOrigin` when an equivalent `WebOrigin` already exists (`#94` Item 8).
+pub fn upsert_target_deduping_origin(
+    targets: &mut BTreeMap<String, TargetSpec>,
+    incoming: TargetSpec,
+) -> (String, TargetSpec) {
+    if let Some(dedup_origin) = canonical_origin_dedup_key(&incoming) {
+        let matching_existing: Option<(String, TargetSpec)> = targets
+            .iter()
+            .find(|(_, ex)| {
+                canonical_origin_dedup_key(ex).as_deref() == Some(dedup_origin.as_str())
+            })
+            .map(|(k, v)| (k.clone(), v.clone()));
+
+        if let Some((ex_key, ex_spec)) = matching_existing {
+            match (&ex_spec, &incoming) {
+                (TargetSpec::WebOrigin { .. }, TargetSpec::HostPort { .. }) => {
+                    // Coerce incoming `HostPort` (`host:443` / `host:80`) into existing `WebOrigin`.
+                    return (ex_key, ex_spec);
+                }
+                (TargetSpec::HostPort { .. }, TargetSpec::WebOrigin { .. }) => {
+                    // Upgrade existing `HostPort` entry in-place to the richer `WebOrigin`.
+                    targets.remove(&ex_key);
+                    let new_key = incoming.canonical_key();
+                    targets.insert(new_key.clone(), incoming.clone());
+                    return (new_key, incoming);
+                }
+                (TargetSpec::WebOrigin { .. }, TargetSpec::WebOrigin { .. })
+                    if ex_key != incoming.canonical_key() =>
+                {
+                    // E.g. `https://foo.com:443` vs `https://foo.com`: keep normalized key.
+                    targets.remove(&ex_key);
+                    let norm_spec = TargetSpec::WebOrigin {
+                        origin: dedup_origin.clone(),
+                        notes: match incoming {
+                            TargetSpec::WebOrigin { notes, .. } => notes,
+                            _ => None,
+                        },
+                    };
+                    let new_key = norm_spec.canonical_key();
+                    targets.insert(new_key.clone(), norm_spec.clone());
+                    return (new_key, norm_spec);
+                }
+                _ => {}
+            }
+        }
+    }
+    let key = incoming.canonical_key();
+    targets.insert(key.clone(), incoming.clone());
+    (key, incoming)
+}
+
+// ---------------------------------------------------------------------------
+// #94 Item 9: Origin Response Baseline (`OriginFaultSignature`)
+// ---------------------------------------------------------------------------
+
+/// Calibrated or auto-clustered uniform 5xx/fault baseline on a Web Origin (`#94` Item 9).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct OriginFaultSignature {
+    pub origin: String,
+    pub status: u16,
+    pub body_len: u64,
+    pub body_fingerprint: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sample_paths: BTreeSet<String>,
+    #[serde(default)]
+    pub calibrated_by_ai: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// #95 Step 2 & Step 3: 2D Empirical Risk Coverage Ledger & Traffic Import
+// ---------------------------------------------------------------------------
+
+/// Maximum unique `{surface_key}#{risk_area}` entries in `CaseState.risk_coverage`.
+pub const MAX_RISK_COVERAGE_ENTRIES: usize = 2048;
+/// Maximum `ImportedTrafficSummary` entries in a single `Event::TrafficImported`.
+pub const MAX_IMPORTED_TRAFFIC_ENTRIES: usize = 500;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskCoverageOutcome {
+    Reported,
+    NoIssueObserved,
+    RuledOut,
+    NotApplicable,
+    NeedsFollowUp,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct RiskCoverageEntry {
+    pub surface_key: String,
+    pub risk_area: String,
+    pub outcome: RiskCoverageOutcome,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub artifact_hashes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
+    #[serde(default)]
+    pub recorded_by: String,
+    #[serde(default)]
+    pub updated_at_revision: u64,
+}
+
+impl RiskCoverageEntry {
+    pub fn canonical_key(&self) -> String {
+        format!(
+            "{}#{}",
+            self.surface_key.trim(),
+            self.risk_area.trim().to_ascii_lowercase()
+        )
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            valid_text(&self.surface_key, 256) && !self.surface_key.contains('#'),
+            "risk_coverage surface_key must be 1..=256 bytes without '#'",
+        )?;
+        let area = self.risk_area.trim();
+        ensure(
+            !area.is_empty()
+                && area.len() <= 96
+                && area
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')),
+            "risk_coverage risk_area must be 1..=96 ASCII [A-Za-z0-9_.:-] chars",
+        )?;
+        ensure(
+            self.reason.len() <= MAX_SUMMARY_BYTES,
+            "risk_coverage reason exceeds 512 bytes",
+        )?;
+        ensure(
+            self.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
+            "risk_coverage artifact_hashes exceed maximum limit of 64",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "risk_coverage artifact hash is malformed")?;
+        }
+        if let Some(ref fid) = self.finding_id {
+            ensure(valid_id(fid), "risk_coverage finding_id is invalid")?;
+        }
+        Ok(())
+    }
+}
+
+/// Summary of an operator-imported HTTP exchange (HAR / Burp / proxy capture, `#95` Step 3).
+/// Folded into `CaseState.endpoints` with `on_wire = false` so imported routes/methods/vectors
+/// guide exploration without faking runtime `on_wire` measurements or `target_measured_artifacts`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ImportedTrafficSummary {
+    pub method: String,
+    pub origin: String,
+    pub path: String,
+    #[serde(default)]
+    pub path_template: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub vector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub body_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+}
+
+impl ImportedTrafficSummary {
+    pub fn validate(&self) -> Result<()> {
+        let method_up = self.method.trim().to_ascii_uppercase();
+        ensure(
+            method_up == EndpointCoverageNode::DISCOVERED_METHOD
+                || matches!(
+                    method_up.as_str(),
+                    "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+                ),
+            "imported traffic method is unsupported",
+        )?;
+        ensure(
+            normalize_web_origin_url(&self.origin).is_some(),
+            "imported traffic origin must be a valid bare http(s) origin",
+        )?;
+        ensure(
+            self.path.starts_with('/') && self.path.len() <= 512,
+            "imported traffic path must start with '/' and be <= 512 bytes",
+        )?;
+        ensure(
+            self.path_template.len() <= 512
+                && self.role.len() <= 64
+                && self.vector.len() <= 128
+                && self.status.is_none_or(|s| s <= 599),
+            "imported traffic fields exceed bounds",
+        )?;
+        if let Some(ref ct) = self.content_type {
+            ensure(ct.len() <= 128, "imported traffic content_type is too long")?;
+        }
+        if let Some(ref lbl) = self.source_label {
+            ensure(
+                lbl.len() <= 128,
+                "imported traffic source_label is too long",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn to_endpoint_observation(
+        &self,
+        actor: ActorRole,
+        timestamp_ms: u64,
+    ) -> EndpointObservation {
+        let method_up = self.method.trim().to_ascii_uppercase();
+        let norm_origin = normalize_web_origin_url(&self.origin)
+            .unwrap_or_else(|| self.origin.trim().to_string());
+        let path_tmpl = if self.path_template.trim().is_empty() {
+            endpoint_path_template(&self.path)
+        } else {
+            self.path_template.trim().to_string()
+        };
+        let role = if self.role.trim().is_empty() {
+            "imported".to_string()
+        } else {
+            self.role.trim().to_string()
+        };
+        let is_placeholder = method_up == EndpointCoverageNode::DISCOVERED_METHOD;
+        let (eff_status, signal) = if is_placeholder || self.status.is_none() {
+            (None, EndpointSignal::Discovered)
+        } else {
+            (
+                self.status,
+                EndpointSignal::classify(self.status, false, false),
+            )
+        };
+        EndpointObservation {
+            method: method_up,
+            origin: norm_origin,
+            path: self.path.clone(),
+            path_template: path_tmpl,
+            role,
+            vector: self.vector.trim().to_string(),
+            status: eff_status,
+            signal,
+            content_type: self.content_type.clone(),
+            body_len: self.body_len,
+            actor,
+            execution_id: None,
+            artifact_hash: None,
+            intent_id: None,
+            on_wire: false,
+            observed_at_ms: timestamp_ms,
+        }
+    }
 }

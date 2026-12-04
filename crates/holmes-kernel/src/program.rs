@@ -84,6 +84,9 @@ pub struct AssetProgram {
     /// policy is authoritative once it exists.
     #[serde(default)]
     pub web_intel: WebIntelPolicy,
+    /// Default risk-approval bypass inherited by new Cases under this program.
+    #[serde(default)]
+    pub ignore_risk_approvals: bool,
     #[serde(default)]
     pub discovered_assets: BTreeMap<String, DiscoveredAsset>,
     #[serde(default)]
@@ -117,6 +120,8 @@ pub struct AssetProgramOverview {
     pub active_missions_count: usize,
     pub findings_total: usize,
     pub findings_verified: usize,
+    #[serde(default)]
+    pub ignore_risk_approvals: bool,
     pub updated_at_ms: u64,
 }
 
@@ -158,6 +163,7 @@ impl AssetProgram {
             active_missions_count,
             findings_total,
             findings_verified,
+            ignore_risk_approvals: self.ignore_risk_approvals,
             updated_at_ms: self.updated_at_ms,
         }
     }
@@ -654,6 +660,30 @@ impl AssetProgramStore {
         osint_allowed_hosts: Option<Vec<String>>,
         web_intel: Option<WebIntelPolicy>,
     ) -> Result<AssetProgram> {
+        self.create_new_with_risk(
+            id,
+            name,
+            description,
+            targets,
+            auto_promote_high_confidence_assets,
+            osint_allowed_hosts,
+            web_intel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_new_with_risk(
+        &self,
+        id: &str,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        targets: Vec<TargetSpec>,
+        auto_promote_high_confidence_assets: Option<bool>,
+        osint_allowed_hosts: Option<Vec<String>>,
+        web_intel: Option<WebIntelPolicy>,
+        ignore_risk_approvals: Option<bool>,
+    ) -> Result<AssetProgram> {
         ensure(
             valid_id(id) && !id.starts_with('.'),
             "program_id is invalid",
@@ -696,6 +726,7 @@ impl AssetProgramStore {
             auto_promote_high_confidence_assets,
             osint_allowed_hosts,
             web_intel,
+            ignore_risk_approvals,
         )
     }
 
@@ -709,6 +740,30 @@ impl AssetProgramStore {
         auto_promote_high_confidence_assets: Option<bool>,
         osint_allowed_hosts: Option<Vec<String>>,
         web_intel: Option<WebIntelPolicy>,
+    ) -> Result<AssetProgram> {
+        self.create_or_update_with_risk(
+            id,
+            name,
+            description,
+            targets,
+            auto_promote_high_confidence_assets,
+            osint_allowed_hosts,
+            web_intel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_or_update_with_risk(
+        &self,
+        id: &str,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        targets: Vec<TargetSpec>,
+        auto_promote_high_confidence_assets: Option<bool>,
+        osint_allowed_hosts: Option<Vec<String>>,
+        web_intel: Option<WebIntelPolicy>,
+        ignore_risk_approvals: Option<bool>,
     ) -> Result<AssetProgram> {
         ensure(
             valid_id(id) && !id.starts_with('.'),
@@ -738,6 +793,7 @@ impl AssetProgramStore {
             auto_promote_high_confidence_assets,
             osint_allowed_hosts,
             web_intel,
+            ignore_risk_approvals,
         )
     }
 
@@ -751,6 +807,7 @@ impl AssetProgramStore {
         auto_promote_high_confidence_assets: Option<bool>,
         osint_allowed_hosts: Option<Vec<String>>,
         web_intel: Option<WebIntelPolicy>,
+        ignore_risk_approvals: Option<bool>,
     ) -> Result<AssetProgram> {
         ensure(!name.trim().is_empty(), "program name is required")?;
         let now = unix_millis();
@@ -769,6 +826,7 @@ impl AssetProgramStore {
                 auto_promote_high_confidence_assets: false,
                 osint_allowed_hosts: default_osint_allowed_hosts(),
                 web_intel: WebIntelPolicy::default(),
+                ignore_risk_approvals: false,
                 discovered_assets: BTreeMap::new(),
                 product_models: BTreeMap::new(),
                 invariants: BTreeMap::new(),
@@ -792,16 +850,26 @@ impl AssetProgramStore {
             web_intel.validate()?;
             prog.web_intel = web_intel;
         }
+        if let Some(ignore_risk) = ignore_risk_approvals {
+            prog.ignore_risk_approvals = ignore_risk;
+        }
         for raw_t in targets {
             let t = raw_t.normalize_user_input();
             t.validate()?;
-            let key = t.canonical_key();
+            let raw_key = t.canonical_key();
+            let has_equiv = prog.targets.contains_key(&raw_key)
+                || crate::model::canonical_origin_dedup_key(&t).is_some_and(|dk| {
+                    prog.targets.values().any(|ex| {
+                        crate::model::canonical_origin_dedup_key(ex).as_deref() == Some(&dk)
+                    })
+                });
             ensure(
-                prog.targets.contains_key(&key) || prog.targets.len() < MAX_CASE_TARGETS,
+                has_equiv || prog.targets.len() < MAX_CASE_TARGETS,
                 "AssetProgram target limit (256) reached",
             )?;
-            prog.suppressed_target_keys.remove(&key);
-            prog.targets.insert(key, t);
+            prog.suppressed_target_keys.remove(&raw_key);
+            let (eff_key, _) = crate::model::upsert_target_deduping_origin(&mut prog.targets, t);
+            prog.suppressed_target_keys.remove(&eff_key);
         }
         ensure(
             !prog.targets.is_empty(),
@@ -831,13 +899,20 @@ impl AssetProgramStore {
         for raw_t in add {
             let t = raw_t.normalize_user_input();
             t.validate()?;
-            let key = t.canonical_key();
+            let raw_key = t.canonical_key();
+            let has_equiv = prog.targets.contains_key(&raw_key)
+                || crate::model::canonical_origin_dedup_key(&t).is_some_and(|dk| {
+                    prog.targets.values().any(|ex| {
+                        crate::model::canonical_origin_dedup_key(ex).as_deref() == Some(&dk)
+                    })
+                });
             ensure(
-                prog.targets.contains_key(&key) || prog.targets.len() < MAX_CASE_TARGETS,
+                has_equiv || prog.targets.len() < MAX_CASE_TARGETS,
                 "AssetProgram target limit (256) reached",
             )?;
-            prog.suppressed_target_keys.remove(&key);
-            prog.targets.insert(key, t);
+            prog.suppressed_target_keys.remove(&raw_key);
+            let (eff_key, _) = crate::model::upsert_target_deduping_origin(&mut prog.targets, t);
+            prog.suppressed_target_keys.remove(&eff_key);
         }
         ensure(
             !prog.targets.is_empty(),
@@ -868,18 +943,27 @@ impl AssetProgramStore {
             .map(|a| (a.target.clone(), a.target.canonical_key()))
             .ok_or_else(|| Error::Denied(format!("unknown asset '{asset_id}'")))?;
         if approve {
+            let has_equiv = prog.targets.contains_key(&target_key.1)
+                || crate::model::canonical_origin_dedup_key(&target_key.0).is_some_and(|dk| {
+                    prog.targets.values().any(|ex| {
+                        crate::model::canonical_origin_dedup_key(ex).as_deref() == Some(&dk)
+                    })
+                });
             ensure(
-                prog.targets.contains_key(&target_key.1) || prog.targets.len() < MAX_CASE_TARGETS,
+                has_equiv || prog.targets.len() < MAX_CASE_TARGETS,
                 "AssetProgram target limit (256) reached",
             )?;
-            if let Some(asset) = prog.discovered_assets.get_mut(asset_id) {
-                asset.status = AssetPromotionStatus::Promoted;
-                asset.decision_reason = Some(reason);
-            }
             prog.rejected_asset_ids.remove(asset_id);
             prog.promoted_asset_ids.insert(asset_id.to_string());
             prog.suppressed_target_keys.remove(&target_key.1);
-            prog.targets.insert(target_key.1, target_key.0);
+            let (eff_key, eff_target) =
+                crate::model::upsert_target_deduping_origin(&mut prog.targets, target_key.0);
+            prog.suppressed_target_keys.remove(&eff_key);
+            if let Some(asset) = prog.discovered_assets.get_mut(asset_id) {
+                asset.target = eff_target;
+                asset.status = AssetPromotionStatus::Promoted;
+                asset.decision_reason = Some(reason);
+            }
         } else {
             if let Some(asset) = prog.discovered_assets.get_mut(asset_id) {
                 asset.status = AssetPromotionStatus::Rejected;
@@ -925,6 +1009,7 @@ impl AssetProgramStore {
                         .auto_promote_high_confidence_assets,
                     osint_allowed_hosts: state.policy.osint_allowed_hosts.clone(),
                     web_intel: state.policy.web_intel.clone(),
+                    ignore_risk_approvals: state.policy.ignore_risk_approvals,
                     discovered_assets: BTreeMap::new(),
                     product_models: BTreeMap::new(),
                     invariants: BTreeMap::new(),
@@ -950,12 +1035,29 @@ impl AssetProgramStore {
             })
         };
         for (k, t) in &state.targets {
-            if !prog.targets.contains_key(k)
+            let has_equiv = prog.targets.contains_key(k)
+                || crate::model::canonical_origin_dedup_key(t).is_some_and(|dk| {
+                    prog.targets.values().any(|ex| {
+                        crate::model::canonical_origin_dedup_key(ex).as_deref() == Some(&dk)
+                    })
+                });
+            if !has_equiv
                 && !prog.suppressed_target_keys.contains(k)
                 && !is_excluded_in_prog(t, &prog.targets)
                 && prog.targets.len() < MAX_CASE_TARGETS
             {
-                prog.targets.insert(k.clone(), t.clone());
+                crate::model::upsert_target_deduping_origin(&mut prog.targets, t.clone());
+                changed = true;
+            } else if matches!(t, TargetSpec::WebOrigin { .. })
+                && let Some(dk) = crate::model::canonical_origin_dedup_key(t)
+                && prog.targets.values().any(|ex| {
+                    matches!(ex, TargetSpec::HostPort { .. })
+                        && crate::model::canonical_origin_dedup_key(ex).as_deref() == Some(&dk)
+                })
+                && !prog.suppressed_target_keys.contains(k)
+                && !is_excluded_in_prog(t, &prog.targets)
+            {
+                crate::model::upsert_target_deduping_origin(&mut prog.targets, t.clone());
                 changed = true;
             }
         }

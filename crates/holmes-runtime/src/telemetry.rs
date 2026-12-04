@@ -526,7 +526,7 @@ pub(crate) fn is_genuine_auth_jwt(token: &str) -> bool {
 /// Filter out HTTP responses that explicitly indicate an unauthenticated / failed login state
 /// even when the server returns `200 OK` or `302` alongside a container `Set-Cookie: JSESSIONID=...`
 /// (`#91` Item 1).
-pub(crate) fn is_anonymous_or_failed_auth_response(
+pub fn is_anonymous_or_failed_auth_response(
     status: u16,
     headers: &BTreeMap<String, String>,
     body_preview: &str,

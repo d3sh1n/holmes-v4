@@ -60,7 +60,7 @@ pub struct UsageSnapshot {
 }
 
 #[derive(Default)]
-struct UsageTracker {
+pub(crate) struct UsageTracker {
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
     llm_calls: AtomicU64,
@@ -333,38 +333,53 @@ fn sync_and_load_program_context(
         );
     }
 
-    let ws_dir = broker.store().workspace_dir();
-    let ws_auth = ws_dir.join("auth_profiles.json");
+    let local_vault = broker.read_vault_auth_profiles_raw();
     let mut shared_auth = prog_store.read_shared_file(program_id, "auth_profiles.json");
     if shared_auth
         .as_deref()
         .map(str::trim)
         .unwrap_or("")
         .is_empty()
-        && let Ok(local_auth) = std::fs::read_to_string(&ws_auth)
-        && !local_auth.trim().is_empty()
+        && let Some(ref lv) = local_vault
+        && !lv.trim().is_empty()
     {
-        let _ = prog_store.write_shared_file(program_id, "auth_profiles.json", &local_auth);
-        shared_auth = Some(local_auth);
+        let _ = prog_store.write_shared_file(program_id, "auth_profiles.json", lv);
+        shared_auth = Some(lv.clone());
     } else if let Some(ref sa) = shared_auth
         && !sa.trim().is_empty()
-        && !ws_auth.exists()
+        && local_vault.is_none()
     {
-        let _ = std::fs::create_dir_all(&ws_dir);
-        let _ = std::fs::write(&ws_auth, sa.as_bytes());
+        let _ = broker.write_vault_auth_profiles(ActorRole::Runtime, "program-sync", sa, false);
     }
 
     let shared_recon = include_shared_recon
         .then(|| prog_store.read_shared_file(program_id, "RECON_STATE.md"))
         .flatten();
-    let auth_for_prompt = include_shared_auth
-        .then_some(shared_auth.as_deref())
-        .flatten();
+    let redacted_auth_for_prompt = if include_shared_auth {
+        broker
+            .fs_read("auth_profiles.json", None, None)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                shared_auth
+                    .as_deref()
+                    .and_then(|sa| serde_json::from_str::<serde_json::Value>(sa).ok())
+                    .and_then(|v| holmes_runtime::normalize_vault_profiles_json(&v).ok())
+                    .and_then(|entries| {
+                        serde_json::to_string_pretty(
+                            &holmes_runtime::build_redacted_projection_array(&entries),
+                        )
+                        .ok()
+                    })
+            })
+    } else {
+        None
+    };
     Some(prog.format_shared_cognition_prompt(
         Some(&state.case_id),
         &state.focus_targets,
         shared_recon.as_deref(),
-        auth_for_prompt,
+        redacted_auth_for_prompt.as_deref(),
     ))
 }
 
@@ -1300,20 +1315,34 @@ pub fn ensure_origin_baseline_intents(broker: &RuntimeBroker) -> usize {
         !focus_set.is_empty() && state.targets.keys().any(|k| focus_set.contains(k.as_str()));
 
     let mut seeded = 0usize;
+    let mut seen_origins: BTreeSet<String> = BTreeSet::new();
     for (key, target) in &state.targets {
         if has_focus_filter && !focus_set.contains(key.as_str()) {
             continue;
         }
-        let TargetSpec::WebOrigin { origin, .. } = target else {
+        let Some(norm_orig) = holmes_kernel::canonical_origin_dedup_key(target) else {
             continue;
         };
-        let Some(norm_orig) = holmes_kernel::normalize_web_origin_url(origin) else {
+        if !seen_origins.insert(norm_orig.clone()) {
             continue;
-        };
+        }
         let covered = state.intents.values().any(|i| {
             i.target.as_deref() == Some(key.as_str())
+                || i.target.as_deref() == Some(norm_orig.as_str())
                 || i.target.as_deref().is_some_and(|t| {
                     holmes_kernel::extract_target_web_origins(t).contains(&norm_orig)
+                        || holmes_kernel::canonical_origin_dedup_key(
+                            &TargetSpec::Organization {
+                                id: "probe".into(),
+                                name: t.trim().to_string(),
+                                aliases: Vec::new(),
+                                icp_or_asn: None,
+                                notes: None,
+                            }
+                            .normalize_user_input(),
+                        )
+                        .as_deref()
+                            == Some(norm_orig.as_str())
                 })
         });
         if covered {
@@ -1887,6 +1916,7 @@ async fn run_lead_loop(
                         let ver_label_bg = config.models.verifier_model_label.clone();
                         let usage_bg = Arc::clone(&usage);
                         let claimed_cid = (!case_id_now.is_empty()).then_some(case_id_now);
+                        let ver_inflight_bg = Arc::clone(&verifier_inflight);
                         tokio::spawn(async move {
                             let _ = run_curator_pass_internal(
                                 broker_bg,
@@ -1898,6 +1928,8 @@ async fn run_lead_loop(
                                 Some(usage_bg),
                                 true,
                                 claimed_cid,
+                                false,
+                                Some(ver_inflight_bg),
                             )
                             .await;
                         });
@@ -4375,16 +4407,32 @@ fn spawn_independent_verifier(
     finding_id: String,
     inflight: Option<Arc<AtomicUsize>>,
 ) {
+    let is_active = broker
+        .store()
+        .read_arc()
+        .ok()
+        .is_some_and(|s| s.operational_state == CaseOperationalState::Active);
+    if !is_active {
+        return;
+    }
     tokio::spawn(async move {
         let _guard = inflight.as_ref().map(InFlightGuard::acquire);
+        let still_active = broker
+            .store()
+            .read_arc()
+            .ok()
+            .is_some_and(|s| s.operational_state == CaseOperationalState::Active);
+        if !still_active {
+            return;
+        }
         let verifier_id = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
         if let Some((fid, iid)) = finding_id.split_once('#') {
             let _ = broker
-                .run_instance_verification(&verifier_id, verifier_model, fid, iid)
+                .run_background_instance_verification(&verifier_id, verifier_model, fid, iid)
                 .await;
         } else {
             let _ = broker
-                .run_verification(&verifier_id, verifier_model, &finding_id)
+                .run_background_verification(&verifier_id, verifier_model, &finding_id)
                 .await;
         }
     });
@@ -4392,21 +4440,14 @@ fn spawn_independent_verifier(
 
 const MAX_AUTO_CURATOR_RUNS_PER_MISSION: usize = 6;
 
-fn should_trigger_auto_curator(
-    state: &holmes_kernel::CaseState,
-    last_curated_finding_rev: u64,
-) -> Option<u64> {
-    if state.operational_state != CaseOperationalState::Active {
-        return None;
-    }
-    let any_ready_or_claimed_intent = state.intents.values().any(|i| {
-        i.status == IntentStatus::Claimed
-            || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
-    });
-    if any_ready_or_claimed_intent {
-        return None;
-    }
-    let max_proposal_rev = state
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CuratorWatermark {
+    pub last_curated_finding_rev: u64,
+    pub runs_done: usize,
+}
+
+pub(crate) fn max_case_finding_or_instance_rev(state: &holmes_kernel::CaseState) -> u64 {
+    state
         .findings
         .values()
         .filter(|f| f.status != holmes_kernel::FindingStatus::Rejected)
@@ -4420,7 +4461,38 @@ fn should_trigger_auto_curator(
             f.proposed_at_revision.max(max_inst_rev)
         })
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+pub fn load_curator_watermark(logs_dir: &std::path::Path) -> Option<CuratorWatermark> {
+    let path = logs_dir.join("curator_watermark.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<CuratorWatermark>(&raw).ok()
+}
+
+pub fn save_curator_watermark(logs_dir: &std::path::Path, wm: &CuratorWatermark) {
+    if std::fs::create_dir_all(logs_dir).is_ok()
+        && let Ok(bytes) = serde_json::to_vec_pretty(wm)
+    {
+        let _ = std::fs::write(logs_dir.join("curator_watermark.json"), bytes);
+    }
+}
+
+pub(crate) fn should_trigger_auto_curator(
+    state: &holmes_kernel::CaseState,
+    last_curated_finding_rev: u64,
+) -> Option<u64> {
+    if state.operational_state != CaseOperationalState::Active {
+        return None;
+    }
+    let any_ready_or_claimed_intent = state.intents.values().any(|i| {
+        i.status == IntentStatus::Claimed
+            || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
+    });
+    if any_ready_or_claimed_intent {
+        return None;
+    }
+    let max_proposal_rev = max_case_finding_or_instance_rev(state);
     if max_proposal_rev == 0 || max_proposal_rev <= last_curated_finding_rev {
         return None;
     }
@@ -4447,10 +4519,13 @@ fn should_trigger_auto_curator(
         {
             has_falsified_candidate = true;
         }
-        if f.instances
-            .iter()
-            .any(|inst| inst.status == holmes_kernel::InstanceVerificationStatus::NeedsRepair)
-        {
+        if f.instances.iter().any(|inst| {
+            matches!(
+                inst.status,
+                holmes_kernel::InstanceVerificationStatus::NeedsRepair
+                    | holmes_kernel::InstanceVerificationStatus::Falsified
+            )
+        }) {
             has_falsified_candidate = true;
         }
         if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
@@ -4472,13 +4547,26 @@ async fn run_managed_auto_curator(
     worker_inflight: Arc<AtomicUsize>,
     verifier_inflight: Arc<AtomicUsize>,
 ) {
-    let mut last_curated_finding_rev = broker
-        .store()
-        .read_arc()
-        .ok()
-        .and_then(|s| s.findings.values().map(|f| f.proposed_at_revision).max())
-        .unwrap_or(0);
-    let mut runs_done = 0usize;
+    let logs_dir = broker.store().logs_dir();
+    let (mut last_curated_finding_rev, mut runs_done) =
+        if let Some(wm) = load_curator_watermark(&logs_dir) {
+            (wm.last_curated_finding_rev, wm.runs_done)
+        } else {
+            let init_rev = broker
+                .store()
+                .read_arc()
+                .ok()
+                .map(|s| max_case_finding_or_instance_rev(&s))
+                .unwrap_or(0);
+            save_curator_watermark(
+                &logs_dir,
+                &CuratorWatermark {
+                    last_curated_finding_rev: init_rev,
+                    runs_done: 0,
+                },
+            );
+            (init_rev, 0usize)
+        };
 
     loop {
         if *cancel_rx.borrow() || runs_done >= MAX_AUTO_CURATOR_RUNS_PER_MISSION {
@@ -4549,6 +4637,8 @@ async fn run_managed_auto_curator(
             Some(Arc::clone(&usage)),
             true,
             Some(state.case_id.clone()),
+            true,
+            Some(Arc::clone(&verifier_inflight)),
         );
 
         tokio::select! {
@@ -4558,24 +4648,24 @@ async fn run_managed_auto_curator(
                     break;
                 }
             }
-            _ = pass_fut => {
-                runs_done += 1;
-                let post_max_rev = broker
-                    .store()
-                    .read_arc()
-                    .ok()
-                    .and_then(|s| {
-                        s.findings
-                            .values()
-                            .filter(|f| f.status != holmes_kernel::FindingStatus::Rejected)
-                            .map(|f| {
-                                let max_inst = f.instances.iter().map(|i| i.proposed_at_revision).max().unwrap_or(0);
-                                f.proposed_at_revision.max(max_inst)
-                            })
-                            .max()
-                    })
-                    .unwrap_or(trigger_rev);
-                last_curated_finding_rev = last_curated_finding_rev.max(trigger_rev).max(post_max_rev);
+            pass_res = pass_fut => {
+                if pass_res.is_ok() {
+                    runs_done += 1;
+                    let post_max_rev = broker
+                        .store()
+                        .read_arc()
+                        .ok()
+                        .map(|s| max_case_finding_or_instance_rev(&s))
+                        .unwrap_or(trigger_rev);
+                    last_curated_finding_rev = last_curated_finding_rev.max(trigger_rev).max(post_max_rev);
+                    save_curator_watermark(
+                        &logs_dir,
+                        &CuratorWatermark {
+                            last_curated_finding_rev,
+                            runs_done,
+                        },
+                    );
+                }
             }
         }
     }
@@ -4861,6 +4951,8 @@ pub async fn run_curator_pass(
         None,
         false,
         None,
+        false,
+        None,
     )
     .await
 }
@@ -4886,12 +4978,14 @@ pub async fn run_curator_pass_tracked(
         None,
         already_claimed,
         None,
+        false,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_curator_pass_internal(
+pub(crate) async fn run_curator_pass_internal(
     broker: RuntimeBroker,
     provider: Arc<dyn LlmProvider>,
     model: String,
@@ -4901,6 +4995,8 @@ async fn run_curator_pass_internal(
     usage_tracker: Option<Arc<UsageTracker>>,
     already_claimed: bool,
     claimed_case_id: Option<String>,
+    is_auto: bool,
+    verifier_inflight: Option<Arc<AtomicUsize>>,
 ) -> Result<CuratorRunSummary> {
     let fallback_case_id = claimed_case_id.or_else(|| {
         broker
@@ -5039,9 +5135,14 @@ async fn run_curator_pass_internal(
 
     let mut batch_notes: Vec<String> = Vec::new();
     let mut batch_errors: Vec<String> = Vec::new();
+    let mut aborted_by_pause_or_stop = false;
 
     for (batch_idx, raw_batch_ids) in batches.iter().enumerate() {
         let cur_state = broker.store().read_arc()?;
+        if is_auto && cur_state.operational_state != CaseOperationalState::Active {
+            aborted_by_pause_or_stop = true;
+            break;
+        }
         let active_batch_ids: Vec<String> = raw_batch_ids
             .iter()
             .filter(|id| {
@@ -5098,6 +5199,17 @@ async fn run_curator_pass_internal(
         }];
 
         for turn in 0..3usize {
+            if is_auto {
+                let still_active = broker
+                    .store()
+                    .read_arc()
+                    .ok()
+                    .is_some_and(|s| s.operational_state == CaseOperationalState::Active);
+                if !still_active {
+                    aborted_by_pause_or_stop = true;
+                    break;
+                }
+            }
             let call_started = Instant::now();
             let prompt_chars = curator_system.len() + estimate_history_chars(&messages);
             let primary_req = ChatRequest {
@@ -5350,6 +5462,16 @@ async fn run_curator_pass_internal(
             case_id: case_id.clone(),
             revision: after_batch_rev,
         });
+        if aborted_by_pause_or_stop {
+            break;
+        }
+    }
+
+    if aborted_by_pause_or_stop {
+        job_guard.finish_err("案件已暂停或停止，已中止自动编审".into());
+        return Err(crate::AgentError::Tool(
+            "Auto-Curator aborted because Case operational_state is no longer Active".into(),
+        ));
     }
 
     // If EVERY batch errored and Phase-1 pre-merge also made 0 changes, return a real error so
@@ -5378,13 +5500,15 @@ async fn run_curator_pass_internal(
         .filter(|f| f.status != holmes_kernel::FindingStatus::Rejected)
         .count();
     summary.reverify_triggered = reverify_set.into_iter().collect();
-    for fid in &summary.reverify_triggered {
-        spawn_independent_verifier(
-            broker.clone(),
-            verifier_model_label.clone(),
-            fid.clone(),
-            None,
-        );
+    if final_st.operational_state == CaseOperationalState::Active {
+        for fid in &summary.reverify_triggered {
+            spawn_independent_verifier(
+                broker.clone(),
+                verifier_model_label.clone(),
+                fid.clone(),
+                verifier_inflight.clone(),
+            );
+        }
     }
 
     summary.curator_summary = format!(

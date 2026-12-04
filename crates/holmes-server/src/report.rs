@@ -1,24 +1,34 @@
 //! Multi-format report generator: SRC-grade Markdown (with inline redacted HTTP/Shell packets),
 //! consolidated AssetProgram reports, JSON, and SARIF 2.1.0.
 
+pub use holmes_kernel::redact::{is_sensitive_header_name, mask_header_value, mask_token_atom};
 use holmes_kernel::{
     AssetProgram, CaseState, CaseStore, Finding, FindingGranularity, FindingStatus,
     InstanceVerificationStatus, SeverityCandidate, VerificationSpec,
+    harvest_case_vault_secret_literals,
+    redact::{
+        redact_inline_credentials_in_text as kernel_redact_inline, redact_with_extra_secrets,
+        scrub_extra_secrets, scrub_extra_secrets_in_value,
+    },
 };
-pub use holmes_runtime::redaction::is_sensitive_header_name;
-use holmes_runtime::redaction::{
-    harvest_artifact_secret_literals as harvest_from_store, is_sensitive_json_key_name,
-    json_secret_kv_regex, looks_like_inline_auth_token,
-};
+use holmes_runtime::redaction::harvest_artifact_secret_literals as harvest_from_store;
 use serde_json::{Value, json};
 
 fn harvest_artifact_secret_literals(
     store: Option<&CaseStore>,
     hashes: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
-    store
-        .map(|st| harvest_from_store(st, hashes))
-        .unwrap_or_default()
+    let Some(st) = store else {
+        return Vec::new();
+    };
+    let mut literals = harvest_from_store(st, hashes);
+    for v_lit in harvest_case_vault_secret_literals(st.directory(), 6) {
+        if !literals.contains(&v_lit) {
+            literals.push(v_lit);
+        }
+    }
+    literals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    literals
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -31,246 +41,20 @@ pub struct ReportExportOptions {
     pub include_rejected: bool,
 }
 
-pub fn mask_header_value(header_name: &str, raw: &str) -> String {
-    let lc = header_name.trim().to_ascii_lowercase();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if lc == "cookie" {
-        return trimmed
-            .split(';')
-            .map(|pair| {
-                let p = pair.trim();
-                match p.split_once('=') {
-                    Some((k, v)) => format!("{}={}", k.trim(), mask_token_atom(v.trim())),
-                    None => "<redacted>".to_string(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-    }
-    if lc == "set-cookie" {
-        let mut segments = trimmed.split(';');
-        let Some(first) = segments.next() else {
-            return "<redacted>".into();
-        };
-        let head = match first.trim().split_once('=') {
-            Some((k, v)) => format!("{}={}", k.trim(), mask_token_atom(v.trim())),
-            None => "<redacted>".to_string(),
-        };
-        let attrs: Vec<String> = segments
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        return if attrs.is_empty() {
-            head
-        } else {
-            format!("{head}; {}", attrs.join("; "))
-        };
-    }
-    if let Some((scheme, rest)) = trimmed.split_once(' ')
-        && matches!(
-            scheme.to_ascii_lowercase().as_str(),
-            "bearer" | "basic" | "token" | "digest" | "apikey"
-        )
-    {
-        return format!("{scheme} {}", mask_token_atom(rest.trim()));
-    }
-    mask_token_atom(trimmed)
-}
-
-fn mask_token_atom(secret: &str) -> String {
-    let chars: Vec<char> = secret.chars().collect();
-    if chars.len() >= 12 {
-        let prefix: String = chars[..3].iter().collect();
-        let suffix: String = chars[chars.len() - 2..].iter().collect();
-        format!("{prefix}...<redacted>...{suffix}")
-    } else {
-        "<redacted>".to_string()
-    }
-}
-
-fn query_or_form_secret_regex() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?i)([?&;#\s]|^)((?:[a-z0-9_-]*(?:token|secret|password|passwd|session[_-]?id|ssosessionid|jsessionid|phpsessid|cookie|api[_-]?key|apikey|app[_-]?key|access[_-]?key|signature)|sid|key|sig))=([^&\s"'#<>]{2,1024})"#,
-        )
-        .expect("valid query_or_form_secret_regex")
-    })
-}
-
-fn jwt_token_regex() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{5,}")
-            .expect("valid jwt_token_regex")
-    })
-}
-
-fn prose_secret_kv_regex() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?i)([`'"]?([a-z0-9_.-]{2,80})[`'"]?\s*(?::|：|=|为|是|值(?:为|是)?|\(|（)\s*)([`'"]([^`'"\r\n]{4,4096})[`'"])"#,
-        )
-        .expect("valid prose_secret_kv_regex")
-    })
-}
-
-fn scrub_harvested_literals(mut text: String, literals: &[String]) -> String {
-    for lit in literals {
-        if !lit.is_empty() && text.contains(lit.as_str()) {
-            let masked = mask_token_atom(lit);
-            text = text.replace(lit.as_str(), &masked);
-        }
-    }
-    text
+fn scrub_harvested_literals(text: String, literals: &[String]) -> String {
+    scrub_extra_secrets(text, literals)
 }
 
 fn scrub_harvested_literals_in_value(val: &mut Value, literals: &[String]) {
-    if literals.is_empty() {
-        return;
-    }
-    match val {
-        Value::String(s) => {
-            *s = scrub_harvested_literals(std::mem::take(s), literals);
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                scrub_harvested_literals_in_value(item, literals);
-            }
-        }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                scrub_harvested_literals_in_value(v, literals);
-            }
-        }
-        _ => {}
-    }
+    scrub_extra_secrets_in_value(val, literals);
 }
 
 pub fn redact_inline_credentials_in_text(raw: &str) -> String {
-    // 1. Redact `Bearer <tok>` / `Basic <tok>` (skipping ordinary English prose like `Basic auth`)
-    //    and inline header lines.
-    let mut out = raw.to_string();
-    for scheme in ["Bearer ", "bearer ", "Basic ", "basic "] {
-        let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].find(scheme) {
-            let start = cursor + rel + scheme.len();
-            let rest = &out[start..];
-            let tok_len = rest
-                .bytes()
-                .take_while(|b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
-                })
-                .count();
-            if tok_len >= 4 && looks_like_inline_auth_token(&out[start..start + tok_len]) {
-                let masked = mask_token_atom(&out[start..start + tok_len]);
-                out.replace_range(start..start + tok_len, &masked);
-                cursor = start + masked.len();
-            } else {
-                cursor = start + tok_len.max(1);
-            }
-        }
-    }
-    for hdr in [
-        "Cookie:",
-        "cookie:",
-        "Set-Cookie:",
-        "set-cookie:",
-        "Authorization:",
-        "authorization:",
-        "Proxy-Authorization:",
-        "X-Api-Key:",
-        "x-api-key:",
-        "X-App-Key:",
-        "x-app-key:",
-        "X-Key:",
-        "x-key:",
-        "X-Auth-Token:",
-        "x-auth-token:",
-        "Signature:",
-        "signature:",
-        "X-Goog-Api-Key:",
-        "x-goog-api-key:",
-        "Ocp-Apim-Subscription-Key:",
-        "ocp-apim-subscription-key:",
-    ] {
-        let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].find(hdr) {
-            let val_start = cursor + rel + hdr.len();
-            let rest = &out[val_start..];
-            let end_rel = rest.find(['\r', '\n', '"', '\'']).unwrap_or(rest.len());
-            let replaced = format!(
-                " {}",
-                mask_header_value(hdr.trim_end_matches(':'), &rest[..end_rel])
-            );
-            out.replace_range(val_start..val_start + end_rel, &replaced);
-            cursor = val_start + replaced.len();
-        }
-    }
-    // 2. Redact JSON object fields carrying credentials/tokens/passwords/cookies (#71, #80.4).
-    out = json_secret_kv_regex()
-        .replace_all(&out, |caps: &regex::Captures<'_>| {
-            let full = &caps[0];
-            let prefix = &caps[1];
-            let key_name = &caps[2];
-            if !is_sensitive_json_key_name(key_name) {
-                return full.to_string();
-            }
-            if let Some(str_val) = caps.get(4) {
-                let val = str_val.as_str();
-                if val.contains("<redacted>") {
-                    full.to_string()
-                } else {
-                    format!("{prefix}\"{}\"", mask_header_value(key_name, val))
-                }
-            } else if let Some(num_val) = caps.get(5) {
-                format!("{prefix}\"{}\"", mask_token_atom(num_val.as_str()))
-            } else {
-                full.to_string()
-            }
-        })
-        .into_owned();
-    // 3. Redact URL query-string / form-encoded credential parameters (#71).
-    out = query_or_form_secret_regex()
-        .replace_all(&out, |caps: &regex::Captures<'_>| {
-            let sep = &caps[1];
-            let k = &caps[2];
-            let v = &caps[3];
-            if v.contains("<redacted>") {
-                format!("{sep}{k}={v}")
-            } else {
-                format!("{sep}{k}={}", mask_token_atom(v))
-            }
-        })
-        .into_owned();
-    // 4. Redact Markdown / YAML / prose key-value secret references (e.g. `` `jwt_secret`: `...` ``).
-    out = prose_secret_kv_regex()
-        .replace_all(&out, |caps: &regex::Captures<'_>| {
-            let full = &caps[0];
-            let prefix = &caps[1];
-            let key_name = &caps[2];
-            let quoted_whole = &caps[3];
-            let val = &caps[4];
-            if !is_sensitive_json_key_name(key_name) || val.contains("<redacted>") {
-                return full.to_string();
-            }
-            let quote_ch = quoted_whole.chars().next().unwrap_or('`');
-            format!(
-                "{prefix}{quote_ch}{}{quote_ch}",
-                mask_header_value(key_name, val)
-            )
-        })
-        .into_owned();
-    // 5. Redact raw JWT tokens anywhere in text/JSON/summaries (#71).
-    out = jwt_token_regex()
-        .replace_all(&out, |caps: &regex::Captures<'_>| mask_token_atom(&caps[0]))
-        .into_owned();
-    out
+    kernel_redact_inline(raw)
+}
+
+pub fn redact_report_text_with_secrets(raw: &str, extra_secrets: &[String]) -> String {
+    redact_with_extra_secrets(raw, extra_secrets)
 }
 
 pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secrets: bool) -> Value {
@@ -777,7 +561,7 @@ fn render_finding_markdown(
                             {
                                 mask_header_value(hk, s)
                             } else {
-                                s.to_string()
+                                maybe_redact(s)
                             };
                             out.push_str(&format!("{hk}: {rendered}\n"));
                         }
@@ -789,11 +573,7 @@ fn render_finding_markdown(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    let body_txt = if opts.include_secrets {
-                        b.to_string()
-                    } else {
-                        redact_inline_credentials_in_text(b)
-                    };
+                    let body_txt = maybe_redact(b);
                     out.push('\n');
                     out.push_str(&body_txt.chars().take(2000).collect::<String>());
                     if !body_txt.ends_with('\n') {
@@ -811,7 +591,7 @@ fn render_finding_markdown(
                             {
                                 mask_header_value(hk, &clean)
                             } else {
-                                clean
+                                maybe_redact(&clean)
                             };
                             out.push_str(&format!("{hk}: {rendered}\n"));
                         }
@@ -849,17 +629,9 @@ fn render_finding_markdown(
                 out.push_str("```\n");
             } else if let Some(cmd) = val.get("command").and_then(Value::as_str) {
                 expanded += 1;
-                let cmd_txt = if opts.include_secrets {
-                    cmd.to_string()
-                } else {
-                    redact_inline_credentials_in_text(cmd)
-                };
+                let cmd_txt = maybe_redact(cmd);
                 let stdout = val["stdout"].as_str().unwrap_or("");
-                let stdout_txt = if opts.include_secrets {
-                    stdout.to_string()
-                } else {
-                    redact_inline_credentials_in_text(stdout)
-                };
+                let stdout_txt = maybe_redact(stdout);
                 out.push_str(&format!(
                     "\n#### Command PoC Evidence (`{}`)\n\n```sh\n$ {cmd_txt}\n{}\n```\n",
                     &hash[..12.min(hash.len())],
@@ -1047,6 +819,7 @@ pub fn sarif_report_with_store_and_options(
                     "severity_candidate": f.severity_candidate,
                     "cwe": f.cwe,
                     "impact": redact_if_needed(&f.impact),
+                    "remediation": f.remediation.as_deref().map(redact_if_needed),
                     "artifact_hashes": f.artifact_hashes,
                     "instances": exported_instances,
                     "verification_receipts": f.verifications.len(),

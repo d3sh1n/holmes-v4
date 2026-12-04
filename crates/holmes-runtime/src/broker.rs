@@ -296,6 +296,7 @@ impl RuntimeBroker {
             .is_some_and(|d| d.join("events.jsonl").is_file())
         {
             let _ = LocalWorkspaceSandbox::new(store.workspace_dir()).prepare();
+            let _ = crate::vault::ensure_case_vault_synced(&store);
         }
         let persisted_sms = load_persisted_sms_dispatches(store.directory());
         Ok(Self {
@@ -617,6 +618,12 @@ impl RuntimeBroker {
         )
     }
 
+    /// Immediately auto-approve all live pending approval requests on this Case.
+    pub fn approve_all_pending(&self, note: &str) -> usize {
+        self.approvals
+            .approve_all_pending(&self.store, &self.events, note)
+    }
+
     // -----------------------------------------------------------------------
     // Guardrails: operational state, budget, slot lock, rate limit, risk gate
     // -----------------------------------------------------------------------
@@ -772,6 +779,17 @@ impl RuntimeBroker {
         actor_id: &str,
         req: ShellExecRequest,
     ) -> Result<ShellExecResponse> {
+        self.exec_shell_with_author(actor, actor_id, None, req)
+            .await
+    }
+
+    async fn exec_shell_with_author(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        author_actor_id: Option<&str>,
+        req: ShellExecRequest,
+    ) -> Result<ShellExecResponse> {
         let state = self.ensure_runnable(actor)?;
         let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let args_preview = format!("{} {}", req.command, req.args.join(" "))
@@ -779,10 +797,17 @@ impl RuntimeBroker {
             .chars()
             .take(400)
             .collect::<String>();
+        let taint_subject_id = author_actor_id.unwrap_or(actor_id);
 
-        // #90: after external intel has been ingested, PoC-shaped code may be untrusted, so a
-        // sandbox that can reach the network from this host stops running it (Operator exempt).
-        if let Some(reason) = self.web_intel_exec_gate_reason(&state, actor) {
+        // #90 / #94: after external intel has been ingested in this actor/intent context,
+        // PoC-shaped code may be untrusted, so a sandbox that can reach the network stops running
+        // it for tainted contexts while independent Swarm Workers remain unblocked (Operator exempt).
+        if let Some(reason) = self.web_intel_exec_gate_reason_for(
+            &state,
+            actor,
+            taint_subject_id,
+            req.intent_id.as_deref(),
+        ) {
             let _ = self.store.record_execution(ExecutionRecord {
                 id: exec_id,
                 actor,
@@ -814,6 +839,32 @@ impl RuntimeBroker {
         };
 
         let full_command_text = format!("{} {}", req.command, req.args.join(" "));
+        let full_cmd_lc = full_command_text.to_ascii_lowercase();
+        if actor != ActorRole::Operator
+            && (full_cmd_lc.contains("../vault")
+                || full_cmd_lc.contains("/vault/auth_profiles")
+                || full_cmd_lc.contains("vault/auth_profiles.json"))
+        {
+            let reason = "direct shell access to externalized credential vault (`vault/auth_profiles.json`) is forbidden; pass `auth_profile` to `http_request` / `http_batch` / `auth_diff_probe` instead".to_string();
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: exec_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "shell_exec".into(),
+                target: req.target,
+                args_preview,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id: req.intent_id,
+                error: Some(reason.clone()),
+                endpoint: None,
+                intel_usage: None,
+            });
+            return Err(RuntimeError::Denied(reason));
+        }
         // Operator bans: stop a banned path typed straight into a command (best effort for
         // free-form shell; proxy-honouring tools are additionally covered by `EgressProxy`).
         let gate_result = match state.policy.deny_rule_mentioned_in(&full_command_text) {
@@ -858,8 +909,13 @@ impl RuntimeBroker {
         let state = match self.ensure_runnable(actor).and_then(|fresh| {
             if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&full_command_text) {
                 Err(operator_ban_error(rule))
-            } else if let Some(reason) = self.web_intel_exec_gate_reason(&fresh, actor) {
-                // Intel may have been ingested while an approval was pending.
+            } else if let Some(reason) = self.web_intel_exec_gate_reason_for(
+                &fresh,
+                actor,
+                taint_subject_id,
+                req.intent_id.as_deref(),
+            ) {
+                // Intel may have been ingested in this context while an approval was pending.
                 Err(RuntimeError::Denied(reason))
             } else {
                 Ok(fresh)
@@ -887,6 +943,10 @@ impl RuntimeBroker {
                 return Err(err);
             }
         };
+
+        // Ensure any legacy cleartext `workspace/auth_profiles.json` is migrated to `vault/` and
+        // rewritten as a redacted projection before launching subprocesses in `workspace/`.
+        let _ = self.ensure_vault_synced();
 
         let started_at_ms = now_ms();
         let _ = self.events.send(RuntimeEvent::ExecutionStarted {
@@ -1126,6 +1186,46 @@ impl RuntimeBroker {
             return Err(err);
         }
 
+        // #95 Step 1: Validate Origin-Pinned vault credential injection BEFORE Risk Gate or network I/O!
+        let mut vault_injected_headers = req.headers.clone();
+        if let Some(ref auth_role) = req.auth_role {
+            if let Err(err) = self.inject_optional_vault_role_headers_for_url(
+                auth_role,
+                &canonical_req_url,
+                &state,
+                &mut vault_injected_headers,
+            ) {
+                let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                let endpoint = denied_observation(
+                    &denied_id,
+                    &method_upper,
+                    &parsed,
+                    req.auth_role.as_deref(),
+                    req.body.as_deref(),
+                    req.intent_id.clone(),
+                    actor,
+                );
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: denied_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "http_request".into(),
+                    target: Some(host),
+                    args_preview: pattern_key,
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now_ms(),
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: req.intent_id,
+                    error: Some(err.to_string()),
+                    endpoint,
+                    intel_usage: None,
+                });
+                return Err(err);
+            }
+        }
+
         let (in_scope, is_osint, is_sms_endpoint, action_class) = classify_http_action(
             &state,
             &host,
@@ -1355,7 +1455,8 @@ impl RuntimeBroker {
 
         let mut current_url = parsed.clone();
         let mut current_method = method;
-        let mut current_headers = req.headers.clone();
+        let initial_sent_headers = vault_injected_headers.clone();
+        let mut current_headers = vault_injected_headers;
         let mut current_body = req.body.clone();
         let mut hops = 0usize;
 
@@ -1840,7 +1941,7 @@ impl RuntimeBroker {
             "request": {
                 "method": method_upper,
                 "url": req.url,
-                "headers": req.headers,
+                "headers": initial_sent_headers,
                 "body": req.body,
                 "follow_redirects": req.follow_redirects,
             },
@@ -2050,6 +2151,21 @@ impl RuntimeBroker {
                 parsed.query().unwrap_or(""),
                 &method_upper,
             );
+            if let Some(ref auth_role) = item.auth_role {
+                let mut probe_hdrs = BTreeMap::new();
+                self.inject_optional_vault_role_headers_for_url(
+                    auth_role,
+                    parsed.as_str(),
+                    &state,
+                    &mut probe_hdrs,
+                )
+                .map_err(|e| {
+                    RuntimeError::Denied(format!(
+                        "http_batch request #{index} ({method_upper} {}): {e}; nothing in the batch was sent",
+                        parsed.as_str()
+                    ))
+                })?;
+            }
             let pattern_key = format!("{method_upper} {}", parsed.as_str());
             match state.evaluate_risk(class, Some(&pattern_key)) {
                 RiskTier::Auto => {}
@@ -2398,6 +2514,14 @@ impl RuntimeBroker {
     }
 
     pub fn fs_read_bytes(&self, path_spec: &str) -> Result<Vec<u8>> {
+        if !path_spec.starts_with("artifact:")
+            && !path_spec.starts_with("artifacts/")
+            && !path_spec.starts_with("repo:")
+            && !path_spec.starts_with("binary:")
+            && normalize_workspace_rel_path(path_spec).eq_ignore_ascii_case("auth_profiles.json")
+        {
+            let _ = self.ensure_vault_synced();
+        }
         let state = self.store.read_arc()?;
         let path = self.resolve_readable_path(&state, path_spec)?;
         let file = open_nofollow_read(&path)?;
@@ -2425,6 +2549,14 @@ impl RuntimeBroker {
         start_line: Option<usize>,
         end_line: Option<usize>,
     ) -> Result<String> {
+        if !path_spec.starts_with("artifact:")
+            && !path_spec.starts_with("artifacts/")
+            && !path_spec.starts_with("repo:")
+            && !path_spec.starts_with("binary:")
+            && normalize_workspace_rel_path(path_spec).eq_ignore_ascii_case("auth_profiles.json")
+        {
+            let _ = self.ensure_vault_synced();
+        }
         let state = self.store.read_arc()?;
         let path = self.resolve_readable_path(&state, path_spec)?;
         let file = open_nofollow_read(&path)?;
@@ -2473,6 +2605,13 @@ impl RuntimeBroker {
         rel_path: &str,
         content: &[u8],
     ) -> Result<ArtifactMeta> {
+        let norm_rel_check = normalize_workspace_rel_path(rel_path);
+        if norm_rel_check.eq_ignore_ascii_case("auth_profiles.json") {
+            let raw_str = std::str::from_utf8(content).map_err(|_| {
+                RuntimeError::Denied("auth_profiles.json must be valid UTF-8 JSON".into())
+            })?;
+            return self.write_vault_auth_profiles(actor, actor_id, raw_str, true);
+        }
         let _guard = self.fs_write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let sandbox = LocalWorkspaceSandbox::new(self.store.workspace_dir());
         sandbox.prepare()?;
@@ -2760,7 +2899,12 @@ impl RuntimeBroker {
         let tool_name = name.into();
         // #90: a newly crystallized script runs through `exec_shell`, so it faces the same gate.
         let gate_state = self.store.read_arc()?;
-        if let Some(reason) = self.web_intel_exec_gate_reason(&gate_state, actor) {
+        if let Some(reason) = self.web_intel_exec_gate_reason_for(
+            &gate_state,
+            actor,
+            actor_id,
+            source_intent_id.as_deref(),
+        ) {
             let _ = self.store.record_execution(ExecutionRecord {
                 id: format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]),
                 actor,
@@ -2916,13 +3060,23 @@ impl RuntimeBroker {
         verifier_model: Option<String>,
         finding_id: &str,
     ) -> Result<VerificationReceipt> {
-        self.run_verification_target(verifier_id, verifier_model, finding_id, None)
+        self.run_verification_target(verifier_id, verifier_model, finding_id, None, false)
+            .await
+    }
+
+    pub async fn run_background_verification(
+        &self,
+        verifier_id: &str,
+        verifier_model: Option<String>,
+        finding_id: &str,
+    ) -> Result<VerificationReceipt> {
+        self.run_verification_target(verifier_id, verifier_model, finding_id, None, true)
             .await
     }
 
     /// Independently replay and verify a child `FindingInstance` (`#84` Truth Gate #2),
     /// escalating parent `severity_candidate` monotonically ONLY if the instance passes
-    /// verification and the parent finding is not Operator-Signed.
+    /// verification and the parent finding is `Verified` (never `Candidate` or `Signed`).
     pub async fn run_instance_verification(
         &self,
         verifier_id: &str,
@@ -2930,8 +3084,31 @@ impl RuntimeBroker {
         finding_id: &str,
         instance_id: &str,
     ) -> Result<VerificationReceipt> {
-        self.run_verification_target(verifier_id, verifier_model, finding_id, Some(instance_id))
-            .await
+        self.run_verification_target(
+            verifier_id,
+            verifier_model,
+            finding_id,
+            Some(instance_id),
+            false,
+        )
+        .await
+    }
+
+    pub async fn run_background_instance_verification(
+        &self,
+        verifier_id: &str,
+        verifier_model: Option<String>,
+        finding_id: &str,
+        instance_id: &str,
+    ) -> Result<VerificationReceipt> {
+        self.run_verification_target(
+            verifier_id,
+            verifier_model,
+            finding_id,
+            Some(instance_id),
+            true,
+        )
+        .await
     }
 
     async fn run_verification_target(
@@ -2940,13 +3117,25 @@ impl RuntimeBroker {
         verifier_model: Option<String>,
         raw_finding_id: &str,
         instance_id: Option<&str>,
+        require_active_case: bool,
     ) -> Result<VerificationReceipt> {
         let state = self.store.read_arc()?;
+        if require_active_case && state.operational_state != CaseOperationalState::Active {
+            return Err(RuntimeError::Denied(format!(
+                "Case '{}' is {:?}; background Verifier skipped without network traffic",
+                state.case_id, state.operational_state
+            )));
+        }
         let finding = state
             .findings
             .get(raw_finding_id)
             .ok_or_else(|| RuntimeError::Denied(format!("unknown finding '{raw_finding_id}'")))?
             .clone();
+        if instance_id.is_some() && finding.status == FindingStatus::Signed {
+            return Err(RuntimeError::Denied(format!(
+                "Operator-Signed finding '{raw_finding_id}' cannot be modified by instance verification"
+            )));
+        }
         let target_spec: VerificationSpec = match instance_id {
             Some(iid) => {
                 let inst = finding
@@ -2965,6 +3154,15 @@ impl RuntimeBroker {
                 })?
             }
             None => finding.verification.clone(),
+        };
+        let spec_author_id: &str = match instance_id {
+            Some(iid) => finding
+                .instances
+                .iter()
+                .find(|i| i.id == iid)
+                .map(|i| i.proposed_by.as_str())
+                .unwrap_or(finding.proposed_by.as_str()),
+            None => finding.proposed_by.as_str(),
         };
         let spec_hash = target_spec.canonical_hash();
         let finding_id: (&str, Option<&str>) = (raw_finding_id, instance_id);
@@ -3072,7 +3270,9 @@ impl RuntimeBroker {
                 );
                 let mut refreshed_profile_used: Option<String> = None;
                 if hit_expired_auth_wall {
-                    for (prof_name, prof_hdrs) in self.load_workspace_auth_profile_headers() {
+                    for (prof_name, prof_hdrs) in
+                        self.load_vault_auth_profile_headers_for_url(url, &state)
+                    {
                         let merged_hdrs = merge_refreshed_session_headers(headers, &prof_hdrs);
                         if merged_hdrs == *headers {
                             continue;
@@ -3758,9 +3958,10 @@ impl RuntimeBroker {
                 }
                 let poc_started_ms = now_ms();
                 let res = match self
-                    .exec_shell(
+                    .exec_shell_with_author(
                         ActorRole::Verifier,
                         verifier_id,
+                        Some(spec_author_id),
                         ShellExecRequest {
                             command: exec_cmd,
                             args: exec_args,
@@ -4115,8 +4316,31 @@ impl RuntimeBroker {
                 headers,
                 ..
             } => {
-                let merged_headers =
-                    self.resolve_verifier_headers(auth_profile.as_deref(), headers);
+                let merged_headers = match self.resolve_verifier_headers(
+                    auth_profile.as_deref(),
+                    start_url,
+                    &state,
+                    headers,
+                ) {
+                    Ok(h) => h,
+                    Err(err) => match verification_not_executed_reason(&err) {
+                        Some(why) => {
+                            return self.record_inconclusive_receipt(
+                                verifier_id,
+                                verifier_model,
+                                finding_id,
+                                Some(spec_hash),
+                                format!("browser_check was not executed: {why}"),
+                                serde_json::json!({
+                                    "kind": "browser_check",
+                                    "status": "inconclusive_not_executed",
+                                    "reason": why,
+                                }),
+                            );
+                        }
+                        None => return Err(err),
+                    },
+                };
                 match self
                     .browser_render_with_headers(
                         ActorRole::Verifier,
@@ -4352,34 +4576,86 @@ impl RuntimeBroker {
                 )?;
                 if receipt.outcome == VerificationOutcome::Verified
                     && let Some(cur_f) = st.findings.get(finding_id)
-                    && cur_f.status != FindingStatus::Signed
+                    && !matches!(
+                        cur_f.status,
+                        FindingStatus::Signed | FindingStatus::Candidate
+                    )
                     && let Some(cur_inst) = cur_f.instances.iter().find(|i| i.id == iid)
                     && cur_inst.status == holmes_kernel::InstanceVerificationStatus::Verified
                     && let Some(inst_sev) = cur_inst.severity_candidate
                     && inst_sev.severity_rank() > cur_f.severity_candidate.severity_rank()
                 {
                     let from_sev = cur_f.severity_candidate;
-                    let esc_reason = format!(
-                        "Escalated monotonically by independently verified instance '{iid}' at {}",
-                        cur_inst.location
+                    let base_sev = cur_f.base_severity_candidate.unwrap_or(from_sev);
+                    let clamped_to = holmes_kernel::SeverityCandidate::from_rank(
+                        inst_sev
+                            .severity_rank()
+                            .min(base_sev.severity_rank().saturating_add(1)),
                     );
-                    if let Ok(esc_st) = self.store.escalate_finding_severity(
-                        ActorRole::Verifier,
-                        verifier_id,
-                        finding_id,
-                        iid,
-                        from_sev,
-                        inst_sev,
-                        esc_reason,
-                    ) {
-                        st = esc_st;
+                    if clamped_to.severity_rank() > from_sev.severity_rank() {
+                        let esc_reason = format!(
+                            "Escalated monotonically by independently verified instance '{iid}' at {}",
+                            cur_inst.location
+                        );
+                        if let Ok(esc_st) = self.store.escalate_finding_severity(
+                            ActorRole::Verifier,
+                            verifier_id,
+                            finding_id,
+                            iid,
+                            from_sev,
+                            clamped_to,
+                            esc_reason,
+                        ) {
+                            st = esc_st;
+                        }
                     }
                 }
                 st
             }
-            None => self
-                .store
-                .verify_finding(ActorRole::Verifier, verifier_id, receipt.clone())?,
+            None => {
+                let mut st =
+                    self.store
+                        .verify_finding(ActorRole::Verifier, verifier_id, receipt.clone())?;
+                if receipt.outcome == VerificationOutcome::Verified
+                    && let Some(cur_f) = st.findings.get(finding_id)
+                    && cur_f.status == FindingStatus::Verified
+                    && let Some((iid, loc, inst_sev)) = cur_f
+                        .instances
+                        .iter()
+                        .filter(|i| i.status == holmes_kernel::InstanceVerificationStatus::Verified)
+                        .filter_map(|i| {
+                            i.severity_candidate
+                                .map(|sev| (i.id.clone(), i.location.clone(), sev))
+                        })
+                        .max_by_key(|(_, _, sev)| sev.severity_rank())
+                    && inst_sev.severity_rank() > cur_f.severity_candidate.severity_rank()
+                {
+                    let from_sev = cur_f.severity_candidate;
+                    let base_sev = cur_f.base_severity_candidate.unwrap_or(from_sev);
+                    let clamped_to = holmes_kernel::SeverityCandidate::from_rank(
+                        inst_sev
+                            .severity_rank()
+                            .min(base_sev.severity_rank().saturating_add(1)),
+                    );
+                    if clamped_to.severity_rank() > from_sev.severity_rank() {
+                        let esc_reason = format!(
+                            "Escalated monotonically by independently verified instance '{iid}' at {loc}"
+                        );
+                        if let Ok(esc_st) = self.store.escalate_finding_severity(
+                            ActorRole::Verifier,
+                            verifier_id,
+                            finding_id,
+                            &iid,
+                            from_sev,
+                            clamped_to,
+                            esc_reason,
+                        ) {
+                            st = esc_st;
+                        }
+                    }
+                }
+                st
+            }
         };
         let new_status = updated
             .findings
@@ -4457,93 +4733,193 @@ impl RuntimeBroker {
         Ok(receipt)
     }
 
-    fn load_workspace_auth_profile_headers(&self) -> Vec<(String, BTreeMap<String, String>)> {
-        let Ok(raw) = self.fs_read("auth_profiles.json", None, None) else {
-            return Vec::new();
+    // -----------------------------------------------------------------------
+    // Externalized Origin-Pinned Credential Vault API (`#95` Step 1)
+    // -----------------------------------------------------------------------
+
+    pub fn ensure_vault_synced(&self) -> Result<Vec<serde_json::Value>> {
+        let _guard = self.fs_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        crate::vault::ensure_case_vault_synced(&self.store)
+    }
+
+    pub fn read_vault_auth_profiles_raw(&self) -> Option<String> {
+        let entries = self.ensure_vault_synced().ok()?;
+        let vault_path = self.store.vault_auth_profiles_path();
+        if entries.is_empty() && !vault_path.exists() {
+            return None;
+        }
+        serde_json::to_string_pretty(&entries).ok()
+    }
+
+    pub fn write_vault_auth_profiles(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        raw_json: &str,
+        replace: bool,
+    ) -> Result<ArtifactMeta> {
+        let _guard = self.fs_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let sandbox = LocalWorkspaceSandbox::new(self.store.workspace_dir());
+        sandbox.prepare()?;
+        let (_vault_entries, projected_json) =
+            crate::vault::persist_case_vault_and_projection(&self.store, raw_json, replace)?;
+        // Store ONLY the redacted metadata projection in `artifacts/` so `artifact:<hash>` reads
+        // never expose cleartext session material!
+        let meta = self.store.store_artifact(
+            actor,
+            actor_id,
+            "application/json",
+            "workspace:auth_profiles.json",
+            projected_json.as_bytes(),
+        )?;
+        Ok(meta)
+    }
+
+    pub fn save_vault_auth_profile(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        profile_entry: &serde_json::Value,
+    ) -> Result<ArtifactMeta> {
+        let payload = serde_json::to_string(&serde_json::json!([profile_entry]))?;
+        self.write_vault_auth_profiles(actor, actor_id, &payload, false)
+    }
+
+    pub fn delete_vault_auth_profile_role(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        role: &str,
+    ) -> Result<Option<ArtifactMeta>> {
+        let _guard = self.fs_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(projected_json) = crate::vault::delete_case_vault_role(&self.store, role)? else {
+            return Ok(None);
         };
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let meta = self.store.store_artifact(
+            actor,
+            actor_id,
+            "application/json",
+            "workspace:auth_profiles.json",
+            projected_json.as_bytes(),
+        )?;
+        Ok(Some(meta))
+    }
+
+    pub fn vault_secret_literals(&self) -> Vec<String> {
+        let _guard = self.fs_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        crate::vault::extract_vault_secret_literals(&self.store)
+    }
+
+    pub fn resolve_auth_profile_headers_for_url(
+        &self,
+        profile_name: &str,
+        target_url: &str,
+        state: &CaseState,
+        headers: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let trimmed = profile_name.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("unauth")
+            || trimmed.eq_ignore_ascii_case("anonymous")
+        {
+            headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("cookie")
+                    && !k.eq_ignore_ascii_case("authorization")
+                    && !k.eq_ignore_ascii_case("x-token")
+                    && !k.eq_ignore_ascii_case("x-access-token")
+            });
+            return Ok(());
+        }
+        let entries = self.ensure_vault_synced()?;
+        if entries.is_empty() && !self.store.vault_auth_profiles_path().exists() {
+            return Err(RuntimeError::Denied(format!(
+                "workspace/auth_profiles.json not found while resolving auth_profile '{trimmed}'"
+            )));
+        }
+        let Some(profile) = crate::vault::find_vault_profile_by_name(&entries, trimmed) else {
+            return Err(RuntimeError::Denied(format!(
+                "auth_profile '{trimmed}' not found in workspace/auth_profiles.json"
+            )));
+        };
+        crate::vault::profile_allows_target_origin(profile, target_url, state)
+            .map_err(RuntimeError::Denied)?;
+        let prof_hdrs = crate::vault::extract_profile_headers(profile);
+        for (k, v) in prof_hdrs {
+            headers.insert(k, v);
+        }
+        Ok(())
+    }
+
+    fn inject_optional_vault_role_headers_for_url(
+        &self,
+        role_or_profile: &str,
+        target_url: &str,
+        state: &CaseState,
+        headers: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let trimmed = role_or_profile.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("unauth")
+            || trimmed.eq_ignore_ascii_case("anonymous")
+        {
+            headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("cookie")
+                    && !k.eq_ignore_ascii_case("authorization")
+                    && !k.eq_ignore_ascii_case("x-token")
+                    && !k.eq_ignore_ascii_case("x-access-token")
+            });
+            return Ok(());
+        }
+        let entries = self.ensure_vault_synced()?;
+        let Some(profile) = crate::vault::find_vault_profile_by_name(&entries, trimmed) else {
+            // `auth_role` may be an arbitrary endpoint telemetry label (e.g. `"operator"` or test
+            // labels) when no matching vault profile exists.
+            return Ok(());
+        };
+        crate::vault::profile_allows_target_origin(profile, target_url, state)
+            .map_err(RuntimeError::Denied)?;
+        let prof_hdrs = crate::vault::extract_profile_headers(profile);
+        for (k, v) in prof_hdrs {
+            if !headers.keys().any(|ek| ek.eq_ignore_ascii_case(&k)) {
+                headers.insert(k, v);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_vault_auth_profile_headers_for_url(
+        &self,
+        target_url: &str,
+        state: &CaseState,
+    ) -> Vec<(String, BTreeMap<String, String>)> {
+        let Ok(entries) = self.ensure_vault_synced() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if let Some(arr) = parsed.as_array() {
-            for entry in arr {
-                let name = entry
-                    .get("role")
-                    .or_else(|| entry.get("id"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if name.is_empty() {
-                    continue;
-                }
-                let mut hdrs = BTreeMap::new();
-                if let (Some(hn), Some(hv)) = (
-                    entry.get("header_name").and_then(serde_json::Value::as_str),
-                    entry
-                        .get("header_value")
-                        .and_then(serde_json::Value::as_str),
-                ) && !hn.trim().is_empty()
-                    && !hv.trim().is_empty()
-                {
-                    hdrs.insert(hn.to_string(), hv.to_string());
-                }
-                if let Some(hmap) = entry.get("headers").and_then(serde_json::Value::as_object) {
-                    for (k, v) in hmap {
-                        if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
-                            hdrs.insert(k.clone(), s.to_string());
-                        }
-                    }
-                }
-                if !hdrs.is_empty() {
-                    out.push((name.to_string(), hdrs));
-                }
+        for entry in &entries {
+            if crate::vault::profile_allows_target_origin(entry, target_url, state).is_err() {
+                continue;
             }
-        } else if let Some(obj) = parsed.as_object() {
-            for (name, val) in obj {
-                if name.trim().is_empty() || name.starts_with('_') {
-                    continue;
-                }
-                let mut hdrs = BTreeMap::new();
-                if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
-                    hdrs.insert("Cookie".into(), s.to_string());
-                } else if let Some(sub) = val.as_object() {
-                    if let (Some(hn), Some(hv)) = (
-                        sub.get("header_name").and_then(serde_json::Value::as_str),
-                        sub.get("header_value").and_then(serde_json::Value::as_str),
-                    ) && !hn.trim().is_empty()
-                        && !hv.trim().is_empty()
-                    {
-                        hdrs.insert(hn.to_string(), hv.to_string());
-                    }
-                    if let Some(hmap) = sub.get("headers").and_then(serde_json::Value::as_object) {
-                        for (hk, hv) in hmap {
-                            if let Some(s) = hv.as_str().filter(|s| !s.trim().is_empty()) {
-                                hdrs.insert(hk.clone(), s.to_string());
-                            }
-                        }
-                    }
-                    for (k, v) in sub {
-                        if k.starts_with('_')
-                            || k.eq_ignore_ascii_case("notes")
-                            || k.eq_ignore_ascii_case("id")
-                            || k.eq_ignore_ascii_case("role")
-                            || k.eq_ignore_ascii_case("headers")
-                            || k.eq_ignore_ascii_case("header_name")
-                            || k.eq_ignore_ascii_case("header_value")
-                        {
-                            continue;
-                        }
-                        if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
-                            hdrs.insert(k.clone(), s.to_string());
-                        }
-                    }
-                }
-                if !hdrs.is_empty() {
-                    out.push((name.clone(), hdrs));
-                }
+            let name = entry
+                .get("role")
+                .or_else(|| entry.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            let hdrs = crate::vault::extract_profile_headers(entry);
+            if !hdrs.is_empty() {
+                out.push((name.to_string(), hdrs));
             }
         }
-        // Try newest browser-synced sessions first.
         out.reverse();
         out
     }
@@ -6294,25 +6670,33 @@ impl RuntimeBroker {
     fn resolve_verifier_headers(
         &self,
         auth_profile: Option<&str>,
+        target_url: &str,
+        state: &CaseState,
         explicit_headers: &BTreeMap<String, String>,
-    ) -> BTreeMap<String, String> {
+    ) -> Result<BTreeMap<String, String>> {
         let mut merged = explicit_headers.clone();
-        if let Some(prof) = auth_profile
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-        {
-            for (name, hdrs) in self.load_workspace_auth_profile_headers() {
-                if name.eq_ignore_ascii_case(prof) {
-                    if merged.is_empty() {
-                        merged = hdrs;
-                    } else {
-                        merged = merge_refreshed_session_headers(&merged, &hdrs);
-                    }
-                    break;
-                }
+        if let Some(prof) = auth_profile.map(str::trim).filter(|s| !s.is_empty()) {
+            if prof.eq_ignore_ascii_case("none")
+                || prof.eq_ignore_ascii_case("unauth")
+                || prof.eq_ignore_ascii_case("anonymous")
+            {
+                merged.retain(|k, _| {
+                    !k.eq_ignore_ascii_case("cookie")
+                        && !k.eq_ignore_ascii_case("authorization")
+                        && !k.eq_ignore_ascii_case("x-token")
+                        && !k.eq_ignore_ascii_case("x-access-token")
+                });
+                return Ok(merged);
+            }
+            let mut prof_hdrs = BTreeMap::new();
+            self.resolve_auth_profile_headers_for_url(prof, target_url, state, &mut prof_hdrs)?;
+            if merged.is_empty() {
+                merged = prof_hdrs;
+            } else {
+                merged = merge_refreshed_session_headers(&merged, &prof_hdrs);
             }
         }
-        merged
+        Ok(merged)
     }
 
     async fn run_http_sequence_verification(
@@ -6381,8 +6765,33 @@ impl RuntimeBroker {
                 ));
                 break;
             }
-            let merged_headers =
-                self.resolve_verifier_headers(step.auth_profile.as_deref(), &interpolated_hdrs);
+            let step_state = self.store.read_arc()?;
+            let merged_headers = match self.resolve_verifier_headers(
+                step.auth_profile.as_deref(),
+                &step_url,
+                &step_state,
+                &interpolated_hdrs,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    let why =
+                        verification_not_executed_reason(&err).unwrap_or_else(|| err.to_string());
+                    let receipt = self.record_inconclusive_receipt(
+                        verifier_id,
+                        verifier_model.clone(),
+                        finding_id,
+                        Some(spec_hash.to_string()),
+                        format!("http_sequence step {idx} was not executed: {why}"),
+                        serde_json::json!({
+                            "kind": "http_sequence",
+                            "status": "inconclusive_not_executed",
+                            "step": idx,
+                            "reason": why,
+                        }),
+                    )?;
+                    return Ok(std::ops::ControlFlow::Break(receipt));
+                }
+            };
 
             let resp = match self
                 .http_request(
@@ -6734,31 +7143,16 @@ impl RuntimeBroker {
         }
 
         let mut anchors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        if let Ok(raw) = self.fs_read("auth_profiles.json", None, None)
-            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            if let Some(arr) = parsed.as_array() {
-                for item in arr {
-                    if let Some(obj) = item.as_object() {
-                        let role = obj
-                            .get("role")
-                            .or_else(|| obj.get("id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        if !role.is_empty() {
-                            inspect_profile_entry(&mut anchors, role, obj);
-                        }
-                    }
-                }
-            } else if let Some(map) = parsed.as_object() {
-                for (role, val) in map {
-                    if role.trim().is_empty() || role.starts_with('_') {
-                        continue;
-                    }
-                    if let Some(s) = val.as_str() {
-                        extract_jwt_identity_claims(s, anchors.entry(role.clone()).or_default());
-                    } else if let Some(obj) = val.as_object() {
+        if let Ok(entries) = self.ensure_vault_synced() {
+            for item in &entries {
+                if let Some(obj) = item.as_object() {
+                    let role = obj
+                        .get("role")
+                        .or_else(|| obj.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !role.is_empty() {
                         inspect_profile_entry(&mut anchors, role, obj);
                     }
                 }
