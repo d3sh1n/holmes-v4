@@ -395,6 +395,7 @@ export interface CaseTraceReport {
   compactions: number;
   tool_calls: number;
   tool_errors: number;
+  policy_denials?: number;
   folded_outputs: number;
   total_input_tokens: number;
   total_output_tokens: number;
@@ -429,6 +430,7 @@ export interface CaseSnapshot {
   mission_running: boolean;
   token_usage?: TokenUsageSnapshot;
   curator_status?: CuratorJobStatus;
+  risk_coverage_count?: number;
   overview: CaseOverview;
   program?: AssetProgram | null;
   state: {
@@ -545,6 +547,7 @@ export interface CaseSnapshot {
       }
     >;
     dead_ends: Record<string, { fingerprint: string; target: string; reason: string }>;
+    risk_coverage?: Record<string, RiskCoverageEntry>;
     findings: Record<string, Finding>;
   };
   stale_references: Array<{
@@ -661,4 +664,265 @@ export interface EndpointCoverageView {
   self_reported_only: number;
   denied_attempts: number;
   endpoints: EndpointCoverageNode[];
+}
+
+export type RiskCoverageOutcome =
+  | "reported"
+  | "no_issue_observed"
+  | "ruled_out"
+  | "not_applicable"
+  | "needs_follow_up";
+
+export interface RiskCoverageEntry {
+  surface_key: string;
+  risk_area: string;
+  outcome: RiskCoverageOutcome;
+  reason: string;
+  artifact_hashes?: string[];
+  finding_id?: string | null;
+  recorded_by: string;
+  updated_at_revision: number;
+}
+
+export interface RiskCoverageSummary {
+  total_recorded: number;
+  counts_by_outcome: {
+    reported: number;
+    needs_follow_up: number;
+    no_issue_observed: number;
+    ruled_out: number;
+    not_applicable: number;
+  };
+  needs_follow_up: Array<{
+    surface_key: string;
+    risk_area: string;
+    reason: string;
+    artifact_hashes?: string[];
+    recorded_by: string;
+  }>;
+  high_value_unexamined: Array<{
+    surface_key: string;
+    origin: string;
+    path_template: string;
+    methods: string[];
+    unexamined_risk_areas: string[];
+  }>;
+}
+
+export interface RiskCoverageResponse {
+  case_id: string;
+  revision: number;
+  risk_coverage_count: number;
+  entries: RiskCoverageEntry[];
+  summary: RiskCoverageSummary;
+}
+
+export interface TrafficSearchParams {
+  origin?: string;
+  path_template?: string;
+  method?: string;
+  status?: number;
+  role?: string;
+  min_resp_len?: number;
+  max_resp_len?: number;
+  header_name?: string;
+  param_name?: string;
+  body_contains?: string;
+  on_wire?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface TrafficSearchHit {
+  exchange_id: string;
+  revision: number;
+  actor: string;
+  intent_id?: string | null;
+  role: string;
+  on_wire: boolean;
+  provenance: string;
+  origin: string;
+  method: string;
+  url: string;
+  path: string;
+  path_template: string;
+  vector: string;
+  status?: number | null;
+  content_type?: string | null;
+  req_len: number;
+  resp_len: number;
+  artifact_hash: string;
+  artifact_ref: string;
+  snippet: string;
+}
+
+export interface TrafficSearchResult {
+  total_matches: number;
+  indexed_revision: number;
+  hits: TrafficSearchHit[];
+}
+
+export interface TrafficImportReport {
+  imported_count: number;
+  skipped_static_count: number;
+  stripped_out_of_scope_count: number;
+  stripped_denied_count: number;
+  stripped_reasons: string[];
+  artifact_hashes: string[];
+  revision: number;
+}
+
+// --- #83 Operator-Curated Compounding Evolution Assets ---
+
+export interface EvolutionManifest {
+  active_generation: number;
+  tuning_digest: string;
+  playbooks_digest: string;
+  operators_digest: string;
+  updated_at_ms: number;
+}
+
+export interface TuningOverrides {
+  max_tool_output_chars?: number;
+  http_batch_preview_bytes?: number;
+  max_mounted_playbooks?: number;
+  enable_two_stage_settlement?: boolean;
+}
+
+export interface EvolutionTuning {
+  max_tool_output_chars: number;
+  http_batch_preview_bytes: number;
+  max_mounted_playbooks: number;
+  enable_two_stage_settlement: boolean;
+  model_profiles?: Record<string, TuningOverrides>;
+}
+
+export interface TacticalPlaybookSpec {
+  id: string;
+  title: string;
+  priority: number;
+  enabled: boolean;
+  triggers: string[];
+  content: string;
+}
+
+export type GlobalOperatorLanguage = "python" | "bash";
+
+export interface GlobalOperatorSpec {
+  id: string;
+  language: GlobalOperatorLanguage;
+  description: string;
+  blake3_hash: string;
+  enforced_action_class: "local_analysis" | "network_read";
+  enabled: boolean;
+  created_at_ms: number;
+  source_case_id?: string | null;
+}
+
+export interface GlobalOperatorNomination {
+  id: string;
+  proposed_operator_id: string;
+  language: GlobalOperatorLanguage;
+  proposed_action_class: "local_analysis" | "network_read";
+  rationale: string;
+  script: string;
+  blake3_hash: string;
+  case_id: string;
+  actor_id: string;
+  created_at_ms: number;
+}
+
+export interface EvolutionAuditEntry {
+  seq: number;
+  timestamp_ms: number;
+  prev_hash: string;
+  hash: string;
+  actor: string;
+  action: string;
+  summary: string;
+}
+
+export interface EvolutionSummaryResponse {
+  manifest: EvolutionManifest;
+  tuning: EvolutionTuning;
+  playbooks: TacticalPlaybookSpec[];
+  operators: GlobalOperatorSpec[];
+  operator_scripts: Record<string, string>;
+  nominations: GlobalOperatorNomination[];
+  nomination_diffs: Record<string, string>;
+  audit: EvolutionAuditEntry[];
+}
+
+// --- #93 Native Cross-Platform Browser Engine & Live Takeover ---
+
+export interface BrowserDoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface BrowserRuntimeStatus {
+  ready: boolean;
+  platform: string;
+  pinned_version: string;
+  binary_path?: string | null;
+  source: string;
+  sha256_verified: boolean;
+  archive_sha256?: string | null;
+  browsers_dir: string;
+  zero_keyring_flags: string[];
+  doctor_ok?: boolean;
+  checks?: BrowserDoctorCheck[];
+  remediation?: string | null;
+}
+
+export interface CapturedJsDialog {
+  dialog_type: string;
+  message: string;
+  default_prompt: string;
+  url: string;
+  timestamp_ms: number;
+}
+
+export interface BrowserSlotSummary {
+  slot: string;
+  url: string;
+  title: string;
+  viewport_width: number;
+  viewport_height: number;
+  dialogs_count: number;
+  network_count: number;
+  pinned_origins: string[];
+  last_blocked_reason?: string | null;
+}
+
+export interface BrowserScreenshotPayload {
+  ok?: boolean;
+  slot: string;
+  url: string;
+  title: string;
+  mime_type: string;
+  data_base64: string;
+  viewport_width: number;
+  viewport_height: number;
+  dialogs: CapturedJsDialog[];
+  network_count: number;
+  last_blocked_reason?: string | null;
+}
+
+export interface BrowserSlotsResponse {
+  case_id: string;
+  runtime: BrowserRuntimeStatus;
+  slots: BrowserSlotSummary[];
+}
+
+export interface BrowserInteractResponse {
+  ok: boolean;
+  slot: string;
+  action: string;
+  closed?: boolean;
+  synced_profile?: string | null;
+  revision?: number;
+  result?: Record<string, unknown>;
+  screenshot?: BrowserScreenshotPayload | null;
 }

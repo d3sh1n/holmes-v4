@@ -21,7 +21,8 @@ fn print_cli_help() {
         "Holmes v{VERSION} CLI\n\
          Usage:\n  \
            holmes serve [--root DIR] [--host IP] [--port PORT] [--token TOKEN]   # Or positional: holmes serve [DIR] [PORT]\n  \
-           holmes browser-pack [--root DIR]                          # Package/download isolated bundled Chromium runtime\n  \
+           holmes browser <install|status|doctor> [--root DIR] [--mirror URL]     # Manage isolated standalone Chrome for Testing runtime\n  \
+           holmes browser-pack [--root DIR]                          # Alias: package/download isolated browser runtime\n  \
            holmes bench tsec [OPTIONS]                               # Target-range testing adapter for TSecBench\n  \
            holmes eval-ablation [OPTIONS]                            # Ablation ruler on a loopback synthetic enterprise target\n  \
            holmes open <CASE_DIR> <CASE_ID> <OBJECTIVE> [TARGET_OR_FLAGS]\n    \
@@ -29,6 +30,7 @@ fn print_cli_help() {
                     --cidr <CIDR> | --repo <PATH> | --goal <TITLE>\n  \
            holmes status <CASE_DIR>\n  \
            holmes trace <CASE_DIR>                                   # Inspect LLM & tool execution diagnostics\n  \
+           holmes traffic-import --case <CASE_ID_OR_DIR> --file <HAR_PATH> [--strict]\n  \
            holmes report <CASE_DIR> [md|json|sarif]"
     );
 }
@@ -177,9 +179,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             axum::serve(listener, app).await?;
         }
-        "browser-pack" => {
+        "browser" => {
+            let sub = args.next().unwrap_or_else(|| "status".into());
             let rest: Vec<String> = args.collect();
             let mut root: Option<PathBuf> = None;
+            let mut mirror: Option<String> = None;
+            let mut expected_sha256: Option<String> = None;
+            let mut force = false;
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -187,6 +193,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         i += 1;
                         let val = rest.get(i).ok_or("--root requires a directory path")?;
                         root = Some(PathBuf::from(val));
+                    }
+                    "--mirror" => {
+                        i += 1;
+                        let val = rest.get(i).ok_or("--mirror requires a base URL")?;
+                        mirror = Some(val.clone());
+                    }
+                    "--sha256" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or("--sha256 requires a 64-char hex digest")?;
+                        expected_sha256 = Some(val.clone());
+                    }
+                    "--force" => {
+                        force = true;
+                    }
+                    "-h" | "--help" => {
+                        println!(
+                            "Usage: holmes browser <install|status|doctor> [--root DIR] [--mirror URL] [--sha256 HEX] [--force]"
+                        );
+                        return Ok(());
+                    }
+                    pos if !pos.starts_with('-') && root.is_none() => {
+                        root = Some(PathBuf::from(pos));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown argument '{other}' for `holmes browser {sub}`"
+                        )
+                        .into());
+                    }
+                }
+                i += 1;
+            }
+            let root = root.unwrap_or_else(default_platform_root);
+            match sub.as_str() {
+                "status" => {
+                    let st = holmes_runtime::browser_status(Some(&root));
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                "doctor" => {
+                    let rep = holmes_runtime::browser_doctor(Some(&root));
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                    if !rep.ok {
+                        std::process::exit(1);
+                    }
+                }
+                "install" => {
+                    let st = holmes_runtime::browser_install(
+                        &root,
+                        holmes_runtime::BrowserInstallOptions {
+                            mirror_base_url: mirror,
+                            expected_sha256,
+                            target_platform: None,
+                            force,
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                other => {
+                    return Err(format!(
+                        "unknown subcommand '{other}' for `holmes browser` (expected: install | status | doctor)"
+                    )
+                    .into());
+                }
+            }
+        }
+        "browser-pack" => {
+            let rest: Vec<String> = args.collect();
+            let mut root: Option<PathBuf> = None;
+            let mut mirror: Option<String> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--root" | "--data-dir" => {
+                        i += 1;
+                        let val = rest.get(i).ok_or("--root requires a directory path")?;
+                        root = Some(PathBuf::from(val));
+                    }
+                    "--mirror" => {
+                        i += 1;
+                        let val = rest.get(i).ok_or("--mirror requires a base URL")?;
+                        mirror = Some(val.clone());
                     }
                     pos if !pos.starts_with('-') && root.is_none() => {
                         root = Some(PathBuf::from(pos));
@@ -201,7 +291,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             let root = root.unwrap_or_else(default_platform_root);
-            let rt = holmes_runtime::ensure_bundled_browser_runtime(&root, true)?;
+            let mut st = holmes_runtime::browser_status(Some(&root));
+            if !st.ready || mirror.is_some() {
+                if let Ok(installed) = holmes_runtime::browser_install(
+                    &root,
+                    holmes_runtime::BrowserInstallOptions {
+                        mirror_base_url: mirror,
+                        expected_sha256: None,
+                        target_platform: None,
+                        force: false,
+                    },
+                )
+                .await
+                {
+                    st = installed;
+                }
+            }
+            let rt = holmes_runtime::ensure_bundled_browser_runtime(&root, !st.ready)?;
             println!("{}", serde_json::to_string_pretty(&rt)?);
         }
         "bench" => {
@@ -228,6 +334,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "trace" => {
             let case_dir = args.next().ok_or("usage: holmes trace <CASE_DIR>")?;
             print_case_trace(&PathBuf::from(case_dir))?;
+        }
+        "traffic-import" => {
+            run_traffic_import_cli(args.collect())?;
         }
         "report" => {
             let case_dir = args
@@ -754,6 +863,8 @@ async fn run_eval_ablation_cli(flags: Vec<String>) -> Result<(), Box<dyn std::er
         enable_auto_curator: cli.enable_auto_curator && !cli.scripted,
         enable_blind_truth_gate: cli.enable_blind_truth_gate && !cli.scripted,
         enable_web_intel: cli.enable_web_intel,
+        enable_risk_coverage_ledger: cli.enable_risk_coverage_ledger,
+        enable_traffic_search: cli.enable_traffic_search,
         web_intel,
         enable_proxy: cli.enable_proxy,
         work_dir: out_root.clone(),
@@ -1001,16 +1112,21 @@ fn env_flag(name: &str) -> bool {
 fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::BTreeMap;
 
-    let path = case_dir.join("logs/trace.jsonl");
-    if !path.is_file() {
-        return Err(format!("No trace log found at {}", path.display()).into());
+    let gen_paths = holmes_agent::case_trace_generation_paths(case_dir);
+    if !gen_paths.iter().any(|p| p.is_file()) {
+        return Err(format!(
+            "No trace log found at {}",
+            case_dir.join("logs/trace.jsonl").display()
+        )
+        .into());
     }
-    let raw = std::fs::read_to_string(&path)?;
+    let merged_lines = holmes_agent::read_merged_case_trace_lines(case_dir);
     let mut llm_calls = 0u64;
     let mut llm_errors = 0u64;
     let mut compactions = 0u64;
     let mut tool_calls = 0u64;
     let mut tool_errors = 0u64;
+    let mut policy_denials = 0u64;
     let mut folded_outputs = 0u64;
     let mut total_in = 0u64;
     let mut total_out = 0u64;
@@ -1018,7 +1134,7 @@ fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error
     let mut slow_tools: Vec<(u64, String, String, bool)> = Vec::new();
     let mut tail_lines: Vec<String> = Vec::new();
 
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+    for line in merged_lines.iter().map(String::as_str) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -1069,7 +1185,11 @@ fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error
                 let dur = v["duration_ms"].as_u64().unwrap_or(0);
                 let is_err = v["is_error"].as_bool().unwrap_or(false);
                 if is_err {
-                    tool_errors += 1;
+                    if holmes_server::routes::is_policy_denial_trace(&v) {
+                        policy_denials += 1;
+                    } else {
+                        tool_errors += 1;
+                    }
                 }
                 if v["folded"].as_bool().unwrap_or(false) {
                     folded_outputs += 1;
@@ -1086,12 +1206,15 @@ fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error
         }
     }
 
-    println!("=== Holmes v4 Case Trace Summary ({}) ===", path.display());
+    println!(
+        "=== Holmes v4 Case Trace Summary ({}) ===",
+        case_dir.join("logs/trace.jsonl").display()
+    );
     println!(
         "LLM calls     : {llm_calls} (errors={llm_errors}, compactions={compactions}) | tokens={total_in} in / {total_out} out"
     );
     println!(
-        "Tool calls    : {tool_calls} (errors={tool_errors}, folded_outputs={folded_outputs})"
+        "Tool calls    : {tool_calls} (errors={tool_errors}, policy_denials={policy_denials}, folded_outputs={folded_outputs})"
     );
     println!("\nBy Actor:");
     for (actor, (calls, inp, out, errs)) in &by_actor {
@@ -1113,6 +1236,102 @@ fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error
     for line in &tail_lines[start..] {
         println!("  {line}");
     }
+    Ok(())
+}
+
+fn run_traffic_import_cli(flags: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let usage = "usage: holmes traffic-import --case <case_id_or_dir> --file <har_or_json_path> [--strict] [--root <platform_root>] [--source <label>]";
+    let mut case_spec: Option<String> = None;
+    let mut file_path: Option<PathBuf> = None;
+    let mut root_override: Option<PathBuf> = None;
+    let mut source_label: Option<String> = None;
+    let mut strict = false;
+
+    let mut i = 0usize;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "-h" | "--help" => {
+                println!("{usage}");
+                return Ok(());
+            }
+            "--case" => {
+                i += 1;
+                case_spec = Some(flags.get(i).ok_or(usage)?.clone());
+            }
+            "--file" => {
+                i += 1;
+                file_path = Some(PathBuf::from(flags.get(i).ok_or(usage)?));
+            }
+            "--root" | "--data-dir" => {
+                i += 1;
+                root_override = Some(PathBuf::from(flags.get(i).ok_or(usage)?));
+            }
+            "--source" | "--source-label" => {
+                i += 1;
+                source_label = Some(flags.get(i).ok_or(usage)?.clone());
+            }
+            "--strict" => {
+                strict = true;
+            }
+            other => {
+                return Err(
+                    format!("unknown flag '{other}' for `holmes traffic-import`\n{usage}").into(),
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let case_arg = case_spec.ok_or(usage)?;
+    let har_file = file_path.ok_or(usage)?;
+    let direct_path = PathBuf::from(&case_arg);
+    let case_dir = if direct_path.join("events.jsonl").is_file() {
+        direct_path
+    } else {
+        let base_root = root_override
+            .or_else(|| {
+                std::env::var("HOLMES_ROOT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(default_platform_root);
+        let candidate = base_root.join(&case_arg);
+        if !candidate.join("events.jsonl").is_file() {
+            return Err(format!(
+                "Case '{}' not found at '{}' or '{}'",
+                case_arg,
+                direct_path.display(),
+                candidate.display()
+            )
+            .into());
+        }
+        candidate
+    };
+
+    let raw_bytes = std::fs::read(&har_file)
+        .map_err(|e| format!("failed to read HAR/JSON file '{}': {e}", har_file.display()))?;
+    let parsed: serde_json::Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| format!("invalid JSON in '{}': {e}", har_file.display()))?;
+    let har_val = parsed.get("har").cloned().unwrap_or(parsed);
+    let effective_source = source_label.or_else(|| {
+        har_file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned)
+    });
+
+    let store = CaseStore::new(case_dir);
+    let (tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = holmes_runtime::RuntimeBroker::new(store, holmes_runtime::ApprovalHub::new(), tx)?;
+    let report = broker.import_har_traffic(
+        holmes_kernel::ActorRole::Operator,
+        "operator-cli",
+        &har_val,
+        strict,
+        effective_source,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

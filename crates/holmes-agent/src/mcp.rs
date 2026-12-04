@@ -394,6 +394,7 @@ fn is_mcp_transport_dead(err: &AgentError) -> bool {
 #[derive(Clone, Default)]
 pub struct McpRegistry {
     clients: Arc<Mutex<BTreeMap<String, Arc<McpClient>>>>,
+    tools_cache: Arc<std::sync::RwLock<BTreeMap<String, Vec<McpToolInfo>>>>,
     active_chrome_hook_project: Arc<Mutex<Option<String>>>,
 }
 
@@ -407,6 +408,9 @@ impl McpRegistry {
         let tools = client.tools().to_vec();
         if cfg.name == "chrome-hook" {
             *self.active_chrome_hook_project.lock().await = None;
+        }
+        if let Ok(mut cache) = self.tools_cache.write() {
+            cache.insert(cfg.name.clone(), tools.clone());
         }
         self.clients.lock().await.insert(cfg.name.clone(), client);
         Ok(tools)
@@ -494,15 +498,41 @@ impl McpRegistry {
         if name == "chrome-hook" {
             *self.active_chrome_hook_project.lock().await = None;
         }
+        if let Ok(mut cache) = self.tools_cache.write() {
+            cache.remove(name);
+        }
         self.clients.lock().await.remove(name).is_some()
     }
 
     pub async fn all_tools(&self) -> Vec<McpToolInfo> {
         let guard = self.clients.lock().await;
-        guard
+        let out: Vec<McpToolInfo> = guard
             .values()
             .flat_map(|c| c.tools().iter().cloned())
-            .collect()
+            .collect();
+        if let Ok(mut cache) = self.tools_cache.write()
+            && !guard.is_empty()
+        {
+            for (srv, cli) in guard.iter() {
+                cache.insert(srv.clone(), cli.tools().to_vec());
+            }
+        }
+        out
+    }
+
+    /// Non-blocking snapshot of connected MCP tools for per-turn dynamic capability projection (`#94` Item 1).
+    pub fn all_tools_sync(&self) -> Vec<McpToolInfo> {
+        self.tools_cache
+            .read()
+            .map(|cache| cache.values().flatten().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Populate synthetic MCP tool metadata for unit tests without spawning a child stdio server.
+    pub fn set_cached_tools_for_test(&self, server: &str, tools: Vec<McpToolInfo>) {
+        if let Ok(mut cache) = self.tools_cache.write() {
+            cache.insert(server.to_string(), tools);
+        }
     }
 
     pub async fn call(&self, server: &str, tool: &str, arguments: Value) -> Result<Value> {

@@ -190,6 +190,38 @@ impl CaseStore {
         Ok((*self.read_arc()?).clone())
     }
 
+    /// Read raw `LedgerEntry` records from `events.jsonl` under a shared advisory lock
+    /// (optionally skipping entries with `revision <= after_revision`).
+    pub fn read_events_since(&self, after_revision: u64) -> Result<Vec<LedgerEntry>> {
+        let lock = self.open_lock()?;
+        lock.lock_shared()?;
+        let Some(file) = self.open_ledger_read()? else {
+            return Ok(Vec::new());
+        };
+        let reader = std::io::BufReader::new(file);
+        let mut entries = Vec::new();
+        for (idx, line_res) in std::io::BufRead::lines(reader).enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry: LedgerEntry = serde_json::from_str(trimmed).map_err(|e| Error::Corrupt {
+                line: idx + 1,
+                reason: e.to_string(),
+            })?;
+            if entry.revision > after_revision {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Read all raw `LedgerEntry` records from `events.jsonl` under a shared advisory lock.
+    pub fn read_events(&self) -> Result<Vec<LedgerEntry>> {
+        self.read_events_since(0)
+    }
+
     pub fn overview(&self) -> Result<CaseOverview> {
         let lock = self.open_lock()?;
         lock.lock_shared()?;
@@ -1402,6 +1434,25 @@ impl CaseStore {
         entries: Vec<crate::model::ImportedTrafficSummary>,
     ) -> Result<Arc<CaseState>> {
         self.append_latest(actor, actor_id, Event::TrafficImported { entries })
+    }
+
+    pub fn record_mission_started(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        run_id: impl Into<String>,
+        tuning_digest: impl Into<String>,
+        tuning_snapshot: serde_json::Value,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::MissionStarted {
+                run_id: run_id.into(),
+                tuning_digest: tuning_digest.into(),
+                tuning_snapshot,
+            },
+        )
     }
 }
 

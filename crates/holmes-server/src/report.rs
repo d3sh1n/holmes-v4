@@ -57,6 +57,22 @@ pub fn redact_report_text_with_secrets(raw: &str, extra_secrets: &[String]) -> S
     redact_with_extra_secrets(raw, extra_secrets)
 }
 
+fn redact_for_case_report(
+    raw: &str,
+    store: Option<&CaseStore>,
+    artifact_hashes: &std::collections::BTreeSet<String>,
+    include_secrets: bool,
+) -> String {
+    if include_secrets {
+        return raw.to_string();
+    }
+    let harvested = harvest_artifact_secret_literals(store, artifact_hashes);
+    scrub_harvested_literals(
+        redact_report_text_with_secrets(&redact_inline_credentials_in_text(raw), &harvested),
+        &harvested,
+    )
+}
+
 pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secrets: bool) -> Value {
     let mut val = serde_json::to_value(spec).unwrap_or(Value::Null);
     if include_secrets {
@@ -285,6 +301,10 @@ pub fn markdown_report(state: &CaseState) -> String {
     markdown_report_with_options(state, None, ReportExportOptions::default())
 }
 
+pub fn render_markdown_report(state: &CaseState) -> String {
+    markdown_report(state)
+}
+
 pub fn markdown_report_with_store(state: &CaseState, store: Option<&CaseStore>) -> String {
     markdown_report_with_options(state, store, ReportExportOptions::default())
 }
@@ -337,16 +357,94 @@ pub fn markdown_report_with_options(
     out.push_str("## Findings\n\n");
     if active_findings.is_empty() {
         out.push_str("_No findings recorded._\n");
-        return out;
+    } else {
+        let mut findings = active_findings;
+        findings.sort_by_key(|f| (f.severity_candidate, f.id.clone()));
+
+        for f in findings {
+            render_finding_markdown(&mut out, f, store, opts);
+        }
     }
 
-    let mut findings = active_findings;
-    findings.sort_by_key(|f| (f.severity_candidate, f.id.clone()));
-
-    for f in findings {
-        render_finding_markdown(&mut out, f, store, opts);
+    if !state.risk_coverage.is_empty() {
+        render_risk_coverage_markdown(&mut out, state, store, opts);
     }
     out
+}
+
+fn render_risk_coverage_markdown(
+    out: &mut String,
+    state: &CaseState,
+    store: Option<&CaseStore>,
+    opts: ReportExportOptions,
+) {
+    out.push_str("\n## Risk Coverage Matrix & Unexamined Boundaries\n\n");
+    out.push_str("| Surface | Risk Area | Outcome | Evidence | Notes |\n");
+    out.push_str("| :--- | :--- | :--- | :--- | :--- |\n");
+    for entry in state.risk_coverage.values() {
+        let surface = redact_for_case_report(
+            &entry.surface_key,
+            store,
+            &entry.artifact_hashes,
+            opts.include_secrets,
+        )
+        .replace('|', "\\|")
+        .replace('\n', " ");
+        let reason = redact_for_case_report(
+            &entry.reason,
+            store,
+            &entry.artifact_hashes,
+            opts.include_secrets,
+        )
+        .replace('|', "\\|")
+        .replace('\n', " ");
+        let outcome_str = serde_json::to_value(entry.outcome)
+            .ok()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| format!("{:?}", entry.outcome));
+        let ev_str = if entry.artifact_hashes.is_empty() {
+            "-".to_string()
+        } else {
+            entry
+                .artifact_hashes
+                .iter()
+                .take(3)
+                .map(|h| format!("`{}`", &h[..12.min(h.len())]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "| `{surface}` | `{}` | `{outcome_str}` | {ev_str} | {reason} |\n",
+            entry.risk_area
+        ));
+    }
+
+    let summary = holmes_agent::build_risk_coverage_summary_json(state, None);
+    if let Some(unexamined) = summary
+        .get("high_value_unexamined")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        out.push_str("\n### Unexamined High-Value Surfaces\n\n");
+        let empty_hashes = std::collections::BTreeSet::new();
+        for item in unexamined {
+            let sk = item
+                .get("surface_key")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let redacted_sk =
+                redact_for_case_report(sk, store, &empty_hashes, opts.include_secrets);
+            let areas: Vec<&str> = item
+                .get("unexamined_risk_areas")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{redacted_sk}` — unexamined risk areas: {}\n",
+                areas.join(", ")
+            ));
+        }
+    }
 }
 
 pub fn program_markdown_report(
@@ -675,6 +773,10 @@ pub fn json_report(state: &CaseState) -> String {
     json_report_with_options(state, ReportExportOptions::default())
 }
 
+pub fn render_json_report(state: &CaseState) -> String {
+    json_report(state)
+}
+
 pub fn json_report_with_options(state: &CaseState, opts: ReportExportOptions) -> String {
     json_report_with_store_and_options(state, None, opts)
 }
@@ -714,7 +816,7 @@ pub fn json_report_with_store_and_options(
             pv
         })
         .collect();
-    serde_json::to_string_pretty(&json!({
+    let mut report_obj = json!({
         "schema": "holmes-v4-report",
         "case_id": state.case_id,
         "program_id": state.program_id,
@@ -727,8 +829,41 @@ pub fn json_report_with_store_and_options(
         "findings": findings,
         "primitives": primitives,
         "gaps": state.gaps.values().collect::<Vec<_>>(),
-    }))
-    .unwrap_or_else(|_| "{}".into())
+    });
+    if !state.risk_coverage.is_empty()
+        && let Some(map) = report_obj.as_object_mut()
+    {
+        let risk_rows: Vec<Value> = state
+            .risk_coverage
+            .values()
+            .map(|entry| {
+                let mut ev = serde_json::to_value(entry).unwrap_or(Value::Null);
+                if let Some(eobj) = ev.as_object_mut() {
+                    eobj.insert(
+                        "surface_key".into(),
+                        Value::String(redact_for_case_report(
+                            &entry.surface_key,
+                            store,
+                            &entry.artifact_hashes,
+                            opts.include_secrets,
+                        )),
+                    );
+                    eobj.insert(
+                        "reason".into(),
+                        Value::String(redact_for_case_report(
+                            &entry.reason,
+                            store,
+                            &entry.artifact_hashes,
+                            opts.include_secrets,
+                        )),
+                    );
+                }
+                ev
+            })
+            .collect();
+        map.insert("risk_coverage".into(), Value::Array(risk_rows));
+    }
+    serde_json::to_string_pretty(&report_obj).unwrap_or_else(|_| "{}".into())
 }
 
 /// SARIF 2.1.0 compliant export for CI/CD, GitHub Code Scanning, and enterprise GRC ingestion.

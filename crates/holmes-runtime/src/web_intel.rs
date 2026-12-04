@@ -501,6 +501,34 @@ impl IntelGuard {
         }
         None
     }
+
+    /// Scan `value` strictly for Case-specific credentials (vault secrets and wire-harvested
+    /// tokens/cookies), comparing exact, case-insensitive, percent-decoded, and separator-folded
+    /// forms so DNS label queries can target in-scope domains while never exfiltrating secrets (`#94` Item 2).
+    pub fn credential_violation(&self, field: &str, value: &str) -> Option<String> {
+        let decoded = percent_decoded(value);
+        let val_lc = value.to_ascii_lowercase();
+        let dec_lc = decoded.to_ascii_lowercase();
+        let canon_val = canonical_name(value);
+        let canon_dec = canonical_name(&decoded);
+        for (term, category) in &self.terms {
+            if *category != "credential" {
+                continue;
+            }
+            let term_lc = term.to_ascii_lowercase();
+            let term_canon = canonical_name(term);
+            if value.contains(term.as_str())
+                || decoded.contains(term.as_str())
+                || val_lc.contains(&term_lc)
+                || dec_lc.contains(&term_lc)
+                || (term_canon.len() >= INTEL_GUARD_MIN_SECRET_BYTES
+                    && (canon_val.contains(&term_canon) || canon_dec.contains(&term_canon)))
+            {
+                return Some(refusal(field, category));
+            }
+        }
+        None
+    }
 }
 
 fn refusal(field: &str, category: &str) -> String {
@@ -964,6 +992,21 @@ impl RuntimeBroker {
         let guard = self.intel_guard(state);
         for (field, value) in fields {
             if let Some(reason) = guard.violation(field, value) {
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan outbound DNS query names for credential exfiltration (`#94` Item 2).
+    pub fn intel_guard_dns_check(
+        &self,
+        state: &CaseState,
+        fields: &[(&str, &str)],
+    ) -> std::result::Result<(), String> {
+        let guard = self.intel_guard(state);
+        for (field, value) in fields {
+            if let Some(reason) = guard.credential_violation(field, value) {
                 return Err(reason);
             }
         }

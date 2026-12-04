@@ -23,6 +23,7 @@
 mod cache;
 pub mod cognition;
 pub mod events;
+pub mod evolution;
 pub mod mind_palace;
 pub mod model;
 pub mod program;
@@ -42,6 +43,19 @@ pub use cognition::{
     is_target_scoped_capability,
 };
 pub use events::{Event, LedgerEntry};
+pub use evolution::{
+    DEFAULT_HTTP_BATCH_PREVIEW_BYTES, DEFAULT_MAX_MOUNTED_PLAYBOOKS, DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+    EvolutionAuditEntry, EvolutionManifest, EvolutionSnapshot, EvolutionTuning,
+    GENESIS_EVOLUTION_AUDIT_HASH, GlobalOperatorLanguage, GlobalOperatorNomination,
+    GlobalOperatorSpec, MAX_HTTP_BATCH_PREVIEW_BYTES, MAX_MOUNTED_PLAYBOOKS,
+    MAX_OPERATOR_DESC_BYTES, MAX_OPERATOR_SCRIPT_BYTES, MAX_PLAYBOOK_BYTES, PlatformEvolutionStore,
+    TacticalPlaybookSpec, TuningOverrides, audit_global_operator_script, builtin_seed_playbooks,
+    compute_operators_digest, compute_plain_text_diff, compute_playbooks_digest,
+    escape_plain_text_for_review, format_enabled_global_operators_block,
+    is_readonly_operator_action_class, script_contains_mutating_or_dynamic_http,
+    select_playbooks_for_haystack, sort_playbooks, strip_ansi_and_control_chars,
+    valid_evolution_slug,
+};
 pub use mind_palace::{
     EpisodicCard, MindPalaceEntry, MindPalaceHit, MindPalaceKind, MindPalaceSearchQuery,
     MindPalaceSearchResult, MindPalaceStore,
@@ -109,6 +123,10 @@ pub const MAX_ARTIFACT_REFS: usize = 64;
 pub const WEB_INTEL_SEARCH_MEDIA_TYPE: &str = "application/vnd.holmes.web-search+json";
 /// Artifact media type of a `web_fetch` page (`#90`).
 pub const WEB_INTEL_FETCH_MEDIA_TYPE: &str = "application/vnd.holmes.web-fetch+markdown";
+/// Artifact media type of a native `dns_lookup` response (`#94` Item 2).
+pub const DNS_LOOKUP_MEDIA_TYPE: &str = "application/vnd.holmes.dns+json";
+/// Artifact media type of an operator-imported HAR/HTTP exchange (`#95` Step 3).
+pub const IMPORTED_HAR_MEDIA_TYPE: &str = "application/vnd.holmes.imported-http+json";
 /// Label prefix of the `web_surface_probe` summary artifact (followed by the probed origin).
 pub const WEB_SURFACE_PROBE_LABEL_PREFIX: &str = "web_surface_probe ";
 /// `captured_by` of out-of-band hit artifacts written by the runtime OOB listener.

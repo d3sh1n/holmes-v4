@@ -30,10 +30,11 @@ mod tests;
 
 pub use engine::{
     AblationSwitches, CuratorJobStatus, CuratorRunSummary, LlmSemanticTruthJudge, MissionConfig,
-    MissionEngine, MissionHandle, TieredModels, UsageSnapshot, compact_history_sliding,
-    ensure_origin_baseline_intents, estimate_history_chars, fold_tool_output, get_curator_status,
-    load_shared_workspace_snapshot, parse_blind_judge_json, run_curator_pass,
-    run_curator_pass_tracked, try_claim_curator_job,
+    MissionEngine, MissionHandle, TieredModels, UsageSnapshot, case_trace_generation_paths,
+    compact_history_sliding, ensure_origin_baseline_intents, estimate_history_chars,
+    fold_tool_output, get_curator_status, load_shared_workspace_snapshot, parse_blind_judge_json,
+    read_merged_case_trace_lines, run_curator_pass, run_curator_pass_tracked,
+    try_claim_curator_job,
 };
 pub use mcp::{McpClient, McpRegistry, McpServerConfig, McpToolInfo};
 pub use provider::{
@@ -44,7 +45,8 @@ pub use provider::{
     with_llm_session_id, with_vip_llm_priority,
 };
 pub use tools::{
-    ExtraToolHandler, ToolContext, ToolExecutor, enforce_hygiene_and_operator_bans_on_open_queue,
+    CANONICAL_RISK_AREAS, ExtraToolHandler, ToolContext, ToolExecutor,
+    build_risk_coverage_summary_json, enforce_hygiene_and_operator_bans_on_open_queue,
     sync_operator_ban_rules,
 };
 pub use web_intel::{

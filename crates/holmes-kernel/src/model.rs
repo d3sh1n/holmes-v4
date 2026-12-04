@@ -1116,6 +1116,8 @@ fn default_auto_promote_assets() -> bool {
 pub fn default_osint_allowed_hosts() -> Vec<String> {
     [
         "crt.sh",
+        "dns.alidns.com",
+        "doh.pub",
         "dns.google",
         "cloudflare-dns.com",
         "rdap.org",
@@ -1747,6 +1749,8 @@ pub enum EndpointSignal {
     WafBlock,
     /// Never sent: scope, policy, or an operator ban refused it.
     Denied,
+    /// Never sent in batch: interactive `RiskTier::Approve` gate required (`#94` Item 3).
+    NeedsApproval,
     /// No HTTP status (connection error, timeout).
     #[default]
     TransportError,
@@ -1947,7 +1951,9 @@ impl EndpointCoverageNode {
                 vector.roles.values().any(|outcome| {
                     !matches!(
                         outcome.signal,
-                        EndpointSignal::Denied | EndpointSignal::Discovered
+                        EndpointSignal::Denied
+                            | EndpointSignal::NeedsApproval
+                            | EndpointSignal::Discovered
                     )
                 })
             })
@@ -1967,6 +1973,7 @@ impl EndpointCoverageNode {
                     !matches!(
                         outcome.signal,
                         EndpointSignal::Denied
+                            | EndpointSignal::NeedsApproval
                             | EndpointSignal::Discovered
                             | EndpointSignal::Soft404
                             | EndpointSignal::Soft500
@@ -2037,7 +2044,9 @@ impl EndpointCoverageNode {
                     if role.request_count > 0
                         && !matches!(
                             role.signal,
-                            EndpointSignal::Denied | EndpointSignal::Discovered
+                            EndpointSignal::Denied
+                                | EndpointSignal::NeedsApproval
+                                | EndpointSignal::Discovered
                         )
                     {
                         saw_any = true;
@@ -2076,6 +2085,7 @@ impl EndpointCoverageNode {
                             && !matches!(
                                 outcome.signal,
                                 EndpointSignal::Denied
+                                    | EndpointSignal::NeedsApproval
                                     | EndpointSignal::TransportError
                                     | EndpointSignal::Discovered
                             )
@@ -2553,10 +2563,20 @@ pub enum VerificationSpec {
     },
     /// Interactive browser verification (DOM/cookie/XSS/CSRF/auth flow).
     BrowserCheck {
+        #[serde(alias = "url")]
         start_url: String,
+        #[serde(default)]
         steps: Vec<String>,
-        #[serde(alias = "expected_dom_or_cookie")]
+        #[serde(
+            default,
+            alias = "expected_dom_or_cookie",
+            alias = "expect_dom_contains"
+        )]
         expect_dom_or_cookie: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_cookie_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_dialog_contains: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_profile: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2733,6 +2753,8 @@ impl VerificationSpec {
                 start_url,
                 steps,
                 expect_dom_or_cookie,
+                expect_cookie_contains,
+                expect_dialog_contains,
                 evidence_artifact_hash,
                 ..
             } => {
@@ -2747,10 +2769,32 @@ impl VerificationSpec {
                     !steps.is_empty() && steps.len() <= 32,
                     "browser_check needs 1..=32 steps",
                 )?;
+                let has_dom = valid_text(expect_dom_or_cookie, MAX_SUMMARY_BYTES);
+                let has_cookie = expect_cookie_contains
+                    .as_deref()
+                    .is_some_and(|s| valid_text(s, MAX_SUMMARY_BYTES));
+                let has_dialog = expect_dialog_contains
+                    .as_deref()
+                    .is_some_and(|s| valid_text(s, MAX_SUMMARY_BYTES));
                 ensure(
-                    valid_text(expect_dom_or_cookie, MAX_SUMMARY_BYTES),
+                    has_dom || has_cookie || has_dialog,
                     "browser_check expectation is invalid",
                 )?;
+                if !expect_dom_or_cookie.is_empty() {
+                    ensure(has_dom, "browser_check expect_dom_or_cookie is invalid")?;
+                }
+                if let Some(c) = expect_cookie_contains {
+                    ensure(
+                        valid_text(c, MAX_SUMMARY_BYTES),
+                        "browser_check expect_cookie_contains is invalid",
+                    )?;
+                }
+                if let Some(d) = expect_dialog_contains {
+                    ensure(
+                        valid_text(d, MAX_SUMMARY_BYTES),
+                        "browser_check expect_dialog_contains is invalid",
+                    )?;
+                }
                 if let Some(h) = evidence_artifact_hash {
                     ensure(
                         valid_hash(h),
@@ -4286,6 +4330,8 @@ pub struct ImportedTrafficSummary {
     pub body_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_hash: Option<String>,
 }
 
 impl ImportedTrafficSummary {
@@ -4321,6 +4367,12 @@ impl ImportedTrafficSummary {
             ensure(
                 lbl.len() <= 128,
                 "imported traffic source_label is too long",
+            )?;
+        }
+        if let Some(ref hash) = self.artifact_hash {
+            ensure(
+                valid_hash(hash),
+                "imported traffic artifact_hash is malformed",
             )?;
         }
         Ok(())
@@ -4366,7 +4418,7 @@ impl ImportedTrafficSummary {
             body_len: self.body_len,
             actor,
             execution_id: None,
-            artifact_hash: None,
+            artifact_hash: self.artifact_hash.clone(),
             intent_id: None,
             on_wire: false,
             observed_at_ms: timestamp_ms,

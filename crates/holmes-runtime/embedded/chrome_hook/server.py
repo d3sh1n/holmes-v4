@@ -2345,6 +2345,9 @@ def browser_launch(
     # a detectable inconsistency. Only stock playwright needs the manual override.
     if DRIVER != "patchright":
         args.insert(0, "--disable-blink-features=AutomationControlled")
+    for _zk in ("--use-mock-keychain", "--password-store=basic", "--disable-sync"):
+        if _zk not in args:
+            args.append(_zk)
     proxy_server = _resolve_proxy(proxy)
     proxy_kw = _proxy_playwright_kw(proxy)
     # Also set Chrome CLI proxy so channel=chrome / external binary paths honor it
@@ -2743,6 +2746,9 @@ def browser_open_real(
         f"--user-data-dir={prof}",
         "--no-first-run",
         "--no-default-browser-check",
+        "--use-mock-keychain",
+        "--password-store=basic",
+        "--disable-sync",
         "--window-size=1100,800",
     ]
     if proxy_server:

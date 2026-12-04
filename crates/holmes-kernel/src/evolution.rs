@@ -1,0 +1,1756 @@
+//! Operator-curated compounding assets (`#83` v6):
+//! - Layer 3: `<platform_root>/platform/evolution/tuning.json` (clamped parameters + `model_profiles`),
+//!   `manifest.json`, `generations/gen-NNNN/`, and append-only BLAKE3 hash-chained `audit.jsonl`.
+//! - Layer 2: Externalized tactical `playbooks/*.json` (`<= 1_400B` hard cap, `(priority DESC, id ASC)`).
+//! - Layer 1: Audited read-only global `operators/` (`LocalAnalysis | NetworkRead` only, single-read
+//!   `O_NOFOLLOW` BLAKE3 verification before `stdin` execution, plain-text-escaped `nominations.jsonl`).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use fs2::FileExt;
+use regex::Regex;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{ActorRole, RiskActionClass};
+use crate::{Error, Result, ensure, unix_millis, valid_id};
+
+pub const MAX_PLAYBOOK_BYTES: usize = 1_400;
+pub const MAX_OPERATOR_DESC_BYTES: usize = 160;
+pub const MAX_OPERATOR_SCRIPT_BYTES: usize = 65_536;
+pub const MAX_NOMINATION_RATIONALE_BYTES: usize = 512;
+
+pub const DEFAULT_MAX_TOOL_OUTPUT_CHARS: usize = 12_000;
+pub const MIN_MAX_TOOL_OUTPUT_CHARS: usize = 2_000;
+pub const MAX_MAX_TOOL_OUTPUT_CHARS: usize = 64_000;
+
+pub const DEFAULT_HTTP_BATCH_PREVIEW_BYTES: usize = 240;
+pub const MAX_HTTP_BATCH_PREVIEW_BYTES: usize = 1_024;
+
+pub const DEFAULT_MAX_MOUNTED_PLAYBOOKS: usize = 6;
+pub const MIN_MOUNTED_PLAYBOOKS: usize = 1;
+pub const MAX_MOUNTED_PLAYBOOKS: usize = 6;
+
+pub const GENESIS_EVOLUTION_AUDIT_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+// ---------------------------------------------------------------------------
+// Text Hygiene: ANSI / Control Stripping & Plain-Text Diff
+// ---------------------------------------------------------------------------
+
+fn ansi_escape_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])")
+            .expect("valid ansi_escape_regex")
+    })
+}
+
+/// Strip ANSI CSI/OSC escape sequences and ASCII control characters (`< 0x20` except `\n`, `\t`,
+/// plus `0x7f` DEL). Used for `http_batch` `untrusted_preview` and safe operator review views.
+pub fn strip_ansi_and_control_chars(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    let no_ansi = ansi_escape_regex().replace_all(&normalized, "");
+    let mut out = String::with_capacity(no_ansi.len());
+    for ch in no_ansi.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+        } else if (ch as u32) < 0x20 || ch == '\u{007f}' {
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Escape/sanitize untrusted nomination or script text so Web/CLI operator review renders strictly
+/// plain text without terminal escape injection or NUL bytes.
+pub fn escape_plain_text_for_review(raw: &str) -> String {
+    strip_ansi_and_control_chars(raw)
+}
+
+/// Produce a deterministic plain-text line diff (`--- current` / `+++ proposed`) for operator review.
+pub fn compute_plain_text_diff(existing: &str, proposed: &str) -> String {
+    let clean_old = escape_plain_text_for_review(existing);
+    let clean_new = escape_plain_text_for_review(proposed);
+    let old_lines: Vec<&str> = clean_old.lines().collect();
+    let new_lines: Vec<&str> = clean_new.lines().collect();
+    let mut out = String::from("--- existing\n+++ proposed\n");
+    let max_len = old_lines.len().max(new_lines.len());
+    for idx in 0..max_len {
+        match (old_lines.get(idx).copied(), new_lines.get(idx).copied()) {
+            (Some(a), Some(b)) if a == b => {
+                out.push_str("  ");
+                out.push_str(a);
+                out.push('\n');
+            }
+            (Some(a), Some(b)) => {
+                out.push_str("- ");
+                out.push_str(a);
+                out.push('\n');
+                out.push_str("+ ");
+                out.push_str(b);
+                out.push('\n');
+            }
+            (Some(a), None) => {
+                out.push_str("- ");
+                out.push_str(a);
+                out.push('\n');
+            }
+            (None, Some(b)) => {
+                out.push_str("+ ");
+                out.push_str(b);
+                out.push('\n');
+            }
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3: Tuning Parameters, Manifest, and Hash-Chained Audit Log
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(default)]
+pub struct TuningOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tool_output_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_batch_preview_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_mounted_playbooks: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_two_stage_settlement: Option<bool>,
+}
+
+impl TuningOverrides {
+    pub fn clamped(&self) -> Self {
+        Self {
+            max_tool_output_chars: self
+                .max_tool_output_chars
+                .map(|v| v.clamp(MIN_MAX_TOOL_OUTPUT_CHARS, MAX_MAX_TOOL_OUTPUT_CHARS)),
+            http_batch_preview_bytes: self
+                .http_batch_preview_bytes
+                .map(|v| v.min(MAX_HTTP_BATCH_PREVIEW_BYTES)),
+            max_mounted_playbooks: self
+                .max_mounted_playbooks
+                .map(|v| v.clamp(MIN_MOUNTED_PLAYBOOKS, MAX_MOUNTED_PLAYBOOKS)),
+            enable_two_stage_settlement: self.enable_two_stage_settlement,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(default)]
+pub struct EvolutionTuning {
+    pub max_tool_output_chars: usize,
+    pub http_batch_preview_bytes: usize,
+    pub max_mounted_playbooks: usize,
+    pub enable_two_stage_settlement: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_profiles: BTreeMap<String, TuningOverrides>,
+}
+
+impl Default for EvolutionTuning {
+    fn default() -> Self {
+        Self {
+            max_tool_output_chars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+            http_batch_preview_bytes: DEFAULT_HTTP_BATCH_PREVIEW_BYTES,
+            max_mounted_playbooks: DEFAULT_MAX_MOUNTED_PLAYBOOKS,
+            enable_two_stage_settlement: true,
+            model_profiles: BTreeMap::new(),
+        }
+    }
+}
+
+impl EvolutionTuning {
+    pub fn clamped(&self) -> Self {
+        let mut profiles = BTreeMap::new();
+        for (k, v) in &self.model_profiles {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 128 {
+                profiles.insert(trimmed.to_string(), v.clamped());
+            }
+        }
+        Self {
+            max_tool_output_chars: self
+                .max_tool_output_chars
+                .clamp(MIN_MAX_TOOL_OUTPUT_CHARS, MAX_MAX_TOOL_OUTPUT_CHARS),
+            http_batch_preview_bytes: self
+                .http_batch_preview_bytes
+                .min(MAX_HTTP_BATCH_PREVIEW_BYTES),
+            max_mounted_playbooks: self
+                .max_mounted_playbooks
+                .clamp(MIN_MOUNTED_PLAYBOOKS, MAX_MOUNTED_PLAYBOOKS),
+            enable_two_stage_settlement: self.enable_two_stage_settlement,
+            model_profiles: profiles,
+        }
+    }
+
+    pub fn resolve_for_model(&self, model_name: &str) -> Self {
+        let base = self.clamped();
+        let trimmed = model_name.trim();
+        let matched = base.model_profiles.get(trimmed).or_else(|| {
+            let lc = trimmed.to_ascii_lowercase();
+            base.model_profiles
+                .iter()
+                .find(|(pat, _)| !pat.is_empty() && lc.contains(&pat.to_ascii_lowercase()))
+                .map(|(_, ov)| ov)
+        });
+        let Some(ov) = matched else {
+            return base;
+        };
+        let ov = ov.clamped();
+        Self {
+            max_tool_output_chars: ov
+                .max_tool_output_chars
+                .unwrap_or(base.max_tool_output_chars),
+            http_batch_preview_bytes: ov
+                .http_batch_preview_bytes
+                .unwrap_or(base.http_batch_preview_bytes),
+            max_mounted_playbooks: ov
+                .max_mounted_playbooks
+                .unwrap_or(base.max_mounted_playbooks),
+            enable_two_stage_settlement: ov
+                .enable_two_stage_settlement
+                .unwrap_or(base.enable_two_stage_settlement),
+            model_profiles: base.model_profiles,
+        }
+    }
+
+    pub fn digest(&self) -> String {
+        let canonical = self.clamped();
+        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"holmes-v4-evolution-tuning\0");
+        hasher.update(&bytes);
+        hasher.finalize().to_hex().to_string()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EvolutionManifest {
+    pub active_generation: u64,
+    pub tuning_digest: String,
+    pub playbooks_digest: String,
+    pub operators_digest: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EvolutionAuditEntry {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub prev_hash: String,
+    pub hash: String,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+}
+
+impl EvolutionAuditEntry {
+    pub fn compute_hash(
+        seq: u64,
+        timestamp_ms: u64,
+        prev_hash: &str,
+        actor: &str,
+        action: &str,
+        summary: &str,
+    ) -> Result<String> {
+        let payload = serde_json::to_vec(&(seq, timestamp_ms, prev_hash, actor, action, summary))?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"holmes-v4-evolution-audit\0");
+        hasher.update(&payload);
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    pub fn verify(&self, expected_prev_hash: &str, expected_seq: u64) -> Result<bool> {
+        if self.seq != expected_seq || self.prev_hash != expected_prev_hash {
+            return Ok(false);
+        }
+        let expected = Self::compute_hash(
+            self.seq,
+            self.timestamp_ms,
+            &self.prev_hash,
+            &self.actor,
+            &self.action,
+            &self.summary,
+        )?;
+        Ok(self.hash == expected)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: Externalized Tactical Playbooks (`playbooks/*.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct TacticalPlaybookSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub priority: i32,
+    pub enabled: bool,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    pub content: String,
+}
+
+impl TacticalPlaybookSpec {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            valid_evolution_slug(&self.id),
+            format!("invalid playbook id '{}'", self.id),
+        )?;
+        ensure(
+            !self.title.trim().is_empty() && self.title.len() <= 160,
+            "playbook title must be 1..=160 bytes",
+        )?;
+        ensure(
+            !self.content.trim().is_empty() && self.content.len() <= MAX_PLAYBOOK_BYTES,
+            format!(
+                "playbook '{}' content exceeds {MAX_PLAYBOOK_BYTES} byte hard cap (got {}B)",
+                self.id,
+                self.content.len()
+            ),
+        )?;
+        ensure(
+            self.triggers.len() <= 32
+                && self
+                    .triggers
+                    .iter()
+                    .all(|t| !t.trim().is_empty() && t.len() <= 64),
+            "playbook triggers must have <= 32 non-empty keywords (<= 64B each)",
+        )?;
+        Ok(())
+    }
+}
+
+/// Built-in tactical playbooks seeded into `<platform_root>/platform/evolution/playbooks/` with
+/// `priority = 0` and 100% byte-identical content to the pre-#83 Worker playbook blocks, plus
+/// `07-immediate-settlement` (`priority = 0`, `enabled = false` by default).
+pub fn builtin_seed_playbooks() -> Vec<TacticalPlaybookSpec> {
+    vec![
+        TacticalPlaybookSpec {
+            id: "01-graphql-export".into(),
+            title: "GraphQL & Data Export Assessment".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec!["graphql".into(), "batchexport".into()],
+            content: "[TACTICAL PLAYBOOK — GRAPHQL & DATA EXPORT ASSESSMENT]\n\
+             1. DO NOT stop at missing-field configuration error oracles! Construct a real minimal read-only query (`pageSize: 1` / `limit: 1`) using the captured session/contract and send live requests immediately.\n\
+             2. Probe GraphQL schema surface: test `__schema` / `__type` introspection, field-suggestion error messages on near-miss field names, and operation/objectType enumeration.\n\
+             3. Test authorization & relational traversal: project sensitive fields (password hashes, tokens, mobile/PII, integration secrets), traverse nested/related `objectType` edges, tamper `tenantId`/`orgId`/`condition` filters, and compare `user_a` vs `user_b` vs `none` (`auth_diff_probe`).\n\
+             4. Test query/filter injection (SQL/OData/GraphQL argument injection, alias batching) with read-only payloads."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "02-xss-spa".into(),
+            title: "Backend & SPA XSS Assessment".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec!["xss".into(), "跨站".into()],
+            content: "[TACTICAL PLAYBOOK — BACKEND & SPA XSS ASSESSMENT]\n\
+             1. Enumerate reflection & client-render sinks across authenticated/unauthenticated surfaces: search/filter echoes, customPage/template schema fields, preview endpoints, error echoes, and URL/DOM (`location.hash`, `redirect`, `postMessage`) sinks.\n\
+             2. Use non-destructive read/preview/canary payloads (`\"'><svg/onload=...>`, template `{{7*7}}`) — verify unescaped execution context (`Content-Type: text/html` or live DOM execution via `browser_render` / `chrome-hook`) rather than flagging JSON-encoded reflections."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "03-idor-multitenant".into(),
+            title: "Multi-Tenant IDOR, Write-Plane & Privilege Escalation".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec![
+                "profile".into(),
+                "account".into(),
+                "role".into(),
+                "permission".into(),
+                "setting".into(),
+                "mass".into(),
+                "idor".into(),
+                "bola".into(),
+                "multitenant".into(),
+                "tenant".into(),
+                "authz".into(),
+                "越权".into(),
+            ],
+            content: "[TACTICAL PLAYBOOK — MULTI-TENANT IDOR, WRITE-PLANE & PRIVILEGE ESCALATION]\n\
+             1. Method-level completeness: NEVER assume `/resource/{id}` is dead because `GET /resource/{id}` returned `404`! Always check `read_endpoint_coverage(unprobed_methods=true)` and `extracted_api_contracts`, and explicitly test cross-tenant `DELETE`, `PATCH`, and `PUT` on object endpoints (e.g. `DELETE /v1/projects/{victim_id}`) with User B's credentials.\n\
+             2. Mass-assignment & escalation: compare GET object schema against PATCH/PUT/POST update handlers and test extra privileged attributes (`role`, `is_admin`, `permissions`, `org_id`, `tenant_id`, `plan`, `verified`).\n\
+             3. Strict Truth Gate #2 discipline: NEVER file `BrokenAccessControl` on `4xx`/`5xx` shared downstream errors or on endpoints that ignore the path `:id` (verify with a non-existent sentinel ID and prove actual victim data disclosure or post-write state mutation)."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "03b-auth-state-machine".into(),
+            title: "Auth, Signup & Invite State-Machine Assessment".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec![
+                "signup".into(),
+                "register".into(),
+                "invite".into(),
+                "join".into(),
+                "reset".into(),
+                "auth".into(),
+            ],
+            content: "[TACTICAL PLAYBOOK — AUTH, SIGNUP & INVITE STATE-MACHINE ASSESSMENT]\n\
+             1. Inspect `extracted_api_contracts` / decoded frontend sources for state-switching payload fields and enum values (e.g. `signupMethod: \"join\"` + `orgId`, `inviteCode`, `orgId`, `role`) and send direct API requests testing unauthorized org join / privilege binding even if a frontend page route returns 500.\n\
+             2. Test identity normalization and duplicate-account boundaries (e.g. email case-sensitivity `User@` vs `user@`, whitespace, password-reset token reuse/account binding, and weak/empty JWT signing secrets)."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "04-client-crypto-bundle".into(),
+            title: "Client-Side Crypto & Auth Bundle Reverse".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec![
+                "login".into(),
+                "encrypt".into(),
+                "cipher".into(),
+                "aes".into(),
+                "sign".into(),
+                "crypto".into(),
+                "bundle".into(),
+                "前端加密".into(),
+            ],
+            content: "[TACTICAL PLAYBOOK — CLIENT-SIDE CRYPTO & AUTH BUNDLE REVERSE]\n\
+             1. Inspect JS bundles or `chrome-hook` XHR/crypto hooks (`browser_eval(dump_hooks=true)`) for hardcoded AES/HMAC/RSA keys, IVs, signature formulas, or hidden debug/admin endpoints.\n\
+             2. Crystallize a reusable signer/encryptor helper via `crystallize_tool` or `tools/holmes_http.py` so downstream intents can send valid signed requests directly without repeating bundle archaeology."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "05-ssrf-path-traversal".into(),
+            title: "SSRF Chain & Path Traversal".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec![
+                "avatar".into(),
+                "webhook".into(),
+                "fetch".into(),
+                "ssrf".into(),
+                "import".into(),
+                "download".into(),
+                "file".into(),
+                "export".into(),
+                "path".into(),
+                "template".into(),
+            ],
+            content: "[TACTICAL PLAYBOOK — SSRF CHAIN & PATH TRAVERSAL]\n\
+             1. On URL-accepting fields (`avatar_url`, `webhook_url`, `callback`, `import_url`, `preview`), test controlled loopback/internal endpoints (`http://127.0.0.1:...` / internal admin routes) and inspect response body/status/timing differentials.\n\
+             2. On file/export/download parameters (`file`, `name`, `path`, `key`, `template`), test `../` / URL-encoded `%2e%2e%2f` / prefix-confusion traversal against known readable non-destructive files, comparing against a clean baseline."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "06-sqli-differential".into(),
+            title: "Differential Filter & SQL Injection".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec![
+                "search".into(),
+                "filter".into(),
+                "sort".into(),
+                "order".into(),
+                "query".into(),
+                "product".into(),
+                "sql".into(),
+                "注入".into(),
+            ],
+            content: "[TACTICAL PLAYBOOK — DIFFERENTIAL FILTER & SQL INJECTION]\n\
+             1. Use paired boolean/syntax differential probes (`q=test' AND '1'='1` vs `q=test' AND '1'='2`, numeric `1-0` vs `1/0`, `ORDER BY 1` vs `ORDER BY 9999`) via `http_batch`.\n\
+             2. Prove injection via deterministic true/false row-count or SQL error differentials with `negative_control_url` rather than relying on status `200` alone."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "07-immediate-settlement".into(),
+            title: "Immediate Evidence Settlement".into(),
+            priority: 0,
+            enabled: false,
+            triggers: vec!["*".into()],
+            content: "[TACTICAL PLAYBOOK — IMMEDIATE EVIDENCE SETTLEMENT]\n\
+             1. As soon as an on-wire response + negative/sentinel control proves a vulnerability, call `propose_finding` in the VERY NEXT turn before pivoting to new endpoints.\n\
+             2. Persist verified auth capabilities or dead ends immediately so zero discoveries remain stranded in local chat memory."
+                .into(),
+        },
+    ]
+}
+
+pub fn sort_playbooks(playbooks: &mut [TacticalPlaybookSpec]) {
+    playbooks.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+}
+
+pub fn select_playbooks_for_haystack(
+    playbooks: &[TacticalPlaybookSpec],
+    haystack_ascii_lower: &str,
+    max_mounted_playbooks: usize,
+) -> Vec<String> {
+    let cap = max_mounted_playbooks.clamp(MIN_MOUNTED_PLAYBOOKS, MAX_MOUNTED_PLAYBOOKS);
+    let mut ordered: Vec<&TacticalPlaybookSpec> = playbooks.iter().filter(|p| p.enabled).collect();
+    ordered.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+    ordered
+        .into_iter()
+        .filter(|p| {
+            p.triggers.is_empty()
+                || p.triggers.iter().any(|trig| {
+                    let t = trig.trim().to_ascii_lowercase();
+                    t == "*" || (!t.is_empty() && haystack_ascii_lower.contains(&t))
+                })
+        })
+        .take(cap)
+        .map(|p| p.content.clone())
+        .collect()
+}
+
+pub fn compute_playbooks_digest(playbooks: &[TacticalPlaybookSpec]) -> String {
+    let mut sorted = playbooks.to_vec();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let bytes = serde_json::to_vec(&sorted).unwrap_or_default();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"holmes-v4-evolution-playbooks\0");
+    hasher.update(&bytes);
+    hasher.finalize().to_hex().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1: Audited Read-Only Global Operators (`operators/`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalOperatorLanguage {
+    Python,
+    Bash,
+}
+
+impl GlobalOperatorLanguage {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Python => "py",
+            Self::Bash => "sh",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::Bash => "bash",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct GlobalOperatorSpec {
+    pub id: String,
+    pub language: GlobalOperatorLanguage,
+    pub description: String,
+    pub blake3_hash: String,
+    pub enforced_action_class: RiskActionClass,
+    #[serde(default)]
+    pub enabled: bool,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_case_id: Option<String>,
+}
+
+impl GlobalOperatorSpec {
+    pub fn script_filename(&self) -> String {
+        format!("{}.{}", self.id, self.language.extension())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            valid_evolution_slug(&self.id),
+            format!("invalid global operator id '{}'", self.id),
+        )?;
+        ensure(
+            !self.description.trim().is_empty()
+                && self.description.len() <= MAX_OPERATOR_DESC_BYTES,
+            format!(
+                "global operator description must be 1..={MAX_OPERATOR_DESC_BYTES} bytes (got {}B)",
+                self.description.len()
+            ),
+        )?;
+        ensure(
+            self.blake3_hash.len() == 64 && self.blake3_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "global operator blake3_hash must be a 64-char hex digest",
+        )?;
+        ensure(
+            is_readonly_operator_action_class(self.enforced_action_class),
+            format!(
+                "global operator enforced_action_class must be strictly LocalAnalysis or NetworkRead (got {:?})",
+                self.enforced_action_class
+            ),
+        )?;
+        if let Some(ref cid) = self.source_case_id {
+            ensure(valid_id(cid), "source_case_id is invalid")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct GlobalOperatorNomination {
+    pub id: String,
+    pub proposed_operator_id: String,
+    pub language: GlobalOperatorLanguage,
+    pub proposed_action_class: RiskActionClass,
+    pub rationale: String,
+    pub script: String,
+    pub blake3_hash: String,
+    pub case_id: String,
+    pub actor_id: String,
+    pub created_at_ms: u64,
+}
+
+pub fn is_readonly_operator_action_class(class: RiskActionClass) -> bool {
+    matches!(
+        class,
+        RiskActionClass::LocalAnalysis | RiskActionClass::NetworkRead
+    )
+}
+
+/// Format `[GLOBAL REUSABLE OPERATORS]` prompt block ONLY when `>= 1` operator has `enabled == true`.
+/// When zero operators are enabled, returns `""` so baseline prompts stay 100% byte-identical.
+pub fn format_enabled_global_operators_block(operators: &[GlobalOperatorSpec]) -> String {
+    let mut enabled: Vec<&GlobalOperatorSpec> = operators.iter().filter(|o| o.enabled).collect();
+    if enabled.is_empty() {
+        return String::new();
+    }
+    enabled.sort_by(|a, b| a.id.cmp(&b.id));
+    let lines: Vec<String> = enabled
+        .into_iter()
+        .take(16)
+        .map(|op| {
+            format!(
+                "- `{}` ({}, `{:?}`): {}",
+                op.id,
+                op.language.label(),
+                op.enforced_action_class,
+                op.description
+            )
+        })
+        .collect();
+    format!(
+        "[GLOBAL REUSABLE OPERATORS]\nInvoke audited read-only operators via `run_global_operator(id=..., args=[...])` (never pass `stdin`):\n{}",
+        lines.join("\n")
+    )
+}
+
+pub fn compute_operators_digest(operators: &[GlobalOperatorSpec]) -> String {
+    let mut sorted = operators.to_vec();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let bytes = serde_json::to_vec(&sorted).unwrap_or_default();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"holmes-v4-evolution-operators\0");
+    hasher.update(&bytes);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Static registration/nomination audit guard for global read-only operators (`#83` Layer 1):
+/// - Single-file `stdin` contract: forbids `__file__`, relative local imports (`from .`), and relative `source`.
+/// - Read-only HTTP contract: rejects mutating HTTP verbs (`POST`, `PUT`, `DELETE`, `PATCH`), dynamic
+///   verb variables (`curl -X"$M"`, `r.request(M, ...)`), and body-write flags (`--data`, `--post-data`),
+///   while explicitly allowing standard read-only discovery paths (`/graphql` GET introspection,
+///   `/.well-known/*`, `/robots.txt`, `/swagger/v1/swagger.json`, `/openapi.json`, `/.git/config`).
+/// - Zero hardcoded Case credentials (`redact_inline_credentials_in_text` clean check, preserving
+///   legitimate identifier exclusions like `author`, `token_url`, `auth_type`, `Basic auth`, `Bearer token`).
+pub fn audit_global_operator_script(language: GlobalOperatorLanguage, script: &str) -> Result<()> {
+    let trimmed = script.trim();
+    ensure(
+        !trimmed.is_empty() && script.len() <= MAX_OPERATOR_SCRIPT_BYTES,
+        format!("operator script must be 1..={MAX_OPERATOR_SCRIPT_BYTES} bytes"),
+    )?;
+    ensure(
+        !script.contains('\0'),
+        "operator script must not contain NUL bytes",
+    )?;
+
+    // 1. Single-file `stdin` execution contract (`python3 -` / `bash -s --`).
+    ensure(
+        !script.contains("__file__"),
+        "global operator script cannot reference `__file__` (executed from memory via stdin)",
+    )?;
+    if language == GlobalOperatorLanguage::Python {
+        static REL_IMPORT_RE: OnceLock<Regex> = OnceLock::new();
+        let rel_re = REL_IMPORT_RE.get_or_init(|| {
+            Regex::new(r"(?m)^\s*(?:from\s+\.[A-Za-z0-9_.]*\s+import\b|import\s+\.[A-Za-z0-9_.]+)")
+                .expect("valid rel_import_re")
+        });
+        ensure(
+            !rel_re.is_match(script),
+            "global operator script must be single-file self-contained (relative imports `from .` are forbidden)",
+        )?;
+    } else {
+        static REL_SOURCE_RE: OnceLock<Regex> = OnceLock::new();
+        let src_re = REL_SOURCE_RE.get_or_init(|| {
+            Regex::new(r#"(?m)(?:^\s*(?:source|\.)\s+\.?/|BASH_SOURCE|dirname\s+["']?\$0)"#)
+                .expect("valid rel_source_re")
+        });
+        ensure(
+            !src_re.is_match(script),
+            "global operator bash script must be single-file self-contained (relative `source` / `$0` path lookups are forbidden)",
+        )?;
+    }
+
+    // 2. Read-only HTTP enforcement (reject mutating HTTP verbs & dynamic method variables).
+    ensure(
+        !script_contains_mutating_or_dynamic_http(script),
+        "global operator script must be strictly read-only (mutating HTTP methods POST/PUT/DELETE/PATCH or dynamic request verbs are forbidden)",
+    )?;
+
+    // 3. Reject hardcoded real credentials/tokens while allowing standard schema/header prose.
+    let redacted = crate::redact::redact_inline_credentials_in_text(script);
+    ensure(
+        redacted == script,
+        "global operator script appears to contain hardcoded credentials/tokens; pass role/target via CLI args instead",
+    )?;
+
+    Ok(())
+}
+
+/// Shared detector for mutating or dynamic HTTP method invocations in inline scripts/commands.
+/// Returns `true` ONLY on write/dynamic HTTP patterns (`POST`/`PUT`/`DELETE`/`PATCH`, `-d`/`--data`,
+/// `curl -X"$M"`, `wget --method=...` non-GET/HEAD, `fetch(url,{method:...})` non-GET/HEAD,
+/// `r.request(M,...)` non-GET/HEAD, `Request(..., method=...)` non-GET/HEAD), keeping read-only
+/// `GET`/`HEAD` scripts (`requests.get`, `urllib.request.urlopen`, `holmes_http.get`, `curl -s`)
+/// 100% clean.
+pub fn script_contains_mutating_or_dynamic_http(text: &str) -> bool {
+    static EXPLICIT_WRITE_CALL_RE: OnceLock<Regex> = OnceLock::new();
+    let explicit_re = EXPLICIT_WRITE_CALL_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:\b(?:requests|session|s|client|http|httpx|aiohttp|axios|holmes_http|r)\s*\.\s*(?:post|put|delete|patch)\s*\(|\bholmes_post\s*\(|\.\s*open\s*\(\s*['"`](?:post|put|delete|patch)\b|--(?:data|data-raw|data-binary|data-urlencode|json|form|upload-file|post-data|post-file)\b|\bcurl\b[^\r\n;|&]*\s-(?:[A-Za-z0-9]*[dFT])\b)"#,
+        )
+        .expect("valid explicit_write_call_re")
+    });
+    if explicit_re.is_match(text) {
+        return true;
+    }
+
+    // `curl -X <verb>` / `curl -X"$M"` / `--request <verb>` / `wget --method=<verb>`:
+    // escalate unless the verb is a literal `GET` or `HEAD`.
+    let lc = text.to_ascii_lowercase();
+    if lc.contains("curl") {
+        static CURL_X_RE: OnceLock<Regex> = OnceLock::new();
+        let curl_x_re = CURL_X_RE.get_or_init(|| {
+            Regex::new(r#"(?:^|[\s;|&(])-[sSikLvqfA-Za-z0-9]*X\s*([^\s;|&)]+)"#)
+                .expect("valid curl_x_re")
+        });
+        for caps in curl_x_re.captures_iter(text) {
+            let tok = caps[1].trim_matches(['\'', '"', '`']);
+            if tok.is_empty()
+                || tok.contains('$')
+                || tok.contains('`')
+                || !matches!(tok.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+            {
+                return true;
+            }
+        }
+    }
+    static LONG_METHOD_FLAG_RE: OnceLock<Regex> = OnceLock::new();
+    let long_flag_re = LONG_METHOD_FLAG_RE.get_or_init(|| {
+        Regex::new(r#"(?i)--(?:request|method)(?:\s+|=)([^\s;|&)]+)"#)
+            .expect("valid long_method_flag_re")
+    });
+    for caps in long_flag_re.captures_iter(text) {
+        let tok = caps[1].trim_matches(['\'', '"', '`']);
+        if tok.is_empty()
+            || tok.contains('$')
+            || tok.contains('`')
+            || !matches!(tok.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+        {
+            return true;
+        }
+    }
+
+    // `.request(<first_arg>, ...)` (excluding `urllib.request.` module attribute access):
+    // escalate unless `<first_arg>` is a string literal `'GET'` / `"GET"` / `'HEAD'` / `"HEAD"`.
+    static DOT_REQUEST_RE: OnceLock<Regex> = OnceLock::new();
+    let dot_req_re = DOT_REQUEST_RE.get_or_init(|| {
+        Regex::new(r#"\.\s*request\s*\(\s*([^,\)\r\n]+)"#).expect("valid dot_request_re")
+    });
+    for caps in dot_req_re.captures_iter(text) {
+        let arg = caps[1].trim();
+        let norm_arg = arg
+            .strip_prefix("method=")
+            .or_else(|| arg.strip_prefix("method ="))
+            .map(str::trim)
+            .unwrap_or(arg);
+        let is_readonly_lit = matches!(
+            norm_arg,
+            "'GET'"
+                | "\"GET\""
+                | "'get'"
+                | "\"get\""
+                | "'HEAD'"
+                | "\"HEAD\""
+                | "'head'"
+                | "\"head\""
+        );
+        if !is_readonly_lit {
+            return true;
+        }
+    }
+
+    // JS `{ ... method: ... }` or Python `Request(..., method=...)` / `method=...`:
+    // escalate when assigned a mutating verb literal or a dynamic variable identifier in a call/object.
+    static JS_OBJ_METHOD_RE: OnceLock<Regex> = OnceLock::new();
+    let js_re = JS_OBJ_METHOD_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)\{[^;\}]*?\bmethod\s*:\s*(['"`][A-Za-z]+['"`]|\$[A-Za-z0-9_]*|[A-Za-z_$][A-Za-z0-9_$]*)"#,
+        )
+        .expect("valid js_obj_method_re")
+    });
+    for caps in js_re.captures_iter(text) {
+        let raw_tok = caps[1].trim();
+        let unquoted = raw_tok.trim_matches(['\'', '"', '`']);
+        if raw_tok.starts_with(['\'', '"', '`']) {
+            if !matches!(unquoted.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+                return true;
+            }
+        } else if !matches!(unquoted, "undefined" | "null") {
+            return true;
+        }
+    }
+    static PY_KW_METHOD_RE: OnceLock<Regex> = OnceLock::new();
+    let py_kw_re = PY_KW_METHOD_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:Request|urlopen|request)\s*\([^\)]*?\bmethod\s*=\s*(['"][A-Za-z]+['"]|[A-Za-z_][A-Za-z0-9_]*)"#,
+        )
+        .expect("valid py_kw_method_re")
+    });
+    for caps in py_kw_re.captures_iter(text) {
+        let raw_tok = caps[1].trim();
+        let unquoted = raw_tok.trim_matches(['\'', '"']);
+        if raw_tok.starts_with(['\'', '"']) {
+            if !matches!(unquoted.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+                return true;
+            }
+        } else if unquoted != "None" {
+            return true;
+        }
+    }
+
+    // `urllib.request.urlopen(url, data=...)` or `Request(url, data=...)` where `data` != `None`.
+    static URLLIB_DATA_RE: OnceLock<Regex> = OnceLock::new();
+    let data_re = URLLIB_DATA_RE.get_or_init(|| {
+        Regex::new(r#"\b(?:urlopen|Request)\s*\([^\)]*?\bdata\s*=\s*([^,\)\s]+)"#)
+            .expect("valid urllib_data_re")
+    });
+    for caps in data_re.captures_iter(text) {
+        let arg = caps[1].trim();
+        if !matches!(arg, "None" | "b''" | "b\"\"") {
+            return true;
+        }
+    }
+
+    // GraphQL `mutation` inside global operator query strings.
+    static GQL_MUTATION_RE: OnceLock<Regex> = OnceLock::new();
+    let gql_re = GQL_MUTATION_RE.get_or_init(|| {
+        Regex::new(r#"(?i)["'`]\s*mutation\b|\bquery\s*["']\s*:\s*["']\s*mutation\b"#)
+            .expect("valid gql_mutation_re")
+    });
+    if gql_re.is_match(text) {
+        return true;
+    }
+
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Frozen Snapshot & PlatformEvolutionStore
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvolutionSnapshot {
+    pub manifest: EvolutionManifest,
+    pub tuning: EvolutionTuning,
+    pub playbooks: Vec<TacticalPlaybookSpec>,
+    pub operators: Vec<GlobalOperatorSpec>,
+}
+
+impl EvolutionSnapshot {
+    pub fn default_seeded() -> Self {
+        let tuning = EvolutionTuning::default();
+        let mut playbooks = builtin_seed_playbooks();
+        sort_playbooks(&mut playbooks);
+        let operators = Vec::new();
+        let manifest = EvolutionManifest {
+            active_generation: 0,
+            tuning_digest: tuning.digest(),
+            playbooks_digest: compute_playbooks_digest(&playbooks),
+            operators_digest: compute_operators_digest(&operators),
+            updated_at_ms: 0,
+        };
+        Self {
+            manifest,
+            tuning,
+            playbooks,
+            operators,
+        }
+    }
+
+    pub fn has_enabled_global_operators(&self) -> bool {
+        self.operators.iter().any(|o| o.enabled)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PlatformEvolutionStore {
+    root: PathBuf,
+}
+
+impl PlatformEvolutionStore {
+    pub fn new(evolution_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root: evolution_dir.into(),
+        }
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.root
+    }
+
+    /// Walk up at most 3 ancestors from `case_dir` to locate an active `<platform_root>/platform/evolution`
+    /// (or `<platform_root>/platform` directory created by `AppState::new`). Returns `None` for isolated
+    /// unit-test tempdirs that did not initialize `platform/`, keeping standalone Case tests side-effect-free.
+    pub fn discover_for_case_dir(case_dir: &Path) -> Option<Self> {
+        let mut cur = case_dir.parent();
+        for _ in 0..3 {
+            let dir = cur?;
+            let evo = dir.join("platform/evolution");
+            if evo.is_dir() {
+                return Some(Self::new(evo));
+            }
+            if dir.join("platform").is_dir() {
+                let store = Self::new(evo);
+                if store.ensure_seeded().is_ok() {
+                    return Some(store);
+                }
+            }
+            cur = dir.parent();
+        }
+        None
+    }
+
+    fn lock_file(&self) -> Result<File> {
+        ensure_secure_dir_0700(&self.root)?;
+        let lock_path = self.root.join(".evolution.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        file.lock_exclusive()?;
+        Ok(file)
+    }
+
+    pub fn manifest_path(&self) -> PathBuf {
+        self.root.join("manifest.json")
+    }
+
+    pub fn audit_path(&self) -> PathBuf {
+        self.root.join("audit.jsonl")
+    }
+
+    pub fn tuning_path(&self) -> PathBuf {
+        self.root.join("tuning.json")
+    }
+
+    pub fn playbooks_dir(&self) -> PathBuf {
+        self.root.join("playbooks")
+    }
+
+    pub fn operators_dir(&self) -> PathBuf {
+        self.root.join("operators")
+    }
+
+    pub fn operators_index_path(&self) -> PathBuf {
+        self.operators_dir().join("index.json")
+    }
+
+    pub fn operators_scripts_dir(&self) -> PathBuf {
+        self.operators_dir().join("scripts")
+    }
+
+    pub fn nominations_path(&self) -> PathBuf {
+        self.operators_dir().join("nominations.jsonl")
+    }
+
+    pub fn generations_dir(&self) -> PathBuf {
+        self.root.join("generations")
+    }
+
+    /// Idempotently initialize `<platform_root>/platform/evolution/` layout with default `tuning.json`,
+    /// zero-padded tactical playbooks (`01..06` enabled, `07` disabled), empty `operators/index.json`,
+    /// `manifest.json`, and genesis `audit.jsonl`.
+    pub fn ensure_seeded(&self) -> Result<EvolutionSnapshot> {
+        let _lock = self.lock_file()?;
+        self.ensure_seeded_locked()
+    }
+
+    fn ensure_seeded_locked(&self) -> Result<EvolutionSnapshot> {
+        ensure_secure_dir_0700(&self.root)?;
+        ensure_secure_dir_0700(&self.playbooks_dir())?;
+        ensure_secure_dir_0700(&self.operators_dir())?;
+        ensure_secure_dir_0700(&self.operators_scripts_dir())?;
+        ensure_secure_dir_0700(&self.generations_dir())?;
+
+        let mut seeded_any = false;
+        if !self.tuning_path().exists() {
+            let tuning = EvolutionTuning::default();
+            write_nofollow_0600(&self.tuning_path(), &serde_json::to_vec_pretty(&tuning)?)?;
+            seeded_any = true;
+        }
+        for card in builtin_seed_playbooks() {
+            let p = self.playbooks_dir().join(format!("{}.json", card.id));
+            if !p.exists() {
+                write_nofollow_0600(&p, &serde_json::to_vec_pretty(&card)?)?;
+                seeded_any = true;
+            }
+        }
+        if !self.operators_index_path().exists() {
+            let empty_ops: Vec<GlobalOperatorSpec> = Vec::new();
+            write_nofollow_0600(
+                &self.operators_index_path(),
+                &serde_json::to_vec_pretty(&empty_ops)?,
+            )?;
+            seeded_any = true;
+        }
+
+        let tuning = self.read_tuning_unlocked()?;
+        let playbooks = self.read_playbooks_unlocked()?;
+        let operators = self.read_operators_unlocked()?;
+
+        let manifest = if self.manifest_path().exists() && !seeded_any {
+            let bytes = read_nofollow_bytes(&self.manifest_path(), 256 * 1024)?;
+            serde_json::from_slice::<EvolutionManifest>(&bytes).unwrap_or_else(|_| {
+                EvolutionManifest {
+                    active_generation: 0,
+                    tuning_digest: tuning.digest(),
+                    playbooks_digest: compute_playbooks_digest(&playbooks),
+                    operators_digest: compute_operators_digest(&operators),
+                    updated_at_ms: unix_millis(),
+                }
+            })
+        } else {
+            let active_gen = if self.manifest_path().exists() {
+                read_nofollow_bytes(&self.manifest_path(), 256 * 1024)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<EvolutionManifest>(&b).ok())
+                    .map(|m| m.active_generation)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let m = EvolutionManifest {
+                active_generation: active_gen,
+                tuning_digest: tuning.digest(),
+                playbooks_digest: compute_playbooks_digest(&playbooks),
+                operators_digest: compute_operators_digest(&operators),
+                updated_at_ms: unix_millis(),
+            };
+            write_nofollow_0600(&self.manifest_path(), &serde_json::to_vec_pretty(&m)?)?;
+            m
+        };
+
+        if !self.audit_path().exists() {
+            self.append_audit_locked(
+                "operator",
+                "evolution_seeded",
+                "Initialized platform evolution store (tuning, seed playbooks 01..07, operators index)",
+            )?;
+        }
+
+        Ok(EvolutionSnapshot {
+            manifest,
+            tuning,
+            playbooks,
+            operators,
+        })
+    }
+
+    pub fn load_snapshot(&self) -> Result<EvolutionSnapshot> {
+        self.ensure_seeded()
+    }
+
+    fn read_tuning_unlocked(&self) -> Result<EvolutionTuning> {
+        if !self.tuning_path().exists() {
+            return Ok(EvolutionTuning::default());
+        }
+        let bytes = read_nofollow_bytes(&self.tuning_path(), 512 * 1024)?;
+        let parsed: EvolutionTuning = serde_json::from_slice(&bytes)?;
+        Ok(parsed.clamped())
+    }
+
+    fn read_playbooks_unlocked(&self) -> Result<Vec<TacticalPlaybookSpec>> {
+        let mut out = Vec::new();
+        let entries = fs::read_dir(self.playbooks_dir())?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = read_nofollow_bytes(&path, 64 * 1024)?;
+            let spec: TacticalPlaybookSpec = serde_json::from_slice(&bytes)?;
+            out.push(spec);
+        }
+        sort_playbooks(&mut out);
+        Ok(out)
+    }
+
+    fn read_operators_unlocked(&self) -> Result<Vec<GlobalOperatorSpec>> {
+        if !self.operators_index_path().exists() {
+            return Ok(Vec::new());
+        }
+        let bytes = read_nofollow_bytes(&self.operators_index_path(), 1024 * 1024)?;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum IndexWire {
+            List(Vec<GlobalOperatorSpec>),
+            Wrapped { operators: Vec<GlobalOperatorSpec> },
+        }
+        let mut ops = match serde_json::from_slice::<IndexWire>(&bytes)? {
+            IndexWire::List(v) => v,
+            IndexWire::Wrapped { operators } => operators,
+        };
+        ops.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(ops)
+    }
+
+    pub fn list_nominations(&self) -> Result<Vec<GlobalOperatorNomination>> {
+        let path = self.nominations_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let bytes = read_nofollow_bytes(&path, 4 * 1024 * 1024)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut list = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            if let Ok(nom) = serde_json::from_str::<GlobalOperatorNomination>(line) {
+                list.push(nom);
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn verify_audit_chain(&self) -> Result<Vec<EvolutionAuditEntry>> {
+        let path = self.audit_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let bytes = read_nofollow_bytes(&path, 8 * 1024 * 1024)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::Corrupt {
+            line: 1,
+            reason: "evolution audit.jsonl is not valid UTF-8".into(),
+        })?;
+        let mut entries = Vec::new();
+        let mut expected_prev = GENESIS_EVOLUTION_AUDIT_HASH.to_string();
+        let mut expected_seq = 1u64;
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: EvolutionAuditEntry =
+                serde_json::from_str(line).map_err(|e| Error::Corrupt {
+                    line: idx + 1,
+                    reason: format!("invalid JSON in evolution audit.jsonl: {e}"),
+                })?;
+            if !entry.verify(&expected_prev, expected_seq)? {
+                return Err(Error::Corrupt {
+                    line: idx + 1,
+                    reason: "evolution audit.jsonl BLAKE3 hash chain mismatch".into(),
+                });
+            }
+            expected_prev = entry.hash.clone();
+            expected_seq += 1;
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    fn append_audit_locked(&self, actor: &str, action: &str, summary: &str) -> Result<()> {
+        let existing = self.verify_audit_chain()?;
+        let (seq, prev_hash) = match existing.last() {
+            Some(last) => (last.seq + 1, last.hash.clone()),
+            None => (1, GENESIS_EVOLUTION_AUDIT_HASH.to_string()),
+        };
+        let timestamp_ms = unix_millis();
+        let clean_summary = escape_plain_text_for_review(summary);
+        let hash = EvolutionAuditEntry::compute_hash(
+            seq,
+            timestamp_ms,
+            &prev_hash,
+            actor,
+            action,
+            &clean_summary,
+        )?;
+        let entry = EvolutionAuditEntry {
+            seq,
+            timestamp_ms,
+            prev_hash,
+            hash,
+            actor: actor.to_string(),
+            action: action.to_string(),
+            summary: clean_summary,
+        };
+        let mut line = serde_json::to_vec(&entry)?;
+        line.push(b'\n');
+        append_nofollow_0600(&self.audit_path(), &line)
+    }
+
+    fn refresh_manifest_locked(
+        &self,
+        active_generation_override: Option<u64>,
+    ) -> Result<EvolutionManifest> {
+        let prev_gen = if self.manifest_path().exists() {
+            read_nofollow_bytes(&self.manifest_path(), 256 * 1024)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<EvolutionManifest>(&b).ok())
+                .map(|m| m.active_generation)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let tuning = self.read_tuning_unlocked()?;
+        let playbooks = self.read_playbooks_unlocked()?;
+        let operators = self.read_operators_unlocked()?;
+        let manifest = EvolutionManifest {
+            active_generation: active_generation_override.unwrap_or(prev_gen),
+            tuning_digest: tuning.digest(),
+            playbooks_digest: compute_playbooks_digest(&playbooks),
+            operators_digest: compute_operators_digest(&operators),
+            updated_at_ms: unix_millis(),
+        };
+        write_nofollow_0600(
+            &self.manifest_path(),
+            &serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        Ok(manifest)
+    }
+
+    pub fn save_tuning(
+        &self,
+        actor: ActorRole,
+        tuning: EvolutionTuning,
+    ) -> Result<EvolutionTuning> {
+        ensure(
+            actor == ActorRole::Operator,
+            "only Operator may modify platform/evolution/tuning.json",
+        )?;
+        let _lock = self.lock_file()?;
+        let _ = self.ensure_seeded_locked()?;
+        let clamped = tuning.clamped();
+        write_nofollow_0600(&self.tuning_path(), &serde_json::to_vec_pretty(&clamped)?)?;
+        let manifest = self.refresh_manifest_locked(None)?;
+        self.append_audit_locked(
+            "operator",
+            "tuning_updated",
+            &format!(
+                "Updated tuning.json (max_tool_output_chars={}, http_batch_preview_bytes={}, max_mounted_playbooks={}, two_stage_settlement={}, digest={})",
+                clamped.max_tool_output_chars,
+                clamped.http_batch_preview_bytes,
+                clamped.max_mounted_playbooks,
+                clamped.enable_two_stage_settlement,
+                &manifest.tuning_digest[..12]
+            ),
+        )?;
+        Ok(clamped)
+    }
+
+    pub fn save_playbook(
+        &self,
+        actor: ActorRole,
+        spec: TacticalPlaybookSpec,
+    ) -> Result<TacticalPlaybookSpec> {
+        ensure(
+            actor == ActorRole::Operator,
+            "only Operator may modify platform/evolution/playbooks",
+        )?;
+        spec.validate()?;
+        let _lock = self.lock_file()?;
+        let _ = self.ensure_seeded_locked()?;
+        let dest = self.playbooks_dir().join(format!("{}.json", spec.id));
+        write_nofollow_0600(&dest, &serde_json::to_vec_pretty(&spec)?)?;
+        let manifest = self.refresh_manifest_locked(None)?;
+        self.append_audit_locked(
+            "operator",
+            "playbook_updated",
+            &format!(
+                "Saved playbook '{}' (enabled={}, priority={}, {}B, digest={})",
+                spec.id,
+                spec.enabled,
+                spec.priority,
+                spec.content.len(),
+                &manifest.playbooks_digest[..12]
+            ),
+        )?;
+        Ok(spec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_operator(
+        &self,
+        actor: ActorRole,
+        id: &str,
+        language: GlobalOperatorLanguage,
+        description: &str,
+        enforced_action_class: RiskActionClass,
+        script: &str,
+        source_case_id: Option<String>,
+        enabled: bool,
+    ) -> Result<GlobalOperatorSpec> {
+        ensure(
+            actor == ActorRole::Operator,
+            "only Operator may register or modify global operators",
+        )?;
+        let clean_id = id.trim().to_string();
+        ensure(
+            valid_evolution_slug(&clean_id),
+            format!("invalid global operator id '{clean_id}'"),
+        )?;
+        let clean_desc = escape_plain_text_for_review(description).trim().to_string();
+        ensure(
+            !clean_desc.is_empty() && clean_desc.len() <= MAX_OPERATOR_DESC_BYTES,
+            format!("global operator description must be 1..={MAX_OPERATOR_DESC_BYTES} bytes"),
+        )?;
+        ensure(
+            is_readonly_operator_action_class(enforced_action_class),
+            format!(
+                "global operator enforced_action_class must be strictly LocalAnalysis or NetworkRead (got {enforced_action_class:?})"
+            ),
+        )?;
+        audit_global_operator_script(language, script)?;
+
+        let _lock = self.lock_file()?;
+        let _ = self.ensure_seeded_locked()?;
+
+        let script_bytes = script.as_bytes();
+        let blake3_hash = blake3::hash(script_bytes).to_hex().to_string();
+        let spec = GlobalOperatorSpec {
+            id: clean_id.clone(),
+            language,
+            description: clean_desc,
+            blake3_hash: blake3_hash.clone(),
+            enforced_action_class,
+            enabled,
+            created_at_ms: unix_millis(),
+            source_case_id,
+        };
+        spec.validate()?;
+
+        let script_path = self.operators_scripts_dir().join(spec.script_filename());
+        write_nofollow_0600(&script_path, script_bytes)?;
+
+        let mut ops = self.read_operators_unlocked()?;
+        if let Some(existing) = ops.iter_mut().find(|o| o.id == clean_id) {
+            *existing = spec.clone();
+        } else {
+            ops.push(spec.clone());
+        }
+        ops.sort_by(|a, b| a.id.cmp(&b.id));
+        write_nofollow_0600(
+            &self.operators_index_path(),
+            &serde_json::to_vec_pretty(&ops)?,
+        )?;
+        let _ = self.refresh_manifest_locked(None)?;
+        self.append_audit_locked(
+            "operator",
+            "operator_registered",
+            &format!(
+                "Registered global operator '{}' ({}, {:?}, enabled={}, blake3={})",
+                spec.id,
+                spec.language.label(),
+                spec.enforced_action_class,
+                spec.enabled,
+                &blake3_hash[..12]
+            ),
+        )?;
+        Ok(spec)
+    }
+
+    pub fn set_operator_enabled(
+        &self,
+        actor: ActorRole,
+        id: &str,
+        enabled: bool,
+    ) -> Result<GlobalOperatorSpec> {
+        ensure(
+            actor == ActorRole::Operator,
+            "only Operator may enable or disable global operators",
+        )?;
+        let _lock = self.lock_file()?;
+        let _ = self.ensure_seeded_locked()?;
+        let mut ops = self.read_operators_unlocked()?;
+        let pos = ops
+            .iter()
+            .position(|o| o.id == id)
+            .ok_or_else(|| Error::Denied(format!("unknown global operator '{id}'")))?;
+        if enabled {
+            let script_path = self
+                .operators_scripts_dir()
+                .join(ops[pos].script_filename());
+            let bytes = read_nofollow_bytes(&script_path, MAX_OPERATOR_SCRIPT_BYTES)?;
+            let actual = blake3::hash(&bytes).to_hex().to_string();
+            ensure(
+                actual == ops[pos].blake3_hash,
+                format!(
+                    "cannot enable global operator '{id}': on-disk script BLAKE3 mismatch (expected {}, got {})",
+                    ops[pos].blake3_hash, actual
+                ),
+            )?;
+            let script_str = std::str::from_utf8(&bytes).map_err(|_| {
+                Error::Denied(format!("global operator '{id}' script is not valid UTF-8"))
+            })?;
+            audit_global_operator_script(ops[pos].language, script_str)?;
+        }
+        ops[pos].enabled = enabled;
+        let updated = ops[pos].clone();
+        write_nofollow_0600(
+            &self.operators_index_path(),
+            &serde_json::to_vec_pretty(&ops)?,
+        )?;
+        let _ = self.refresh_manifest_locked(None)?;
+        self.append_audit_locked(
+            "operator",
+            if enabled {
+                "operator_enabled"
+            } else {
+                "operator_disabled"
+            },
+            &format!(
+                "Set global operator '{}' enabled={}",
+                updated.id, updated.enabled
+            ),
+        )?;
+        Ok(updated)
+    }
+
+    pub fn read_operator_script_plain_text(&self, id: &str) -> Result<String> {
+        let ops = self.load_snapshot()?.operators;
+        let spec = ops
+            .iter()
+            .find(|o| o.id == id)
+            .ok_or_else(|| Error::Denied(format!("unknown global operator '{id}'")))?;
+        let script_path = self.operators_scripts_dir().join(spec.script_filename());
+        let bytes = read_nofollow_bytes(&script_path, MAX_OPERATOR_SCRIPT_BYTES)?;
+        Ok(escape_plain_text_for_review(&String::from_utf8_lossy(
+            &bytes,
+        )))
+    }
+
+    /// Single-read `O_NOFOLLOW` load + BLAKE3 integrity check for `run_global_operator`:
+    /// reads `scripts/<id>.{py|sh}` ONCE into memory, verifies `blake3::hash(&bytes) == spec.blake3_hash`,
+    /// and returns `(spec, bytes)` to be piped directly into child `stdin`. Any 1-byte modification
+    /// or disabled operator immediately returns `Error::Denied` before spawning any subprocess!
+    pub fn read_verified_operator_script(
+        &self,
+        operator_id: &str,
+    ) -> Result<(GlobalOperatorSpec, Vec<u8>)> {
+        let clean_id = operator_id.trim();
+        ensure(
+            valid_evolution_slug(clean_id),
+            format!("invalid global operator id '{clean_id}'"),
+        )?;
+        let ops = self.read_operators_unlocked()?;
+        let spec = ops
+            .into_iter()
+            .find(|o| o.id == clean_id)
+            .ok_or_else(|| Error::Denied(format!("unknown global operator '{clean_id}'")))?;
+        ensure(
+            spec.enabled,
+            format!("global operator '{clean_id}' is disabled; only Operator may enable it"),
+        )?;
+        ensure(
+            is_readonly_operator_action_class(spec.enforced_action_class),
+            format!(
+                "global operator '{clean_id}' has invalid action class {:?}",
+                spec.enforced_action_class
+            ),
+        )?;
+        let script_path = self.operators_scripts_dir().join(spec.script_filename());
+        let bytes = read_nofollow_bytes(&script_path, MAX_OPERATOR_SCRIPT_BYTES).map_err(|e| {
+            Error::Denied(format!(
+                "failed to read global operator '{clean_id}' script safely: {e}"
+            ))
+        })?;
+        let actual_hash = blake3::hash(&bytes).to_hex().to_string();
+        ensure(
+            actual_hash == spec.blake3_hash,
+            format!(
+                "integrity check failed for global operator '{clean_id}': BLAKE3 hash mismatch (expected {}, got {actual_hash}) — execution denied",
+                spec.blake3_hash
+            ),
+        )?;
+        Ok((spec, bytes))
+    }
+
+    /// Non-Operator nomination append (`nominations.jsonl`): agents can NEVER touch `index.json`,
+    /// `scripts/`, `playbooks/`, or `tuning.json`, and can NEVER set `enabled = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_nomination(
+        &self,
+        _actor: ActorRole,
+        actor_id: &str,
+        case_id: &str,
+        proposed_operator_id: &str,
+        language: GlobalOperatorLanguage,
+        proposed_action_class: RiskActionClass,
+        rationale: &str,
+        script: &str,
+    ) -> Result<GlobalOperatorNomination> {
+        let clean_prop_id = proposed_operator_id.trim().to_string();
+        ensure(
+            valid_evolution_slug(&clean_prop_id),
+            format!("invalid proposed_operator_id '{clean_prop_id}'"),
+        )?;
+        ensure(valid_id(actor_id), "actor_id is invalid")?;
+        ensure(valid_id(case_id), "case_id is invalid")?;
+        ensure(
+            is_readonly_operator_action_class(proposed_action_class),
+            "nominated operator action_class must be LocalAnalysis or NetworkRead",
+        )?;
+        let clean_script = escape_plain_text_for_review(script);
+        audit_global_operator_script(language, &clean_script)?;
+        let clean_rationale = escape_plain_text_for_review(rationale)
+            .trim()
+            .chars()
+            .take(MAX_NOMINATION_RATIONALE_BYTES)
+            .collect::<String>();
+        ensure(
+            !clean_rationale.is_empty(),
+            "nomination rationale cannot be empty",
+        )?;
+
+        let _lock = self.lock_file()?;
+        let _ = self.ensure_seeded_locked()?;
+        let created_at_ms = unix_millis();
+        let blake3_hash = blake3::hash(clean_script.as_bytes()).to_hex().to_string();
+        let nom = GlobalOperatorNomination {
+            id: format!("nom-{created_at_ms}-{}", &blake3_hash[..8]),
+            proposed_operator_id: clean_prop_id,
+            language,
+            proposed_action_class,
+            rationale: clean_rationale,
+            script: clean_script,
+            blake3_hash,
+            case_id: case_id.to_string(),
+            actor_id: actor_id.to_string(),
+            created_at_ms,
+        };
+        let mut line = serde_json::to_vec(&nom)?;
+        line.push(b'\n');
+        append_nofollow_0600(&self.nominations_path(), &line)?;
+        Ok(nom)
+    }
+
+    /// Snapshot current `manifest.json`, `tuning.json`, `playbooks/`, and `operators/` into
+    /// `generations/gen-NNNN/`, increment `active_generation`, and append hash-chained `audit.jsonl`.
+    pub fn create_generation_snapshot(
+        &self,
+        actor: ActorRole,
+        note: Option<&str>,
+    ) -> Result<EvolutionManifest> {
+        ensure(
+            actor == ActorRole::Operator,
+            "only Operator may create evolution generation snapshots",
+        )?;
+        let _lock = self.lock_file()?;
+        let snap = self.ensure_seeded_locked()?;
+        let next_gen = snap.manifest.active_generation + 1;
+        let gen_name = format!("gen-{next_gen:04}");
+        let gen_dir = self.generations_dir().join(&gen_name);
+        ensure_secure_dir_0700(&gen_dir)?;
+        ensure_secure_dir_0700(&gen_dir.join("playbooks"))?;
+        ensure_secure_dir_0700(&gen_dir.join("operators"))?;
+        ensure_secure_dir_0700(&gen_dir.join("operators/scripts"))?;
+
+        write_nofollow_0600(
+            &gen_dir.join("tuning.json"),
+            &serde_json::to_vec_pretty(&snap.tuning)?,
+        )?;
+        for pb in &snap.playbooks {
+            write_nofollow_0600(
+                &gen_dir.join("playbooks").join(format!("{}.json", pb.id)),
+                &serde_json::to_vec_pretty(pb)?,
+            )?;
+        }
+        write_nofollow_0600(
+            &gen_dir.join("operators/index.json"),
+            &serde_json::to_vec_pretty(&snap.operators)?,
+        )?;
+        for op in &snap.operators {
+            let src = self.operators_scripts_dir().join(op.script_filename());
+            if src.exists() {
+                let bytes = read_nofollow_bytes(&src, MAX_OPERATOR_SCRIPT_BYTES)?;
+                write_nofollow_0600(
+                    &gen_dir.join("operators/scripts").join(op.script_filename()),
+                    &bytes,
+                )?;
+            }
+        }
+        let manifest = self.refresh_manifest_locked(Some(next_gen))?;
+        write_nofollow_0600(
+            &gen_dir.join("manifest.json"),
+            &serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        let summary = match note.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => format!("Created immutable snapshot {gen_name}: {n}"),
+            None => format!("Created immutable snapshot {gen_name}"),
+        };
+        self.append_audit_locked("operator", "snapshot_created", &summary)?;
+        Ok(manifest)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardened `0600` + `O_NOFOLLOW` Filesystem Helpers
+// ---------------------------------------------------------------------------
+
+pub fn valid_evolution_slug(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn ensure_secure_dir_0700(dir: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        ensure(
+            !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+            format!(
+                "evolution directory '{}' must be a real directory (not a symlink)",
+                dir.display()
+            ),
+        )?;
+    } else {
+        fs::create_dir_all(dir)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn read_nofollow_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let pre_meta = fs::symlink_metadata(path)?;
+    ensure(
+        !pre_meta.file_type().is_symlink() && pre_meta.file_type().is_file(),
+        format!(
+            "refusing to read non-regular or symlinked file '{}'",
+            path.display()
+        ),
+    )?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let post_meta = file.metadata()?;
+    ensure(
+        post_meta.file_type().is_file(),
+        format!("opened handle '{}' is not a regular file", path.display()),
+    )?;
+    ensure(
+        post_meta.len() <= max_bytes as u64,
+        format!(
+            "file '{}' exceeds {} byte safety cap",
+            path.display(),
+            max_bytes
+        ),
+    )?;
+    let mut buf = Vec::with_capacity(post_meta.len() as usize);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    ensure(
+        buf.len() <= max_bytes,
+        format!(
+            "file '{}' grew past {} byte safety cap",
+            path.display(),
+            max_bytes
+        ),
+    )?;
+    Ok(buf)
+}
+
+fn write_nofollow_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_secure_dir_0700(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            format!(
+                "refusing to overwrite symlink or non-regular file '{}'",
+                path.display()
+            ),
+        )?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if let Ok(tmp_meta) = fs::symlink_metadata(&tmp) {
+        ensure(
+            !tmp_meta.file_type().is_symlink(),
+            format!("temporary path '{}' is a symlink", tmp.display()),
+        )?;
+        let _ = fs::remove_file(&tmp);
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn append_nofollow_0600(path: &Path, line: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_secure_dir_0700(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure(
+            !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            format!(
+                "refusing to append to symlink or non-regular file '{}'",
+                path.display()
+            ),
+        )?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(line)?;
+    file.sync_data()?;
+    Ok(())
+}

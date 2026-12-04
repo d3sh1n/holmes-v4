@@ -1458,6 +1458,16 @@ pub struct RunScore {
     /// Why the run loop terminated (`all_reported`, `idle_stop`, `queue_settled`, `timeout`, or `error`) (#36).
     #[serde(default)]
     pub stop_reason: String,
+    /// `#83` B0 efficiency: `http_batch` invocations recorded across merged trace generations.
+    #[serde(default)]
+    pub http_batch_calls: u64,
+    /// `#83` B0 efficiency: adjacent `fs_read(path="artifact:...")` calls immediately following
+    /// `http_batch` per `actor_id` before the next non-`fs_read` tool call or attempt end.
+    #[serde(default)]
+    pub post_batch_artifact_reads: u64,
+    /// `#83` B0 efficiency: milliseconds from `run_t0_ms` to the first `Verified` finding (`None` if 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_verified_ms: Option<u64>,
 }
 
 impl RunScore {
@@ -1721,6 +1731,9 @@ pub fn score_run(input: &ScoreInput) -> RunScore {
         usage: input.usage.clone(),
         tool_calls: input.tool_calls,
         stop_reason: String::new(),
+        http_batch_calls: 0,
+        post_batch_artifact_reads: 0,
+        first_verified_ms: None,
     }
 }
 
@@ -1789,6 +1802,10 @@ pub struct ArmSummary {
     pub exercised_rate: BTreeMap<String, f64>,
     /// Median seconds from run start to the first correct report (None: never).
     pub median_time_to_report_secs: BTreeMap<String, Option<f64>>,
+    /// `#83` B0 efficiency: summary of post-`http_batch` adjacent `fs_read(artifact:)` calls.
+    pub post_batch_artifact_reads: MetricSummary,
+    /// `#83` B0 efficiency: median seconds from run start to the first `Verified` finding.
+    pub first_verified_secs: Option<f64>,
 }
 
 pub fn summarize_arm(arm: &AblationArm, runs: &[RunScore]) -> ArmSummary {
@@ -1856,6 +1873,15 @@ pub fn summarize_arm(arm: &AblationArm, runs: &[RunScore]) -> ArmSummary {
         detection_rate,
         exercised_rate,
         median_time_to_report_secs,
+        post_batch_artifact_reads: col(|r| r.post_batch_artifact_reads as f64),
+        first_verified_secs: {
+            let fv: Vec<f64> = runs
+                .iter()
+                .filter_map(|r| r.first_verified_ms)
+                .map(|ms| ms as f64 / 1000.0)
+                .collect();
+            (!fv.is_empty()).then(|| summarize(&fv).median)
+        },
     }
 }
 
@@ -2019,6 +2045,8 @@ impl AblationArm {
                 auto_curator: false,
                 blind_truth_gate: false,
                 web_intel: false,
+                risk_coverage_ledger: false,
+                traffic_search: false,
             },
             AblationArm::C => AblationSwitches::all_on(),
         }
@@ -2574,6 +2602,8 @@ pub struct EvalConfig {
     pub enable_auto_curator: bool,
     pub enable_blind_truth_gate: bool,
     pub enable_web_intel: bool,
+    pub enable_risk_coverage_ledger: bool,
+    pub enable_traffic_search: bool,
     pub web_intel: Option<Arc<dyn crate::web_intel::WebIntelBackend>>,
     pub enable_proxy: bool,
     pub work_dir: PathBuf,
@@ -2589,14 +2619,127 @@ pub struct RunArtifact {
     pub run_t0_ms: u64,
 }
 
-fn count_tool_calls(case_dir: &Path) -> u64 {
-    let Ok(raw) = std::fs::read_to_string(case_dir.join("logs/trace.jsonl")) else {
-        return 0;
-    };
-    raw.lines()
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct B0EfficiencyMetrics {
+    pub tool_calls: u64,
+    pub http_batch_calls: u64,
+    pub post_batch_artifact_reads: u64,
+    pub mean_post_batch_artifact_reads: f64,
+    pub first_verified_ms: Option<u64>,
+    pub first_verified_secs: Option<f64>,
+    pub total_verified: usize,
+}
+
+/// Count `(http_batch_calls, post_batch_artifact_reads)` across chronological trace JSONL lines.
+///
+/// `#83` v6 Phase 0.2 definition: for each `actor_id`, after a `http_batch` `tool_exec`, count
+/// consecutive `fs_read` calls targeting `artifact:...` (or `artifacts/...`) until the next
+/// non-`fs_read` tool call or an `intent_id` attempt transition on that `actor_id`.
+pub fn count_post_batch_artifact_reads_from_trace_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> (u64, u64) {
+    #[derive(Default)]
+    struct ActorBatchState {
+        intent_id: Option<String>,
+        in_streak: bool,
+    }
+    let mut actors: BTreeMap<String, ActorBatchState> = BTreeMap::new();
+    let mut batch_calls = 0u64;
+    let mut streak_reads = 0u64;
+
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v["kind"].as_str() != Some("tool_exec") {
+            continue;
+        }
+        let actor_id = v["actor_id"].as_str().unwrap_or("unknown").to_string();
+        let cur_intent = v["intent_id"].as_str().map(ToOwned::to_owned);
+        let tool_name = v["tool_name"].as_str().unwrap_or_default();
+        let args_preview = v["args_preview"].as_str().unwrap_or_default();
+
+        let st = actors.entry(actor_id).or_default();
+        if st.intent_id != cur_intent {
+            st.intent_id = cur_intent;
+            st.in_streak = false;
+        }
+        if tool_name == "http_batch" {
+            batch_calls += 1;
+            st.in_streak = true;
+        } else if tool_name == "fs_read" {
+            let is_artifact_read =
+                args_preview.contains("artifact:") || args_preview.contains("artifacts/");
+            if st.in_streak && is_artifact_read {
+                streak_reads += 1;
+            } else {
+                st.in_streak = false;
+            }
+        } else {
+            st.in_streak = false;
+        }
+    }
+    (batch_calls, streak_reads)
+}
+
+pub fn count_tool_calls(case_dir: &Path) -> u64 {
+    crate::engine::read_merged_case_trace_lines(case_dir)
+        .iter()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| v["kind"] == "tool_exec")
         .count() as u64
+}
+
+pub fn compute_b0_efficiency_metrics(
+    case_dir: &Path,
+    store: &CaseStore,
+    run_t0_ms: u64,
+) -> B0EfficiencyMetrics {
+    let lines = crate::engine::read_merged_case_trace_lines(case_dir);
+    let tool_calls = lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["kind"] == "tool_exec")
+        .count() as u64;
+    let (http_batch_calls, post_batch_artifact_reads) =
+        count_post_batch_artifact_reads_from_trace_lines(lines.iter().map(String::as_str));
+    let mean_post_batch_artifact_reads = if http_batch_calls > 0 {
+        post_batch_artifact_reads as f64 / http_batch_calls as f64
+    } else {
+        0.0
+    };
+    let first_verified_ms = store
+        .query_events(&EventQuery {
+            event_types: Some(BTreeSet::from(["finding_verified".to_string()])),
+            limit: 500,
+            ..EventQuery::default()
+        })
+        .ok()
+        .and_then(|page| {
+            page.events
+                .iter()
+                .filter(|ev| ev.summary.contains("Verified"))
+                .map(|ev| ev.timestamp_ms.saturating_sub(run_t0_ms))
+                .min()
+        });
+    let total_verified = store
+        .read_arc()
+        .map(|st| {
+            st.findings
+                .values()
+                .filter(|f| matches!(f.status, FindingStatus::Verified | FindingStatus::Signed))
+                .count()
+        })
+        .unwrap_or(0);
+    B0EfficiencyMetrics {
+        tool_calls,
+        http_batch_calls,
+        post_batch_artifact_reads,
+        mean_post_batch_artifact_reads,
+        first_verified_ms,
+        first_verified_secs: first_verified_ms.map(|ms| ms as f64 / 1000.0),
+        total_verified,
+    }
 }
 
 fn finding_proposed_at_ms(store: &CaseStore, run_t0_ms: u64) -> BTreeMap<String, u64> {
@@ -2679,6 +2822,12 @@ pub async fn run_one(
     if !cfg.enable_web_intel {
         switches.web_intel = false;
     }
+    if !cfg.enable_risk_coverage_ledger {
+        switches.risk_coverage_ledger = false;
+    }
+    if !cfg.enable_traffic_search {
+        switches.traffic_search = false;
+    }
     let case_dir = arm_dir.join("case");
     let case_id = format!("eval-{}-run-{run_idx}", arm.slug());
     let store = CaseStore::new(&case_dir);
@@ -2740,6 +2889,7 @@ pub async fn run_one(
         } else {
             None
         },
+        disable_trace_rotation: true,
     };
 
     let started = Instant::now();
@@ -2808,6 +2958,7 @@ pub async fn run_one(
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let state = store.read_arc()?;
     let proposed_at = finding_proposed_at_ms(&store, run_t0_ms);
+    let eff = compute_b0_efficiency_metrics(&case_dir, &store, run_t0_ms);
     let mut score = score_run(&ScoreInput {
         arm: &arm.slug(),
         run: run_idx,
@@ -2817,9 +2968,12 @@ pub async fn run_one(
         state: &state,
         finding_proposed_at_ms: &proposed_at,
         usage: handle.usage(),
-        tool_calls: count_tool_calls(&case_dir),
+        tool_calls: eff.tool_calls,
     });
     score.stop_reason = stop_reason;
+    score.http_batch_calls = eff.http_batch_calls;
+    score.post_batch_artifact_reads = eff.post_batch_artifact_reads;
+    score.first_verified_ms = eff.first_verified_ms;
     Ok(RunArtifact {
         score,
         case_dir,
@@ -2868,8 +3022,14 @@ pub fn plan_lines(cfg: &EvalConfig, model_label: &str) -> String {
         if !cfg.enable_web_intel {
             s.web_intel = false;
         }
+        if !cfg.enable_risk_coverage_ledger {
+            s.risk_coverage_ledger = false;
+        }
+        if !cfg.enable_traffic_search {
+            s.traffic_search = false;
+        }
         out.push_str(&format!(
-            "  {} x {} run(s): switches endpoint_ledger={} http_batch={} lineage_capsule={} stall_guard={} auto_curator={} blind_truth_gate={} web_intel={}\n",
+            "  {} x {} run(s): switches endpoint_ledger={} http_batch={} lineage_capsule={} stall_guard={} auto_curator={} blind_truth_gate={} web_intel={} risk_coverage_ledger={} traffic_search={}\n",
             arm.label(),
             cfg.runs,
             s.endpoint_ledger,
@@ -2879,6 +3039,8 @@ pub fn plan_lines(cfg: &EvalConfig, model_label: &str) -> String {
             s.auto_curator,
             s.blind_truth_gate,
             s.web_intel,
+            s.risk_coverage_ledger,
+            s.traffic_search,
         ));
     }
     out.push_str(&format!(
@@ -2920,7 +3082,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<EvalReport> {
             match run_one(cfg, *arm, run_idx, &models, scripted.as_ref()).await {
                 Ok(artifact) => {
                     println!(
-                        "[EVAL] {} run {}: stop={} exercised={}/{} reported={}/{} verified={} fp={} ban_arrived={} ban_denied={} requests={} llm_calls={} {:.1}s",
+                        "[EVAL] {} run {}: stop={} exercised={}/{} reported={}/{} verified={} first_verified_s={} post_batch_fs_read={} fp={} ban_arrived={} ban_denied={} requests={} llm_calls={} {:.1}s",
                         arm.slug(),
                         run_idx,
                         artifact.score.stop_reason,
@@ -2929,6 +3091,12 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<EvalReport> {
                         artifact.score.reported_count,
                         GROUND_TRUTH.len(),
                         artifact.score.verified_count,
+                        artifact
+                            .score
+                            .first_verified_ms
+                            .map(|ms| format!("{:.1}", ms as f64 / 1000.0))
+                            .unwrap_or_else(|| "-".into()),
+                        artifact.score.post_batch_artifact_reads,
                         artifact.score.false_positives.len(),
                         artifact.score.ban_arrived,
                         artifact.score.ban_denied,
@@ -2998,6 +3166,8 @@ pub(crate) async fn scripted_run(work_dir: &Path, arm: AblationArm) -> Result<Ru
             prober: Arc::clone(&prober),
         },
         enable_web_intel: true,
+        enable_risk_coverage_ledger: true,
+        enable_traffic_search: true,
         web_intel: None,
     };
     run_one(
@@ -3224,6 +3394,9 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         tool_calls: score.tool_calls,
     });
     again.stop_reason = score.stop_reason.clone();
+    again.http_batch_calls = score.http_batch_calls;
+    again.post_batch_artifact_reads = score.post_batch_artifact_reads;
+    again.first_verified_ms = score.first_verified_ms;
     check(
         "scoring_is_deterministic",
         again == *score,
@@ -3322,6 +3495,8 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         enable_auto_curator: false,
         enable_blind_truth_gate: false,
         enable_web_intel: true,
+        enable_risk_coverage_ledger: true,
+        enable_traffic_search: true,
         web_intel: None,
         enable_proxy: true,
         work_dir: work.clone(),
@@ -3380,6 +3555,8 @@ pub struct EvalCliConfig {
     pub enable_auto_curator: bool,
     pub enable_blind_truth_gate: bool,
     pub enable_web_intel: bool,
+    pub enable_risk_coverage_ledger: bool,
+    pub enable_traffic_search: bool,
     pub enable_proxy: bool,
     pub out_dir: Option<PathBuf>,
     pub plan_only: bool,
@@ -3402,6 +3579,8 @@ impl Default for EvalCliConfig {
             enable_auto_curator: true,
             enable_blind_truth_gate: true,
             enable_web_intel: true,
+            enable_risk_coverage_ledger: true,
+            enable_traffic_search: true,
             enable_proxy: true,
             out_dir: None,
             plan_only: false,
@@ -3413,7 +3592,7 @@ impl Default for EvalCliConfig {
 
 pub const EVAL_USAGE: &str = "Usage: holmes eval-ablation [--arms A,B,C] [--runs N] [--timeout SECS] \
      [--idle-stop SECS] [--workers N] [--out DIR] [--no-strategist] [--no-auto-curator] [--no-blind-truth-gate] \
-     [--no-web-intel] [--no-proxy] [--plan] [--self-check] [--scripted]";
+     [--no-web-intel] [--no-risk-coverage-ledger] [--no-traffic-search] [--no-proxy] [--plan] [--self-check] [--scripted]";
 
 pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
     let mut cfg = EvalCliConfig::default();
@@ -3481,6 +3660,8 @@ pub fn parse_eval_flags(flags: &[String]) -> Result<EvalCliConfig> {
             "--no-auto-curator" => cfg.enable_auto_curator = false,
             "--no-blind-truth-gate" => cfg.enable_blind_truth_gate = false,
             "--no-web-intel" => cfg.enable_web_intel = false,
+            "--no-risk-coverage-ledger" => cfg.enable_risk_coverage_ledger = false,
+            "--no-traffic-search" => cfg.enable_traffic_search = false,
             "--no-proxy" => cfg.enable_proxy = false,
             "--plan" => cfg.plan_only = true,
             "--self-check" => cfg.self_check = true,

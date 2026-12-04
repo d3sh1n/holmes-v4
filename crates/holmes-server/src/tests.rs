@@ -5410,3 +5410,869 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
     target_srv.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn slice_a2_server_traffic_har_import_risk_coverage_reports_and_policy_denials() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_origin = format!("http://127.0.0.1:{target_port}");
+    let target_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = "{\"orders\":[{\"id\":77,\"tag\":\"WIRE_ORDER_77\"}]}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Custom-Trace: trace-77\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Open Case & store vault secret so we verify report/snippet redaction end-to-end!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": "case-slice-a2-srv",
+                "objective": "Verify Slice A2 traffic search, HAR import, 2D risk coverage, report matrix, and policy_denials",
+                "sandbox": { "mode": "local_workspace" },
+                "targets": [{ "kind": "web_origin", "origin": target_origin.clone() }],
+                "ignore_risk_approvals": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-slice-a2-srv/workspace/file"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "path": "auth_profiles.json",
+                "content": serde_json::to_string(&json!([{
+                    "role": "tenant_a",
+                    "allowed_origins": [target_origin.clone()],
+                    "header_name": "Cookie",
+                    "header_value": "sid=VaultSecretA2_Token999"
+                }])).unwrap()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 2. Replay an on-wire HTTP request through `/api/cases/{id}/http`.
+    let http_resp = client
+        .post(format!("{base}/api/cases/case-slice-a2-srv/http"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "method": "GET",
+            "url": format!("{target_origin}/api/v1/orders?filter=active")
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status().as_u16(), 200);
+    let http_val: Value = http_resp.json().await.unwrap();
+    let wire_art_hash = http_val["artifact_hash"].as_str().unwrap().to_string();
+
+    // 3. `POST /api/cases/{id}/traffic/import` imports in-scope API HAR entry, skips static `.png`,
+    //    and strips out-of-scope host!
+    let har_payload = json!({
+        "har": {
+            "log": {
+                "version": "1.2",
+                "entries": [
+                    {
+                        "request": {
+                            "method": "POST",
+                            "url": format!("{target_origin}/api/v1/invoices"),
+                            "headers": [
+                                { "name": "Content-Type", "value": "application/json" },
+                                { "name": "Authorization", "value": "Bearer VaultSecretA2_Token999" }
+                            ],
+                            "postData": { "text": "{\"amount\":500}" }
+                        },
+                        "response": {
+                            "status": 201,
+                            "headers": [{ "name": "Content-Type", "value": "application/json" }],
+                            "content": {
+                                "mimeType": "application/json",
+                                "text": "{\"invoice_id\":\"INV_HAR_888\",\"token\":\"VaultSecretA2_Token999\"}"
+                            }
+                        }
+                    },
+                    {
+                        "request": { "method": "GET", "url": format!("{target_origin}/logo.png"), "headers": [] },
+                        "response": { "status": 200, "headers": [], "content": { "mimeType": "image/png", "text": "" } }
+                    },
+                    {
+                        "request": { "method": "GET", "url": "https://evil-out-of-scope.example/steal", "headers": [] },
+                        "response": { "status": 200, "headers": [], "content": { "mimeType": "text/plain", "text": "no" } }
+                    }
+                ]
+            }
+        },
+        "source_label": "burp-export.har"
+    });
+    let imp_resp = client
+        .post(format!("{base}/api/cases/case-slice-a2-srv/traffic/import"))
+        .bearer_auth(&token)
+        .json(&har_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imp_resp.status().as_u16(), 200);
+    let imp_val: Value = imp_resp.json().await.unwrap();
+    assert_eq!(imp_val["imported_count"], json!(1));
+    assert_eq!(imp_val["skipped_static_count"], json!(1));
+    assert_eq!(imp_val["stripped_out_of_scope_count"], json!(1));
+
+    // 4. `GET /api/cases/{id}/traffic` queries both on-wire and HAR-imported traffic with redacted snippets!
+    let tr_all: Value = client
+        .get(format!("{base}/api/cases/case-slice-a2-srv/traffic"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tr_all["total_matches"], json!(2));
+
+    let tr_har: Value = client
+        .get(format!(
+            "{base}/api/cases/case-slice-a2-srv/traffic?body_contains=INV_HAR_888&on_wire=false"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tr_har["total_matches"], json!(1));
+    let har_snippet = tr_har["hits"][0]["snippet"].as_str().unwrap();
+    assert!(har_snippet.contains("INV_HAR_888"));
+    assert!(
+        !har_snippet.contains("VaultSecretA2_Token999"),
+        "HAR traffic snippet leaked vault secret: {har_snippet}"
+    );
+
+    let tr_hdr: Value = client
+        .get(format!(
+            "{base}/api/cases/case-slice-a2-srv/traffic?header_name=x-custom-trace&on_wire=true"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tr_hdr["total_matches"], json!(1));
+
+    // 5. Record 2D Risk Coverage & verify `GET /api/cases/{id}/risk-coverage` + Markdown & JSON reports!
+    let store = holmes_kernel::CaseStore::new(temp.path().join("case-slice-a2-srv"));
+    store
+        .record_risk_coverage(
+            holmes_kernel::ActorRole::Worker,
+            "worker-1",
+            holmes_kernel::RiskCoverageEntry {
+                surface_key: format!(
+                    "{target_origin}/api/v1/orders?Authorization=Bearer%20sk_live_SecretInSurface123456"
+                ),
+                risk_area: "idor_bac".into(),
+                outcome: holmes_kernel::RiskCoverageOutcome::NeedsFollowUp,
+                reason: "Tested with sid=VaultSecretA2_Token999 and Authorization: Bearer sk_live_SecretInReason987654; needs user_b".into(),
+                artifact_hashes: [wire_art_hash].into(),
+                finding_id: None,
+                recorded_by: "worker-1".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    let rc_resp: Value = client
+        .get(format!("{base}/api/cases/case-slice-a2-srv/risk-coverage"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rc_resp["risk_coverage_count"], json!(1));
+    assert_eq!(
+        rc_resp["summary"]["counts_by_outcome"]["needs_follow_up"],
+        json!(1)
+    );
+
+    let md_rep = client
+        .get(format!(
+            "{base}/api/cases/case-slice-a2-srv/report?format=md"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        md_rep.contains("## Risk Coverage Matrix & Unexamined Boundaries"),
+        "{md_rep}"
+    );
+    assert!(md_rep.contains("idor_bac") && md_rep.contains("needs_follow_up"));
+    assert!(
+        !md_rep.contains("VaultSecretA2_Token999")
+            && !md_rep.contains("sk_live_SecretInReason987654")
+            && !md_rep.contains("sk_live_SecretInSurface123456"),
+        "Markdown report leaked secrets in Risk Coverage section: {md_rep}"
+    );
+
+    let json_rep_raw = client
+        .get(format!(
+            "{base}/api/cases/case-slice-a2-srv/report?format=json"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !json_rep_raw.contains("VaultSecretA2_Token999")
+            && !json_rep_raw.contains("sk_live_SecretInReason987654")
+            && !json_rep_raw.contains("sk_live_SecretInSurface123456"),
+        "JSON report leaked secrets in risk_coverage: {json_rep_raw}"
+    );
+    let json_rep: Value = serde_json::from_str(&json_rep_raw).unwrap();
+    assert_eq!(json_rep["risk_coverage"].as_array().unwrap().len(), 1);
+    assert_eq!(json_rep["risk_coverage"][0]["risk_area"], json!("idor_bac"));
+
+    // 6. `trace_stats.policy_denials` separates `BoundaryPolicy` / `Origin-Pinning` / `Operator ban`
+    //    denials from genuine `tool_errors`!
+    let logs_dir = store.logs_dir();
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let trace_lines = [
+        json!({
+            "ts_ms": 1,
+            "kind": "tool_exec",
+            "actor": "worker",
+            "actor_id": "worker-1",
+            "tool_name": "http_request",
+            "is_error": true,
+            "folded": false,
+            "error_preview": "{\"error\":\"target 'evil.example' is outside authorized Case Scope (BoundaryPolicy)\"}"
+        }),
+        json!({
+            "ts_ms": 2,
+            "kind": "tool_exec",
+            "actor": "worker",
+            "actor_id": "worker-1",
+            "tool_name": "http_request",
+            "is_error": true,
+            "folded": false,
+            "error_preview": "{\"error\":\"Origin-Pinning denied: auth_profile 'tenant_a' is pinned to [...]\"}"
+        }),
+        json!({
+            "ts_ms": 3,
+            "kind": "tool_exec",
+            "actor": "worker",
+            "actor_id": "worker-1",
+            "tool_name": "propose_finding",
+            "is_error": true,
+            "folded": false,
+            "error_preview": "{\"error\":\"missing required string field 'summary'\"}"
+        }),
+    ];
+    let trace_body = trace_lines
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(logs_dir.join("trace.jsonl"), trace_body).unwrap();
+
+    let trace_stats: Value = client
+        .get(format!("{base}/api/cases/case-slice-a2-srv/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trace_stats["tool_calls"], json!(3));
+    assert_eq!(trace_stats["policy_denials"], json!(2));
+    assert_eq!(trace_stats["tool_errors"], json!(1));
+
+    target_srv.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn issue_83_evolution_rest_routes_audit_hash_chain_and_rotated_trace_api() {
+    use holmes_kernel::{ActorRole, BoundaryPolicy, CaseStore, RiskActionClass, TargetSpec};
+    let temp = tempfile::tempdir().unwrap();
+    let token = "tok-issue-83-operator".to_string();
+    let state = AppState::new(temp.path(), token.clone()).unwrap();
+
+    // Pre-submit an agent nomination so we can test plain-text diff & Operator promotion via REST.
+    let nom = state
+        .evolution_store()
+        .submit_nomination(
+            ActorRole::Worker,
+            "worker-nom-1",
+            "case-seed-83",
+            "wellknown-probe",
+            holmes_kernel::GlobalOperatorLanguage::Python,
+            RiskActionClass::NetworkRead,
+            "Reusable read-only /.well-known metadata probe\x1b[31m",
+            "import sys\nprint('WELLKNOWN:' + sys.argv[1])\n",
+        )
+        .unwrap();
+    assert!(!nom.rationale.contains('\x1b'));
+
+    // Also open a Case with two-generation rotated traces (`trace.jsonl.1`, `trace.1.jsonl`, `trace.jsonl`).
+    let case_dir = temp.path().join("case-rot-83");
+    let cstore = CaseStore::new(&case_dir);
+    cstore
+        .open_case(
+            "case-rot-83",
+            "Rotated trace test",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://example.com".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let logs_dir = case_dir.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join("trace.jsonl.1"),
+        r#"{"kind":"tool_exec","actor_id":"w1","tool_name":"http_batch","is_error":false,"folded":false}"#.to_string()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        logs_dir.join("trace.1.jsonl"),
+        r#"{"kind":"tool_exec","actor_id":"w1","tool_name":"fs_read","is_error":false,"folded":false}"#.to_string()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        logs_dir.join("trace.jsonl"),
+        r#"{"kind":"tool_exec","actor_id":"w1","tool_name":"propose_finding","is_error":false,"folded":true}"#.to_string()
+            + "\n",
+    )
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone().with_bound_addr(addr));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Unauthenticated request is rejected (`401`).
+    let unauth = client
+        .get(format!("{base}/api/evolution"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. `GET /api/evolution` returns seeded manifest, tuning, playbooks, nominations & diff.
+    let summary: Value = client
+        .get(format!("{base}/api/evolution"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["tuning"]["http_batch_preview_bytes"], json!(240));
+    assert_eq!(summary["tuning"]["max_mounted_playbooks"], json!(6));
+    assert!(
+        summary["nomination_diffs"][&nom.id]
+            .as_str()
+            .is_some_and(|d| d.contains("+++ proposed") && d.contains("WELLKNOWN:"))
+    );
+
+    // 3. `PUT /api/evolution/tuning` clamps values and appends audit entry.
+    let put_tuning: Value = client
+        .put(format!("{base}/api/evolution/tuning"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "max_tool_output_chars": 16000,
+            "http_batch_preview_bytes": 4096,
+            "max_mounted_playbooks": 99,
+            "enable_two_stage_settlement": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_tuning["ok"], json!(true));
+    assert_eq!(
+        put_tuning["tuning"]["http_batch_preview_bytes"],
+        json!(1024)
+    );
+    assert_eq!(put_tuning["tuning"]["max_mounted_playbooks"], json!(6));
+
+    // 4. `PUT /api/evolution/playbooks/07-immediate-settlement` updates card & rejects >1400B.
+    let bad_pb = client
+        .put(format!(
+            "{base}/api/evolution/playbooks/07-immediate-settlement"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "title": "Too large",
+            "priority": 0,
+            "enabled": true,
+            "triggers": ["*"],
+            "content": "A".repeat(1500)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pb.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let ok_pb: Value = client
+        .put(format!(
+            "{base}/api/evolution/playbooks/07-immediate-settlement"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "title": "Immediate Evidence Settlement",
+            "priority": 1,
+            "enabled": true,
+            "triggers": ["*"],
+            "content": "[TACTICAL PLAYBOOK — IMMEDIATE EVIDENCE SETTLEMENT]\nSettle verified findings immediately."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_pb["playbook"]["enabled"], json!(true));
+
+    // 5. `POST /api/evolution/operators` promotes nomination with Operator description (`enabled: false`),
+    //    `PATCH /api/evolution/operators/{id}` enables it, and `POST /api/evolution/snapshot` creates `gen-0001`!
+    let promoted: Value = client
+        .post(format!("{base}/api/evolution/operators"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "nomination_id": nom.id,
+            "description": "Audited read-only .well-known metadata probe"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(promoted["operator"]["id"], json!("wellknown-probe"));
+    assert_eq!(
+        promoted["operator"]["enabled"],
+        json!(false),
+        "promoted operator must default to enabled=false"
+    );
+
+    let toggled: Value = client
+        .patch(format!("{base}/api/evolution/operators/wellknown-probe"))
+        .bearer_auth(&token)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggled["operator"]["enabled"], json!(true));
+
+    let snap_resp: Value = client
+        .post(format!("{base}/api/evolution/snapshot"))
+        .bearer_auth(&token)
+        .json(&json!({ "note": "release gen-0001" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_resp["generation"], json!("gen-0001"));
+
+    // Verify BLAKE3 hash chain across all appended entries in `platform/evolution/audit.jsonl`!
+    let verified_chain = state.evolution_store().verify_audit_chain().unwrap();
+    assert!(
+        verified_chain.len() >= 6,
+        "expected >=6 hash-chained audit entries, got {}",
+        verified_chain.len()
+    );
+
+    // 6. Verify `/api/cases/case-rot-83/trace` merges all 3 trace files (`[trace.jsonl.1, trace.1.jsonl, trace.jsonl]`)!
+    let rot_trace: Value = client
+        .get(format!("{base}/api/cases/case-rot-83/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rot_trace["tool_calls"], json!(3));
+    assert_eq!(rot_trace["folded_outputs"], json!(1));
+    assert_eq!(rot_trace["recent"].as_array().unwrap().len(), 3);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn issue_93_server_browser_takeover_routes_e2e() {
+    use futures_util::{SinkExt, StreamExt};
+    use holmes_kernel::{BoundaryPolicy, TargetSpec};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "tok_browser_takeover_939393".to_string();
+
+    // Loopback target HTTP app.
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_origin = format!("http://127.0.0.1:{target_port}");
+    let target_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = target_listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 1024];
+                let _ = sock.read(&mut b).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<h1>SSO Login</h1>")
+                    .await;
+            });
+        }
+    });
+
+    // Loopback mock CDP server recording `(x, y)` remote clicks and serving screenshots + SSO cookies.
+    let recorded_clicks: Arc<Mutex<Vec<(f64, f64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_port = cdp_listener.local_addr().unwrap().port();
+    let mock_cdp_ws = format!("ws://127.0.0.1:{cdp_port}/devtools/browser/server-93");
+    let clicks_srv = Arc::clone(&recorded_clicks);
+    let target_orig_cdp = target_origin.clone();
+    let cdp_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = cdp_listener.accept().await {
+            let clicks = Arc::clone(&clicks_srv);
+            let torig = target_orig_cdp.clone();
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                let (mut sink, mut stream) = ws.split();
+                let mut seq = 1u64;
+                while let Some(Ok(Message::Text(txt))) = stream.next().await {
+                    let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let sid = msg.get("sessionId").and_then(Value::as_str);
+                    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let res = match method {
+                        "Target.createBrowserContext" => {
+                            seq += 1;
+                            json!({ "browserContextId": format!("ctx-{seq}") })
+                        }
+                        "Target.createTarget" => {
+                            seq += 1;
+                            json!({ "targetId": format!("tid-{seq}") })
+                        }
+                        "Target.attachToTarget" => {
+                            seq += 1;
+                            json!({ "sessionId": format!("sid-{seq}") })
+                        }
+                        "Page.captureScreenshot" => json!({
+                            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                        }),
+                        "Input.dispatchMouseEvent" => {
+                            if params.get("type").and_then(Value::as_str) == Some("mousePressed")
+                                && let (Some(x), Some(y)) = (
+                                    params.get("x").and_then(Value::as_f64),
+                                    params.get("y").and_then(Value::as_f64),
+                                )
+                            {
+                                clicks.lock().unwrap().push((x, y));
+                            }
+                            json!({})
+                        }
+                        "Network.getCookies" | "Storage.getCookies" => json!({
+                            "cookies": [{
+                                "name": "sso_session",
+                                "value": "operator_mfa_session_ok_93",
+                                "domain": "127.0.0.1",
+                                "path": "/",
+                                "secure": false
+                            }]
+                        }),
+                        "Runtime.evaluate" => {
+                            let expr = params
+                                .get("expression")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let v = if expr.contains("readyState") {
+                                json!("complete")
+                            } else if expr.contains("location.href") {
+                                json!({ "url": format!("{torig}/sso"), "title": "SSO Portal" })
+                            } else if expr.contains("outerHTML") {
+                                json!("<html><body><h1>SSO Logged In</h1></body></html>")
+                            } else if expr.contains("localStorage.length") {
+                                json!({ "id_token": "eyJhbGciOiJIUzI1NiJ9.e30.sig93" })
+                            } else {
+                                json!("ok")
+                            };
+                            json!({ "result": { "value": v } })
+                        }
+                        _ => json!({}),
+                    };
+                    let mut env = json!({ "id": id, "result": res });
+                    if let Some(s) = sid {
+                        env["sessionId"] = json!(s);
+                    }
+                    if sink.send(Message::Text(env.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_addr(app_addr);
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(app_listener, app).await;
+    });
+
+    let base = format!("http://{app_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. `GET /api/browser/status` returns Zero-Keyring flags + doctor checks.
+    let status_resp: Value = client
+        .get(format!("{base}/api/browser/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let zk_flags = status_resp["zero_keyring_flags"]
+        .as_array()
+        .expect("zero_keyring_flags array");
+    assert!(zk_flags.iter().any(|f| f == "--use-mock-keychain"));
+    assert!(zk_flags.iter().any(|f| f == "--password-store=basic"));
+    assert!(status_resp["checks"].is_array());
+
+    // 2. Create a Case and attach mock CDP endpoint to its live broker.
+    let created: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-takeover-93",
+            "objective": "Operator remote SSO takeover",
+            "targets": [TargetSpec::WebOrigin { origin: target_origin.clone(), notes: None }],
+            "sandbox": BoundaryPolicy::default().sandbox,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["case_id"], json!("case-takeover-93"));
+
+    let broker = state.ensure_live_broker("case-takeover-93").await.unwrap();
+    broker.set_test_cdp_endpoint(Some(mock_cdp_ws));
+
+    // 3. `POST .../interact` (`goto`) opens `operator` slot on in-scope SSO URL (and rejects out-of-scope URL!).
+    let oos_resp = client
+        .post(format!(
+            "{base}/api/cases/case-takeover-93/browser/slots/operator/interact"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "goto", "url": "http://evil.out-of-scope.invalid/login" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oos_resp.status().as_u16(), 403);
+
+    let goto_resp: Value = client
+        .post(format!(
+            "{base}/api/cases/case-takeover-93/browser/slots/operator/interact"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "action": "goto",
+            "url": format!("{target_origin}/sso"),
+            "wait_ms": 150,
+            "capture_screenshot": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(goto_resp["ok"], json!(true));
+    assert!(
+        !goto_resp["screenshot"]["data_base64"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    // 4. `GET /api/cases/{id}/browser/slots` lists active `operator` slot, and `POST .../screenshot` returns PNG.
+    let slots_resp: Value = client
+        .get(format!("{base}/api/cases/case-takeover-93/browser/slots"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        slots_resp["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["slot"] == "operator")
+    );
+
+    let shot_resp: Value = client
+        .post(format!(
+            "{base}/api/cases/case-takeover-93/browser/slots/operator/screenshot"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shot_resp["viewport_width"], json!(1280));
+    assert!(!shot_resp["data_base64"].as_str().unwrap_or("").is_empty());
+
+    // 5. `POST .../interact` (`click_xy` + `sync_vault`) dispatches proportional remote click and syncs Vault!
+    let click_resp: Value = client
+        .post(format!(
+            "{base}/api/cases/case-takeover-93/browser/slots/operator/interact"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "click_xy", "x": 412.0, "y": 288.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_resp["ok"], json!(true));
+    assert_eq!(
+        recorded_clicks.lock().unwrap().as_slice(),
+        &[(412.0, 288.0)]
+    );
+
+    let sync_resp: Value = client
+        .post(format!(
+            "{base}/api/cases/case-takeover-93/browser/slots/operator/interact"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "sync_vault" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync_resp["ok"], json!(true));
+    assert_eq!(sync_resp["synced_profile"], json!("browser_operator"));
+
+    let vault_file = temp
+        .path()
+        .join("case-takeover-93/vault/auth_profiles.json");
+    let vault_txt = std::fs::read_to_string(&vault_file).unwrap();
+    assert!(
+        vault_txt.contains("operator_mfa_session_ok_93")
+            && vault_txt.contains("eyJhbGciOiJIUzI1NiJ9.e30.sig93")
+    );
+    assert!(
+        broker
+            .store()
+            .read_arc()
+            .unwrap()
+            .primitives
+            .get("prim-browser-session-operator")
+            .is_some_and(|p| p.verified)
+    );
+
+    // 6. Stopping the Case shuts down `BrowserManager` deterministically!
+    let _ = client
+        .post(format!("{base}/api/cases/case-takeover-93/mission/stop"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(broker.browser_manager().list_slots().await.is_empty());
+
+    server.abort();
+    cdp_srv.abort();
+    target_srv.abort();
+}

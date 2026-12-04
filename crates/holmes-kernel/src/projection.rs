@@ -580,6 +580,23 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
             entries.first().map(|e| e.origin.clone()),
             format!("imported {} traffic endpoint observations", entries.len()),
         ),
+        Event::MissionStarted {
+            run_id,
+            tuning_digest,
+            ..
+        } => (
+            run_id.clone(),
+            None,
+            format!(
+                "mission started (tuning={})",
+                &tuning_digest[..tuning_digest.len().min(12)]
+            ),
+        ),
+        Event::Unknown => (
+            String::new(),
+            None,
+            "unknown future event (tolerated during replay)".into(),
+        ),
     };
 
     EventRecordView {

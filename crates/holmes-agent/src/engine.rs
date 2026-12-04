@@ -46,7 +46,6 @@ const COMPACTION_THRESHOLD_MESSAGES: usize = 48;
 const COMPACTION_THRESHOLD_CHARS: usize = 140_000;
 const COMPACTION_TARGET_CHARS: usize = 84_000;
 const COMPACTION_KEEP_TAIL: usize = 12;
-const MAX_TOOL_OUTPUT_CHARS: usize = 12_000;
 const MAX_SHARED_RECON_CHARS: usize = 6_000;
 const MAX_COMPACT_BLACKBOARD_CHARS: usize = 28_000;
 const WORKER_INTENT_LEASE_MS: u64 = 300_000;
@@ -131,7 +130,7 @@ pub fn fold_tool_output(content: &str, max_chars: usize) -> String {
     let artifact_hint = extract_artifact_hash(content)
         .map(|h| {
             format!(
-                "; full output preserved in artifact_hash={h} (inspect slices via fs_read(path=\"artifact:{h}\", start_line=1, end_line=200))"
+                "; full output preserved in artifact_hash={h}. Use fs_read(path=\"artifact:{h}\", start_line=1, end_line=200) to paginate locally from CAS without re-requesting over the network."
             )
         })
         .unwrap_or_default();
@@ -140,21 +139,41 @@ pub fn fold_tool_output(content: &str, max_chars: usize) -> String {
     )
 }
 
+fn is_valid_cas_hash_token(raw: &str) -> bool {
+    (12..=64).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn extract_artifact_hash(content: &str) -> Option<String> {
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(content)
-        && let Some(h) = val.get("artifact_hash").and_then(serde_json::Value::as_str)
-        && !h.is_empty()
-    {
-        return Some(h.to_string());
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(content) {
+        for key in ["artifact_hash", "artifact"] {
+            if let Some(h) = val.get(key).and_then(serde_json::Value::as_str)
+                && is_valid_cas_hash_token(h)
+            {
+                return Some(h.to_string());
+            }
+        }
     }
-    let marker = "\"artifact_hash\"";
-    let start = content.find(marker)? + marker.len();
-    let rest = content[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let hash = &rest[..end];
-    (!hash.is_empty()).then(|| hash.to_string())
+    for marker in ["\"artifact_hash\"", "\"artifact\""] {
+        let Some(pos) = content.find(marker) else {
+            continue;
+        };
+        let start = pos + marker.len();
+        let rest = content[start..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else {
+            continue;
+        };
+        let hash = &rest[..end];
+        if is_valid_cas_hash_token(hash) {
+            return Some(hash.to_string());
+        }
+    }
+    None
 }
 
 /// Sliding-window context compaction that preserves the recent message tail cleanly
@@ -390,6 +409,33 @@ pub(crate) fn sync_and_load_program_context_for_test(broker: &RuntimeBroker) -> 
 
 const MAX_TRACE_JSONL_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Ordered two-generation trace file paths (`[logs/trace.jsonl.1, logs/trace.1.jsonl, logs/trace.jsonl]`)
+/// for lossless trace merging across rotations (`#83` v6 Phase 0.2).
+pub fn case_trace_generation_paths(case_dir: &std::path::Path) -> [std::path::PathBuf; 3] {
+    let logs = case_dir.join("logs");
+    [
+        logs.join("trace.jsonl.1"),
+        logs.join("trace.1.jsonl"),
+        logs.join("trace.jsonl"),
+    ]
+}
+
+/// Read and concatenate all non-empty lines across `[logs/trace.jsonl.1, logs/trace.1.jsonl, logs/trace.jsonl]`
+/// in chronological order (`#83` v6 Phase 0.2).
+pub fn read_merged_case_trace_lines(case_dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for path in case_trace_generation_paths(case_dir) {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            for line in raw.lines() {
+                if !line.trim().is_empty() {
+                    out.push(line.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn append_case_trace(broker: &RuntimeBroker, entry: &serde_json::Value) {
     let ws = broker.store().workspace_dir();
     let Some(case_dir) = ws.parent() else {
@@ -398,9 +444,10 @@ fn append_case_trace(broker: &RuntimeBroker, entry: &serde_json::Value) {
     let logs_dir = case_dir.join("logs");
     if std::fs::create_dir_all(&logs_dir).is_err() {
         return;
-    }
+    };
     let path = logs_dir.join("trace.jsonl");
-    if let Ok(meta) = std::fs::metadata(&path)
+    if !broker.trace_rotation_disabled()
+        && let Ok(meta) = std::fs::metadata(&path)
         && meta.len() >= MAX_TRACE_JSONL_BYTES
     {
         let rotated = logs_dir.join("trace.1.jsonl");
@@ -483,6 +530,10 @@ pub struct AblationSwitches {
     /// Native `web_search` / `web_fetch` vulnerability-intel retrieval (`#90`). The Case
     /// policy's own opt-in still applies on top of this switch.
     pub web_intel: bool,
+    /// 2D empirical `surface_key x risk_area` coverage ledger (`#95` Step 2).
+    pub risk_coverage_ledger: bool,
+    /// Case-private HTTP/HAR traffic search index (`#95` Step 3).
+    pub traffic_search: bool,
 }
 
 impl AblationSwitches {
@@ -496,7 +547,14 @@ impl AblationSwitches {
             auto_curator: true,
             blind_truth_gate: true,
             web_intel: true,
+            risk_coverage_ledger: true,
+            traffic_search: true,
         }
+    }
+
+    /// Alias of [`Self::all_on`].
+    pub fn all_enabled() -> Self {
+        Self::all_on()
     }
 
     /// Everything off (ablation baseline arm).
@@ -526,6 +584,9 @@ pub struct MissionConfig {
     /// Search backend for `web_search` (`#90`): a provider-backed channel, or `None` for the
     /// key-free OSV / GitHub Advisories / NVD channel.
     pub web_intel: Option<Arc<dyn crate::web_intel::WebIntelBackend>>,
+    /// Disable `trace.jsonl` overwrite rotation (`#83` Phase 0.2: set `true` in `eval-ablation`
+    /// so long benchmark runs retain 100% lossless trace telemetry).
+    pub disable_trace_rotation: bool,
 }
 
 impl MissionConfig {
@@ -551,6 +612,7 @@ impl MissionConfig {
             extra_tools: Vec::new(),
             ablation: AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         }
     }
 }
@@ -577,6 +639,8 @@ pub struct MissionHandle {
     strategist_inflight: Arc<AtomicUsize>,
     worker_inflight: Arc<AtomicUsize>,
     verifier_inflight: Arc<AtomicUsize>,
+    curator_busy: Arc<std::sync::atomic::AtomicBool>,
+    auto_repair_counts: Arc<std::sync::Mutex<BTreeMap<String, u8>>>,
     worker_ids: Arc<Vec<String>>,
     resume_pending: Arc<std::sync::atomic::AtomicBool>,
     tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -747,10 +811,18 @@ impl MissionHandle {
         // Reap headless browser slots opened for this Case within a strict 3s bound (`#79.1`),
         // keeping operator-launched `browser_open_real` windows untouched (`close_real = false`).
         if let Ok(st) = self.broker.store().read_arc() {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                self.mcp.close_case_chrome_hook_slots(&st.case_id, false),
-            )
+            let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                for wid in self.worker_ids.iter() {
+                    self.broker.browser_manager().close_actor_slots(wid).await;
+                }
+                self.broker
+                    .browser_manager()
+                    .close_actor_slots("lead")
+                    .await;
+                self.mcp
+                    .close_case_chrome_hook_slots(&st.case_id, false)
+                    .await;
+            })
             .await;
         }
     }
@@ -779,12 +851,21 @@ impl MissionHandle {
             || self.is_strategist_busy()
             || self.worker_inflight.load(Ordering::SeqCst) > 0
             || self.verifier_inflight.load(Ordering::SeqCst) > 0
+            || self.curator_busy.load(Ordering::SeqCst)
             || self
                 .broker
                 .store()
                 .read_arc()
                 .ok()
                 .is_some_and(|s| get_curator_status(&s.case_id).running)
+    }
+
+    /// Snapshot per-finding reactive Micro-Curator auto-repair counts (`#94` Item 10).
+    pub fn auto_repair_counts(&self) -> BTreeMap<String, u8> {
+        self.auto_repair_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -887,6 +968,7 @@ impl MissionEngine {
         mcp: McpRegistry,
         config: MissionConfig,
     ) -> Result<MissionHandle> {
+        broker.set_disable_trace_rotation(config.disable_trace_rotation);
         if config.enable_proxy {
             let _ = broker.ensure_proxy().await?;
         }
@@ -899,10 +981,20 @@ impl MissionEngine {
         ensure_origin_baseline_intents(&broker);
         crate::tools::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
 
+        // #83 Layer 3: Freeze the active platform evolution snapshot (`tuning.json`, `playbooks/`,
+        // `operators/`) for the entire duration of this MissionEngine run and record `MissionStarted`.
+        let frozen_evolution = Arc::new(
+            broker
+                .evolution_store()
+                .and_then(|es| es.load_snapshot().ok())
+                .unwrap_or_else(holmes_kernel::EvolutionSnapshot::default_seeded),
+        );
+
         let executor = ToolExecutor::new(broker.clone(), mcp.clone())
             .with_extra_tools(config.extra_tools.clone())
             .with_ablation(config.ablation)
-            .with_web_intel(config.web_intel.clone());
+            .with_web_intel(config.web_intel.clone())
+            .with_evolution_snapshot(Some(Arc::clone(&frozen_evolution)));
         let (chat_tx, chat_rx) = mpsc::channel::<String>(32);
         let (steer_tx, steer_rx) = mpsc::channel::<String>(32);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -924,10 +1016,26 @@ impl MissionEngine {
         let strategist_inflight = Arc::new(AtomicUsize::new(0));
         let worker_inflight = Arc::new(AtomicUsize::new(0));
         let verifier_inflight = Arc::new(AtomicUsize::new(0));
+        let curator_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auto_repair_counts: Arc<std::sync::Mutex<BTreeMap<String, u8>>> =
+            Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let resume_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut spawned_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut worker_ids_vec: Vec<String> = Vec::new();
         let run_tag = Uuid::new_v4().simple().to_string()[..6].to_string();
+        if broker
+            .store()
+            .read_arc()
+            .is_ok_and(|st| st.operational_state != CaseOperationalState::Stopped)
+        {
+            let _ = broker.store().record_mission_started(
+                ActorRole::Runtime,
+                "mission-engine",
+                format!("run-{run_tag}"),
+                frozen_evolution.manifest.tuning_digest.clone(),
+                serde_json::to_value(&frozen_evolution.tuning).unwrap_or(serde_json::Value::Null),
+            );
+        }
         let mission_case_id = broker
             .store()
             .read_arc()
@@ -1054,12 +1162,15 @@ impl MissionEngine {
             let c_strat = Arc::clone(&strategist_inflight);
             let c_worker = Arc::clone(&worker_inflight);
             let c_ver = Arc::clone(&verifier_inflight);
+            let c_busy = Arc::clone(&curator_busy);
+            let c_repairs = Arc::clone(&auto_repair_counts);
             let c_ses = format!("{mission_case_id}:curator-1");
             spawned_tasks.push(tokio::spawn(crate::provider::with_llm_session_id(
                 c_ses,
                 async move {
                     run_managed_auto_curator(
                         c_broker, c_cfg, c_cancel, c_usage, c_lead, c_strat, c_worker, c_ver,
+                        c_busy, c_repairs,
                     )
                     .await;
                 },
@@ -1078,6 +1189,8 @@ impl MissionEngine {
             strategist_inflight,
             worker_inflight,
             verifier_inflight,
+            curator_busy,
+            auto_repair_counts,
             worker_ids: Arc::new(worker_ids_vec),
             resume_pending,
             tasks: Arc::new(std::sync::Mutex::new(spawned_tasks)),
@@ -1636,11 +1749,7 @@ async fn run_lead_loop(
             incoming
         };
         history.push(LlmMessage::User { content: turn_msg });
-        let tools = if config.enable_swarm {
-            executor.definitions_for_swarm_supervisor().await
-        } else {
-            executor.definitions_for(ActorRole::Lead).await
-        };
+        let _ = executor.mcp().all_tools().await;
         let mut empty_retries = 0usize;
         let mut rate_limit_retries = 0usize;
         let mut lead_replied_or_aborted = false;
@@ -1749,13 +1858,23 @@ async fn run_lead_loop(
                 })
             };
 
+            let cur_tools_state = broker.store().read_arc().unwrap_or_default();
+            let tools = if config.enable_swarm {
+                executor.definitions_for_swarm_supervisor_context(
+                    &ctx,
+                    &cur_tools_state,
+                    config.ablation,
+                )
+            } else {
+                executor.definitions_for_context(&ctx, &cur_tools_state, config.ablation)
+            };
             let prompt_chars = system.len() + estimate_history_chars(&history);
             let call_started = Instant::now();
             let req = ChatRequest {
                 model: config.models.strong_model.clone(),
                 system: system.clone(),
                 messages: history.clone(),
-                tools: tools.clone(),
+                tools,
                 temperature: Some(0.2),
                 max_tokens: Some(16384),
             };
@@ -1951,8 +2070,13 @@ async fn run_lead_loop(
                 } else {
                     executor.execute(&ctx, &tc.name, tc.arguments.clone()).await
                 };
-                let folded_content = fold_tool_output(&out.content, MAX_TOOL_OUTPUT_CHARS);
-                let was_folded = folded_content.len() < out.content.len();
+                let lead_max_out = executor
+                    .effective_tuning()
+                    .resolve_for_model(&config.models.strong_model)
+                    .max_tool_output_chars;
+                let folded_content = fold_tool_output(&out.content, lead_max_out);
+                let was_folded = folded_content.len() < out.content.len()
+                    || out.content.contains("chars omitted] ...");
                 append_case_trace(
                     &broker,
                     &json!({
@@ -2295,10 +2419,12 @@ impl Drop for WorkerCleanupOnAbort {
         if let Ok(st) = self.broker.store().read_arc()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
+            let broker = self.broker.clone();
             let mcp = self.mcp.clone();
             let cid = st.case_id.clone();
             let wid = self.worker_id.clone();
             rt.spawn(async move {
+                broker.browser_manager().close_actor_slots(&wid).await;
                 mcp.close_actor_chrome_hook_slots(&cid, &wid).await;
             });
         }
@@ -2508,14 +2634,30 @@ async fn run_swarm_worker(
             active_intent_id: Some(intent.id.clone()),
         };
         let intent_ws_rel = broker.ensure_intent_workspace(&intent.id);
-        let tools = executor.definitions_for(ActorRole::Worker).await;
+        let _ = executor.mcp().all_tools().await;
+        let frozen_evo = executor.effective_evolution_snapshot();
+        let worker_tuning = frozen_evo.tuning.resolve_for_model(&model);
         let shared_workspace = load_shared_workspace_snapshot(&broker);
-        let playbook_and_handoff = broker
+        let mut playbook_and_handoff = broker
             .store()
             .read_arc()
             .ok()
-            .map(|st| build_worker_tactical_playbook_and_context(&st, &intent))
+            .map(|st| {
+                build_worker_tactical_playbook_and_context_with_evolution(
+                    &st,
+                    &intent,
+                    &frozen_evo,
+                    worker_tuning.max_mounted_playbooks,
+                )
+            })
             .unwrap_or_default();
+        let switch_tools_note = build_worker_switch_tools_note(config.ablation);
+        if !switch_tools_note.is_empty() {
+            if !playbook_and_handoff.is_empty() {
+                playbook_and_handoff.push_str("\n\n");
+            }
+            playbook_and_handoff.push_str(&switch_tools_note);
+        }
         // Phase 4: the endpoint ledger brief enters the prompt only when its switch is on.
         let endpoint_brief = config
             .ablation
@@ -2535,15 +2677,19 @@ async fn run_swarm_worker(
             .lineage_capsule
             .then(|| crate::lineage::lineage_prompt(&broker, &intent))
             .flatten();
-        // #90: the intel paragraph follows the switch and the Case opt-in; the execution-gate
-        // note follows the ledger, whatever the switch says.
+        // #90 / #94: the intel paragraph follows the switch and the Case opt-in; the execution-gate
+        // note follows the scoped taint state of `(worker_id, intent.id)`.
         let (intel_available, exec_gate_active) = broker
             .store()
             .read_arc()
             .map(|st| {
                 (
                     config.ablation.web_intel && st.policy.web_intel.enabled,
-                    st.web_intel_exec_gate_active(),
+                    st.web_intel_exec_gate_active_for(
+                        ActorRole::Worker,
+                        &worker_id,
+                        Some(&intent.id),
+                    ),
                 )
             })
             .unwrap_or((false, false));
@@ -2698,6 +2844,9 @@ async fn run_swarm_worker(
             }
 
             yield_to_active_lead(&lead_inflight, &mut cancel_rx).await;
+            let cur_tools_state = broker.store().read_arc().unwrap_or_default();
+            let turn_tools =
+                executor.definitions_for_context(&ctx, &cur_tools_state, config.ablation);
             let prompt_chars = system.len() + estimate_history_chars(&messages);
             let call_started = Instant::now();
             let resp = match provider
@@ -2705,7 +2854,7 @@ async fn run_swarm_worker(
                     model: model.clone(),
                     system: system.clone(),
                     messages: messages.clone(),
-                    tools: tools.clone(),
+                    tools: turn_tools,
                     temperature: Some(0.2),
                     max_tokens: Some(16384),
                 })
@@ -2810,8 +2959,10 @@ async fn run_swarm_worker(
                 emit_tool_call_started(&broker, &worker_id, tc);
                 let tool_started = Instant::now();
                 let out = executor.execute(&ctx, &tc.name, tc.arguments.clone()).await;
-                let folded_content = fold_tool_output(&out.content, MAX_TOOL_OUTPUT_CHARS);
-                let was_folded = folded_content.len() < out.content.len();
+                let folded_content =
+                    fold_tool_output(&out.content, worker_tuning.max_tool_output_chars);
+                let was_folded = folded_content.len() < out.content.len()
+                    || out.content.contains("chars omitted] ...");
                 append_case_trace(
                     &broker,
                     &json!({
@@ -2908,7 +3059,8 @@ async fn run_swarm_worker(
                 ci.status == IntentStatus::Claimed
                     && ci.claimed_by.as_deref() == Some(worker_id.as_str())
             });
-        if !worker_finished_cleanly
+        if worker_tuning.enable_two_stage_settlement
+            && !worker_finished_cleanly
             && !aborted_by_error
             && aborted_by_ban.is_none()
             && !*cancel_rx.borrow()
@@ -3061,8 +3213,10 @@ async fn run_swarm_worker(
                     let out = executor
                         .execute_settlement_only(&ctx, &tc.name, tc.arguments.clone())
                         .await;
-                    let folded_content = fold_tool_output(&out.content, MAX_TOOL_OUTPUT_CHARS);
-                    let was_folded = folded_content.len() < out.content.len();
+                    let folded_content =
+                        fold_tool_output(&out.content, worker_tuning.max_tool_output_chars);
+                    let was_folded = folded_content.len() < out.content.len()
+                        || out.content.contains("chars omitted] ...");
                     append_case_trace(
                         &broker,
                         &json!({
@@ -3450,6 +3604,7 @@ async fn run_swarm_worker(
                     });
             sticky_branch = Some(next_sticky);
             if !keep_browser_warm {
+                broker.browser_manager().close_actor_slots(&worker_id).await;
                 executor
                     .mcp()
                     .close_actor_chrome_hook_slots(&st_after.case_id, &worker_id)
@@ -3458,6 +3613,7 @@ async fn run_swarm_worker(
         }
         _abort_cleanup_guard.armed = false;
     }
+    broker.browser_manager().close_actor_slots(&worker_id).await;
     if let Ok(st_final) = broker.store().read_arc() {
         executor
             .mcp()
@@ -3533,6 +3689,7 @@ pub(crate) fn strategist_cognitive_signature(state: &holmes_kernel::CaseState) -
     state.product_models.len().hash(&mut h);
     state.invariants.len().hash(&mut h);
     state.hypotheses.len().hash(&mut h);
+    state.risk_coverage.len().hash(&mut h);
     state.stale_references().len().hash(&mut h);
     h.finish()
 }
@@ -3612,9 +3769,152 @@ pub(crate) fn build_worker_origin_findings_index(
     )
 }
 
-fn build_worker_tactical_playbook_and_context(
+pub(crate) fn build_worker_switch_tools_note(switches: AblationSwitches) -> String {
+    let mut parts = Vec::new();
+    if switches.traffic_search {
+        parts.push(
+            "- `search_traffic`: query captured HTTP/HAR responses locally by path/method/status/header/param/body substring (`artifact:<hash>` refs) before resending network requests.",
+        );
+    }
+    if switches.risk_coverage_ledger {
+        parts.push(
+            "- `record_risk_coverage`: after empirically testing an endpoint for `idor_bac`, `sqli`, `xss`, `ssrf`, `mass_assignment`, or `business_logic`, record the outcome (`reported`, `ruled_out`, `no_issue_observed`, or `needs_follow_up`) with `artifact_hashes`.",
+        );
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("[2D RISK LEDGER & TRAFFIC INDEX]\n{}", parts.join("\n"))
+    }
+}
+
+pub(crate) fn build_worker_origin_baseline_artifacts_block(
     state: &holmes_kernel::CaseState,
     intent: &Intent,
+) -> String {
+    if state.endpoints.is_empty() && state.origin_fault_baselines.is_empty() {
+        return String::new();
+    }
+    let mut target_origins = BTreeSet::new();
+    if let Some(ref tgt_key) = intent.target
+        && tgt_key.trim() != "*"
+    {
+        target_origins.extend(holmes_kernel::extract_target_web_origins(tgt_key));
+        if let Some(spec) = state.targets.get(tgt_key)
+            && let Some(orig) = holmes_kernel::canonical_origin_dedup_key(spec)
+        {
+            target_origins.insert(orig);
+        }
+    }
+    if target_origins.is_empty() {
+        let case_origins: Vec<String> = state
+            .targets
+            .values()
+            .filter_map(holmes_kernel::canonical_origin_dedup_key)
+            .collect();
+        if case_origins.len() == 1 {
+            target_origins.extend(case_origins);
+        }
+    }
+    if target_origins.is_empty() {
+        return String::new();
+    }
+
+    let mut measured: Vec<(u64, String)> = Vec::new();
+    for node in state.endpoints.values() {
+        let matches_origin = target_origins.contains(&node.origin)
+            || node.origins.iter().any(|o| target_origins.contains(o));
+        if !matches_origin {
+            continue;
+        }
+        for (method, mcov) in &node.methods {
+            if method == holmes_kernel::EndpointCoverageNode::DISCOVERED_METHOD {
+                continue;
+            }
+            let mut best: Option<&holmes_kernel::EndpointRoleOutcome> = None;
+            for vcov in mcov.vectors.values() {
+                for ro in vcov.roles.values() {
+                    if ro.on_wire
+                        && ro.status.is_some()
+                        && ro.artifact_hash.as_deref().is_some_and(|h| h.len() >= 12)
+                        && best.is_none_or(|b| ro.last_seen_revision > b.last_seen_revision)
+                    {
+                        best = Some(ro);
+                    }
+                }
+            }
+            if let Some(ro) = best
+                && let (Some(status), Some(hash)) = (ro.status, ro.artifact_hash.as_deref())
+            {
+                let h12 = &hash[..12.min(hash.len())];
+                measured.push((
+                    ro.last_seen_revision,
+                    format!(
+                        "- {method} {} -> {status} ({} B) artifact:{h12}",
+                        node.path_template, ro.last_body_len
+                    ),
+                ));
+            }
+        }
+    }
+    measured.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let route_lines: Vec<String> = measured.into_iter().take(10).map(|(_, l)| l).collect();
+
+    let mut fault_lines: Vec<String> = Vec::new();
+    for orig in &target_origins {
+        if let Some(sigs) = state.origin_fault_baselines.get(orig) {
+            for sig in sigs.iter().take(4) {
+                fault_lines.push(format!(
+                    "- [OriginFaultSignature] {} status={} len={}B{} — uniform error shell; do NOT re-probe or report as vulnerability!",
+                    sig.origin,
+                    sig.status,
+                    sig.body_len,
+                    sig.note
+                        .as_deref()
+                        .map(|n| format!(" ({})", preview_chars(n, 60)))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+
+    if route_lines.is_empty() && fault_lines.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::from(
+        "[MEASURED ORIGIN BASELINE ARTIFACTS — inspect locally via fs_read(path=\"artifact:<12-hex>\", start_line=1, end_line=200) instead of re-probing]",
+    );
+    for line in route_lines.iter().chain(fault_lines.iter()) {
+        let next_len = out.len() + 1 + line.len();
+        if next_len > 1_200 {
+            break;
+        }
+        out.push('\n');
+        out.push_str(line);
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn build_worker_tactical_playbook_and_context(
+    state: &holmes_kernel::CaseState,
+    intent: &Intent,
+) -> String {
+    let default_evo = holmes_kernel::EvolutionSnapshot::default_seeded();
+    build_worker_tactical_playbook_and_context_with_evolution(
+        state,
+        intent,
+        &default_evo,
+        holmes_kernel::DEFAULT_MAX_MOUNTED_PLAYBOOKS,
+    )
+}
+
+pub(crate) fn build_worker_tactical_playbook_and_context_with_evolution(
+    state: &holmes_kernel::CaseState,
+    intent: &Intent,
+    evo: &holmes_kernel::EvolutionSnapshot,
+    max_mounted_playbooks: usize,
 ) -> String {
     let mut blocks = Vec::new();
     let (op_directives, op_bans) = crate::tools::extract_operator_directives_and_bans(state);
@@ -3646,6 +3946,11 @@ fn build_worker_tactical_playbook_and_context(
         ));
     }
 
+    let global_ops_block = holmes_kernel::format_enabled_global_operators_block(&evo.operators);
+    if !global_ops_block.is_empty() {
+        blocks.push(global_ops_block);
+    }
+
     let hay = format!(
         "{} {} {} {}",
         intent.id,
@@ -3655,108 +3960,15 @@ fn build_worker_tactical_playbook_and_context(
     )
     .to_ascii_lowercase();
 
-    if hay.contains("graphql") || hay.contains("batchexport") {
-        blocks.push(
-            "[TACTICAL PLAYBOOK — GRAPHQL & DATA EXPORT ASSESSMENT]\n\
-             1. DO NOT stop at missing-field configuration error oracles! Construct a real minimal read-only query (`pageSize: 1` / `limit: 1`) using the captured session/contract and send live requests immediately.\n\
-             2. Probe GraphQL schema surface: test `__schema` / `__type` introspection, field-suggestion error messages on near-miss field names, and operation/objectType enumeration.\n\
-             3. Test authorization & relational traversal: project sensitive fields (password hashes, tokens, mobile/PII, integration secrets), traverse nested/related `objectType` edges, tamper `tenantId`/`orgId`/`condition` filters, and compare `user_a` vs `user_b` vs `none` (`auth_diff_probe`).\n\
-             4. Test query/filter injection (SQL/OData/GraphQL argument injection, alias batching) with read-only payloads."
-                .into(),
-        );
-    }
-    if hay.contains("xss") || hay.contains("跨站") {
-        blocks.push(
-            "[TACTICAL PLAYBOOK — BACKEND & SPA XSS ASSESSMENT]\n\
-             1. Enumerate reflection & client-render sinks across authenticated/unauthenticated surfaces: search/filter echoes, customPage/template schema fields, preview endpoints, error echoes, and URL/DOM (`location.hash`, `redirect`, `postMessage`) sinks.\n\
-             2. Use non-destructive read/preview/canary payloads (`\"'><svg/onload=...>`, template `{{7*7}}`) — verify unescaped execution context (`Content-Type: text/html` or live DOM execution via `browser_render` / `chrome-hook`) rather than flagging JSON-encoded reflections."
-                .into(),
-        );
-    }
-    if hay.contains("profile")
-        || hay.contains("account")
-        || hay.contains("role")
-        || hay.contains("permission")
-        || hay.contains("setting")
-        || hay.contains("mass")
-        || hay.contains("idor")
-        || hay.contains("bola")
-        || hay.contains("multitenant")
-        || hay.contains("tenant")
-        || hay.contains("authz")
-        || hay.contains("越权")
+    for card_content in
+        holmes_kernel::select_playbooks_for_haystack(&evo.playbooks, &hay, max_mounted_playbooks)
     {
-        blocks.push(
-            "[TACTICAL PLAYBOOK — MULTI-TENANT IDOR, WRITE-PLANE & PRIVILEGE ESCALATION]\n\
-             1. Method-level completeness: NEVER assume `/resource/{id}` is dead because `GET /resource/{id}` returned `404`! Always check `read_endpoint_coverage(unprobed_methods=true)` and `extracted_api_contracts`, and explicitly test cross-tenant `DELETE`, `PATCH`, and `PUT` on object endpoints (e.g. `DELETE /v1/projects/{victim_id}`) with User B's credentials.\n\
-             2. Mass-assignment & escalation: compare GET object schema against PATCH/PUT/POST update handlers and test extra privileged attributes (`role`, `is_admin`, `permissions`, `org_id`, `tenant_id`, `plan`, `verified`).\n\
-             3. Strict Truth Gate #2 discipline: NEVER file `BrokenAccessControl` on `4xx`/`5xx` shared downstream errors or on endpoints that ignore the path `:id` (verify with a non-existent sentinel ID and prove actual victim data disclosure or post-write state mutation)."
-                .into(),
-        );
+        blocks.push(card_content);
     }
-    if hay.contains("signup")
-        || hay.contains("register")
-        || hay.contains("invite")
-        || hay.contains("join")
-        || hay.contains("reset")
-        || hay.contains("auth")
-    {
-        blocks.push(
-            "[TACTICAL PLAYBOOK — AUTH, SIGNUP & INVITE STATE-MACHINE ASSESSMENT]\n\
-             1. Inspect `extracted_api_contracts` / decoded frontend sources for state-switching payload fields and enum values (e.g. `signupMethod: \"join\"` + `orgId`, `inviteCode`, `orgId`, `role`) and send direct API requests testing unauthorized org join / privilege binding even if a frontend page route returns 500.\n\
-             2. Test identity normalization and duplicate-account boundaries (e.g. email case-sensitivity `User@` vs `user@`, whitespace, password-reset token reuse/account binding, and weak/empty JWT signing secrets)."
-                .into(),
-        );
-    }
-    if hay.contains("login")
-        || hay.contains("encrypt")
-        || hay.contains("cipher")
-        || hay.contains("aes")
-        || hay.contains("sign")
-        || hay.contains("crypto")
-        || hay.contains("bundle")
-        || hay.contains("前端加密")
-    {
-        blocks.push(
-            "[TACTICAL PLAYBOOK — CLIENT-SIDE CRYPTO & AUTH BUNDLE REVERSE]\n\
-             1. Inspect JS bundles or `chrome-hook` XHR/crypto hooks (`browser_eval(dump_hooks=true)`) for hardcoded AES/HMAC/RSA keys, IVs, signature formulas, or hidden debug/admin endpoints.\n\
-             2. Crystallize a reusable signer/encryptor helper via `crystallize_tool` or `tools/holmes_http.py` so downstream intents can send valid signed requests directly without repeating bundle archaeology."
-                .into(),
-        );
-    }
-    if hay.contains("avatar")
-        || hay.contains("webhook")
-        || hay.contains("fetch")
-        || hay.contains("ssrf")
-        || hay.contains("import")
-        || hay.contains("download")
-        || hay.contains("file")
-        || hay.contains("export")
-        || hay.contains("path")
-        || hay.contains("template")
-    {
-        blocks.push(
-            "[TACTICAL PLAYBOOK — SSRF CHAIN & PATH TRAVERSAL]\n\
-             1. On URL-accepting fields (`avatar_url`, `webhook_url`, `callback`, `import_url`, `preview`), test controlled loopback/internal endpoints (`http://127.0.0.1:...` / internal admin routes) and inspect response body/status/timing differentials.\n\
-             2. On file/export/download parameters (`file`, `name`, `path`, `key`, `template`), test `../` / URL-encoded `%2e%2e%2f` / prefix-confusion traversal against known readable non-destructive files, comparing against a clean baseline."
-                .into(),
-        );
-    }
-    if hay.contains("search")
-        || hay.contains("filter")
-        || hay.contains("sort")
-        || hay.contains("order")
-        || hay.contains("query")
-        || hay.contains("product")
-        || hay.contains("sql")
-        || hay.contains("注入")
-    {
-        blocks.push(
-            "[TACTICAL PLAYBOOK — DIFFERENTIAL FILTER & SQL INJECTION]\n\
-             1. Use paired boolean/syntax differential probes (`q=test' AND '1'='1` vs `q=test' AND '1'='2`, numeric `1-0` vs `1/0`, `ORDER BY 1` vs `ORDER BY 9999`) via `http_batch`.\n\
-             2. Prove injection via deterministic true/false row-count or SQL error differentials with `negative_control_url` rather than relying on status `200` alone."
-                .into(),
-        );
+
+    let baseline_artifacts = build_worker_origin_baseline_artifacts_block(state, intent);
+    if !baseline_artifacts.is_empty() {
+        blocks.push(baseline_artifacts);
     }
     blocks.join("\n\n")
 }
@@ -4103,13 +4315,18 @@ async fn run_async_strategist(
             config.ablation.endpoint_ledger,
             config.ablation.stall_guard,
         );
+        let risk_briefing = if config.ablation.risk_coverage_ledger {
+            build_strategist_risk_briefing(&state)
+        } else {
+            String::new()
+        };
         let lean_recon = broker
             .fs_read("RECON_STATE.md", None, None)
             .ok()
             .map(|r| clip_head_tail(r.trim(), 10_000))
             .unwrap_or_default();
         let war_board = state.war_board_summary();
-        let tools = executor.definitions_for(ActorRole::Strategist).await;
+        let _ = executor.mcp().all_tools().await;
         let _ = broker.events().send(RuntimeEvent::AgentProgress {
             case_id: state.case_id.clone(),
             actor: ActorRole::Strategist,
@@ -4161,6 +4378,13 @@ async fn run_async_strategist(
                  SSRF chains, client-side crypto reverse) rather than flat endpoint scans.",
             );
         }
+        if config.ablation.risk_coverage_ledger || config.ablation.traffic_search {
+            strategist_system.push_str(
+                "\n             (e) 2D Risk Coverage & Traffic Search: prioritize `needs_follow_up` entries and high-value endpoints \
+                 missing priority `risk_area` checks in `[OPEN FOLLOW-UPS & UNEXAMINED HIGH-VALUE SURFACES]`, and use `search_traffic` \
+                 for fast cross-exchange inspection instead of blind re-probing.",
+            );
+        }
         if let Some(extra) = config
             .system_prompt_appendix
             .as_deref()
@@ -4170,10 +4394,15 @@ async fn run_async_strategist(
             strategist_system.push_str(extra);
         }
 
+        let risk_section = if risk_briefing.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{risk_briefing}")
+        };
         // Deduplicated ~15KB Strategist context (eliminates the previous 59KB 3x RECON/Primitive duplication!).
         let mut strat_messages = vec![LlmMessage::User {
             content: format!(
-                "--- RECON_STATE.md ---\n{lean_recon}\n\n--- Live War-Board ---\n{war_board}\n\n--- Compact Case Digest ---\n{compact_digest}"
+                "--- RECON_STATE.md ---\n{lean_recon}\n\n--- Live War-Board ---\n{war_board}\n\n--- Compact Case Digest ---\n{compact_digest}{risk_section}"
             ),
         }];
 
@@ -4188,7 +4417,12 @@ async fn run_async_strategist(
             if *cancel_rx.borrow() {
                 break;
             }
-            let mut turn_tools = tools.clone();
+            let cur_tools_state = broker
+                .store()
+                .read_arc()
+                .unwrap_or_else(|_| Arc::clone(&state));
+            let mut turn_tools =
+                executor.definitions_for_context(&ctx, &cur_tools_state, config.ablation);
             if strat_turn >= 1 {
                 turn_tools.retain(|t| t.name != "fs_read");
                 if !emitted_graph_mutation {
@@ -4309,7 +4543,11 @@ async fn run_async_strategist(
                 emit_tool_call_started(&broker, &ctx.actor_id, tc);
                 let tool_started = Instant::now();
                 let out = executor.execute(&ctx, &tc.name, tc.arguments.clone()).await;
-                let folded = fold_tool_output(&out.content, MAX_TOOL_OUTPUT_CHARS);
+                let strat_max_out = executor
+                    .effective_tuning()
+                    .resolve_for_model(&config.models.strong_model)
+                    .max_tool_output_chars;
+                let folded = fold_tool_output(&out.content, strat_max_out);
                 append_case_trace(
                     &broker,
                     &json!({
@@ -4439,6 +4677,171 @@ fn spawn_independent_verifier(
 }
 
 const MAX_AUTO_CURATOR_RUNS_PER_MISSION: usize = 6;
+const MAX_AUTO_REPAIRS_PER_FINDING: u8 = 2;
+
+pub(crate) fn build_strategist_risk_briefing(state: &holmes_kernel::CaseState) -> String {
+    let summary = crate::tools::build_risk_coverage_summary_json(state, None);
+    let follow_ups = summary
+        .get("needs_follow_up")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let unexamined = summary
+        .get("high_value_unexamined")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if state.risk_coverage.is_empty() && follow_ups.is_empty() && unexamined.is_empty() {
+        return String::new();
+    }
+    let total = summary
+        .get("total_recorded")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut lines = vec![format!(
+        "[OPEN FOLLOW-UPS & UNEXAMINED HIGH-VALUE SURFACES]\nRecorded 2D risk cells: {total}"
+    )];
+    if !follow_ups.is_empty() {
+        lines.push("Needs Follow-Up:".into());
+        for item in follow_ups.iter().take(8) {
+            let sk = item
+                .get("surface_key")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let area = item
+                .get("risk_area")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let reason = item
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            lines.push(format!("- `{sk}#{area}`: {}", preview_chars(reason, 96)));
+        }
+    }
+    if !unexamined.is_empty() {
+        lines.push("Unexamined High-Value Surfaces:".into());
+        for item in unexamined.iter().take(10) {
+            let sk = item
+                .get("surface_key")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let methods: Vec<&str> = item
+                .get("methods")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            let areas: Vec<&str> = item
+                .get("unexamined_risk_areas")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [{}] `{sk}` -> missing: {}",
+                methods.join(","),
+                areas.join(", ")
+            ));
+        }
+    }
+    let mut out = String::new();
+    for line in lines {
+        let sep = if out.is_empty() { "" } else { "\n" };
+        if out.len() + sep.len() + line.len() > 1_500 {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&line);
+    }
+    out
+}
+
+fn total_finding_verification_receipts(f: &holmes_kernel::Finding) -> usize {
+    f.verifications.len()
+        + f.instances
+            .iter()
+            .map(|inst| inst.verifications.len())
+            .sum::<usize>()
+}
+
+fn finding_has_urgent_needs_repair_with_hint(f: &holmes_kernel::Finding) -> bool {
+    if f.status == holmes_kernel::FindingStatus::Candidate
+        && f.verifications.last().is_some_and(|r| {
+            r.outcome == holmes_kernel::VerificationOutcome::NeedsRepair
+                && r.repair_hint
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty())
+        })
+    {
+        return true;
+    }
+    f.status != holmes_kernel::FindingStatus::Rejected
+        && f.status != holmes_kernel::FindingStatus::Signed
+        && f.instances.iter().any(|inst| {
+            inst.status == holmes_kernel::InstanceVerificationStatus::NeedsRepair
+                && inst.verifications.last().is_some_and(|r| {
+                    r.outcome == holmes_kernel::VerificationOutcome::NeedsRepair
+                        && r.repair_hint
+                            .as_deref()
+                            .is_some_and(|h| !h.trim().is_empty())
+                })
+        })
+}
+
+/// Detect urgent event-driven Micro-Curator work (`#94` Item 10) that MUST NOT wait for
+/// `worker_inflight == 0`:
+/// 1. Any `Candidate` finding (or child instance) whose latest verification receipt is
+///    `VerificationOutcome::NeedsRepair` with a non-empty `repair_hint`, capped at `< 2`
+///    auto-repairs per `finding_id` and only once per new verification receipt.
+/// 2. Any normalized Web Origin accumulating `>= 3` unmerged `Candidate` findings whose ID set
+///    has changed since the last urgent consolidation pass on that Origin.
+pub(crate) fn collect_urgent_micro_curator_targets(
+    state: &holmes_kernel::CaseState,
+    auto_repair_counts: &BTreeMap<String, u8>,
+    last_repaired_ver_counts: &BTreeMap<String, usize>,
+    last_urgent_origin_sets: &BTreeMap<String, BTreeSet<String>>,
+) -> (
+    BTreeSet<String>,
+    Vec<(String, usize)>,
+    BTreeMap<String, BTreeSet<String>>,
+) {
+    if state.operational_state != CaseOperationalState::Active {
+        return (BTreeSet::new(), Vec::new(), BTreeMap::new());
+    }
+    let mut target_ids = BTreeSet::new();
+    let mut repair_triggers = Vec::new();
+    let mut origin_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for f in state.findings.values() {
+        if finding_has_urgent_needs_repair_with_hint(f) {
+            let repairs_so_far = auto_repair_counts.get(&f.id).copied().unwrap_or(0);
+            let cur_ver_cnt = total_finding_verification_receipts(f);
+            let prev_ver_cnt = last_repaired_ver_counts.get(&f.id).copied().unwrap_or(0);
+            if repairs_so_far < MAX_AUTO_REPAIRS_PER_FINDING && cur_ver_cnt > prev_ver_cnt {
+                target_ids.insert(f.id.clone());
+                repair_triggers.push((f.id.clone(), cur_ver_cnt));
+            }
+        }
+        if f.status == holmes_kernel::FindingStatus::Candidate
+            && f.appends_to.is_none()
+            && let Some(orig) = holmes_kernel::extract_single_finding_origin(f)
+        {
+            origin_candidates
+                .entry(orig)
+                .or_default()
+                .insert(f.id.clone());
+        }
+    }
+
+    let mut triggered_origins = BTreeMap::new();
+    for (orig, ids) in origin_candidates {
+        if ids.len() >= 3 && last_urgent_origin_sets.get(&orig) != Some(&ids) {
+            target_ids.extend(ids.iter().cloned());
+            triggered_origins.insert(orig, ids);
+        }
+    }
+
+    (target_ids, repair_triggers, triggered_origins)
+}
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CuratorWatermark {
@@ -4546,7 +4949,16 @@ async fn run_managed_auto_curator(
     strategist_inflight: Arc<AtomicUsize>,
     worker_inflight: Arc<AtomicUsize>,
     verifier_inflight: Arc<AtomicUsize>,
+    curator_busy: Arc<std::sync::atomic::AtomicBool>,
+    auto_repair_counts: Arc<std::sync::Mutex<BTreeMap<String, u8>>>,
 ) {
+    struct CuratorBusyGuard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CuratorBusyGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
     let logs_dir = broker.store().logs_dir();
     let (mut last_curated_finding_rev, mut runs_done) =
         if let Some(wm) = load_curator_watermark(&logs_dir) {
@@ -4567,9 +4979,12 @@ async fn run_managed_auto_curator(
             );
             (init_rev, 0usize)
         };
+    let mut last_repaired_ver_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut last_urgent_origin_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut events_rx = broker.events().subscribe();
 
     loop {
-        if *cancel_rx.borrow() || runs_done >= MAX_AUTO_CURATOR_RUNS_PER_MISSION {
+        if *cancel_rx.borrow() {
             break;
         }
         tokio::select! {
@@ -4578,29 +4993,70 @@ async fn run_managed_auto_curator(
                     break;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+            ev = events_rx.recv() => {
+                if matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
         if *cancel_rx.borrow() {
             break;
         }
-        if lead_inflight.load(Ordering::SeqCst) > 0
-            || strategist_inflight.load(Ordering::SeqCst) > 0
-            || worker_inflight.load(Ordering::SeqCst) > 0
-            || verifier_inflight.load(Ordering::SeqCst) > 0
-        {
+        if curator_busy.load(Ordering::SeqCst) {
             continue;
         }
         let Ok(state) = broker.store().read_arc() else {
             continue;
         };
-        let Some(trigger_rev) = should_trigger_auto_curator(&state, last_curated_finding_rev)
-        else {
+        if state.operational_state != CaseOperationalState::Active {
             continue;
+        }
+
+        let cur_repair_snapshot = auto_repair_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (urgent_ids, repair_triggers, urgent_origins) = collect_urgent_micro_curator_targets(
+            &state,
+            &cur_repair_snapshot,
+            &last_repaired_ver_counts,
+            &last_urgent_origin_sets,
+        );
+
+        let is_urgent = !urgent_ids.is_empty();
+        let mut queue_drain_trigger_rev: Option<u64> = None;
+
+        if !is_urgent {
+            if runs_done >= MAX_AUTO_CURATOR_RUNS_PER_MISSION
+                || lead_inflight.load(Ordering::SeqCst) > 0
+                || strategist_inflight.load(Ordering::SeqCst) > 0
+                || worker_inflight.load(Ordering::SeqCst) > 0
+                || verifier_inflight.load(Ordering::SeqCst) > 0
+            {
+                continue;
+            }
+            let Some(trigger_rev) = should_trigger_auto_curator(&state, last_curated_finding_rev)
+            else {
+                continue;
+            };
+            queue_drain_trigger_rev = Some(trigger_rev);
+        }
+
+        if curator_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            continue;
+        }
+        let _busy_guard = CuratorBusyGuard(Arc::clone(&curator_busy));
+
+        let banner = if is_urgent {
+            "事件驱动 Micro-Curator 已激活（实时修补 NeedsRepair 复现规约 / 同源候选归并）…"
+        } else {
+            "自动编审官 Curator 已激活（队列排空自动合并同根因漏洞与修复规约）…"
         };
-        if !try_claim_curator_job(
-            &state.case_id,
-            "自动编审官 Curator 已激活（队列排空自动合并同根因漏洞与修复规约）…",
-        ) {
+        if !try_claim_curator_job(&state.case_id, banner) {
             continue;
         }
         // Re-check operational_state & cancel immediately after claiming so a concurrent Pause/Stop
@@ -4620,25 +5076,43 @@ async fn run_managed_auto_curator(
             continue;
         }
 
+        if is_urgent {
+            {
+                let mut counts = auto_repair_counts.lock().unwrap_or_else(|e| e.into_inner());
+                for (fid, ver_cnt) in &repair_triggers {
+                    let next = counts.get(fid).copied().unwrap_or(0).saturating_add(1);
+                    counts.insert(fid.clone(), next);
+                    last_repaired_ver_counts.insert(fid.clone(), *ver_cnt);
+                }
+            }
+            for (orig, ids) in urgent_origins {
+                last_urgent_origin_sets.insert(orig, ids);
+            }
+        }
+
         let fast_fb = Some((
             Arc::clone(&config.models.fast_provider),
             config.models.fast_model.clone(),
         ));
-        let pass_fut = run_curator_pass_internal(
+        let focus_msg = if is_urgent {
+            "事件驱动增量 Micro-Curator：优先依据 `last_verification_repair_hint` 修补 `needs_repair` 候选漏洞的 `verification` 复现规约，并依据「一处修复准则」归并同 Origin 下 >= 3 条同根因候选漏洞。"
+        } else {
+            "依据「一处修复准则」归并同 Origin 下同根因症状拆单（如全域 CORS 或同一开发模式构建问题，优先保留 verified 条目；严禁直接改动 signed 条目，若命中 signed 则转为 appends_to），并修补 falsified 候选复现规约。"
+        };
+        let pass_fut = run_curator_pass_scoped(
             broker.clone(),
             Arc::clone(&config.models.strong_provider),
             config.models.strong_model.clone(),
             fast_fb,
             config.models.verifier_model_label.clone(),
-            Some(
-                "依据「一处修复准则」归并同 Origin 下同根因症状拆单（如全域 CORS 或同一开发模式构建问题，优先保留 verified 条目；严禁直接改动 signed 条目，若命中 signed 则转为 appends_to），并修补 falsified 候选复现规约。"
-                    .into(),
-            ),
+            Some(focus_msg.into()),
             Some(Arc::clone(&usage)),
             true,
             Some(state.case_id.clone()),
             true,
             Some(Arc::clone(&verifier_inflight)),
+            is_urgent.then_some(urgent_ids),
+            config.ablation,
         );
 
         tokio::select! {
@@ -4649,7 +5123,7 @@ async fn run_managed_auto_curator(
                 }
             }
             pass_res = pass_fut => {
-                if pass_res.is_ok() {
+                if pass_res.is_ok() && let Some(trigger_rev) = queue_drain_trigger_rev {
                     runs_done += 1;
                     let post_max_rev = broker
                         .store()
@@ -4998,6 +5472,40 @@ pub(crate) async fn run_curator_pass_internal(
     is_auto: bool,
     verifier_inflight: Option<Arc<AtomicUsize>>,
 ) -> Result<CuratorRunSummary> {
+    run_curator_pass_scoped(
+        broker,
+        provider,
+        model,
+        fast_fallback,
+        verifier_model_label,
+        focus_instructions,
+        usage_tracker,
+        already_claimed,
+        claimed_case_id,
+        is_auto,
+        verifier_inflight,
+        None,
+        AblationSwitches::all_on(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_curator_pass_scoped(
+    broker: RuntimeBroker,
+    provider: Arc<dyn LlmProvider>,
+    model: String,
+    fast_fallback: Option<(Arc<dyn LlmProvider>, String)>,
+    verifier_model_label: Option<String>,
+    focus_instructions: Option<String>,
+    usage_tracker: Option<Arc<UsageTracker>>,
+    already_claimed: bool,
+    claimed_case_id: Option<String>,
+    is_auto: bool,
+    verifier_inflight: Option<Arc<AtomicUsize>>,
+    only_finding_ids: Option<BTreeSet<String>>,
+    ablation: AblationSwitches,
+) -> Result<CuratorRunSummary> {
     let fallback_case_id = claimed_case_id.or_else(|| {
         broker
             .store()
@@ -5079,7 +5587,12 @@ pub(crate) async fn run_curator_pass_internal(
     let mut remaining_findings: Vec<holmes_kernel::Finding> = state_after_pre
         .findings
         .values()
-        .filter(|f| f.status != holmes_kernel::FindingStatus::Rejected)
+        .filter(|f| {
+            f.status != holmes_kernel::FindingStatus::Rejected
+                && only_finding_ids
+                    .as_ref()
+                    .is_none_or(|subset| subset.contains(&f.id))
+        })
         .cloned()
         .collect();
     // Group findings on the same target/host together so semantic siblings land in the same batch!
@@ -5105,8 +5618,10 @@ pub(crate) async fn run_curator_pass_internal(
         );
     });
 
-    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new());
-    let tools = executor.definitions_for(ActorRole::Curator).await;
+    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new())
+        .with_ablation(ablation)
+        .with_deferred_curator_reverify(true);
+    let _ = executor.mcp().all_tools().await;
     let ctx = ToolContext {
         actor: ActorRole::Curator,
         actor_id: "curator-1".into(),
@@ -5210,6 +5725,11 @@ pub(crate) async fn run_curator_pass_internal(
                     break;
                 }
             }
+            let cur_turn_state = broker
+                .store()
+                .read_arc()
+                .unwrap_or_else(|_| Arc::clone(&cur_state));
+            let tools = executor.definitions_for_context(&ctx, &cur_turn_state, ablation);
             let call_started = Instant::now();
             let prompt_chars = curator_system.len() + estimate_history_chars(&messages);
             let primary_req = ChatRequest {
@@ -5413,7 +5933,8 @@ pub(crate) async fn run_curator_pass_internal(
                         });
                     }
                 }
-                let folded = fold_tool_output(&out.content, MAX_TOOL_OUTPUT_CHARS);
+                let curator_max_out = executor.effective_tuning().max_tool_output_chars;
+                let folded = fold_tool_output(&out.content, curator_max_out);
                 append_case_trace(
                     &broker,
                     &json!({

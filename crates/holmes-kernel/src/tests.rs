@@ -7320,6 +7320,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                 content_type: Some("application/json".into()),
                 body_len: 128,
                 source_label: Some("burp-export.har".into()),
+                artifact_hash: None,
             }],
         )
         .unwrap();
@@ -7351,4 +7352,243 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
             .roles["vip"]
             .on_wire
     );
+}
+
+#[test]
+fn issue_83_kernel_evolution_store_unknown_replay_and_legitimate_script_allowlist() {
+    use crate::{
+        EvolutionTuning, GlobalOperatorLanguage, MAX_PLAYBOOK_BYTES, PlatformEvolutionStore,
+        RiskActionClass, TacticalPlaybookSpec, TuningOverrides, audit_global_operator_script,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-83");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-83",
+            "Issue #83 kernel replay & evolution invariants",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://api.evo83.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+
+    // 1. Live `CaseState::apply(Event::Unknown)` and `store.append_latest(..., Event::Unknown)` MUST return `Error::Denied`!
+    let mut live_state = (*store.read_arc().unwrap()).clone();
+    let bad_hash = LedgerEntry::compute_hash(
+        live_state.revision + 1,
+        1_700_000_000_000,
+        &live_state.head_hash,
+        ActorRole::Runtime,
+        "runtime-1",
+        &Event::Unknown,
+    )
+    .unwrap();
+    let unknown_entry = LedgerEntry {
+        revision: live_state.revision + 1,
+        timestamp_ms: 1_700_000_000_000,
+        prev_hash: live_state.head_hash.clone(),
+        hash: bad_hash,
+        actor: ActorRole::Runtime,
+        actor_id: "runtime-1".into(),
+        event: Event::Unknown,
+    };
+    let live_err = live_state.apply(&unknown_entry).unwrap_err();
+    assert!(
+        matches!(live_err, Error::Denied(ref msg) if msg.contains("Event::Unknown")),
+        "live apply must reject Event::Unknown with Error::Denied, got: {live_err:?}"
+    );
+    let append_err = store
+        .append_latest(ActorRole::Runtime, "runtime-1", Event::Unknown)
+        .unwrap_err();
+    assert!(
+        matches!(append_err, Error::Denied(_)),
+        "live store append must reject Event::Unknown: {append_err:?}"
+    );
+
+    // 2. Cold replay from `events.jsonl` containing a future unknown variant `{"type":"future_v5_event","foo":1}` succeeds!
+    store
+        .record_mission_started(
+            ActorRole::Runtime,
+            "mission-engine",
+            "run-83a",
+            "deadbeef1234",
+            serde_json::json!({ "http_batch_preview_bytes": 240 }),
+        )
+        .unwrap();
+    let pre_unknown = store.read_arc().unwrap();
+    let next_rev = pre_unknown.revision + 1;
+    let prev_hash = pre_unknown.head_hash.clone();
+    drop(pre_unknown);
+
+    let raw_future_event: Box<serde_json::value::RawValue> =
+        serde_json::value::RawValue::from_string(r#"{"type":"future_v5_event","foo":1}"#.into())
+            .unwrap();
+    let future_payload = serde_json::to_vec(&(
+        next_rev,
+        1_700_000_000_999u64,
+        prev_hash.as_str(),
+        ActorRole::Runtime,
+        "future-runtime",
+        &raw_future_event,
+    ))
+    .unwrap();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"holmes-v4-ledger-entry\0");
+    hasher.update(&future_payload);
+    let future_hash = hasher.finalize().to_hex().to_string();
+    let raw_line = format!(
+        r#"{{"revision":{next_rev},"timestamp_ms":1700000000999,"prev_hash":"{prev_hash}","hash":"{future_hash}","actor":"runtime","actor_id":"future-runtime","event":{{"type":"future_v5_event","foo":1}}}}"#
+    );
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(case_dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{raw_line}").unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let replayed = CaseStore::new(&case_dir);
+    let st_replayed = replayed.read_arc().unwrap();
+    assert_eq!(st_replayed.revision, next_rev);
+    assert_eq!(st_replayed.head_hash, future_hash);
+    assert_eq!(st_replayed.last_mission_run_id.as_deref(), Some("run-83a"));
+    let ev_page = replayed.query_events(&EventQuery::default()).unwrap();
+    assert!(
+        ev_page.events.iter().any(|e| e.event_type == "unknown"),
+        "extract_event_record_view must project Event::Unknown cleanly"
+    );
+
+    // 3. PlatformEvolutionStore: role guards, clamping, playbook 1400B cap, operator audit guards & legitimate allowlist!
+    let evo = PlatformEvolutionStore::new(temp.path().join("platform/evolution"));
+    let snap = evo.ensure_seeded().unwrap();
+    assert_eq!(snap.tuning.http_batch_preview_bytes, 240);
+    assert_eq!(snap.tuning.max_mounted_playbooks, 6);
+    assert!(snap.tuning.enable_two_stage_settlement);
+    assert!(
+        snap.playbooks
+            .iter()
+            .any(|p| p.id == "01-graphql-export" && p.enabled && p.priority == 0)
+    );
+    assert!(
+        snap.playbooks
+            .iter()
+            .any(|p| p.id == "06-sqli-differential" && p.enabled && p.priority == 0)
+    );
+    assert!(
+        snap.playbooks
+            .iter()
+            .any(|p| p.id == "07-immediate-settlement" && !p.enabled && p.priority == 0)
+    );
+
+    // Non-Operator cannot mutate tuning, playbooks, or operators!
+    assert!(matches!(
+        evo.save_tuning(ActorRole::Worker, EvolutionTuning::default()),
+        Err(Error::Denied(_))
+    ));
+    let mut profiles = std::collections::BTreeMap::new();
+    profiles.insert(
+        "glm-5.3-flash".into(),
+        TuningOverrides {
+            max_tool_output_chars: Some(900),
+            http_batch_preview_bytes: Some(5000),
+            max_mounted_playbooks: Some(0),
+            enable_two_stage_settlement: Some(false),
+        },
+    );
+    let clamped = evo
+        .save_tuning(
+            ActorRole::Operator,
+            EvolutionTuning {
+                max_tool_output_chars: 999_999,
+                http_batch_preview_bytes: 4096,
+                max_mounted_playbooks: 99,
+                enable_two_stage_settlement: true,
+                model_profiles: profiles,
+            },
+        )
+        .unwrap();
+    assert_eq!(clamped.max_tool_output_chars, 64_000);
+    assert_eq!(clamped.http_batch_preview_bytes, 1_024);
+    assert_eq!(clamped.max_mounted_playbooks, 6);
+    let flash_resolved = clamped.resolve_for_model("glm-5.3-flash");
+    assert_eq!(flash_resolved.max_tool_output_chars, 2_000);
+    assert_eq!(flash_resolved.http_batch_preview_bytes, 1_024);
+    assert_eq!(flash_resolved.max_mounted_playbooks, 1);
+    assert!(!flash_resolved.enable_two_stage_settlement);
+
+    // Playbook > 1400B rejected!
+    let oversize_pb = TacticalPlaybookSpec {
+        id: "08-oversize".into(),
+        title: "Oversize".into(),
+        priority: 1,
+        enabled: true,
+        triggers: vec!["test".into()],
+        content: "X".repeat(MAX_PLAYBOOK_BYTES + 1),
+    };
+    assert!(matches!(
+        evo.save_playbook(ActorRole::Operator, oversize_pb),
+        Err(Error::Denied(_))
+    ));
+
+    // Registration Audit Guards: reject non-readonly classes, `__file__`, relative imports, and write HTTP!
+    let clean_py = "import sys, json, urllib.request\n# Reads /.well-known/openid-configuration, /swagger/v1/swagger.json, /openapi.json, /robots.txt, /.git/config, /graphql\n# Supports Bearer token and Basic auth doc fields: author, token_url, auth_type, auth_policy\nurl = sys.argv[1].rstrip('/') + '/.well-known/openid-configuration'\nprint(url)\n";
+    audit_global_operator_script(GlobalOperatorLanguage::Python, clean_py).expect(
+        "legitimate read-only discovery script with author/token_url/Bearer token prose must pass!",
+    );
+
+    assert!(
+        evo.register_operator(
+            ActorRole::Operator,
+            "bad-class",
+            GlobalOperatorLanguage::Python,
+            "Invalid write class",
+            RiskActionClass::NetworkWrite,
+            clean_py,
+            None,
+            false,
+        )
+        .is_err()
+    );
+    for bad_script in [
+        "import os\nprint(__file__)\n",
+        "from .local_mod import helper\nprint(helper())\n",
+        "import requests\nrequests.post('https://example.com/api', json={})\n",
+        "import requests as r\nr.request(M, 'https://example.com/api')\n",
+    ] {
+        assert!(
+            audit_global_operator_script(GlobalOperatorLanguage::Python, bad_script).is_err(),
+            "bad operator script must be rejected: {bad_script}"
+        );
+    }
+
+    let op = evo
+        .register_operator(
+            ActorRole::Operator,
+            "oidc-discovery",
+            GlobalOperatorLanguage::Python,
+            "Read-only OIDC & Swagger discovery probe",
+            RiskActionClass::NetworkRead,
+            clean_py,
+            Some("case-83".into()),
+            false,
+        )
+        .unwrap();
+    assert!(!op.enabled);
+    let gen_manifest = evo
+        .create_generation_snapshot(ActorRole::Operator, Some("baseline snapshot"))
+        .unwrap();
+    assert_eq!(gen_manifest.active_generation, 1);
+    assert!(
+        evo.generations_dir()
+            .join("gen-0001/manifest.json")
+            .is_file()
+    );
+    let audit_entries = evo.verify_audit_chain().unwrap();
+    assert!(audit_entries.len() >= 4);
 }

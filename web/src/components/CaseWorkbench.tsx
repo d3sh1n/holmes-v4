@@ -14,12 +14,15 @@ import {
   type Goal,
   type GoalStatus,
   type ProviderConfig,
+  type RiskCoverageResponse,
   type RiskTier,
   type TargetSpec,
   type TokenUsageSnapshot,
+  type TrafficSearchResult,
 } from "../types";
 import { ArtifactDrawer } from "./ArtifactDrawer";
 import { AttackGraph } from "./AttackGraph";
+import { BrowserTakeoverPanel } from "./BrowserTakeoverPanel";
 import { EndpointLedger } from "./EndpointLedger";
 import {
   IconActivity,
@@ -57,6 +60,7 @@ import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
 
 export type WorkbenchTab =
   | "exec"
+  | "browser"
   | "traffic"
   | "trace"
   | "workspace"
@@ -313,6 +317,18 @@ export function CaseWorkbench({
   const [newRoleVal, setNewRoleVal] = useState("");
   const [newRoleNotes, setNewRoleNotes] = useState("");
 
+  // Traffic Search & HAR Import + 2D Risk Coverage state (#95 Steps 2 & 3)
+  const [tsKeyword, setTsKeyword] = useState("");
+  const [tsMethod, setTsMethod] = useState("");
+  const [tsStatus, setTsStatus] = useState("");
+  const [tsHeader, setTsHeader] = useState("");
+  const [tsOffset, setTsOffset] = useState(0);
+  const [tsData, setTsData] = useState<TrafficSearchResult | null>(null);
+  const [tsLoading, setTsLoading] = useState(false);
+  const [harImporting, setHarImporting] = useState(false);
+  const harInputRef = useRef<HTMLInputElement | null>(null);
+  const [riskCoverageData, setRiskCoverageData] = useState<RiskCoverageResponse | null>(null);
+
   // Verification & Report export state
   const [verifyingIds, setVerifyingIds] = useState<Record<string, boolean>>({});
   const [verifyingAll, setVerifyingAll] = useState(false);
@@ -439,6 +455,71 @@ export function CaseWorkbench({
     }
   }, [caseId]);
 
+  const loadTrafficIndexAndRisk = useCallback(
+    async (customOffset?: number) => {
+      const reqCaseId = caseId;
+      const effOffset = customOffset ?? tsOffset;
+      setTsLoading(true);
+      try {
+        const parsedStatus = tsStatus.trim() ? Number(tsStatus.trim()) : undefined;
+        const [trRes, rcRes] = await Promise.all([
+          api.searchTraffic(reqCaseId, {
+            body_contains: tsKeyword.trim() || undefined,
+            method: tsMethod || undefined,
+            status:
+              parsedStatus !== undefined && Number.isFinite(parsedStatus) && parsedStatus >= 100
+                ? parsedStatus
+                : undefined,
+            header_name: tsHeader.trim() || undefined,
+            limit: 20,
+            offset: effOffset,
+          }),
+          api.getRiskCoverage(reqCaseId),
+        ]);
+        if (activeCaseRef.current !== reqCaseId) return;
+        setTsData(trRes);
+        setRiskCoverageData(rcRes);
+      } catch {
+        // ignore transient fetch errors
+      } finally {
+        if (activeCaseRef.current === reqCaseId) {
+          setTsLoading(false);
+        }
+      }
+    },
+    [caseId, tsKeyword, tsMethod, tsStatus, tsHeader, tsOffset]
+  );
+
+  const handleImportHarFile = useCallback(
+    async (file: File) => {
+      setHarImporting(true);
+      try {
+        const rawText = await file.text();
+        const parsed = JSON.parse(rawText) as unknown;
+        const rep = await api.importTraffic(caseId, {
+          har: parsed,
+          source_label: file.name,
+        });
+        await refresh();
+        setTsOffset(0);
+        await loadTrafficIndexAndRisk(0);
+        flashNotice(
+          lang === "zh"
+            ? `已导入 ${rep.imported_count} 条流量（跳过静态 ${rep.skipped_static_count}，越界剥离 ${rep.stripped_out_of_scope_count + rep.stripped_denied_count}）`
+            : `Imported ${rep.imported_count} exchanges (${rep.skipped_static_count} static skipped, ${rep.stripped_out_of_scope_count + rep.stripped_denied_count} stripped)`
+        );
+      } catch (e) {
+        setError((e as Error).message);
+      } finally {
+        setHarImporting(false);
+        if (harInputRef.current) {
+          harInputRef.current.value = "";
+        }
+      }
+    },
+    [caseId, flashNotice, lang, loadTrafficIndexAndRisk, refresh]
+  );
+
   useEffect(() => {
     if (initialTab) {
       setTabState(initialTab);
@@ -497,6 +578,13 @@ export function CaseWorkbench({
     setNewRoleName("");
     setNewRoleVal("");
     setNewRoleNotes("");
+    setTsKeyword("");
+    setTsMethod("");
+    setTsStatus("");
+    setTsHeader("");
+    setTsOffset(0);
+    setTsData(null);
+    setRiskCoverageData(null);
     setShellCmd("");
     setChatInput("");
     setGoalParentId("");
@@ -612,6 +700,11 @@ export function CaseWorkbench({
     }, 4000);
     return () => window.clearInterval(timer);
   }, [tab, caseId, snap?.mission_running, loadTraceAndRecon]);
+
+  useEffect(() => {
+    if (tab !== "trace" && tab !== "endpoints") return;
+    void loadTrafficIndexAndRisk();
+  }, [tab, caseId, snap?.overview.revision, loadTrafficIndexAndRisk]);
 
   // Smart auto-scroll chat container to bottom when new messages or streaming deltas arrive.
   useEffect(() => {
@@ -1921,6 +2014,16 @@ export function CaseWorkbench({
               <button
                 type="button"
                 role="tab"
+                aria-selected={tab === "browser"}
+                className={`tab-btn ${tab === "browser" ? "active" : ""}`}
+                onClick={() => selectTab("browser")}
+              >
+                <IconGlobe size={13} />
+                <span>{t(lang, "tabBrowser")}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={tab === "traffic"}
                 className={`tab-btn ${tab === "traffic" ? "active" : ""}`}
                 onClick={() => selectTab("traffic")}
@@ -2315,6 +2418,15 @@ export function CaseWorkbench({
             )}
 
             {/* 2. TRAFFIC */}
+            {tab === "browser" && (
+              <BrowserTakeoverPanel
+                caseId={caseId}
+                lang={lang}
+                targets={snap.state.targets}
+                onCaseMutated={() => void refresh()}
+              />
+            )}
+
             {tab === "traffic" && (
               <div className="panel">
                 <h3>
@@ -2612,6 +2724,14 @@ export function CaseWorkbench({
                           <div className="kpi-label">{t(lang, "toolErrors")}</div>
                           <div className={`kpi-value ${traceData.tool_errors > 0 ? "amber" : ""}`}>
                             {traceData.tool_errors}
+                          </div>
+                        </div>
+                        <div className="kpi-cell">
+                          <div className="kpi-label">{t(lang, "policyDenials")}</div>
+                          <div
+                            className={`kpi-value ${(traceData.policy_denials ?? 0) > 0 ? "amber" : ""}`}
+                          >
+                            {traceData.policy_denials ?? 0}
                           </div>
                         </div>
                         <div className="kpi-cell">
@@ -3425,20 +3545,278 @@ export function CaseWorkbench({
               </div>
             )}
 
-            {/* 6b. ENDPOINT COVERAGE LEDGER */}
+            {/* 6b. ENDPOINT COVERAGE LEDGER, 2D RISK MATRIX & TRAFFIC INDEX */}
             {tab === "endpoints" && (
-              <div className="panel">
-                <h3>
-                  <span>{t(lang, "endpointsTitle")}</span>
-                  <span className="badge mono">{snap.overview.endpoints_tracked ?? 0}</span>
-                </h3>
-                <EndpointLedger
-                  caseId={caseId}
-                  revision={snap.overview.revision}
-                  lang={lang}
-                  onOpenArtifact={(h) => void openArtifact(h)}
-                />
-              </div>
+              <>
+                <div className="panel">
+                  <h3>
+                    <span>{t(lang, "riskCoverageTitle")}</span>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <span className="badge mono">
+                        {lang === "zh" ? "已记录" : "Recorded"}:{" "}
+                        {riskCoverageData?.risk_coverage_count ?? snap.risk_coverage_count ?? 0}
+                      </span>
+                      <span
+                        className={`badge ${(riskCoverageData?.summary.counts_by_outcome.reported ?? 0) > 0 ? "b-green" : "b-muted"}`}
+                      >
+                        {lang === "zh" ? "已上报" : "Reported"}:{" "}
+                        {riskCoverageData?.summary.counts_by_outcome.reported ?? 0}
+                      </span>
+                      <span
+                        className={`badge ${(riskCoverageData?.summary.counts_by_outcome.needs_follow_up ?? 0) > 0 ? "b-amber" : "b-muted"}`}
+                      >
+                        {lang === "zh" ? "待跟进" : "Follow-Up"}:{" "}
+                        {riskCoverageData?.summary.counts_by_outcome.needs_follow_up ?? 0}
+                      </span>
+                      <span className="badge b-muted">
+                        {lang === "zh" ? "已排除/无异常" : "Ruled Out / Clean"}:{" "}
+                        {(riskCoverageData?.summary.counts_by_outcome.ruled_out ?? 0) +
+                          (riskCoverageData?.summary.counts_by_outcome.no_issue_observed ?? 0)}
+                      </span>
+                      <span
+                        className={`badge ${(riskCoverageData?.summary.high_value_unexamined.length ?? 0) > 0 ? "b-red" : "b-muted"}`}
+                      >
+                        {lang === "zh" ? "高价值未检端点" : "Unexamined High-Value"}:{" "}
+                        {riskCoverageData?.summary.high_value_unexamined.length ?? 0}
+                      </span>
+                    </div>
+                  </h3>
+                  {(riskCoverageData?.summary.needs_follow_up.length ?? 0) > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 8 }}>
+                      {riskCoverageData!.summary.needs_follow_up.slice(0, 6).map((f, idx) => (
+                        <div key={`${f.surface_key}-${f.risk_area}-${idx}`} className="policy-item">
+                          <div className="row" style={{ gap: 6, flex: 1, minWidth: 0 }}>
+                            <span className="badge b-amber mono">{f.risk_area}</span>
+                            <span className="mono" style={{ fontSize: 12 }}>
+                              {f.surface_key}
+                            </span>
+                            <span className="text-secondary" style={{ fontSize: 12 }}>
+                              — {f.reason}
+                            </span>
+                          </div>
+                          {f.artifact_hashes?.[0] && (
+                            <button
+                              type="button"
+                              className="btn btn-sm mono"
+                              onClick={() => void openArtifact(f.artifact_hashes![0])}
+                            >
+                              {f.artifact_hashes[0].slice(0, 8)}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {(riskCoverageData?.summary.high_value_unexamined.length ?? 0) > 0 && (
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      {riskCoverageData!.summary.high_value_unexamined.slice(0, 8).map((u) => (
+                        <span key={u.surface_key} className="badge mono" title={u.surface_key}>
+                          [{u.methods.join(",")}] {u.path_template} → {u.unexamined_risk_areas.join(",")}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="panel">
+                  <h3>
+                    <span>
+                      {t(lang, "trafficIndexTitle")} ({tsData?.total_matches ?? 0})
+                    </span>
+                    <div className="row" style={{ gap: 6 }}>
+                      <input
+                        ref={harInputRef}
+                        type="file"
+                        accept=".har,.json,application/json"
+                        style={{ display: "none" }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleImportHarFile(f);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={harImporting}
+                        onClick={() => harInputRef.current?.click()}
+                      >
+                        <IconPlus size={13} />
+                        {harImporting
+                          ? lang === "zh"
+                            ? "导入中…"
+                            : "Importing…"
+                          : t(lang, "importHarBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={tsLoading}
+                        onClick={() => void loadTrafficIndexAndRisk()}
+                      >
+                        <IconRefresh size={13} />
+                        {t(lang, "refresh")}
+                      </button>
+                    </div>
+                  </h3>
+                  <div className="panel-toolbar" style={{ flexWrap: "wrap", gap: 6 }}>
+                    <div className="search-input-wrap" style={{ flex: "1 1 180px", minWidth: 160 }}>
+                      <IconSearch size={13} />
+                      <input
+                        className="input input-compact"
+                        placeholder={
+                          lang === "zh"
+                            ? "响应内容 / URL 关键字…"
+                            : "Response body or URL keyword…"
+                        }
+                        value={tsKeyword}
+                        onChange={(e) => {
+                          setTsKeyword(e.target.value);
+                          setTsOffset(0);
+                        }}
+                      />
+                    </div>
+                    <select
+                      className="select select-compact mono"
+                      style={{ width: 100 }}
+                      value={tsMethod}
+                      onChange={(e) => {
+                        setTsMethod(e.target.value);
+                        setTsOffset(0);
+                      }}
+                    >
+                      <option value="">{lang === "zh" ? "全部方法" : "All Methods"}</option>
+                      {["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"].map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      className="input input-compact mono"
+                      style={{ width: 92 }}
+                      placeholder={lang === "zh" ? "状态码" : "Status"}
+                      value={tsStatus}
+                      onChange={(e) => {
+                        setTsStatus(e.target.value);
+                        setTsOffset(0);
+                      }}
+                    />
+                    <input
+                      className="input input-compact mono"
+                      style={{ width: 145 }}
+                      placeholder={lang === "zh" ? "Header 名 (如 set-cookie)" : "Header name"}
+                      value={tsHeader}
+                      onChange={(e) => {
+                        setTsHeader(e.target.value);
+                        setTsOffset(0);
+                      }}
+                    />
+                  </div>
+                  {!tsData || tsData.hits.length === 0 ? (
+                    <div className="empty">
+                      {lang === "zh"
+                        ? "暂无匹配的索引流量（支持实时代理/HTTP 抓包检索或点击右上角导入外部 HAR）。"
+                        : "No indexed traffic matches the current filters (import a HAR or run HTTP probes)."}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="table-wrap">
+                        <table className="compact-table">
+                          <thead>
+                            <tr>
+                              <th>{t(lang, "colStatus")}</th>
+                              <th>{t(lang, "colRequest")}</th>
+                              <th>{lang === "zh" ? "160B 摘要片段" : "160B Snippet"}</th>
+                              <th>{t(lang, "colInspect")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {tsData.hits.map((hit) => {
+                              const code = hit.status ?? 0;
+                              const badgeCls =
+                                code >= 200 && code < 300
+                                  ? "b-green"
+                                  : code >= 300 && code < 400
+                                    ? "b-muted"
+                                    : code >= 400 && code < 500
+                                      ? "b-amber"
+                                      : "b-red";
+                              return (
+                                <tr key={hit.exchange_id}>
+                                  <td className="td-nowrap">
+                                    <span className={`badge ${badgeCls} mono`}>
+                                      {hit.status ?? "—"}
+                                    </span>{" "}
+                                    <span className="badge mono">
+                                      {hit.on_wire ? hit.role : "HAR"}
+                                    </span>
+                                  </td>
+                                  <td className="mono td-cmd">
+                                    <strong>{hit.method}</strong> {hit.path}
+                                  </td>
+                                  <td
+                                    className="mono text-secondary"
+                                    style={{ fontSize: 11.5, maxWidth: 340, wordBreak: "break-all" }}
+                                  >
+                                    {hit.snippet || "—"}
+                                  </td>
+                                  <td className="td-nowrap">
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm mono"
+                                      onClick={() => void openArtifact(hit.artifact_hash)}
+                                    >
+                                      {hit.artifact_hash.slice(0, 12)}
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      {tsData.total_matches > 20 && (
+                        <div className="row-between" style={{ marginTop: 8 }}>
+                          <span className="mono muted" style={{ fontSize: 11.5 }}>
+                            {tsOffset + 1}–{tsOffset + tsData.hits.length} / {tsData.total_matches}
+                          </span>
+                          <div className="row" style={{ gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={tsOffset === 0 || tsLoading}
+                              onClick={() => setTsOffset((prev) => Math.max(0, prev - 20))}
+                            >
+                              Prev
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={tsOffset + 20 >= tsData.total_matches || tsLoading}
+                              onClick={() => setTsOffset((prev) => prev + 20)}
+                            >
+                              Next
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <div className="panel">
+                  <h3>
+                    <span>{t(lang, "endpointsTitle")}</span>
+                    <span className="badge mono">{snap.overview.endpoints_tracked ?? 0}</span>
+                  </h3>
+                  <EndpointLedger
+                    caseId={caseId}
+                    revision={snap.overview.revision}
+                    lang={lang}
+                    onOpenArtifact={(h) => void openArtifact(h)}
+                  />
+                </div>
+              </>
             )}
 
             {/* 7. FINDINGS & POC */}

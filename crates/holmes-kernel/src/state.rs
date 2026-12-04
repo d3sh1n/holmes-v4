@@ -170,6 +170,12 @@ pub struct CaseState {
     // --- Cross-Case Prior Memory ---
     pub mind_palace_directory: Option<String>,
     pub imported_cards: BTreeMap<String, EpisodicCard>,
+
+    // --- #83 Layer 3: Last Mission Run Tuning Digest ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mission_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tuning_digest: Option<String>,
 }
 
 impl Default for CaseState {
@@ -219,6 +225,8 @@ impl Default for CaseState {
             findings: BTreeMap::new(),
             mind_palace_directory: None,
             imported_cards: BTreeMap::new(),
+            last_mission_run_id: None,
+            active_tuning_digest: None,
         }
     }
 }
@@ -265,6 +273,12 @@ impl CaseState {
             entry.prev_hash == self.head_hash,
             "ledger hash chain mismatch",
         )?;
+
+        if !is_replay && matches!(entry.event, Event::Unknown) {
+            return Err(Error::Denied(
+                "Event::Unknown is strictly forbidden on live CaseState::apply; allowed only during historical ledger replay".into(),
+            ));
+        }
 
         if !self.initialized {
             match &entry.event {
@@ -2410,6 +2424,37 @@ impl CaseState {
                     }
                 }
             }
+
+            Event::MissionStarted {
+                run_id,
+                tuning_digest,
+                tuning_snapshot,
+            } => {
+                if !is_replay {
+                    ensure(valid_id(run_id), "mission_started run_id is invalid")?;
+                    ensure(
+                        valid_text(tuning_digest, 128),
+                        "mission_started tuning_digest is invalid",
+                    )?;
+                    let snap_len = serde_json::to_vec(tuning_snapshot)
+                        .map(|b| b.len())
+                        .unwrap_or(0);
+                    ensure(
+                        snap_len <= 16_384,
+                        "mission_started tuning_snapshot exceeds 16 KiB limit",
+                    )?;
+                }
+                self.last_mission_run_id = Some(run_id.clone());
+                self.active_tuning_digest = Some(tuning_digest.clone());
+            }
+
+            Event::Unknown => {
+                if !is_replay {
+                    return Err(Error::Denied(
+                        "Event::Unknown is strictly forbidden on live CaseState::apply; allowed only during historical ledger replay".into(),
+                    ));
+                }
+            }
         }
 
         self.revision = entry.revision;
@@ -2477,6 +2522,8 @@ impl CaseState {
             );
         }
         let denied = obs.signal == EndpointSignal::Denied;
+        let needs_approval = obs.signal == EndpointSignal::NeedsApproval;
+        let not_sent = denied || needs_approval;
         let discovered = obs.signal == EndpointSignal::Discovered;
         let Some(node) = self.endpoints.get_mut(&key) else {
             return;
@@ -2495,7 +2542,7 @@ impl CaseState {
             node.denied_attempts = node.denied_attempts.saturating_add(1);
         }
         let method = node.methods.entry(obs.method.clone()).or_default();
-        if !denied && !discovered {
+        if !not_sent && !discovered {
             method.request_count = method.request_count.saturating_add(1);
             method.last_status = obs.status;
         } else if method.request_count == 0 && method.last_status.is_none() {
@@ -2533,12 +2580,12 @@ impl CaseState {
             outcome.last_seen_at_ms = obs.observed_at_ms;
             return;
         }
-        // A later Denied attempt must NEVER clobber a previously recorded real probe outcome (`#55.4`).
-        if denied
+        // A later Denied / NeedsApproval attempt must NEVER clobber a previously recorded real probe outcome (`#55.4`).
+        if not_sent
             && outcome.request_count > 0
             && !matches!(
                 outcome.signal,
-                EndpointSignal::Denied | EndpointSignal::Discovered
+                EndpointSignal::Denied | EndpointSignal::NeedsApproval | EndpointSignal::Discovered
             )
         {
             outcome.last_seen_revision = revision;
@@ -2552,7 +2599,7 @@ impl CaseState {
         outcome.request_count = outcome.request_count.saturating_add(1);
         outcome.status = obs.status;
         outcome.signal = obs.signal;
-        if !denied {
+        if !not_sent {
             outcome.on_wire |= obs.on_wire;
         }
         outcome.artifact_hash = obs.artifact_hash.clone();
@@ -2864,7 +2911,20 @@ impl CaseState {
             let in_scope = record
                 .target
                 .as_deref()
-                .is_some_and(|t| self.execution_target_in_scope(t));
+                .is_some_and(|t| self.execution_target_in_scope(t))
+                || record
+                    .endpoint
+                    .as_ref()
+                    .and_then(|obs| url::Url::parse(&obs.origin).ok())
+                    .and_then(|u| {
+                        u.host_str().map(|h| {
+                            (
+                                h.trim_matches(['[', ']']).to_string(),
+                                u.port_or_known_default(),
+                            )
+                        })
+                    })
+                    .is_some_and(|(h, p)| self.is_network_in_scope(&h, p));
             if in_scope && is_target_measurement_tool(&record.tool, actor) {
                 self.target_measured_artifacts
                     .extend(record.artifact_hashes.iter().cloned());
@@ -2998,7 +3058,10 @@ impl CaseState {
         let Some(meta) = self.artifacts.get(hash) else {
             return false;
         };
-        if crate::is_external_intel_media_type(&meta.media_type) {
+        if crate::is_external_intel_media_type(&meta.media_type)
+            || meta.media_type == crate::IMPORTED_HAR_MEDIA_TYPE
+            || meta.label.starts_with("imported-har:")
+        {
             return false;
         }
         if let Some(origin) = meta
@@ -3020,14 +3083,16 @@ impl CaseState {
         self.has_whitebox_targets()
     }
 
-    /// The `#90` provenance guard applies once external intel is in play on this Case, or as
-    /// soon as the cited set itself contains an intel artifact.
+    /// The `#90` / `#95` provenance guard applies once external intel is in play on this Case, or
+    /// as soon as the cited set itself contains an external-intel or imported-HAR artifact.
     pub fn provenance_guard_applies(&self, hashes: &BTreeSet<String>) -> bool {
         self.has_ingested_external_intel
             || hashes.iter().any(|h| {
-                self.artifacts
-                    .get(h)
-                    .is_some_and(|m| crate::is_external_intel_media_type(&m.media_type))
+                self.artifacts.get(h).is_some_and(|m| {
+                    crate::is_external_intel_media_type(&m.media_type)
+                        || m.media_type == crate::IMPORTED_HAR_MEDIA_TYPE
+                        || m.label.starts_with("imported-har:")
+                })
             })
     }
 

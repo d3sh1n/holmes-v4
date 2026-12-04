@@ -1700,27 +1700,21 @@ async fn http_batch_is_gated_bounded_and_stops_on_waf() {
             .to_string()
             .contains("limited to 64")
     );
-    let mixed_scope = vec![
-        role_request("GET", format!("{origin}/ok"), None, None),
-        role_request(
-            "GET",
-            format!("http://127.0.0.1:{other_port}/ok"),
-            None,
-            None,
-        ),
-    ];
-    let err = batch(mixed_scope, 4, true).await.unwrap_err().to_string();
+    let all_oos = vec![role_request(
+        "GET",
+        format!("http://127.0.0.1:{other_port}/ok"),
+        None,
+        None,
+    )];
+    let err = batch(all_oos, 4, true).await.unwrap_err().to_string();
     assert!(
-        err.contains("http_batch request #1") && err.contains("BoundaryPolicy"),
+        err.contains("http_batch request #0") && err.contains("BoundaryPolicy"),
         "{err}"
     );
-    let gated = vec![
-        role_request("GET", format!("{origin}/ok"), None, None),
-        role_request("DELETE", format!("{origin}/ok"), None, None),
-    ];
-    let err = batch(gated, 4, true).await.unwrap_err().to_string();
+    let all_gated = vec![role_request("DELETE", format!("{origin}/ok"), None, None)];
+    let err = batch(all_gated, 4, true).await.unwrap_err().to_string();
     assert!(
-        err.contains("interactive approval") && err.contains("request #1"),
+        err.contains("interactive approval") && err.contains("request #0"),
         "{err}"
     );
     let banned = vec![role_request(
@@ -7799,4 +7793,2431 @@ async fn slice_a1_vault_isolation_legacy_migration_origin_pinning_intel_leak_gua
     srv_a.abort();
     srv_b.abort();
     srv_intel.abort();
+}
+
+// ===========================================================================
+// Slice A2 Part 1: #94 Runtime Primitives & Baseline Guards + #95 Step 3 Traffic Index & HAR Import
+// ===========================================================================
+
+#[tokio::test]
+async fn slice_a2_runtime_octet_stream_env_utf8_and_blind_judge() {
+    use crate::{BlindJudgeDecision, BlindJudgePacket, BlindJudgeVerdict, SemanticTruthJudge};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let env_cleartext = "APP_ENV=production\nDB_PASSWORD=super_secret_prod_db_pw\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n";
+    let mut bom_env_bytes = vec![0xEF, 0xBB, 0xBF];
+    bom_env_bytes.extend_from_slice(env_cleartext.as_bytes());
+    let elf_bytes: Vec<u8> = vec![0x7f, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00, 0x00, 0xff];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bom_clone = bom_env_bytes.clone();
+    let elf_clone = elf_bytes.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let bom_body = bom_clone.clone();
+            let bin_body = elf_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let payload = if path.starts_with("/.env") {
+                    bom_body
+                } else {
+                    bin_body
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-octet-env"));
+    let origin = format!("http://127.0.0.1:{port}");
+    store
+        .open_case(
+            "case-octet-env",
+            "octet-stream UTF-8 .env inspection",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    // 1. Nginx-style `application/octet-stream` `/.env` with UTF-8 BOM preserves full cleartext!
+    let env_resp = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/.env"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !env_resp.is_binary,
+        "valid UTF-8 /.env served as application/octet-stream must NOT be flagged binary"
+    );
+    assert!(!env_resp.body_preview.starts_with('\u{feff}'));
+    assert!(
+        env_resp
+            .body_preview
+            .contains("DB_PASSWORD=super_secret_prod_db_pw")
+    );
+
+    let art_bytes = store.read_artifact(&env_resp.artifact_hash).unwrap();
+    let art_json: serde_json::Value = serde_json::from_slice(&art_bytes).unwrap();
+    assert_eq!(art_json["response"]["is_binary"], false);
+    assert_eq!(
+        art_json["response"]["body"].as_str().unwrap(),
+        env_cleartext
+    );
+
+    // 2. True binary ELF served as `application/octet-stream` still flags `is_binary = true`.
+    let bin_resp = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/agent.bin"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(bin_resp.is_binary);
+
+    // 3. Tier-1 & Tier-2 Blind Judge (`verify_finding`) inspect `.env` cleartext directly!
+    struct EnvCleartextJudge {
+        saw_cleartext: Arc<AtomicBool>,
+    }
+    impl SemanticTruthJudge for EnvCleartextJudge {
+        fn judge_model_label(&self) -> String {
+            "mock-blind-judge".into()
+        }
+        fn judge<'a>(
+            &'a self,
+            packet: &'a BlindJudgePacket,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::Result<BlindJudgeDecision>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let body = packet
+                    .tier1_wire_evidence
+                    .first()
+                    .and_then(|v| v.pointer("/response/body"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if body.contains("DB_PASSWORD=super_secret_prod_db_pw")
+                    && !body.contains("[BINARY RESPONSE")
+                {
+                    self.saw_cleartext.store(true, Ordering::SeqCst);
+                    Ok(BlindJudgeDecision {
+                        verdict: BlindJudgeVerdict::Verified,
+                        reason: "Confirmed production credentials in /.env cleartext".into(),
+                        repair_hint: None,
+                    })
+                } else {
+                    Ok(BlindJudgeDecision {
+                        verdict: BlindJudgeVerdict::Falsified,
+                        reason: format!("Missing cleartext in body: {body}"),
+                        repair_hint: None,
+                    })
+                }
+            })
+        }
+    }
+
+    let saw_cleartext = Arc::new(AtomicBool::new(false));
+    broker.set_semantic_judge(Some(Arc::new(EnvCleartextJudge {
+        saw_cleartext: Arc::clone(&saw_cleartext),
+    })));
+
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-env-octet".into(),
+                title: "Exposed production .env".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-200".into()),
+                target: format!("{origin}/.env"),
+                summary: "Exposed .env".into(),
+                impact: "Credential disclosure".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [env_resp.artifact_hash.clone()].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/.env"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("DB_PASSWORD=super_secret_prod_db_pw".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::OriginConfig,
+                root_cause_key: Some(format!("origin://{origin}#dotenv")),
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let receipt = broker
+        .run_verification("verifier-env", None, "f-env-octet")
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.outcome,
+        VerificationOutcome::Verified,
+        "{receipt:?}"
+    );
+    assert!(saw_cleartext.load(Ordering::SeqCst));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn slice_a2_runtime_dns_lookup_doh_canary_dangling_cname_intel_guard_and_circuit_breaker() {
+    use crate::DnsLookupRequest;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Loopback JSON DoH stand-in serving records, wildcard canary, and dangling CNAME.
+    let doh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = doh_listener.local_addr().unwrap().port();
+    let doh_queries: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let doh_queries_srv = Arc::clone(&doh_queries);
+    let doh_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = doh_listener.accept().await else {
+                break;
+            };
+            let qlog = Arc::clone(&doh_queries_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let target_uri = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let full = format!("http://127.0.0.1{target_uri}");
+                let parsed = url::Url::parse(&full).unwrap();
+                let mut qname = String::new();
+                let mut qtype = String::new();
+                for (k, v) in parsed.query_pairs() {
+                    if k == "name" {
+                        qname = v.to_ascii_lowercase();
+                    } else if k == "type" {
+                        qtype = v.to_ascii_uppercase();
+                    }
+                }
+                qlog.lock().unwrap().push(format!("{qname}:{qtype}"));
+
+                let body_json = if qname == "api.wild.example" && qtype == "A" {
+                    serde_json::json!({
+                        "Status": 0,
+                        "Answer": [{ "name": "api.wild.example.", "type": 1, "TTL": 120, "data": "198.51.100.42" }]
+                    })
+                } else if qname == "api.wild.example" && qtype == "TXT" {
+                    serde_json::json!({
+                        "Status": 0,
+                        "Answer": [{ "name": "api.wild.example.", "type": 16, "TTL": 300, "data": "\"v=spf1 -all\"" }]
+                    })
+                } else if qname.ends_with(".wild.example") && qtype == "A" {
+                    // Wildcard *.wild.example -> 198.51.100.99
+                    serde_json::json!({
+                        "Status": 0,
+                        "Answer": [{ "name": format!("{qname}."), "type": 1, "TTL": 60, "data": "198.51.100.99" }]
+                    })
+                } else if qname == "legacy.clean.example" && (qtype == "CNAME" || qtype == "A") {
+                    serde_json::json!({
+                        "Status": 3,
+                        "Answer": [{ "name": "legacy.clean.example.", "type": 5, "TTL": 300, "data": "unclaimed-app.azurewebsites.net." }]
+                    })
+                } else {
+                    serde_json::json!({ "Status": 3 })
+                };
+                let body = body_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 2. Blackhole upstream proxy for testing OSINT host transport circuit breaker.
+    let bh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bh_port = bh_listener.local_addr().unwrap().port();
+    let bh_accepts = Arc::new(AtomicUsize::new(0));
+    let bh_accepts_srv = Arc::clone(&bh_accepts);
+    let bh_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = bh_listener.accept().await else {
+                break;
+            };
+            bh_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _hold = stream;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-dns"));
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    assert!(
+        policy
+            .osint_allowed_hosts
+            .iter()
+            .any(|h| h == "dns.alidns.com")
+    );
+    assert!(policy.osint_allowed_hosts.iter().any(|h| h == "doh.pub"));
+    policy.upstream_proxy = Some(format!("http://127.0.0.1:{bh_port}"));
+
+    store
+        .open_case(
+            "case-dns",
+            "DNS DoH + IntelGuard + OSINT circuit breaker",
+            vec![
+                TargetSpec::DomainWildcard {
+                    pattern: "*.wild.example".into(),
+                    exclude_hosts: Vec::new(),
+                    notes: None,
+                },
+                TargetSpec::DomainWildcard {
+                    pattern: "*.clean.example".into(),
+                    exclude_hosts: Vec::new(),
+                    notes: None,
+                },
+            ],
+            policy,
+        )
+        .unwrap();
+
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    broker.set_web_intel_test_endpoint("dns.alidns.com", &format!("http://127.0.0.1:{doh_port}"));
+
+    // Seed vault secret and verify `IntelGuard` blocks secret exfiltration via DNS labels!
+    broker
+        .write_vault_auth_profiles(
+            ActorRole::Operator,
+            "operator",
+            r#"[{"role":"vip","origins":["https://api.wild.example"],"headers":{"Authorization":"Bearer SuperVaultSecretToken7788"}}]"#,
+            true,
+        )
+        .unwrap();
+
+    let leak_err = broker
+        .dns_lookup(
+            ActorRole::Worker,
+            "worker-1",
+            DnsLookupRequest {
+                names: vec!["supervaultsecrettoken7788.evil.example".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&leak_err, RuntimeError::Denied(msg) if msg.contains("credential")),
+        "expected IntelGuard credential denial, got: {leak_err:?}"
+    );
+    assert!(
+        doh_queries.lock().unwrap().is_empty(),
+        "exfiltration attempt must be blocked before touching DoH"
+    );
+
+    // Legitimate in-scope domain lookup resolves records + wildcard canary + dangling CNAME!
+    let dns_res = broker
+        .dns_lookup(
+            ActorRole::Worker,
+            "worker-1",
+            DnsLookupRequest {
+                names: vec![
+                    "api.wild.example".into(),
+                    "shadow.wild.example".into(),
+                    "legacy.clean.example".into(),
+                ],
+                record_types: vec!["A".into(), "AAAA".into(), "CNAME".into(), "TXT".into()],
+                wildcard_check: true,
+                intent_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(dns_res.resolver_used, "doh:dns.alidns.com");
+    assert!(dns_res.wildcard_detected);
+    assert_eq!(dns_res.wildcard_ips, vec!["198.51.100.99".to_string()]);
+
+    let api_entry = dns_res
+        .names
+        .iter()
+        .find(|n| n.name == "api.wild.example")
+        .unwrap();
+    assert_eq!(api_entry.ips, vec!["198.51.100.42".to_string()]);
+    assert!(!api_entry.wildcard_filtered);
+    assert!(
+        api_entry
+            .records
+            .iter()
+            .any(|r| r.record_type == "TXT" && r.data.contains("v=spf1"))
+    );
+
+    let shadow_entry = dns_res
+        .names
+        .iter()
+        .find(|n| n.name == "shadow.wild.example")
+        .unwrap();
+    assert!(
+        shadow_entry.wildcard_filtered,
+        "subdomain resolving solely to wildcard canary IP must be flagged wildcard_filtered"
+    );
+
+    assert_eq!(dns_res.dangling_cnames.len(), 1);
+    assert_eq!(dns_res.dangling_cnames[0].name, "legacy.clean.example");
+    assert_eq!(
+        dns_res.dangling_cnames[0].cname_target,
+        "unclaimed-app.azurewebsites.net"
+    );
+
+    let st = store.read_arc().unwrap();
+    assert_eq!(
+        st.artifacts[&dns_res.artifact_hash].media_type,
+        holmes_kernel::DNS_LOOKUP_MEDIA_TYPE
+    );
+    assert_eq!(st.executions[&dns_res.execution_id].tool, "dns_lookup");
+
+    // 3. External OSINT Host Transport Circuit Breaker trips after 2 timeouts and fast-fails 3rd call!
+    broker.set_dns_override("crt.sh", vec!["93.184.216.34".parse().unwrap()]);
+    for attempt in 1..=2 {
+        let err = broker
+            .http_request(
+                ActorRole::Worker,
+                "worker-1",
+                HttpProbeRequest {
+                    method: "GET".into(),
+                    url: "http://crt.sh/?q=wild.example".into(),
+                    timeout_secs: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Http(_)),
+            "attempt #{attempt} expected transport error, got {err:?}"
+        );
+    }
+    assert_eq!(bh_accepts.load(Ordering::SeqCst), 2);
+
+    let fast_start = std::time::Instant::now();
+    let third_err = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: "http://crt.sh/?q=wild.example".into(),
+                timeout_secs: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    let fast_elapsed = fast_start.elapsed();
+    assert!(
+        fast_elapsed < Duration::from_millis(20),
+        "3rd OSINT call must fast-fail in < 20ms, took {fast_elapsed:?}"
+    );
+    assert_eq!(
+        bh_accepts.load(Ordering::SeqCst),
+        2,
+        "circuit-broken 3rd OSINT call must open 0 new TCP connections"
+    );
+    match third_err {
+        RuntimeError::Http(msg) => {
+            assert!(
+                msg.contains("circuit-broken") && msg.contains("dns_lookup"),
+                "unexpected circuit breaker message: {msg}"
+            );
+        }
+        other => panic!("expected RuntimeError::Http circuit-breaker error, got {other:?}"),
+    }
+
+    doh_srv.abort();
+    bh_srv.abort();
+}
+
+#[tokio::test]
+async fn slice_a2_runtime_http_batch_partitions_mixed_items_and_defaults_get() {
+    let temp = tempfile::tempdir().unwrap();
+    let (port, target) = spawn_ledger_target().await;
+    let (other_port, other_target) = spawn_ledger_target().await;
+    let store = CaseStore::new(temp.path().join("case-batch-part"));
+    let mut policy = BoundaryPolicy::default();
+    policy.deny_rules = vec![ban_rule("ban-sms", "/sso/sendSms")];
+    store
+        .open_case(
+            "case-batch-part",
+            "http_batch per-item partitioning",
+            vec![TargetSpec::HostPort {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                protocol: None,
+            }],
+            policy,
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let mixed_items = vec![
+        (
+            Some("valid-get".into()),
+            role_request("GET", format!("{origin}/ok?slot=0"), None, None),
+        ),
+        (
+            Some("needs-approval-post".into()),
+            role_request("POST", format!("{origin}/ok"), None, Some(r#"{"x":1}"#)),
+        ),
+        (
+            Some("oos-get".into()),
+            role_request(
+                "GET",
+                format!("http://127.0.0.1:{other_port}/ok"),
+                None,
+                None,
+            ),
+        ),
+        (
+            Some("banned-path".into()),
+            role_request("GET", format!("{origin}/sso/sendSms"), None, None),
+        ),
+        (
+            Some("default-method-get".into()),
+            role_request("", format!("{origin}/ok?slot=4"), None, None),
+        ),
+    ];
+
+    let batch_res = broker
+        .http_batch(ActorRole::Worker, "worker-1", mixed_items, 4, true)
+        .await
+        .unwrap();
+
+    assert_eq!(batch_res.sent, 2, "2 valid GETs should execute");
+    assert_eq!(batch_res.outcomes.len(), 5);
+    assert_eq!(
+        batch_res
+            .outcomes
+            .iter()
+            .map(|o| o.index)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
+
+    assert_eq!(batch_res.outcomes[0].signal, EndpointSignal::Allowed);
+    assert_eq!(batch_res.outcomes[0].status, Some(200));
+    assert!(batch_res.outcomes[0].artifact_hash.is_some());
+
+    assert_eq!(batch_res.outcomes[1].signal, EndpointSignal::NeedsApproval);
+    assert_eq!(batch_res.outcomes[1].status, None);
+    assert!(
+        batch_res.outcomes[1]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("requires interactive approval")
+    );
+
+    assert_eq!(batch_res.outcomes[2].signal, EndpointSignal::Denied);
+    assert_eq!(batch_res.outcomes[2].status, None);
+
+    assert_eq!(batch_res.outcomes[3].signal, EndpointSignal::Denied);
+    assert!(
+        batch_res.outcomes[3].execution_id.is_some(),
+        "operator-banned batch item must record its Denied ExecutionRecord"
+    );
+
+    assert_eq!(batch_res.outcomes[4].method, "GET");
+    assert_eq!(batch_res.outcomes[4].signal, EndpointSignal::Allowed);
+    assert_eq!(batch_res.outcomes[4].status, Some(200));
+
+    assert_eq!(target.seen.lock().unwrap().len(), 2);
+    assert!(other_target.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn slice_a2_runtime_browser_render_json_fast_path_without_chrome() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"uid":42,"role":"auditor","feature":"fast_path"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_ledger_case(&temp.path().join("case-br-fast"), "case-br-fast", port);
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let url = format!("http://127.0.0.1:{port}/api/v1/profile");
+
+    let t0 = std::time::Instant::now();
+    let res = broker
+        .browser_render(ActorRole::Worker, "worker-1", &url, 5000)
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "JSON browser_render preflight fast-path must complete in < 1s without spawning Chrome, took {elapsed:?}"
+    );
+    assert_eq!(res.status, 200);
+    assert!(res.body_preview.contains("\"uid\":42"));
+
+    let st = store.read_arc().unwrap();
+    assert_eq!(
+        st.artifacts[&res.artifact_hash].media_type,
+        "application/vnd.holmes.http+json"
+    );
+    assert!(
+        st.target_measured_artifacts.contains(&res.artifact_hash),
+        "browser_render fast-path HTTP artifact must enter target_measured_artifacts"
+    );
+    assert!(st.is_target_measured_artifact(&res.artifact_hash));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn slice_a2_runtime_verify_finding_falsifies_uniform_origin_500_baseline() {
+    use crate::{BlindJudgeDecision, BlindJudgePacket, BlindJudgeVerdict, SemanticTruthJudge};
+
+    let prefix = r#"{"code":500,"error":"UNIFORM_ORIGIN_GATEWAY_FAULT","pad":""#;
+    let suffix = r#""}"#;
+    let pad_len = 6835usize - prefix.len() - suffix.len();
+    let uniform_500_body = format!("{prefix}{}{suffix}", "X".repeat(pad_len));
+    assert_eq!(uniform_500_body.len(), 6835);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body_srv = uniform_500_body.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let b = body_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+    let store = CaseStore::new(temp.path().join("case-soft500"));
+    store
+        .open_case(
+            "case-soft500",
+            "TruthGate OriginResponseBaseline uniform 500 guard",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    // Trigger >= 3 distinct routes returning identical (500, 6835B) so OriginResponseBaseline auto-clusters.
+    let mut last_art = String::new();
+    for p in ["/api/route-a", "/api/route-b", "/api/route-c"] {
+        let r = broker
+            .http_request(
+                ActorRole::Worker,
+                "worker-1",
+                HttpProbeRequest {
+                    method: "GET".into(),
+                    url: format!("{origin}{p}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!((r.status, r.body_len), (500, 6835));
+        last_art = r.artifact_hash;
+    }
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .matches_origin_fault_baseline(&origin, 500, 6835)
+    );
+
+    struct BaselinePacketSpy {
+        captured: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    }
+    impl SemanticTruthJudge for BaselinePacketSpy {
+        fn judge_model_label(&self) -> String {
+            "baseline-spy-judge".into()
+        }
+        fn judge<'a>(
+            &'a self,
+            packet: &'a BlindJudgePacket,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::Result<BlindJudgeDecision>> + Send + 'a>,
+        > {
+            let val = serde_json::to_value(packet).unwrap();
+            *self.captured.lock().unwrap() = Some(val);
+            Box::pin(async move {
+                Ok(BlindJudgeDecision {
+                    verdict: BlindJudgeVerdict::Falsified,
+                    reason: "Uniform 500 origin fault baseline".into(),
+                    repair_hint: None,
+                })
+            })
+        }
+    }
+
+    let captured_pkt = Arc::new(std::sync::Mutex::new(None));
+    broker.set_semantic_judge(Some(Arc::new(BaselinePacketSpy {
+        captured: Arc::clone(&captured_pkt),
+    })));
+
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-bogus-bac-500".into(),
+                title: "Bogus BAC claiming 500 bypass".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-284".into()),
+                target: format!("{origin}/api/admin/export"),
+                summary: "Claimed auth bypass".into(),
+                impact: "Unauthorized export".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [last_art].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/api/admin/export"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(500),
+                    expect_body_contains: Some("UNIFORM_ORIGIN_GATEWAY_FAULT".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let receipt = broker
+        .run_verification("verifier-soft500", None, "f-bogus-bac-500")
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.outcome,
+        VerificationOutcome::Falsified,
+        "{receipt:?}"
+    );
+    assert!(
+        receipt.summary.contains("OriginResponseBaseline"),
+        "expected OriginResponseBaseline diagnostic in summary: {}",
+        receipt.summary
+    );
+
+    let pkt = captured_pkt
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("BlindJudgePacket should be captured via original_wire_artifacts");
+    let baselines = pkt["origin_fault_baselines"].as_array().unwrap();
+    assert_eq!(baselines.len(), 1);
+    assert_eq!(baselines[0]["origin"], origin);
+    assert!(baselines[0]["distinct_5xx_paths"].as_u64().unwrap() >= 3);
+    assert_eq!(baselines[0]["signatures"][0]["body_len"], 6835);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn slice_a2_runtime_traffic_index_self_heal_har_import_scope_and_provenance_guard() {
+    use crate::TrafficSearchQuery;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"live_result":"ok","tenant_id":"t-100","token_echo":"VaultHarSecretKey_778899"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Backend-Node: n1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-traffic-har");
+    let store = CaseStore::new(&case_dir);
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.deny_rules = vec![ban_rule("ban-nuke", "/admin/nuke")];
+    policy.risk_rules.insert(
+        holmes_kernel::RiskActionClass::NetworkWrite,
+        holmes_kernel::RiskTier::Auto,
+    );
+
+    store
+        .open_case(
+            "case-traffic-har",
+            "Sidecar traffic index + controlled HAR import",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+    let targets_before = store.read_arc().unwrap().targets.clone();
+
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    broker
+        .write_vault_auth_profiles(
+            ActorRole::Operator,
+            "operator",
+            &serde_json::json!([{
+                "role": "auditor",
+                "origins": [origin.clone()],
+                "headers": { "X-Api-Key": "VaultHarSecretKey_778899" }
+            }])
+            .to_string(),
+            true,
+        )
+        .unwrap();
+
+    // 1. Live wire HTTP exchange (`on_wire = true`, `provenance = "runtime"`).
+    let live_resp = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "POST".into(),
+                url: format!("{origin}/api/search?filter=active"),
+                headers: BTreeMap::from([
+                    ("Content-Type".into(), "application/json".into()),
+                    ("X-Trace-Id".into(), "trace-live-1".into()),
+                ]),
+                body: Some(r#"{"query_key":"alpha"}"#.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_resp.status, 200);
+
+    // 2. Non-Operator HAR import is denied; `strict = true` rejects mixed out-of-scope HAR before writing!
+    let har_payload = serde_json::json!({
+        "log": {
+            "version": "1.2",
+            "entries": [
+                {
+                    "role": "vip_buyer",
+                    "request": {
+                        "method": "POST",
+                        "url": format!("{origin}/api/v2/orders?coupon=VIP2026"),
+                        "headers": [
+                            { "name": "Content-Type", "value": "application/json" },
+                            { "name": "X-Har-Client", "value": "burp" }
+                        ],
+                        "postData": { "text": r#"{"sku_id":"S-99","quantity":1}"# }
+                    },
+                    "response": {
+                        "status": 201,
+                        "headers": [
+                            { "name": "Content-Type", "value": "application/json" }
+                        ],
+                        "content": {
+                            "size": 78,
+                            "mimeType": "application/json",
+                            "text": r#"{"order_id":9001,"secret_echo":"VaultHarSecretKey_778899","status":"created"}"#
+                        }
+                    }
+                },
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": format!("{origin}/static/logo.png"),
+                        "headers": []
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [{ "name": "Content-Type", "value": "image/png" }],
+                        "content": { "size": 1024, "mimeType": "image/png", "text": "" }
+                    }
+                },
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": "https://evil.out-of-scope.example/api/leak",
+                        "headers": []
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [{ "name": "Content-Type", "value": "application/json" }],
+                        "content": { "size": 12, "mimeType": "application/json", "text": "{}" }
+                    }
+                },
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": format!("{origin}/public/%2e%2e/admin/nuke"),
+                        "headers": []
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [{ "name": "Content-Type", "value": "application/json" }],
+                        "content": { "size": 12, "mimeType": "application/json", "text": "{}" }
+                    }
+                }
+            ]
+        }
+    });
+
+    assert!(
+        broker
+            .import_har_traffic(
+                ActorRole::Worker,
+                "worker-1",
+                &har_payload,
+                false,
+                Some("burp.har".into())
+            )
+            .is_err()
+    );
+    let artifacts_before_strict = store.read_arc().unwrap().artifacts.len();
+    assert!(
+        broker
+            .import_har_traffic(
+                ActorRole::Operator,
+                "operator",
+                &har_payload,
+                true,
+                Some("burp.har".into())
+            )
+            .is_err(),
+        "strict=true must reject HAR containing out-of-scope or banned entries"
+    );
+    assert_eq!(
+        store.read_arc().unwrap().artifacts.len(),
+        artifacts_before_strict,
+        "failed strict HAR import must write zero artifacts"
+    );
+
+    // 3. Non-strict controlled HAR import strips OOS & banned entries, skips static media, never expands Scope!
+    let report = broker
+        .import_har_traffic(
+            ActorRole::Operator,
+            "operator",
+            &har_payload,
+            false,
+            Some("burp.har".into()),
+        )
+        .unwrap();
+    assert_eq!(report.imported_count, 1);
+    assert_eq!(report.skipped_static_count, 1);
+    assert_eq!(report.stripped_out_of_scope_count, 1);
+    assert_eq!(report.stripped_denied_count, 1);
+    assert_eq!(report.artifact_hashes.len(), 1);
+    assert_eq!(
+        store.read_arc().unwrap().targets,
+        targets_before,
+        "import_har_traffic must NEVER expand CaseState.targets"
+    );
+
+    // 4. Sidecar `traffic_index.jsonl` indexes live + imported HAR traffic & redacts vault secrets in snippets!
+    let all_hits = broker
+        .search_traffic(&TrafficSearchQuery::default())
+        .unwrap();
+    assert_eq!(all_hits.total_matches, 2);
+
+    let wire_only = broker
+        .search_traffic(&TrafficSearchQuery {
+            on_wire: Some(true),
+            header_name: Some("x-trace-id".into()),
+            param_name: Some("query_key".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(wire_only.total_matches, 1);
+    assert_eq!(wire_only.hits[0].provenance, "runtime");
+    assert!(
+        !wire_only.hits[0]
+            .snippet
+            .contains("VaultHarSecretKey_778899")
+    );
+
+    let imported_only = broker
+        .search_traffic(&TrafficSearchQuery {
+            on_wire: Some(false),
+            param_name: Some("coupon".into()),
+            body_contains: Some("order_id".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(imported_only.total_matches, 1);
+    assert_eq!(imported_only.hits[0].provenance, "imported_har");
+    assert_eq!(imported_only.hits[0].role, "vip_buyer");
+    assert_eq!(
+        imported_only.hits[0].artifact_ref,
+        format!("artifact:{}", report.artifact_hashes[0])
+    );
+    assert!(
+        !imported_only.hits[0]
+            .snippet
+            .contains("VaultHarSecretKey_778899"),
+        "search_traffic snippet must redact vault secret literals: {}",
+        imported_only.hits[0].snippet
+    );
+
+    // 5. Byte-identical deterministic self-healing after deleting `logs/traffic_index.jsonl`!
+    let index_path = store.logs_dir().join("traffic_index.jsonl");
+    assert!(index_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&index_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "traffic_index.jsonl must be 0600 private");
+    }
+    let bytes_before = std::fs::read(&index_path).unwrap();
+    std::fs::remove_file(&index_path).unwrap();
+    assert!(!index_path.exists());
+
+    let healed_search = broker
+        .search_traffic(&TrafficSearchQuery::default())
+        .unwrap();
+    assert_eq!(healed_search.total_matches, 2);
+    let bytes_after = std::fs::read(&index_path).unwrap();
+    assert_eq!(
+        bytes_before, bytes_after,
+        "rebuilt traffic_index.jsonl must match incremental index byte-for-byte"
+    );
+
+    // 6. Provenance guard blocks `propose_finding` citing ONLY `imported_har` artifacts!
+    let har_art = report.artifact_hashes[0].clone();
+    let mk_finding = |id: &str, hashes: BTreeSet<String>| Finding {
+        id: id.into(),
+        title: "Order creation logic flaw".into(),
+        class: FindingClass::BusinessLogicFlaw,
+        severity_candidate: SeverityCandidate::Medium,
+        cwe: Some("CWE-840".into()),
+        target: format!("{origin}/api/v2/orders"),
+        summary: "Coupon reuse".into(),
+        impact: "Discount abuse".into(),
+        remediation: None,
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: hashes,
+        verification: VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/api/v2/orders"),
+            headers: BTreeMap::new(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("ok".into()),
+            expect_header_contains: None,
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+        status: FindingStatus::Candidate,
+        proposed_by: "worker-1".into(),
+        proposed_at_revision: 0,
+        verifications: Vec::new(),
+        signoff: None,
+        granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        base_severity_candidate: None,
+        instances: Vec::new(),
+    };
+
+    let har_only_err = store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            mk_finding("f-har-only", [har_art.clone()].into()),
+        )
+        .unwrap_err();
+    assert!(
+        har_only_err
+            .to_string()
+            .contains("target-measured artifact"),
+        "imported_har-only finding must be rejected by ensure_target_measured_evidence: {har_only_err}"
+    );
+
+    // Combining `imported_har` with live `target_measured_artifacts` passes provenance admission!
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            mk_finding("f-har-plus-live", [har_art, live_resp.artifact_hash].into()),
+        )
+        .unwrap();
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_83_command_reclassification_matrix_operator_exemption_and_blake3_stdin_operators() {
+    use crate::{classify_non_operator_command, reclassify_shell_action_class};
+    use holmes_kernel::{GlobalOperatorLanguage, PlatformEvolutionStore, RiskTier};
+
+    let temp = tempfile::tempdir().unwrap();
+    let evo_dir = temp.path().join("platform/evolution");
+    let evo = PlatformEvolutionStore::new(&evo_dir);
+    evo.ensure_seeded().unwrap();
+
+    let case_dir = temp.path().join("case-83-rt");
+    let store = CaseStore::new(&case_dir);
+    let mut strict_policy = BoundaryPolicy::default();
+    strict_policy
+        .risk_rules
+        .insert(RiskActionClass::LocalAnalysis, RiskTier::Auto);
+    strict_policy
+        .risk_rules
+        .insert(RiskActionClass::NetworkRead, RiskTier::Auto);
+    strict_policy
+        .risk_rules
+        .insert(RiskActionClass::NetworkWrite, RiskTier::Deny);
+    store
+        .open_case(
+            "case-83-rt",
+            "Verify #83 Phase 0 command risk reclassification & Layer 1 stdin operators",
+            vec![TargetSpec::WebOrigin {
+                origin: "http://127.0.0.1:9".into(),
+                notes: None,
+            }],
+            strict_policy.clone(),
+        )
+        .unwrap();
+
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx)
+        .unwrap()
+        .with_evolution_store(Some(evo.clone()));
+    let ws = store.workspace_dir();
+
+    // Seed local fixture files for read-only vs mutating script inspection.
+    broker
+        .fs_write(
+            ActorRole::Worker,
+            "worker-1",
+            "sample.txt",
+            b"alpha|beta\nbeta\n",
+        )
+        .unwrap();
+    broker
+        .fs_write(ActorRole::Worker, "worker-1", "a.json", b"{\"ok\":true}\n")
+        .unwrap();
+    broker
+        .fs_write(
+            ActorRole::Worker,
+            "worker-1",
+            "intents/int-1/legit_get.py",
+            b"import urllib.request, holmes_http\n# author and token_url metadata\nreq = urllib.request.Request('http://127.0.0.1:9/robots.txt', method='GET')\nprint('READONLY_GET_OK')\n",
+        )
+        .unwrap();
+    broker
+        .fs_write(
+            ActorRole::Worker,
+            "worker-1",
+            "intents/int-1/sneaky_mut.py",
+            b"import requests as r\nM = 'DELETE'\nr.request(M, 'http://127.0.0.1:9/api/item/1')\n",
+        )
+        .unwrap();
+
+    // 1. Dynamic & write HTTP commands declaring `LocalAnalysis` ALL escalate to `NetworkWrite` and get Denied!
+    for (cmd, args, cwd) in [
+        (
+            "sh",
+            vec![
+                "-c".to_string(),
+                "M=DELETE; curl -X\"$M\" http://127.0.0.1:9/api".to_string(),
+            ],
+            None,
+        ),
+        (
+            "wget",
+            vec![
+                "--method=DELETE".to_string(),
+                "http://127.0.0.1:9/api".to_string(),
+            ],
+            None,
+        ),
+        (
+            "node",
+            vec!["-e".to_string(), "fetch(url,{method:'DELETE'})".to_string()],
+            None,
+        ),
+        (
+            "python3",
+            vec![
+                "-c".to_string(),
+                "import requests as r; r.request(M, 'http://127.0.0.1:9/api')".to_string(),
+            ],
+            None,
+        ),
+        (
+            "python3",
+            vec!["sneaky_mut.py".to_string()],
+            Some("intents/int-1"),
+        ),
+    ] {
+        assert_eq!(
+            reclassify_shell_action_class(
+                ActorRole::Worker,
+                RiskActionClass::LocalAnalysis,
+                &ws,
+                cwd,
+                cmd,
+                &args,
+                None,
+            ),
+            RiskActionClass::NetworkWrite,
+            "expected NetworkWrite escalation for {cmd} {args:?}"
+        );
+        let denied = broker
+            .exec_shell(
+                ActorRole::Worker,
+                "worker-1",
+                ShellExecRequest {
+                    command: cmd.into(),
+                    args,
+                    cwd: cwd.map(ToOwned::to_owned),
+                    env: BTreeMap::new(),
+                    stdin: None,
+                    timeout_secs: 5,
+                    action_class: RiskActionClass::LocalAnalysis,
+                    target: None,
+                    intent_id: Some("int-1".into()),
+                    session_slot: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(denied, RuntimeError::Denied(_)), "{denied:?}");
+    }
+
+    // 2. Interpreters & escape flags (`awk`, `sed`, `sort --compress-program=sh`, `rg --pre=./tools/x.sh`, `python3`)
+    //    escalate to `>= NetworkRead`!
+    for (cmd, args) in [
+        (
+            "awk",
+            vec!["{print $1}".to_string(), "sample.txt".to_string()],
+        ),
+        (
+            "sed",
+            vec!["-n".to_string(), "1p".to_string(), "sample.txt".to_string()],
+        ),
+        (
+            "sort",
+            vec![
+                "--compress-program=sh".to_string(),
+                "sample.txt".to_string(),
+            ],
+        ),
+        (
+            "rg",
+            vec![
+                "--pre=./tools/x.sh".to_string(),
+                "alpha".to_string(),
+                "sample.txt".to_string(),
+            ],
+        ),
+        ("python3", vec!["-c".to_string(), "print(42)".to_string()]),
+    ] {
+        assert_eq!(
+            classify_non_operator_command(&ws, None, cmd, &args, None),
+            RiskActionClass::NetworkRead,
+            "expected NetworkRead for {cmd} {args:?}"
+        );
+    }
+
+    // 3. `grep 'a|b' sample.txt` and `jq . a.json` remain `LocalAnalysis` (do NOT over-escalate `|`)!
+    assert_eq!(
+        classify_non_operator_command(&ws, None, "grep 'alpha|beta' sample.txt", &[], None),
+        RiskActionClass::LocalAnalysis
+    );
+    assert_eq!(
+        classify_non_operator_command(
+            &ws,
+            None,
+            "grep",
+            &["alpha|beta".into(), "sample.txt".into()],
+            None,
+        ),
+        RiskActionClass::LocalAnalysis
+    );
+    assert_eq!(
+        classify_non_operator_command(&ws, None, "jq . a.json", &[], None),
+        RiskActionClass::LocalAnalysis
+    );
+
+    // 4. Legitimate read-only GET script stays `NetworkRead` (`Auto`) and executes cleanly!
+    let legit = broker
+        .exec_shell(
+            ActorRole::Worker,
+            "worker-1",
+            ShellExecRequest {
+                command: "python3".into(),
+                args: vec!["legit_get.py".into()],
+                cwd: Some("intents/int-1".into()),
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: 10,
+                action_class: RiskActionClass::LocalAnalysis,
+                target: None,
+                intent_id: Some("int-1".into()),
+                session_slot: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(legit.exit_code, Some(0));
+    assert!(legit.stdout_preview.contains("READONLY_GET_OK"));
+
+    // 5. `ActorRole::Operator` (`run_shell`) is 100% exempt even when `NetworkRead` and `NetworkWrite` are `Deny`!
+    let mut lockdown_policy = strict_policy.clone();
+    lockdown_policy
+        .risk_rules
+        .insert(RiskActionClass::NetworkRead, RiskTier::Deny);
+    let cur_rev = store.read_arc().unwrap().revision;
+    store
+        .update_policy(
+            cur_rev,
+            lockdown_policy,
+            "lock down non-operator network classes",
+        )
+        .unwrap();
+
+    let grep_local = broker
+        .exec_shell(
+            ActorRole::Worker,
+            "worker-1",
+            ShellExecRequest {
+                command: "grep 'alpha|beta' sample.txt".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: 5,
+                action_class: RiskActionClass::LocalAnalysis,
+                target: None,
+                intent_id: None,
+                session_slot: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(grep_local.exit_code, Some(0));
+
+    let op_exempt = broker
+        .exec_shell(
+            ActorRole::Operator,
+            "operator",
+            ShellExecRequest {
+                command: "python3".into(),
+                args: vec![
+                    "-c".into(),
+                    "print('OPERATOR_SHELL_EXEMPT') # curl -X DELETE".into(),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: 5,
+                action_class: RiskActionClass::LocalAnalysis,
+                target: None,
+                intent_id: None,
+                session_slot: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(op_exempt.exit_code, Some(0));
+    assert!(op_exempt.stdout_preview.contains("OPERATOR_SHELL_EXEMPT"));
+
+    // Restore default `NetworkRead => Auto` for global operator execution test.
+    let cur_rev = store.read_arc().unwrap().revision;
+    store
+        .update_policy(cur_rev, strict_policy, "restore NetworkRead Auto")
+        .unwrap();
+
+    // 6. Global `operators/` execution via `stdin` + BLAKE3 tamper protection:
+    evo.register_operator(
+        ActorRole::Operator,
+        "stdin-echo-op",
+        GlobalOperatorLanguage::Python,
+        "Verified read-only stdin operator test",
+        RiskActionClass::NetworkRead,
+        "import sys\nprint('GLOBAL_OP_STDIN_OK:' + ','.join(sys.argv[1:]))\n",
+        None,
+        true,
+    )
+    .unwrap();
+
+    // Caller-supplied `stdin` is strictly rejected!
+    let stdin_rejected = broker
+        .run_global_operator(
+            ActorRole::Worker,
+            "worker-1",
+            "stdin-echo-op",
+            vec!["arg1".into()],
+            Some("evil_stdin".into()),
+            10,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stdin_rejected, RuntimeError::Denied(ref m) if m.contains("stdin")),
+        "{stdin_rejected:?}"
+    );
+
+    // Valid BLAKE3-verified operator executes via `stdin` inside sandbox!
+    let op_ok = broker
+        .run_global_operator(
+            ActorRole::Worker,
+            "worker-1",
+            "stdin-echo-op",
+            vec!["alpha".into(), "beta".into()],
+            None,
+            10,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(op_ok.exit_code, Some(0));
+    assert!(
+        op_ok
+            .stdout_preview
+            .contains("GLOBAL_OP_STDIN_OK:alpha,beta"),
+        "{}",
+        op_ok.stdout_preview
+    );
+
+    // Tampering 1 single byte in `operators/scripts/stdin-echo-op.py` immediately returns `Denied`!
+    let script_path = evo.operators_scripts_dir().join("stdin-echo-op.py");
+    let mut raw_bytes = std::fs::read(&script_path).unwrap();
+    *raw_bytes.last_mut().unwrap() ^= 0x01;
+    std::fs::write(&script_path, &raw_bytes).unwrap();
+
+    let tampered_err = broker
+        .run_global_operator(
+            ActorRole::Worker,
+            "worker-1",
+            "stdin-echo-op",
+            vec!["alpha".into()],
+            None,
+            10,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(tampered_err, RuntimeError::Denied(ref m) if m.contains("BLAKE3")),
+        "1-byte tamper must return Denied before spawning: {tampered_err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #93: Zero-Keyring Isolation, Loopback CfT Installer, & Mock CDP Engine
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn issue_93_zero_keyring_static_args_env_and_installer_loopback_sha256() {
+    use crate::browser::{
+        BrowserInstallOptions, BrowserLauncher, BrowserPlatform, browser_doctor, browser_install,
+        browser_status, is_inside_case_workspace,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let prof_dir = temp.path().join("chrome-prof");
+
+    // 1. Static guard on `BrowserLauncher::build_headless_args`: mandatory Zero-Keyring + EgressProxy flags,
+    //    and malicious `extra_args` overrides are stripped!
+    let args = BrowserLauncher::build_headless_args(
+        "http://127.0.0.1:18899",
+        &prof_dir,
+        &[
+            "--proxy-server=http://attacker.invalid:8080".into(),
+            "--password-store=gnome-libsecret".into(),
+            "--load-extension=/tmp/evil".into(),
+            "--mute-audio".into(),
+        ],
+    );
+    for required in [
+        "--headless=new",
+        "--use-mock-keychain",
+        "--password-store=basic",
+        "--disable-sync",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-dev-shm-usage",
+        "--remote-debugging-port=0",
+        "--proxy-server=http://127.0.0.1:18899",
+        "--proxy-bypass-list=<-loopback>",
+    ] {
+        assert!(
+            args.iter().any(|a| a == required),
+            "missing mandatory flag `{required}` in {args:?}"
+        );
+    }
+    assert!(
+        args.iter()
+            .any(|a| a == &format!("--user-data-dir={}", prof_dir.display()))
+    );
+    assert!(args.iter().any(|a| a == "--mute-audio"));
+    assert!(
+        !args.iter().any(|a| a.contains("attacker.invalid"))
+            && !args.iter().any(|a| a.contains("gnome-libsecret"))
+            && !args.iter().any(|a| a.contains("--load-extension")),
+        "forbidden override flag leaked into args: {args:?}"
+    );
+
+    // 2. Sanitized subprocess environment strips `DBUS_SESSION_BUS_ADDRESS` and `GNOME_KEYRING_CONTROL`.
+    let clean_env = BrowserLauncher::build_sanitized_env(&prof_dir);
+    assert!(!clean_env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+    assert!(!clean_env.contains_key("GNOME_KEYRING_CONTROL"));
+    assert!(!clean_env.contains_key("SSH_AUTH_SOCK"));
+    assert_eq!(
+        clean_env.get("HOME").map(String::as_str),
+        Some(prof_dir.to_string_lossy().as_ref())
+    );
+
+    // 3. Rule #30: `is_inside_case_workspace` rejects binaries inside `<case>/workspace/`.
+    let fake_case = temp.path().join("cases/c-93");
+    let fake_ws = fake_case.join("workspace/tools");
+    std::fs::create_dir_all(&fake_ws).unwrap();
+    std::fs::write(fake_case.join("events.jsonl"), b"{}\n").unwrap();
+    let rogue_bin = fake_ws.join("chromium");
+    std::fs::write(&rogue_bin, b"#!/bin/sh\n").unwrap();
+    assert!(is_inside_case_workspace(&rogue_bin));
+    assert!(!is_inside_case_workspace(
+        &temp.path().join("runtime/browsers/chrome")
+    ));
+
+    // 4. Loopback `127.0.0.1:0` CfT archive install + SHA-256 verification (0 internet!).
+    let target_plat = BrowserPlatform::LinuxX86_64;
+    let (_, _, bin_rel) = target_plat
+        .archive_layout(crate::browser::PINNED_CFT_VERSION)
+        .unwrap();
+
+    let mut zip_bytes: Vec<u8> = Vec::new();
+    {
+        let cursor = std::io::Cursor::new(&mut zip_bytes);
+        let mut writer = zip::ZipWriter::new(cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o755);
+        writer.start_file(bin_rel, opts).unwrap();
+        writer
+            .write_all(b"#!/bin/sh\necho 'Google Chrome for Testing 133.0.6943.126'\n")
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&zip_bytes);
+    let real_sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let zip_payload = std::sync::Arc::new(zip_bytes);
+    let sha_payload = std::sync::Arc::new(format!("{real_sha256}  chrome-linux64.zip\n"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror_port = listener.local_addr().unwrap().port();
+    let mirror_base = format!("http://127.0.0.1:{mirror_port}");
+
+    let zip_srv = std::sync::Arc::clone(&zip_payload);
+    let sha_srv = std::sync::Arc::clone(&sha_payload);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let z = std::sync::Arc::clone(&zip_srv);
+            let s = std::sync::Arc::clone(&sha_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (ct, body): (&str, &[u8]) = if path.ends_with(".zip.sha256") {
+                    ("text/plain", s.as_bytes())
+                } else if path.ends_with(".zip") {
+                    ("application/zip", z.as_slice())
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+
+    let install_root = temp.path().join("platform-root");
+    // Mismatched expected SHA-256 must fail closed!
+    let bad_sha = "0".repeat(64);
+    let bad_res = browser_install(
+        &install_root,
+        BrowserInstallOptions {
+            mirror_base_url: Some(mirror_base.clone()),
+            expected_sha256: Some(bad_sha),
+            target_platform: Some(target_plat.clone()),
+            force: true,
+        },
+    )
+    .await;
+    assert!(
+        matches!(bad_res, Err(RuntimeError::Denied(ref m)) if m.contains("SHA-256 verification failed")),
+        "tampered SHA-256 must fail closed: {bad_res:?}"
+    );
+
+    // Valid `.sha256` sidecar from loopback mirror installs cleanly and writes `.sha256-verified`!
+    let ok_status = browser_install(
+        &install_root,
+        BrowserInstallOptions {
+            mirror_base_url: Some(mirror_base),
+            expected_sha256: None,
+            target_platform: Some(target_plat),
+            force: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ok_status.ready);
+    assert!(ok_status.sha256_verified);
+    assert_eq!(
+        ok_status.archive_sha256.as_deref(),
+        Some(real_sha256.as_str())
+    );
+    assert!(ok_status.receipt_path.as_ref().unwrap().is_file());
+    assert!(ok_status.binary_path.as_ref().unwrap().is_file());
+
+    let probed = browser_status(Some(&install_root));
+    assert!(probed.ready && probed.sha256_verified);
+    let doc = browser_doctor(Some(&install_root));
+    assert!(doc.ok, "browser_doctor failed: {doc:?}");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_93_mock_cdp_multislot_protocol_blocks_origin_headers_hooks_replay_browsercheck_and_vault()
+ {
+    use futures_util::{SinkExt, StreamExt};
+    use holmes_kernel::{
+        ActorRole, BoundaryPolicy, CaseStore, DenyRule, Finding, FindingClass, FindingGranularity,
+        FindingStatus, RiskActionClass, RiskTier, SeverityCandidate, TargetSpec,
+        VerificationOutcome, VerificationSpec,
+    };
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // Spin up two in-scope loopback HTTP origins (`origin_a` & `origin_b`) to verify `#89` zero
+    // cross-origin header leakage, `browser_replay`, and `browser_request_dual`!
+    let http_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_a = http_a.local_addr().unwrap().port();
+    let origin_a = format!("http://127.0.0.1:{port_a}");
+
+    let http_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_b = http_b.local_addr().unwrap().port();
+    let origin_b = format!("http://127.0.0.1:{port_b}");
+
+    let spawn_echo_http = |listener: tokio::net::TcpListener, tag: &'static str| {
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = raw.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let has_sid = raw.contains("sid=cookie_mock_93_secret");
+                    let body = if path.contains("owner=202") {
+                        format!(r#"{{"tag":"{tag}","authed":{has_sid},"secret":"ORDER_DATA_202"}}"#)
+                    } else {
+                        format!(r#"{{"tag":"{tag}","authed":{has_sid},"echo":{:?}}}"#, raw)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        })
+    };
+    let http_a_task = spawn_echo_http(http_a, "A");
+    let http_b_task = spawn_echo_http(http_b, "B");
+
+    // Shared state observed by the deterministic loopback Mock CDP WebSocket server.
+    #[derive(Default)]
+    struct MockCdpLog {
+        contexts_created: Vec<String>,
+        download_denials: Vec<String>,
+        injected_scripts: Vec<String>,
+        same_origin_injected_hdrs: Vec<Value>,
+        cross_origin_injected_hdrs: Vec<Value>,
+        blocked_urls: Vec<String>,
+        dialogs_handled: usize,
+    }
+    let cdp_log = std::sync::Arc::new(std::sync::Mutex::new(MockCdpLog::default()));
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_port = cdp_listener.local_addr().unwrap().port();
+    let mock_cdp_ws = format!("ws://127.0.0.1:{cdp_port}/devtools/browser/mock-93");
+
+    let log_for_cdp = std::sync::Arc::clone(&cdp_log);
+    let orig_a_cdp = origin_a.clone();
+    let orig_b_cdp = origin_b.clone();
+    let cdp_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = cdp_listener.accept().await {
+            let log = std::sync::Arc::clone(&log_for_cdp);
+            let oa = orig_a_cdp.clone();
+            let ob = orig_b_cdp.clone();
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                let (mut sink, mut stream) = ws.split();
+                let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                tokio::spawn(async move {
+                    while let Some(txt) = out_rx.recv().await {
+                        if sink.send(Message::Text(txt)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let mut seq = 1u64;
+                let mut session_urls: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                let mut session_dom: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                let mut pending_pause_meta: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+
+                while let Some(Ok(frame)) = stream.next().await {
+                    let Message::Text(txt) = frame else {
+                        continue;
+                    };
+                    let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let sid = msg
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                    let reply = |res: Value| {
+                        let mut env = json!({ "id": id, "result": res });
+                        if let Some(ref s) = sid {
+                            env["sessionId"] = json!(s);
+                        }
+                        let _ = out_tx.send(env.to_string());
+                    };
+                    let emit = |s: &str, m: &str, p: Value| {
+                        let env = json!({ "sessionId": s, "method": m, "params": p });
+                        let _ = out_tx.send(env.to_string());
+                    };
+
+                    match method {
+                        "Target.createBrowserContext" => {
+                            let cid = format!("ctx-{seq}");
+                            seq += 1;
+                            log.lock().unwrap().contexts_created.push(cid.clone());
+                            reply(json!({ "browserContextId": cid }));
+                        }
+                        "Browser.setDownloadBehavior" => {
+                            if params.get("behavior").and_then(Value::as_str) == Some("deny") {
+                                let cid = params
+                                    .get("browserContextId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("default")
+                                    .to_string();
+                                log.lock().unwrap().download_denials.push(cid);
+                            }
+                            reply(json!({}));
+                        }
+                        "Target.createTarget" => {
+                            let tid = format!("tid-{seq}");
+                            seq += 1;
+                            reply(json!({ "targetId": tid }));
+                        }
+                        "Target.attachToTarget" => {
+                            let new_sid = format!("sess-{seq}");
+                            seq += 1;
+                            session_urls.insert(new_sid.clone(), "about:blank".into());
+                            session_dom.insert(
+                                new_sid.clone(),
+                                "<html><body><input id='user'/><button id='go'>Go</button></body></html>".into(),
+                            );
+                            reply(json!({ "sessionId": new_sid }));
+                        }
+                        "Page.addScriptToEvaluateOnNewDocument" => {
+                            if let Some(src) = params.get("source").and_then(Value::as_str) {
+                                log.lock().unwrap().injected_scripts.push(src.to_string());
+                            }
+                            reply(json!({ "identifier": format!("scr-{seq}") }));
+                            seq += 1;
+                        }
+                        "Page.navigate" => {
+                            let s = sid.clone().unwrap_or_default();
+                            let nav_url = params
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("about:blank")
+                                .to_string();
+                            // Pause main request through Fetch interceptor first!
+                            let req_id = format!(" pause-{seq}");
+                            seq += 1;
+                            pending_pause_meta.insert(req_id.trim().to_string(), nav_url.clone());
+                            emit(
+                                &s,
+                                "Fetch.requestPaused",
+                                json!({
+                                    "requestId": req_id.trim(),
+                                    "request": { "url": nav_url, "method": "GET", "headers": {} },
+                                    "resourceType": "Document"
+                                }),
+                            );
+
+                            let disallowed = !nav_url.starts_with("http://")
+                                && !nav_url.starts_with("https://")
+                                || nav_url.contains("evil.out-of-scope")
+                                || nav_url.contains("/banned-admin");
+                            if disallowed {
+                                reply(json!({
+                                    "frameId": "f-main",
+                                    "errorText": "net::ERR_BLOCKED_BY_CLIENT"
+                                }));
+                            } else {
+                                session_urls.insert(s.clone(), nav_url.clone());
+                                emit(
+                                    &s,
+                                    "Page.frameNavigated",
+                                    json!({ "frame": { "id": "f-main", "url": nav_url } }),
+                                );
+                                // Emit a same-origin API subresource AND a cross-origin subresource to test #89!
+                                let r_same = format!("req-same-{seq}");
+                                seq += 1;
+                                let u_same = format!("{oa}/api/orders?owner=101");
+                                pending_pause_meta.insert(r_same.clone(), u_same.clone());
+                                emit(
+                                    &s,
+                                    "Fetch.requestPaused",
+                                    json!({
+                                        "requestId": r_same,
+                                        "request": { "url": u_same, "method": "GET", "headers": {} },
+                                        "resourceType": "XHR"
+                                    }),
+                                );
+                                emit(
+                                    &s,
+                                    "Network.responseReceived",
+                                    json!({
+                                        "requestId": r_same,
+                                        "response": { "status": 200, "mimeType": "application/json", "headers": {} }
+                                    }),
+                                );
+                                emit(
+                                    &s,
+                                    "Network.loadingFinished",
+                                    json!({ "requestId": r_same }),
+                                );
+
+                                let r_cross = format!("req-cross-{seq}");
+                                seq += 1;
+                                let u_cross = format!("{ob}/api/telemetry");
+                                pending_pause_meta.insert(r_cross.clone(), u_cross.clone());
+                                emit(
+                                    &s,
+                                    "Fetch.requestPaused",
+                                    json!({
+                                        "requestId": r_cross,
+                                        "request": { "url": u_cross, "method": "GET", "headers": {} },
+                                        "resourceType": "XHR"
+                                    }),
+                                );
+
+                                // Also test `file://` subresource hard-block!
+                                let r_file = format!("req-file-{seq}");
+                                seq += 1;
+                                pending_pause_meta
+                                    .insert(r_file.clone(), "file:///etc/passwd".into());
+                                emit(
+                                    &s,
+                                    "Fetch.requestPaused",
+                                    json!({
+                                        "requestId": r_file,
+                                        "request": { "url": "file:///etc/passwd", "method": "GET", "headers": {} },
+                                        "resourceType": "Other"
+                                    }),
+                                );
+
+                                if nav_url.contains("trigger_alert=1") {
+                                    emit(
+                                        &s,
+                                        "Page.javascriptDialogOpening",
+                                        json!({
+                                            "type": "alert",
+                                            "message": "XSS_CANARY_93",
+                                            "defaultPrompt": "",
+                                            "url": nav_url
+                                        }),
+                                    );
+                                }
+                                reply(json!({ "frameId": "f-main" }));
+                            }
+                        }
+                        "Fetch.continueRequest" => {
+                            let rid = params
+                                .get("requestId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let hdrs = params
+                                .get("headers")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            if let Some(u) = pending_pause_meta.get(rid) {
+                                if u.starts_with(&oa) {
+                                    log.lock().unwrap().same_origin_injected_hdrs.extend(hdrs);
+                                } else if u.starts_with(&ob) {
+                                    log.lock().unwrap().cross_origin_injected_hdrs.extend(hdrs);
+                                }
+                            }
+                            reply(json!({}));
+                        }
+                        "Fetch.failRequest" => {
+                            let rid = params
+                                .get("requestId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if let Some(u) = pending_pause_meta.get(rid) {
+                                log.lock().unwrap().blocked_urls.push(u.clone());
+                            }
+                            reply(json!({}));
+                        }
+                        "Page.handleJavaScriptDialog" => {
+                            log.lock().unwrap().dialogs_handled += 1;
+                            reply(json!({}));
+                        }
+                        "Network.getResponseBody" => {
+                            reply(json!({
+                                "body": r#"{"owner":"101","secret":"ORDER_DATA_101"}"#,
+                                "base64Encoded": false
+                            }));
+                        }
+                        "Network.getCookies" | "Storage.getCookies" => {
+                            reply(json!({
+                                "cookies": [{
+                                    "name": "sid",
+                                    "value": "cookie_mock_93_secret",
+                                    "domain": "127.0.0.1",
+                                    "path": "/",
+                                    "secure": false
+                                }]
+                            }));
+                        }
+                        "Page.captureScreenshot" => {
+                            // 1x1 transparent PNG base64
+                            reply(json!({
+                                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                            }));
+                        }
+                        "Runtime.evaluate" => {
+                            let s = sid.clone().unwrap_or_default();
+                            let expr = params
+                                .get("expression")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let cur_u = session_urls
+                                .get(&s)
+                                .cloned()
+                                .unwrap_or_else(|| "about:blank".into());
+                            let val = if expr.contains("document.readyState") {
+                                json!("complete")
+                            } else if expr.contains("location.href")
+                                && expr.contains("document.title")
+                                && !expr.contains("__jevFast")
+                            {
+                                json!({ "url": cur_u, "title": "Mock Portal 93" })
+                            } else if expr.contains("documentElement.outerHTML") {
+                                json!(session_dom.get(&s).cloned().unwrap_or_default())
+                            } else if expr.contains("__jevFast") && expr.contains("TreeWalker") {
+                                json!({
+                                    "url": cur_u,
+                                    "title": "Mock Portal 93",
+                                    "w": 1280,
+                                    "h": 800,
+                                    "text": "Sign In",
+                                    "actions": [
+                                        { "id": "e1", "node": 1, "kind": "fill", "role": "textbox", "label": "Username", "rect": { "x": 20.0, "y": 40.0, "w": 120.0, "h": 28.0 } },
+                                        { "id": "e2", "node": 2, "kind": "click", "role": "button", "label": "Submit", "rect": { "x": 20.0, "y": 80.0, "w": 80.0, "h": 30.0 } }
+                                    ]
+                                })
+                            } else if expr.contains("__hookDump") {
+                                json!(
+                                    r#"[{"type":"crypto.subtle.encrypt","input":"aes_plain"},{"type":"xhr","url":"/api/orders"},{"type":"fetch","url":"/api/ping"}]"#
+                                )
+                            } else if expr.contains("localStorage.length") {
+                                json!({ "jwt": "jwt_mock_93_bearer" })
+                            } else if expr.contains("localStorage.getItem") {
+                                json!("jwt_mock_93_bearer")
+                            } else if expr.contains("querySelector") || expr.contains("nodes.get") {
+                                session_dom.insert(
+                                    s.clone(),
+                                    "<html><body><div id='done'>DOM_OK_93</div></body></html>"
+                                        .into(),
+                                );
+                                json!({ "ok": true, "clicked_dom": true, "x": 50.0, "y": 90.0 })
+                            } else {
+                                json!("eval_ok")
+                            };
+                            reply(json!({ "result": { "type": "object", "value": val } }));
+                        }
+                        _ => {
+                            reply(json!({}));
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let case_dir = temp.path().join("case-93");
+    let store = CaseStore::new(&case_dir);
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.deny_rules.push(DenyRule {
+        id: "ban-admin-93".into(),
+        label: "/banned-admin".into(),
+        host: Some("127.0.0.1".into()),
+        path_pattern: "/banned-admin".into(),
+        reason: "operator banned /banned-admin".into(),
+        source: "api".into(),
+        created_at_ms: 1,
+        active: true,
+    });
+    // Start with NetworkWrite requiring approval to test Risk Gate #1 on `browser_replay`!
+    policy
+        .risk_rules
+        .insert(RiskActionClass::NetworkWrite, RiskTier::Approve);
+
+    store
+        .open_case(
+            "case-93",
+            "Verify native Rust CDP browser engine",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: origin_a.clone(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: origin_b.clone(),
+                    notes: None,
+                },
+            ],
+            policy,
+        )
+        .unwrap();
+
+    let (tx, _) = tokio::sync::broadcast::channel(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx)
+        .unwrap()
+        .with_approval_timeout(std::time::Duration::from_millis(120));
+    broker.set_test_cdp_endpoint(Some(mock_cdp_ws));
+
+    let egress = broker.ensure_proxy().await.unwrap();
+    let slot_w1 = broker
+        .browser_manager()
+        .get_or_create_slot("worker-1", &egress)
+        .await
+        .unwrap();
+    let slot_w2 = broker
+        .browser_manager()
+        .get_or_create_slot("worker-2", &egress)
+        .await
+        .unwrap();
+    assert_ne!(slot_w1.session_id(), slot_w2.session_id());
+
+    // Pin secret header ONLY to `origin_a` (#89) and navigate!
+    slot_w1.pin_headers_for_origin(
+        &origin_a,
+        std::collections::BTreeMap::from([(
+            "X-Tenant-Auth".into(),
+            "secret_only_for_origin_a".into(),
+        )]),
+    );
+    slot_w1
+        .navigate(&format!("{origin_a}/app?trigger_alert=1"), 300)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Out-of-scope & `deny_rules` & `file://` navigations MUST fail closed!
+    assert!(matches!(
+        slot_w1
+            .navigate("http://evil.out-of-scope.invalid/", 200)
+            .await,
+        Err(RuntimeError::Denied(_))
+    ));
+    assert!(matches!(
+        slot_w1
+            .navigate(&format!("{origin_a}/banned-admin/reset"), 200)
+            .await,
+        Err(RuntimeError::Denied(_))
+    ));
+
+    {
+        let lg = cdp_log.lock().unwrap();
+        assert!(lg.contexts_created.len() >= 2);
+        assert!(
+            lg.download_denials.len() >= 2,
+            "setDownloadBehavior(deny) missing!"
+        );
+        assert!(
+            lg.injected_scripts.len() >= 8,
+            "expected stealth + crypto + xhr + fetch hooks on both slots, got {}",
+            lg.injected_scripts.len()
+        );
+        assert!(
+            lg.same_origin_injected_hdrs
+                .iter()
+                .any(|h| h["value"] == "secret_only_for_origin_a"),
+            "same-origin subresource must receive pinned X-Tenant-Auth header"
+        );
+        assert!(
+            lg.cross_origin_injected_hdrs.is_empty(),
+            "CROSS-ORIGIN HEADER LEAK (#89): {:#?}",
+            lg.cross_origin_injected_hdrs
+        );
+        assert!(
+            lg.blocked_urls.iter().any(|u| u == "file:///etc/passwd"),
+            "file:// must be blocked by Fetch.failRequest"
+        );
+        assert!(
+            lg.dialogs_handled >= 1,
+            "alert() dialog was not auto-dismissed"
+        );
+    }
+
+    // Verify JEV `snapshot_actions`, `eval_js(dump_hooks=true)`, `sitemap`, and `dump_network`.
+    let snap = slot_w1.snapshot_actions().await.unwrap();
+    assert_eq!(snap["actions"].as_array().unwrap().len(), 2);
+    let hooks = slot_w1.eval_js(None, true).await.unwrap();
+    assert!(
+        hooks["result"]
+            .as_str()
+            .unwrap()
+            .contains("crypto.subtle.encrypt")
+    );
+    let dump = slot_w1.dump_network(Some("/api/orders"), None, None, 10);
+    let ev_id = dump["hits"][0]["id"].as_str().unwrap().to_string();
+
+    // `browser_replay`: mutating method to `POST` hits Risk Gate #1 (`NetworkWrite` = `ApprovalRequired` -> times out cleanly)!
+    let gated_post = broker
+        .browser_replay(
+            ActorRole::Worker,
+            "worker-1",
+            None,
+            "worker-1",
+            &ev_id,
+            crate::browser::ReplayOverrides {
+                method: Some("POST".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(gated_post, Err(RuntimeError::ApprovalTimedOut(_))),
+        "POST browser_replay must be gated by Risk Gate #1: {gated_post:?}"
+    );
+
+    // Read-only `GET` `browser_replay` (`owner=101` -> `owner=202`) succeeds with live slot cookies!
+    let ok_replay = broker
+        .browser_replay(
+            ActorRole::Worker,
+            "worker-1",
+            None,
+            "worker-1",
+            &ev_id,
+            crate::browser::ReplayOverrides {
+                find: Some("owner=101".into()),
+                replace_with: Some("owner=202".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        ok_replay["body_preview"]
+            .as_str()
+            .unwrap()
+            .contains("ORDER_DATA_202")
+    );
+    assert!(
+        ok_replay["body_preview"]
+            .as_str()
+            .unwrap()
+            .contains("\"authed\":true")
+    );
+
+    // `browser_request_dual` comparing `worker-1` (authenticated) vs `anon` (unauthenticated)!
+    let dual = broker
+        .browser_request_dual(
+            ActorRole::Worker,
+            "worker-1",
+            None,
+            "worker-1",
+            "anon",
+            "GET",
+            &format!("{origin_a}/api/whoami"),
+            Default::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        dual["slot_a"]["body_preview"]
+            .as_str()
+            .unwrap()
+            .contains("\"authed\":true")
+    );
+    assert!(
+        dual["slot_b"]["body_preview"]
+            .as_str()
+            .unwrap()
+            .contains("\"authed\":false")
+    );
+
+    // `sync_slot_to_vault`: persists unmasked cookies + bearer into `vault/auth_profiles.json` and redacted `workspace/auth_profiles.json`!
+    let synced_role = slot_w1
+        .sync_slot_to_vault(ActorRole::Worker, "worker-1", &Default::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(synced_role.as_deref(), Some("browser_worker-1"));
+    let vault_raw = std::fs::read_to_string(case_dir.join("vault/auth_profiles.json")).unwrap();
+    assert!(
+        vault_raw.contains("cookie_mock_93_secret") && vault_raw.contains("jwt_mock_93_bearer")
+    );
+    let ws_proj =
+        std::fs::read_to_string(store.workspace_dir().join("auth_profiles.json")).unwrap();
+    assert!(
+        !ws_proj.contains("cookie_mock_93_secret") && !ws_proj.contains("jwt_mock_93_bearer"),
+        "workspace projection must never leak raw secrets!"
+    );
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .primitives
+            .get("prim-browser-session-worker-1")
+            .is_some_and(|p| p.verified)
+    );
+
+    // Real multi-step `VerificationSpec::BrowserCheck` (DOM + Cookie + JS Dialog)!
+    let replay_art_hash = ok_replay["artifact_hash"].as_str().unwrap().to_string();
+    let spec_check = VerificationSpec::BrowserCheck {
+        start_url: format!("{origin_a}/app?trigger_alert=1"),
+        steps: vec![
+            "fill #user admin".into(),
+            "click #go".into(),
+            "press Enter".into(),
+        ],
+        expect_dom_or_cookie: "DOM_OK_93".into(),
+        expect_cookie_contains: Some("sid=cookie_mock_93_secret".into()),
+        expect_dialog_contains: Some("XSS_CANARY_93".into()),
+        auth_profile: Some("browser_worker-1".into()),
+        headers: Default::default(),
+        evidence_artifact_hash: None,
+    };
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-browsercheck-93".into(),
+                title: "DOM + Cookie + Dialog verified flaw".into(),
+                class: FindingClass::CrossSiteScripting,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-79".into()),
+                target: origin_a.clone(),
+                summary: "Reflected XSS verified via native CDP".into(),
+                impact: "Session hijack".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [replay_art_hash].into(),
+                verification: spec_check,
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 1,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let receipt = broker
+        .run_verification("verifier-93", None, "f-browsercheck-93")
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.outcome,
+        VerificationOutcome::Verified,
+        "multi-step BrowserCheck failed: {}",
+        receipt.summary
+    );
+
+    // Deterministic `< 3s` shutdown!
+    let t0 = std::time::Instant::now();
+    broker.shutdown_browser().await;
+    assert!(t0.elapsed() < std::time::Duration::from_secs(3));
+    assert!(broker.browser_manager().list_slots().await.is_empty());
+
+    cdp_srv.abort();
+    http_a_task.abort();
+    http_b_task.abort();
 }

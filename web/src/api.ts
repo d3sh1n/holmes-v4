@@ -14,9 +14,23 @@ import type {
   McpServerConfig,
   MindPalaceHit,
   ProviderConfig,
+  RiskCoverageResponse,
   SandboxMode,
   TargetSpec,
+  TrafficImportReport,
+  TrafficSearchParams,
+  TrafficSearchResult,
   WebIntelPolicy,
+  EvolutionManifest,
+  EvolutionSummaryResponse,
+  EvolutionTuning,
+  GlobalOperatorLanguage,
+  GlobalOperatorSpec,
+  TacticalPlaybookSpec,
+  BrowserInteractResponse,
+  BrowserRuntimeStatus,
+  BrowserScreenshotPayload,
+  BrowserSlotsResponse,
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "holmes_v4_token";
@@ -215,6 +229,45 @@ export const api = {
     request<EndpointCoverageView>(
       `/api/cases/${encodeURIComponent(id)}/endpoints${query ? `?${query}` : ""}`,
     ),
+
+  searchTraffic: (caseId: string, params?: TrafficSearchParams) => {
+    const qs = new URLSearchParams();
+    if (params) {
+      if (params.origin) qs.set("origin", params.origin);
+      if (params.path_template) qs.set("path_template", params.path_template);
+      if (params.method) qs.set("method", params.method);
+      if (params.status !== undefined) qs.set("status", String(params.status));
+      if (params.role) qs.set("role", params.role);
+      if (params.min_resp_len !== undefined) qs.set("min_resp_len", String(params.min_resp_len));
+      if (params.max_resp_len !== undefined) qs.set("max_resp_len", String(params.max_resp_len));
+      if (params.header_name) qs.set("header_name", params.header_name);
+      if (params.param_name) qs.set("param_name", params.param_name);
+      if (params.body_contains) qs.set("body_contains", params.body_contains);
+      if (params.on_wire !== undefined) qs.set("on_wire", params.on_wire ? "1" : "0");
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    }
+    const queryStr = qs.toString();
+    return request<TrafficSearchResult>(
+      `/api/cases/${encodeURIComponent(caseId)}/traffic${queryStr ? `?${queryStr}` : ""}`
+    );
+  },
+
+  importTraffic: (
+    caseId: string,
+    payload: { har: unknown; strict?: boolean; source_label?: string }
+  ) =>
+    request<TrafficImportReport>(`/api/cases/${encodeURIComponent(caseId)}/traffic/import`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getRiskCoverage: (caseId: string, origin?: string) => {
+    const qs = origin ? `?origin=${encodeURIComponent(origin)}` : "";
+    return request<RiskCoverageResponse>(
+      `/api/cases/${encodeURIComponent(caseId)}/risk-coverage${qs}`
+    );
+  },
 
   getArtifact: (caseId: string, hash: string) =>
     request<{ hash: string; byte_len?: number; content: string; truncated: boolean; envelope?: unknown }>(
@@ -576,6 +629,128 @@ export const api = {
     request<{ deleted: boolean }>(`/api/settings/mcp/${encodeURIComponent(serverName)}`, {
       method: "DELETE",
     }),
+
+  getEvolution: () => request<EvolutionSummaryResponse>("/api/evolution"),
+
+  saveEvolutionTuning: (tuning: EvolutionTuning) =>
+    request<{ ok: boolean; tuning: EvolutionTuning; manifest: EvolutionManifest }>(
+      "/api/evolution/tuning",
+      {
+        method: "PUT",
+        body: JSON.stringify(tuning),
+      }
+    ),
+
+  saveEvolutionPlaybook: (id: string, spec: Omit<TacticalPlaybookSpec, "id">) =>
+    request<{ ok: boolean; playbook: TacticalPlaybookSpec; manifest: EvolutionManifest }>(
+      `/api/evolution/playbooks/${encodeURIComponent(id)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(spec),
+      }
+    ),
+
+  createEvolutionOperator: (payload: {
+    id?: string;
+    nomination_id?: string;
+    language?: GlobalOperatorLanguage;
+    description: string;
+    enforced_action_class?: "local_analysis" | "network_read";
+    script?: string;
+    source_case_id?: string;
+  }) =>
+    request<{ ok: boolean; operator: GlobalOperatorSpec; manifest: EvolutionManifest }>(
+      "/api/evolution/operators",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  toggleEvolutionOperator: (id: string, enabled: boolean) =>
+    request<{ ok: boolean; operator: GlobalOperatorSpec; manifest: EvolutionManifest }>(
+      `/api/evolution/operators/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
+  snapshotEvolution: (note?: string) =>
+    request<{ ok: boolean; generation: string; manifest: EvolutionManifest }>(
+      "/api/evolution/snapshot",
+      {
+        method: "POST",
+        body: JSON.stringify(note ? { note } : {}),
+      }
+    ),
+
+  browserStatus: () => request<BrowserRuntimeStatus>("/api/browser/status"),
+
+  browserInstall: (payload?: {
+    mirror_base_url?: string;
+    expected_sha256?: string;
+    force?: boolean;
+  }) =>
+    request<BrowserRuntimeStatus>("/api/browser/install", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  listBrowserSlots: (caseId: string) =>
+    request<BrowserSlotsResponse>(
+      `/api/cases/${encodeURIComponent(caseId)}/browser/slots`
+    ),
+
+  captureBrowserSlotScreenshot: (
+    caseId: string,
+    slot: string,
+    autoCreate?: boolean
+  ) =>
+    request<BrowserScreenshotPayload>(
+      `/api/cases/${encodeURIComponent(caseId)}/browser/slots/${encodeURIComponent(slot)}/screenshot`,
+      {
+        method: "POST",
+        body: JSON.stringify(
+          typeof autoCreate === "boolean" ? { auto_create: autoCreate } : {}
+        ),
+      }
+    ),
+
+  interactBrowserSlot: (
+    caseId: string,
+    slot: string,
+    payload: {
+      action:
+        | "goto"
+        | "click_xy"
+        | "click"
+        | "fill"
+        | "type"
+        | "press"
+        | "reload"
+        | "close"
+        | "sync_vault";
+      url?: string;
+      x?: number;
+      y?: number;
+      selector?: string;
+      action_id?: string;
+      text?: string;
+      key?: string;
+      submit?: boolean;
+      auth_profile?: string;
+      wait_ms?: number;
+      capture_screenshot?: boolean;
+    }
+  ) =>
+    request<BrowserInteractResponse>(
+      `/api/cases/${encodeURIComponent(caseId)}/browser/slots/${encodeURIComponent(slot)}/interact`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
 };
 
 /** Subscribe to a Case's live SSE telemetry stream using fetch (supports Bearer auth header & auto-reconnect). */

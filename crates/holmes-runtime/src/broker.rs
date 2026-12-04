@@ -236,6 +236,10 @@ pub struct BlindJudgePacket {
     /// For `CommandPoC`: full PoC script source + `EgressProxy` wire exchanges observed during replay.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_poc_audit: Option<serde_json::Value>,
+    /// Calibrated or auto-clustered uniform fault baselines (`OriginResponseBaseline`, `#94` Item 9)
+    /// for the replay origin(s), plus count of distinct `Soft500`/`ServerError` paths on each origin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origin_fault_baselines: Vec<serde_json::Value>,
 }
 
 /// Pluggable Tier 2 narrative-blind semantic judge implemented by `holmes-agent` (`#88`).
@@ -258,8 +262,11 @@ pub struct RuntimeBroker {
     slot_cookies: Arc<Mutex<HashMap<String, BTreeMap<String, String>>>>,
     sms_real_phone_dispatches: Arc<Mutex<HashSet<String>>>,
     dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+    osint_circuit_breaker: Arc<Mutex<crate::dns::OsintCircuitBreaker>>,
+    traffic_index_lock: Arc<Mutex<()>>,
     fs_write_lock: Arc<Mutex<()>>,
     proxy: Arc<tokio::sync::Mutex<Option<EgressProxy>>>,
+    browser_manager: Arc<crate::browser::BrowserManager>,
     semantic_judge: Arc<std::sync::RwLock<Option<Arc<dyn SemanticTruthJudge>>>>,
     approval_timeout: Duration,
     /// `#90` outbound guard terms, rebuilt only when the Case data feeding them changes.
@@ -269,6 +276,11 @@ pub struct RuntimeBroker {
     /// `#90` in-flight `(searches, fetches)` reservations so concurrent Swarm Workers cannot
     /// overshoot `max_searches_per_case` / `max_fetches_per_case` while network I/O is pending.
     intel_inflight: Arc<Mutex<(u32, u32)>>,
+    /// `#83` Operator-curated platform evolution store (`<platform_root>/platform/evolution/`).
+    evolution_store: Arc<std::sync::RwLock<Option<holmes_kernel::PlatformEvolutionStore>>>,
+    /// `#83` Phase 0.2: disable `trace.jsonl` -> `trace.1.jsonl` overwrite rotation during
+    /// `eval-ablation` benchmark runs so long evaluation traces are 100% lossless.
+    disable_trace_rotation: Arc<std::sync::atomic::AtomicBool>,
     /// Compile-time test seams for the `#90` strict-public transport. They do not exist in
     /// release builds, so no runtime input can open a private-address or plain-HTTP path.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -299,6 +311,9 @@ impl RuntimeBroker {
             let _ = crate::vault::ensure_case_vault_synced(&store);
         }
         let persisted_sms = load_persisted_sms_dispatches(store.directory());
+        let discovered_evo =
+            holmes_kernel::PlatformEvolutionStore::discover_for_case_dir(store.directory());
+        let browser_manager = Arc::new(crate::browser::BrowserManager::new(store.clone()));
         Ok(Self {
             store,
             approvals,
@@ -309,13 +324,18 @@ impl RuntimeBroker {
             slot_cookies: Arc::new(Mutex::new(HashMap::new())),
             sms_real_phone_dispatches: Arc::new(Mutex::new(persisted_sms)),
             dns_overrides: Arc::new(Mutex::new(HashMap::new())),
+            osint_circuit_breaker: Arc::new(Mutex::new(crate::dns::OsintCircuitBreaker::default())),
+            traffic_index_lock: Arc::new(Mutex::new(())),
             fs_write_lock: Arc::new(Mutex::new(())),
             proxy: Arc::new(tokio::sync::Mutex::new(None)),
+            browser_manager,
             semantic_judge: Arc::new(std::sync::RwLock::new(None)),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             intel_guard_cache: Arc::new(Mutex::new(None)),
             web_fetch_cache: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             intel_inflight: Arc::new(Mutex::new((0, 0))),
+            evolution_store: Arc::new(std::sync::RwLock::new(discovered_evo)),
+            disable_trace_rotation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-hooks"))]
             web_intel_test_dns: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -342,6 +362,44 @@ impl RuntimeBroker {
         self
     }
 
+    pub fn set_evolution_store(&self, evo_store: Option<holmes_kernel::PlatformEvolutionStore>) {
+        if let Ok(mut g) = self.evolution_store.write() {
+            *g = evo_store;
+        }
+    }
+
+    pub fn with_evolution_store(
+        self,
+        evo_store: Option<holmes_kernel::PlatformEvolutionStore>,
+    ) -> Self {
+        self.set_evolution_store(evo_store);
+        self
+    }
+
+    pub fn evolution_store(&self) -> Option<holmes_kernel::PlatformEvolutionStore> {
+        if let Some(existing) = self.evolution_store.read().ok().and_then(|g| g.clone()) {
+            return Some(existing);
+        }
+        let discovered =
+            holmes_kernel::PlatformEvolutionStore::discover_for_case_dir(self.store.directory());
+        if discovered.is_some()
+            && let Ok(mut g) = self.evolution_store.write()
+        {
+            *g = discovered.clone();
+        }
+        discovered
+    }
+
+    pub fn set_disable_trace_rotation(&self, disable: bool) {
+        self.disable_trace_rotation
+            .store(disable, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn trace_rotation_disabled(&self) -> bool {
+        self.disable_trace_rotation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Inject deterministic hostname -> IP resolution overrides (used by loopback security tests).
     pub fn set_dns_override(&self, host: &str, ips: Vec<IpAddr>) {
         if let Ok(mut g) = self.dns_overrides.lock() {
@@ -350,6 +408,79 @@ impl RuntimeBroker {
                 ips,
             );
         }
+    }
+
+    pub(crate) fn dns_override_ips(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.dns_overrides.lock().ok().and_then(|g| {
+            g.get(&host.trim().trim_matches(['[', ']']).to_ascii_lowercase())
+                .cloned()
+        })
+    }
+
+    pub fn set_osint_circuit_cooldown_ms(&self, cooldown_ms: u64) {
+        if let Ok(mut g) = self.osint_circuit_breaker.lock() {
+            g.cooldown_ms = cooldown_ms;
+        }
+    }
+
+    pub fn reset_osint_circuit_breaker(&self) {
+        if let Ok(mut g) = self.osint_circuit_breaker.lock() {
+            g.hosts.clear();
+        }
+    }
+
+    pub fn osint_circuit_state(&self, host: &str) -> Option<(u32, u64)> {
+        self.osint_circuit_breaker
+            .lock()
+            .ok()
+            .and_then(|g| g.inspect(host))
+    }
+
+    pub(crate) fn check_osint_circuit_open(&self, host: &str) -> Option<(u32, u64)> {
+        self.osint_circuit_breaker
+            .lock()
+            .ok()
+            .and_then(|mut g| g.check_open(host, now_ms()))
+    }
+
+    pub(crate) fn record_osint_circuit_failure(&self, host: &str) -> (u32, u64) {
+        self.osint_circuit_breaker
+            .lock()
+            .map(|mut g| g.record_failure(host, now_ms()))
+            .unwrap_or((1, 0))
+    }
+
+    pub(crate) fn record_osint_circuit_success(&self, host: &str) {
+        if let Ok(mut g) = self.osint_circuit_breaker.lock() {
+            g.record_success(host);
+        }
+    }
+
+    pub(crate) fn traffic_index_lock(&self) -> &Arc<Mutex<()>> {
+        &self.traffic_index_lock
+    }
+
+    pub(crate) async fn enforce_osint_dns_risk_gate(
+        &self,
+        state: &CaseState,
+        exec_id: &str,
+        actor: ActorRole,
+        actor_id: &str,
+        target: Option<String>,
+        args_preview: &str,
+    ) -> Result<()> {
+        self.enforce_risk_gate(
+            state,
+            exec_id,
+            actor,
+            actor_id,
+            RiskActionClass::OsintQuery,
+            target,
+            args_preview,
+            args_preview,
+            actor == ActorRole::Verifier,
+        )
+        .await
     }
 
     pub(crate) fn intel_guard_cache(
@@ -595,10 +726,25 @@ impl RuntimeBroker {
     /// Shut down the Case `EgressProxy` listener and abort all active client/tunnel tasks
     /// (invoked on mission Stop and Case deletion so background tasks never recreate deleted ledgers).
     pub async fn shutdown_proxy(&self) {
+        self.browser_manager.shutdown().await;
         let mut guard = self.proxy.lock().await;
         if let Some(p) = guard.take() {
             p.shutdown();
         }
+    }
+
+    pub fn browser_manager(&self) -> &Arc<crate::browser::BrowserManager> {
+        &self.browser_manager
+    }
+
+    /// Deterministically tear down all Case browser contexts and child Chromium processes (`< 3s`).
+    pub async fn shutdown_browser(&self) {
+        self.browser_manager.shutdown().await;
+    }
+
+    /// Inject a loopback mock CDP WebSocket URL for deterministic unit/integration tests.
+    pub fn set_test_cdp_endpoint(&self, ws_url: Option<String>) {
+        self.browser_manager.set_test_cdp_endpoint(ws_url);
     }
 
     pub fn resolve_approval(
@@ -865,6 +1011,22 @@ impl RuntimeBroker {
             });
             return Err(RuntimeError::Denied(reason));
         }
+        let norm_cwd = req
+            .cwd
+            .as_deref()
+            .map(normalize_workspace_rel_path)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let (exec_cmd, exec_args) = normalize_shell_command_and_args(&req.command, &req.args);
+        let effective_action_class = reclassify_shell_action_class(
+            actor,
+            req.action_class,
+            self.store.workspace_dir().as_path(),
+            norm_cwd.as_deref(),
+            &exec_cmd,
+            &exec_args,
+            req.stdin.as_deref(),
+        );
         // Operator bans: stop a banned path typed straight into a command (best effort for
         // free-form shell; proxy-honouring tools are additionally covered by `EgressProxy`).
         let gate_result = match state.policy.deny_rule_mentioned_in(&full_command_text) {
@@ -875,7 +1037,7 @@ impl RuntimeBroker {
                     &exec_id,
                     actor,
                     actor_id,
-                    req.action_class,
+                    effective_action_class,
                     req.target.clone(),
                     &args_preview,
                     &args_preview,
@@ -958,13 +1120,6 @@ impl RuntimeBroker {
             args_preview: args_preview.clone(),
         });
 
-        let norm_cwd = req
-            .cwd
-            .as_deref()
-            .map(normalize_workspace_rel_path)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let (exec_cmd, exec_args) = normalize_shell_command_and_args(&req.command, &req.args);
         let mut cmd_spec = CommandSpec {
             command: exec_cmd,
             args: exec_args,
@@ -1352,6 +1507,45 @@ impl RuntimeBroker {
 
         let is_loopback_literal =
             matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+
+        // #94 Item 2: External OSINT Host Transport Circuit Breaker — fail fast (< 5ms, 0 sockets)
+        // when an external passive OSINT host has repeatedly timed out / reset.
+        if !in_scope && is_osint && !is_loopback_literal {
+            if let Some((failures, remaining_ms)) = self.check_osint_circuit_open(&host) {
+                let msg = format!(
+                    "OSINT host '{host}' is temporarily circuit-broken after {failures} consecutive transport timeouts/resets (cooldown remaining: {remaining_ms}ms); use native `dns_lookup` or reachable OSINT alternatives instead of retrying '{host}'"
+                );
+                let now = now_ms();
+                let endpoint = transport_error_observation(
+                    &exec_id,
+                    &method_upper,
+                    &parsed,
+                    req.auth_role.as_deref(),
+                    req.body.as_deref(),
+                    req.intent_id.clone(),
+                    actor,
+                );
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "http_request".into(),
+                    target: Some(host),
+                    args_preview: pattern_key,
+                    status: ExecutionStatus::Failed,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now,
+                    finished_at_ms: Some(now),
+                    intent_id: req.intent_id,
+                    error: Some(msg.clone()),
+                    endpoint,
+                    intel_usage: None,
+                });
+                return Err(RuntimeError::Http(msg));
+            }
+        }
+
         let up_proxy_opt = if is_loopback_literal {
             None
         } else {
@@ -1400,6 +1594,9 @@ impl RuntimeBroker {
                 return Err(err);
             }
             Err(err) => {
+                if !in_scope && is_osint && !is_loopback_literal {
+                    self.record_osint_circuit_failure(&host);
+                }
                 let endpoint = transport_error_observation(
                     &exec_id,
                     &method_upper,
@@ -1521,7 +1718,7 @@ impl RuntimeBroker {
                         .connect_timeout(Duration::from_secs(15))
                         .timeout(Duration::from_secs(30))
                         .build()
-                        .map_err(RuntimeError::Http)?
+                        .map_err(RuntimeError::from)?
                 } else {
                     pc.clone()
                 }
@@ -1541,7 +1738,7 @@ impl RuntimeBroker {
                     .connect_timeout(Duration::from_secs(15))
                     .timeout(Duration::from_secs(30))
                     .build()
-                    .map_err(RuntimeError::Http)?
+                    .map_err(RuntimeError::from)?
             };
 
             let mut builder = hop_client.request(current_method.clone(), current_url.as_str());
@@ -1556,8 +1753,17 @@ impl RuntimeBroker {
             }
 
             let resp = match builder.send().await {
-                Ok(r) => r,
+                Ok(r) => {
+                    if !in_scope && is_osint && !cur_is_loopback {
+                        self.record_osint_circuit_success(&cur_host_str);
+                    }
+                    r
+                }
                 Err(e) => {
+                    if !in_scope && is_osint && !cur_is_loopback {
+                        self.record_osint_circuit_failure(&cur_host_str);
+                    }
+                    let err_msg = e.to_string();
                     let endpoint = transport_error_observation(
                         &exec_id,
                         current_method.as_str(),
@@ -1580,11 +1786,11 @@ impl RuntimeBroker {
                         started_at_ms,
                         finished_at_ms: Some(now_ms()),
                         intent_id: req.intent_id,
-                        error: Some(e.to_string()),
+                        error: Some(err_msg.clone()),
                         endpoint,
                         intel_usage: None,
                     });
-                    return Err(RuntimeError::Http(e));
+                    return Err(RuntimeError::Http(err_msg));
                 }
             };
             let status_code = resp.status().as_u16();
@@ -1894,7 +2100,7 @@ impl RuntimeBroker {
                             endpoint,
                             intel_usage: None,
                         });
-                        return Err(RuntimeError::Http(e));
+                        return Err(RuntimeError::Http(e.to_string()));
                     }
                 };
             let redir = if (300..400).contains(&status_code) {
@@ -1931,8 +2137,11 @@ impl RuntimeBroker {
                     .unwrap_or("unknown")
             )
         } else {
+            let clean_bytes = resp_bytes
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(&resp_bytes);
             String::from_utf8_lossy(
-                &resp_bytes[..resp_bytes.len().min(MAX_JS_BUNDLE_CAPTURE_BYTES)],
+                &clean_bytes[..clean_bytes.len().min(MAX_JS_BUNDLE_CAPTURE_BYTES)],
             )
             .into_owned()
         };
@@ -2020,6 +2229,7 @@ impl RuntimeBroker {
             endpoint,
             intel_usage: None,
         })?;
+        let _ = self.sync_traffic_index();
 
         let _ = self.events.send(RuntimeEvent::TrafficCaptured {
             case_id: updated.case_id.clone(),
@@ -2085,35 +2295,105 @@ impl RuntimeBroker {
         }
         let state = self.ensure_runnable(actor)?;
 
-        // Fail fast on anything a batch must not do, before the first packet leaves.
+        // #94 Item 3: Partition items individually instead of aborting valid siblings when a
+        // subset hits Scope, operator bans, Origin-Pinning, or RiskTier::Approve / RiskTier::Deny.
         let mut seen = BTreeSet::new();
         let mut planned = Vec::new();
-        for (index, (label, item)) in items.into_iter().enumerate() {
-            let parsed = Url::parse(&item.url).map_err(|e| {
-                RuntimeError::Denied(format!(
-                    "http_batch request #{index}: invalid URL '{}': {e}",
-                    item.url
-                ))
-            })?;
+        let mut partitioned_outcomes: Vec<HttpBatchItemOutcome> = Vec::new();
+        let mut first_reject_err: Option<RuntimeError> = None;
+        for (index, (label, mut item)) in items.into_iter().enumerate() {
+            if item.method.trim().is_empty() {
+                item.method = "GET".to_string();
+            }
+            let method_upper = item.method.trim().to_ascii_uppercase();
+            item.method = method_upper.clone();
+            let role = endpoint_role(item.auth_role.as_deref(), actor);
+
+            let parsed = match Url::parse(&item.url) {
+                Ok(u) => u,
+                Err(e) => {
+                    let reason = format!(
+                        "http_batch request #{index}: invalid URL '{}': {e}",
+                        item.url
+                    );
+                    first_reject_err.get_or_insert_with(|| RuntimeError::Denied(reason.clone()));
+                    partitioned_outcomes.push(HttpBatchItemOutcome {
+                        index,
+                        label,
+                        method: method_upper,
+                        url: item.url,
+                        role,
+                        status: None,
+                        signal: EndpointSignal::Denied,
+                        body_len: 0,
+                        artifact_hash: None,
+                        execution_id: None,
+                        error: Some(reason),
+                    });
+                    continue;
+                }
+            };
             if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(RuntimeError::Denied(format!(
-                    "http_batch request #{index}: only http/https URLs are supported"
-                )));
+                let reason =
+                    format!("http_batch request #{index}: only http/https URLs are supported");
+                first_reject_err.get_or_insert_with(|| RuntimeError::Denied(reason.clone()));
+                partitioned_outcomes.push(HttpBatchItemOutcome {
+                    index,
+                    label,
+                    method: method_upper,
+                    url: item.url,
+                    role,
+                    status: None,
+                    signal: EndpointSignal::Denied,
+                    body_len: 0,
+                    artifact_hash: None,
+                    execution_id: None,
+                    error: Some(reason),
+                });
+                continue;
             }
             let Some(host) = parsed.host_str() else {
-                return Err(RuntimeError::Denied(format!(
-                    "http_batch request #{index}: URL is missing host"
-                )));
+                let reason = format!("http_batch request #{index}: URL is missing host");
+                first_reject_err.get_or_insert_with(|| RuntimeError::Denied(reason.clone()));
+                partitioned_outcomes.push(HttpBatchItemOutcome {
+                    index,
+                    label,
+                    method: method_upper,
+                    url: item.url,
+                    role,
+                    status: None,
+                    signal: EndpointSignal::Denied,
+                    body_len: 0,
+                    artifact_hash: None,
+                    execution_id: None,
+                    error: Some(reason),
+                });
+                continue;
             };
-            let method_upper = item.method.to_ascii_uppercase();
-            Method::from_bytes(method_upper.as_bytes()).map_err(|_| {
-                RuntimeError::Denied(format!(
+            if Method::from_bytes(method_upper.as_bytes()).is_err() {
+                let reason = format!(
                     "http_batch request #{index}: invalid HTTP method '{}'",
                     item.method
-                ))
-            })?;
+                );
+                first_reject_err.get_or_insert_with(|| RuntimeError::Denied(reason.clone()));
+                partitioned_outcomes.push(HttpBatchItemOutcome {
+                    index,
+                    label,
+                    method: method_upper,
+                    url: item.url,
+                    role,
+                    status: None,
+                    signal: EndpointSignal::Denied,
+                    body_len: 0,
+                    artifact_hash: None,
+                    execution_id: None,
+                    error: Some(reason),
+                });
+                continue;
+            }
             if let Some(rule) = state.policy.denied_by(host, parsed.path()) {
                 let err = operator_ban_error(rule);
+                let reason = err.to_string();
                 let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
                 let endpoint = denied_observation(
                     &denied_id,
@@ -2125,7 +2405,7 @@ impl RuntimeBroker {
                     actor,
                 );
                 let _ = self.store.record_execution(ExecutionRecord {
-                    id: denied_id,
+                    id: denied_id.clone(),
                     actor,
                     actor_id: actor_id.to_string(),
                     tool: "http_batch".into(),
@@ -2137,11 +2417,25 @@ impl RuntimeBroker {
                     started_at_ms: now_ms(),
                     finished_at_ms: Some(now_ms()),
                     intent_id: item.intent_id,
-                    error: Some(err.to_string()),
+                    error: Some(reason.clone()),
                     endpoint,
                     intel_usage: None,
                 });
-                return Err(err);
+                first_reject_err.get_or_insert(err);
+                partitioned_outcomes.push(HttpBatchItemOutcome {
+                    index,
+                    label,
+                    method: method_upper,
+                    url: item.url,
+                    role,
+                    status: None,
+                    signal: EndpointSignal::Denied,
+                    body_len: 0,
+                    artifact_hash: None,
+                    execution_id: Some(denied_id),
+                    error: Some(reason),
+                });
+                continue;
             }
             let (_in_scope, _is_osint, _is_sms, class) = classify_http_action(
                 &state,
@@ -2153,31 +2447,77 @@ impl RuntimeBroker {
             );
             if let Some(ref auth_role) = item.auth_role {
                 let mut probe_hdrs = BTreeMap::new();
-                self.inject_optional_vault_role_headers_for_url(
+                if let Err(e) = self.inject_optional_vault_role_headers_for_url(
                     auth_role,
                     parsed.as_str(),
                     &state,
                     &mut probe_hdrs,
-                )
-                .map_err(|e| {
-                    RuntimeError::Denied(format!(
-                        "http_batch request #{index} ({method_upper} {}): {e}; nothing in the batch was sent",
+                ) {
+                    let reason = format!(
+                        "http_batch request #{index} ({method_upper} {}): {e}",
                         parsed.as_str()
-                    ))
-                })?;
+                    );
+                    first_reject_err.get_or_insert_with(|| RuntimeError::Denied(reason.clone()));
+                    partitioned_outcomes.push(HttpBatchItemOutcome {
+                        index,
+                        label,
+                        method: method_upper,
+                        url: item.url,
+                        role,
+                        status: None,
+                        signal: EndpointSignal::Denied,
+                        body_len: 0,
+                        artifact_hash: None,
+                        execution_id: None,
+                        error: Some(reason),
+                    });
+                    continue;
+                }
             }
             let pattern_key = format!("{method_upper} {}", parsed.as_str());
             match state.evaluate_risk(class, Some(&pattern_key)) {
                 RiskTier::Auto => {}
                 RiskTier::Deny => {
-                    return Err(RuntimeError::Denied(format!(
-                        "http_batch request #{index} ({pattern_key}) is denied by BoundaryPolicy; nothing in the batch was sent"
-                    )));
+                    let reason = format!(
+                        "http_batch request #{index} ({pattern_key}) is denied by BoundaryPolicy"
+                    );
+                    first_reject_err.get_or_insert_with(|| RuntimeError::Denied(reason.clone()));
+                    partitioned_outcomes.push(HttpBatchItemOutcome {
+                        index,
+                        label,
+                        method: method_upper,
+                        url: item.url,
+                        role,
+                        status: None,
+                        signal: EndpointSignal::Denied,
+                        body_len: 0,
+                        artifact_hash: None,
+                        execution_id: None,
+                        error: Some(reason),
+                    });
+                    continue;
                 }
                 RiskTier::Approve => {
-                    return Err(RuntimeError::Denied(format!(
-                        "http_batch request #{index} ({pattern_key}) needs interactive approval and a batch never waits on approvals; send that request on its own via http_request. Nothing in the batch was sent"
-                    )));
+                    let reason = format!(
+                        "request #{index} ({pattern_key}) requires interactive approval; submit individually via http_request"
+                    );
+                    first_reject_err.get_or_insert_with(|| {
+                        RuntimeError::Denied(format!("http_batch {reason}"))
+                    });
+                    partitioned_outcomes.push(HttpBatchItemOutcome {
+                        index,
+                        label,
+                        method: method_upper,
+                        url: item.url,
+                        role,
+                        status: None,
+                        signal: EndpointSignal::NeedsApproval,
+                        body_len: 0,
+                        artifact_hash: None,
+                        execution_id: None,
+                        error: Some(reason),
+                    });
+                    continue;
                 }
             }
             let dedup_key = format!(
@@ -2190,6 +2530,9 @@ impl RuntimeBroker {
             planned.push((index, label, item, method_upper));
         }
         if planned.is_empty() {
+            if let Some(err) = first_reject_err {
+                return Err(err);
+            }
             return Err(RuntimeError::Denied(
                 "http_batch: every request was a duplicate".into(),
             ));
@@ -2202,7 +2545,7 @@ impl RuntimeBroker {
         let total = planned.len();
         let mut queue = planned.into_iter();
         let mut in_flight = FuturesUnordered::new();
-        let mut outcomes = Vec::new();
+        let mut executed_outcomes = Vec::new();
         let mut stopped_early: Option<String> = None;
         loop {
             while stopped_early.is_none()
@@ -2257,14 +2600,17 @@ impl RuntimeBroker {
                 stopped_early = Some(format!(
                     "request #{index} hit a WAF / rate-limit response (status {:?}); the remaining {} request(s) were not sent",
                     outcome.status,
-                    total - outcomes.len() - 1 - in_flight.len()
+                    total - executed_outcomes.len() - 1 - in_flight.len()
                 ));
             }
-            outcomes.push(outcome);
+            executed_outcomes.push(outcome);
         }
+        let sent = executed_outcomes.len();
+        let mut outcomes = partitioned_outcomes;
+        outcomes.extend(executed_outcomes);
         outcomes.sort_by_key(|o| o.index);
         Ok(HttpBatchResponse {
-            sent: outcomes.len(),
+            sent,
             outcomes,
             stopped_early,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -3050,6 +3396,347 @@ impl RuntimeBroker {
         .await
     }
 
+    /// Execute an Operator-audited read-only global operator (`#83` Layer 1):
+    /// - Rejects any caller-supplied `stdin` parameter (`Denied`).
+    /// - Respects `web_intel_exec_gate_reason_for`.
+    /// - Reads `operators/scripts/<id>.{py|sh}` ONCE into memory via `O_NOFOLLOW`, verifies
+    ///   `blake3::hash(&bytes) == spec.blake3_hash` (`Denied` on even 1-byte tamper before spawning!),
+    ///   and feeds `CommandSpec.stdin = Some(bytes)` to `python3 - <args>` or `bash -s -- <args>`
+    ///   inside `LocalWorkspace` or `Docker` (`docker run -i`) under `spec.enforced_action_class`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_global_operator(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        operator_id: &str,
+        extra_args: Vec<String>,
+        caller_stdin: Option<String>,
+        timeout_secs: u64,
+        target: Option<String>,
+        intent_id: Option<String>,
+    ) -> Result<ShellExecResponse> {
+        let state = self.ensure_runnable(actor)?;
+        let exec_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let args_preview = format!("global_operator:{operator_id} {}", extra_args.join(" "))
+            .trim()
+            .chars()
+            .take(400)
+            .collect::<String>();
+
+        if caller_stdin.is_some() {
+            let reason = "`run_global_operator` forbids caller-supplied `stdin`; stdin is strictly reserved for BLAKE3-verified operator script delivery".to_string();
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: exec_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "run_global_operator".into(),
+                target,
+                args_preview,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id,
+                error: Some(reason.clone()),
+                endpoint: None,
+                intel_usage: None,
+            });
+            return Err(RuntimeError::Denied(reason));
+        }
+
+        if let Some(reason) =
+            self.web_intel_exec_gate_reason_for(&state, actor, actor_id, intent_id.as_deref())
+        {
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: exec_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "run_global_operator".into(),
+                target,
+                args_preview,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id,
+                error: Some(reason.clone()),
+                endpoint: None,
+                intel_usage: None,
+            });
+            return Err(RuntimeError::Denied(reason));
+        }
+
+        let Some(evo_store) = self.evolution_store() else {
+            let reason = "platform evolution store is not configured".to_string();
+            return Err(RuntimeError::Denied(reason));
+        };
+
+        let (spec, verified_script_bytes) =
+            match evo_store.read_verified_operator_script(operator_id) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let reason = err.to_string();
+                    let _ = self.store.record_execution(ExecutionRecord {
+                        id: exec_id,
+                        actor,
+                        actor_id: actor_id.to_string(),
+                        tool: "run_global_operator".into(),
+                        target,
+                        args_preview,
+                        status: ExecutionStatus::Denied,
+                        exit_code: None,
+                        artifact_hashes: BTreeSet::new(),
+                        started_at_ms: now_ms(),
+                        finished_at_ms: Some(now_ms()),
+                        intent_id,
+                        error: Some(reason.clone()),
+                        endpoint: None,
+                        intel_usage: None,
+                    });
+                    return Err(RuntimeError::Denied(reason));
+                }
+            };
+
+        let gate_result = match state.policy.deny_rule_mentioned_in(&args_preview) {
+            Some(rule) => Err(operator_ban_error(rule)),
+            None => {
+                self.enforce_risk_gate(
+                    &state,
+                    &exec_id,
+                    actor,
+                    actor_id,
+                    spec.enforced_action_class,
+                    target.clone(),
+                    &args_preview,
+                    &args_preview,
+                    false,
+                )
+                .await
+            }
+        };
+        if let Err(err) = gate_result {
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: exec_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "run_global_operator".into(),
+                target,
+                args_preview,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id,
+                error: Some(err.to_string()),
+                endpoint: None,
+                intel_usage: None,
+            });
+            return Err(err);
+        }
+
+        let state = match self.ensure_runnable(actor).and_then(|fresh| {
+            if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&args_preview) {
+                Err(operator_ban_error(rule))
+            } else if let Some(reason) =
+                self.web_intel_exec_gate_reason_for(&fresh, actor, actor_id, intent_id.as_deref())
+            {
+                Err(RuntimeError::Denied(reason))
+            } else {
+                Ok(fresh)
+            }
+        }) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "run_global_operator".into(),
+                    target,
+                    args_preview,
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now_ms(),
+                    finished_at_ms: Some(now_ms()),
+                    intent_id,
+                    error: Some(err.to_string()),
+                    endpoint: None,
+                    intel_usage: None,
+                });
+                return Err(err);
+            }
+        };
+
+        let _ = self.ensure_vault_synced();
+        let started_at_ms = now_ms();
+        let _ = self.events.send(RuntimeEvent::ExecutionStarted {
+            case_id: state.case_id.clone(),
+            execution_id: exec_id.clone(),
+            actor_id: actor_id.to_string(),
+            tool: "run_global_operator".into(),
+            target: target.clone(),
+            args_preview: args_preview.clone(),
+        });
+
+        let (exec_cmd, mut exec_args) = match spec.language {
+            holmes_kernel::GlobalOperatorLanguage::Python => {
+                ("python3".to_string(), vec!["-".to_string()])
+            }
+            holmes_kernel::GlobalOperatorLanguage::Bash => {
+                ("bash".to_string(), vec!["-s".to_string(), "--".to_string()])
+            }
+        };
+        exec_args.extend(extra_args.clone());
+
+        let mut cmd_spec = CommandSpec {
+            command: exec_cmd,
+            args: exec_args,
+            cwd: None,
+            env: BTreeMap::new(),
+            stdin: Some(verified_script_bytes),
+            timeout_secs: timeout_secs.clamp(5, 300),
+        };
+        let receipts_rel = intent_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+            .map(intent_receipts_rel_path);
+        let receipts_path = receipts_rel
+            .as_deref()
+            .map(|rel| self.store.workspace_dir().join(rel));
+        if let Some(rel) = &receipts_rel {
+            let env_receipts_path = match &state.policy.sandbox {
+                SandboxMode::LocalWorkspace => self
+                    .store
+                    .workspace_dir()
+                    .join(rel)
+                    .to_string_lossy()
+                    .into_owned(),
+                SandboxMode::Docker { .. } => format!("/workspace/{rel}"),
+            };
+            cmd_spec
+                .env
+                .entry(SCRIPT_RECEIPTS_ENV.to_string())
+                .or_insert(env_receipts_path);
+        }
+        let receipts_before = receipts_path
+            .as_deref()
+            .and_then(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+
+        let proxy_full = self.proxy_full_info().await;
+        let upstream_proxy = Self::effective_upstream_proxy_checked(&state)?;
+        let output = match &state.policy.sandbox {
+            SandboxMode::LocalWorkspace => {
+                LocalWorkspaceSandbox::new(self.store.workspace_dir())
+                    .run(
+                        &cmd_spec,
+                        proxy_full.as_ref().map(|(u, _, _)| u.as_str()),
+                        upstream_proxy.as_deref(),
+                    )
+                    .await?
+            }
+            SandboxMode::Docker {
+                image,
+                network_enabled,
+            } => {
+                let targets: Vec<TargetSpec> = state.targets.values().cloned().collect();
+                let p_port = proxy_full.as_ref().map(|(_, port, _)| *port);
+                let p_tok = proxy_full.as_ref().and_then(|(_, _, tok)| tok.as_deref());
+                DockerSandbox::new(
+                    &state.case_id,
+                    self.store.workspace_dir(),
+                    image,
+                    *network_enabled,
+                )
+                .run(
+                    &exec_id,
+                    &cmd_spec,
+                    &targets,
+                    p_port,
+                    p_tok,
+                    upstream_proxy.as_deref(),
+                )
+                .await?
+            }
+        };
+
+        let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        let envelope = serde_json::json!({
+            "global_operator": spec.id,
+            "blake3_hash": spec.blake3_hash,
+            "args": extra_args,
+            "exit_code": output.exit_code,
+            "timed_out": output.timed_out,
+            "duration_ms": output.duration_ms,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+        });
+        let art_bytes = serde_json::to_vec_pretty(&envelope)?;
+        let receipts_harvested = match (receipts_path.as_deref(), intent_id.as_deref()) {
+            (Some(path), Some(iid)) => {
+                self.harvest_script_receipts(actor, actor_id, &state, iid, path, receipts_before)
+            }
+            _ => 0,
+        };
+        let meta = self.store.store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.shell+json",
+            format!("global_operator: {}", spec.id),
+            &art_bytes,
+        )?;
+        let status = if output.timed_out || output.exit_code != Some(0) {
+            ExecutionStatus::Failed
+        } else {
+            ExecutionStatus::Succeeded
+        };
+        let updated = self.store.record_execution(ExecutionRecord {
+            id: exec_id.clone(),
+            actor,
+            actor_id: actor_id.to_string(),
+            tool: "run_global_operator".into(),
+            target,
+            args_preview,
+            status,
+            exit_code: output.exit_code,
+            artifact_hashes: [meta.hash.clone()].into(),
+            started_at_ms,
+            finished_at_ms: Some(now_ms()),
+            intent_id,
+            error: output.timed_out.then(|| "command timed out".to_string()),
+            endpoint: None,
+            intel_usage: None,
+        })?;
+        let _ = self.events.send(RuntimeEvent::ExecutionFinished {
+            case_id: updated.case_id.clone(),
+            execution_id: exec_id.clone(),
+            status,
+            exit_code: output.exit_code,
+            artifact_hashes: vec![meta.hash.clone()],
+            duration_ms: output.duration_ms,
+        });
+        let _ = self.events.send(RuntimeEvent::CaseUpdated {
+            case_id: updated.case_id.clone(),
+            revision: updated.revision,
+        });
+        Ok(ShellExecResponse {
+            execution_id: exec_id,
+            exit_code: output.exit_code,
+            timed_out: output.timed_out,
+            stdout_preview: stdout_text.chars().take(8_000).collect(),
+            stderr_preview: stderr_text.chars().take(4_000).collect(),
+            artifact_hash: meta.hash,
+            duration_ms: output.duration_ms,
+            receipts_harvested,
+        })
+    }
+
     // -----------------------------------------------------------------------
     // 5. Truth Gate #2: Multi-Domain Independent Verification Runner
     // -----------------------------------------------------------------------
@@ -3371,6 +4058,29 @@ impl RuntimeBroker {
                     || expect_header_contains
                         .as_deref()
                         .is_some_and(|s| !s.trim().is_empty());
+
+                // #94 Item 9: Tier-1 Deterministic OriginResponseBaseline Guard — falsify 5xx
+                // positive replays that match the target origin's uniform application fault baseline.
+                if pos.status >= 500 && is_origin_baseline_guarded_class(finding.class) {
+                    let cur_state = self.store.read_arc().unwrap_or_else(|_| Arc::clone(&state));
+                    if let Some(sig) = match_origin_fault_baseline(
+                        &cur_state,
+                        url,
+                        pos.status,
+                        pos.body_len,
+                        &pos_full_body,
+                    ) {
+                        ok = false;
+                        notes.push(format!(
+                            "falsified by OriginResponseBaseline guard: positive replay status={} len={} matches target origin '{}' uniform fault template (fingerprint='{}', sample_paths={}) across multiple routes rather than endpoint-specific data/authorization bypass",
+                            pos.status,
+                            pos.body_len,
+                            sig.origin,
+                            sig.body_fingerprint,
+                            sig.sample_paths.len()
+                        ));
+                    }
+                }
                 let is_empty_2xx_with_neg = (pos.status == 204
                     || ((200..300).contains(&pos.status) && pos.body_len == 0))
                     && negative_control_url
@@ -4038,8 +4748,10 @@ impl RuntimeBroker {
                 let cmd_lc = command.trim().to_ascii_lowercase();
                 let full_inline = collect_command_and_referenced_scripts(
                     self.store.workspace_dir().as_path(),
+                    None,
                     command,
                     args,
+                    None,
                 );
                 let observed_proxy_wire = self.store.read_arc().ok().is_some_and(|after| {
                     after.executions.values().any(|ex| {
@@ -4311,7 +5023,10 @@ impl RuntimeBroker {
 
             VerificationSpec::BrowserCheck {
                 start_url,
+                steps,
                 expect_dom_or_cookie,
+                expect_cookie_contains,
+                expect_dialog_contains,
                 auth_profile,
                 headers,
                 ..
@@ -4342,38 +5057,19 @@ impl RuntimeBroker {
                     },
                 };
                 match self
-                    .browser_render_with_headers(
-                        ActorRole::Verifier,
+                    .execute_browser_check_verification(
+                        &state,
                         verifier_id,
                         start_url,
-                        3500,
+                        steps,
+                        expect_dom_or_cookie,
+                        expect_cookie_contains.as_deref(),
+                        expect_dialog_contains.as_deref(),
                         &merged_headers,
                     )
                     .await
                 {
-                    Ok(dom_res) => {
-                        let full_dom = self
-                            .load_captured_json_str(&dom_res.artifact_hash, "/rendered_dom")
-                            .unwrap_or_else(|| dom_res.body_preview.clone());
-                        let matched = full_dom.contains(expect_dom_or_cookie);
-                        let verdict = if matched {
-                            VerificationOutcome::Verified
-                        } else {
-                            VerificationOutcome::Falsified
-                        };
-                        (
-                            verdict,
-                            format!(
-                                "headless browser DOM check matched={matched} ({} bytes)",
-                                dom_res.body_len
-                            ),
-                            serde_json::json!({
-                                "kind": "browser_check",
-                                "matched": matched,
-                                "artifact": dom_res.artifact_hash,
-                            }),
-                        )
-                    }
+                    Ok(res_tuple) => res_tuple,
                     Err(RuntimeError::Sandbox(msg))
                         if msg.contains("no headless browser binary") =>
                     {
@@ -4994,7 +5690,7 @@ impl RuntimeBroker {
         }
         let has_up = Self::effective_upstream_proxy_checked(&state)?.is_some();
         let target_port = port.unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
-        let _ = resolve_and_validate_target_addrs(
+        let initial_addrs = resolve_and_validate_target_addrs(
             &state,
             &host,
             target_port,
@@ -5028,48 +5724,6 @@ impl RuntimeBroker {
             )));
         }
 
-        // Resolve browser binary strictly under `<platform_root>` (parent of `<root>/cases/<case>/workspace`),
-        // NEVER under the agent-writable `workspace_dir` (#30)!
-        let platform_root = self.store.directory().parent().map(Path::to_path_buf);
-        let Some(chrome_bin) = locate_headless_browser_binary(platform_root.as_deref()) else {
-            return Err(RuntimeError::Sandbox(
-                "no headless browser binary (Chrome/Chromium/Brave/Edge) installed on host".into(),
-            ));
-        };
-
-        // Route headless Chrome through the Case `EgressProxy` (`<-loopback>` disables Chrome's
-        // default loopback/link-local bypass) so every redirect hop and subresource is Scope-,
-        // DNS-IP-, and operator-ban-checked (#29).
-        let egress_proxy_url = self.ensure_proxy().await?;
-
-        let started_at_ms = now_ms();
-        let started_inst = Instant::now();
-        let budget = wait_ms.clamp(500, 12_000);
-        let profile_dir = std::env::temp_dir().join(format!(
-            "holmes-headless-{}",
-            &Uuid::new_v4().simple().to_string()[..10]
-        ));
-        let _ = fs::create_dir_all(&profile_dir);
-
-        let no_sandbox_opted_in = std::env::var("HOLMES_CHROME_NO_SANDBOX")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            })
-            || {
-                #[cfg(unix)]
-                {
-                    unsafe { libc::geteuid() == 0 }
-                }
-                #[cfg(not(unix))]
-                {
-                    false
-                }
-            };
-
-        let mut effective_proxy_url = egress_proxy_url.clone();
-        let mut auth_forwarder_task: Option<tokio::task::JoinHandle<()>> = None;
-        let mut auth_ext_dir: Option<std::path::PathBuf> = None;
         let sanitized_extra: BTreeMap<String, String> = extra_headers
             .iter()
             .filter_map(|(k, v)| {
@@ -5084,103 +5738,102 @@ impl RuntimeBroker {
                 (!ck.trim().is_empty() && !cv.trim().is_empty()).then_some((ck, cv))
             })
             .collect();
-        if !sanitized_extra.is_empty() {
-            if let Ok((fwd_url, handle)) = spawn_ephemeral_origin_header_proxy(
-                &parsed,
-                sanitized_extra.clone(),
-                &egress_proxy_url,
-            )
-            .await
-            {
-                effective_proxy_url = fwd_url;
-                auth_forwarder_task = Some(handle);
-            }
-            if parsed.scheme() == "https"
-                && let Ok(ext_path) =
-                    write_ephemeral_mv3_header_extension(&profile_dir, &parsed, &sanitized_extra)
-            {
-                auth_ext_dir = Some(ext_path);
-            }
-        }
 
-        let mut cmd = tokio::process::Command::new(&chrome_bin);
-        cmd.env_clear()
-            .env(
-                "PATH",
-                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
-            )
-            .env("HOME", &profile_dir)
-            .env("TMPDIR", &profile_dir)
-            .env("LANG", "C.UTF-8")
-            .kill_on_drop(true);
-        if let Ok(disp) = std::env::var("DISPLAY") {
-            cmd.env("DISPLAY", disp);
-        }
-        cmd.args([
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--ignore-certificate-errors",
-            &format!("--proxy-server={effective_proxy_url}"),
-            "--proxy-bypass-list=<-loopback>",
-            &format!("--virtual-time-budget={budget}"),
-            &format!("--user-data-dir={}", profile_dir.display()),
-        ]);
-        if let Some(ref ext) = auth_ext_dir {
-            let ext_str = ext.display().to_string();
-            cmd.arg(format!("--disable-extensions-except={ext_str}"));
-            cmd.arg(format!("--load-extension={ext_str}"));
-        } else {
-            cmd.arg("--disable-extensions");
-        }
-        if no_sandbox_opted_in {
-            cmd.arg("--no-sandbox");
-        }
-        cmd.args(["--dump-dom", canonical_url.as_str()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-
-        let out_res = tokio::time::timeout(Duration::from_secs(25), cmd.output()).await;
-        if let Some(h) = auth_forwarder_task {
-            h.abort();
-        }
-        let _ = fs::remove_dir_all(&profile_dir);
-
-        let output = out_res
-            .map_err(|_| RuntimeError::Sandbox("headless browser render timed out".into()))?
-            .map_err(RuntimeError::Io)?;
-        let dom = String::from_utf8_lossy(&output.stdout).into_owned();
-        if dom.contains("blocked by Holmes boundary policy") {
-            let err = RuntimeError::Denied(
-                "browser_render navigation or redirect blocked by Holmes boundary policy".into(),
-            );
-            let _ = self.store.record_execution(ExecutionRecord {
-                id: exec_id,
+        // #94 Item 5: Pre-flight HTTP Content-Type fast-path BEFORE locating or spawning headless
+        // Chrome! Non-HTML/XHTML/SVG endpoints (`application/json`, `text/plain`, binary, etc.)
+        // short-circuit immediately (< 1s) even on hosts without Chromium installed, persisting a
+        // target-measured `application/vnd.holmes.http+json` artifact.
+        let started_at_ms = now_ms();
+        let started_inst = Instant::now();
+        if let Some(fast_resp) = self
+            .try_browser_render_non_html_fast_path(
+                &state,
                 actor,
-                actor_id: actor_id.to_string(),
-                tool: "browser_render".into(),
-                target: Some(host),
-                args_preview: pattern_key,
-                status: ExecutionStatus::Denied,
-                exit_code: output.status.code(),
-                artifact_hashes: BTreeSet::new(),
+                actor_id,
+                &exec_id,
+                &parsed,
+                &host,
+                &canonical_url,
+                &pattern_key,
+                &initial_addrs,
+                &sanitized_extra,
                 started_at_ms,
-                finished_at_ms: Some(now_ms()),
-                intent_id: None,
-                error: Some(err.to_string()),
-                endpoint: None,
-                intel_usage: None,
-            });
-            return Err(err);
+                started_inst,
+            )
+            .await?
+        {
+            return Ok(fast_resp);
         }
+
+        // Route headless Chromium through the Case `EgressProxy` (`<-loopback>` disables Chrome's
+        // default loopback/link-local bypass) via `BrowserManager` ephemeral `BrowserContext` (#93):
+        // `--use-mock-keychain` + `--password-store=basic` are always enforced, and `sanitized_extra`
+        // headers are injected strictly onto `canonical_url`'s normalized Web Origin via CDP `Fetch` (#89).
+        let egress_proxy_url = self.ensure_proxy().await?;
+        let budget = wait_ms.clamp(250, 12_000);
+        let mut origin_pinned_headers = BTreeMap::new();
+        if !sanitized_extra.is_empty()
+            && let Some(norm_orig) = crate::vault::normalize_origin_entry(&canonical_url)
+        {
+            origin_pinned_headers.insert(norm_orig, sanitized_extra.clone());
+        }
+
+        let slot = self
+            .browser_manager
+            .create_ephemeral_slot("render", &egress_proxy_url, origin_pinned_headers)
+            .await?;
+
+        let render_res: Result<(
+            String,
+            Option<String>,
+            Vec<crate::browser::CapturedJsDialog>,
+        )> = async {
+            let nav = slot.navigate(&canonical_url, budget).await?;
+            let final_u = nav
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let dom = slot.outer_html().await?;
+            let dialogs = slot.dialogs();
+            Ok((dom, final_u, dialogs))
+        }
+        .await;
+
+        let _ = slot.close().await;
+
+        let (dom, final_url, dialogs) = match render_res {
+            Ok(v) => v,
+            Err(RuntimeError::Denied(msg)) => {
+                let err = RuntimeError::Denied(msg);
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "browser_render".into(),
+                    target: Some(host),
+                    args_preview: pattern_key,
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms,
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: None,
+                    error: Some(err.to_string()),
+                    endpoint: None,
+                    intel_usage: None,
+                });
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+
         let dom_len = dom.len();
         let capture = serde_json::json!({
             "url": canonical_url,
-            "browser": chrome_bin,
+            "final_url": final_url,
+            "engine": "native-cdp-cft",
             "virtual_time_budget_ms": budget,
-            "exit_code": output.status.code(),
+            "dialogs": dialogs,
             "rendered_dom": dom,
         });
         let meta = self.store.store_artifact(
@@ -5198,7 +5851,7 @@ impl RuntimeBroker {
             target: Some(host),
             args_preview: pattern_key,
             status: ExecutionStatus::Succeeded,
-            exit_code: output.status.code(),
+            exit_code: Some(0),
             artifact_hashes: [meta.hash.clone()].into(),
             started_at_ms,
             finished_at_ms: Some(now_ms()),
@@ -5211,7 +5864,7 @@ impl RuntimeBroker {
             case_id: updated.case_id.clone(),
             execution_id: exec_id.clone(),
             status: ExecutionStatus::Succeeded,
-            exit_code: output.status.code(),
+            exit_code: Some(0),
             artifact_hashes: vec![meta.hash.clone()],
             duration_ms: started_inst.elapsed().as_millis() as u64,
         });
@@ -5219,7 +5872,7 @@ impl RuntimeBroker {
         Ok(HttpProbeResponse {
             execution_id: exec_id,
             status: 200,
-            final_url: None,
+            final_url,
             redirect_location: None,
             headers: BTreeMap::from([("content-type".into(), "text/html".into())]),
             set_cookies: Vec::new(),
@@ -5231,53 +5884,904 @@ impl RuntimeBroker {
             soft_404_hint: None,
         })
     }
+
+    /// Execute real multi-step `VerificationSpec::BrowserCheck` (`#93`) inside an isolated
+    /// `BrowserContext` with `#89` Origin-Pinned headers, evaluating DOM, origin Cookies, and JS Dialogs.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_browser_check_verification(
+        &self,
+        state: &CaseState,
+        verifier_id: &str,
+        start_url: &str,
+        steps: &[String],
+        expect_dom_or_cookie: &str,
+        expect_cookie_contains: Option<&str>,
+        expect_dialog_contains: Option<&str>,
+        extra_headers: &BTreeMap<String, String>,
+    ) -> Result<(VerificationOutcome, String, serde_json::Value)> {
+        let parsed_start = self.validate_effective_url_target(state, start_url).await?;
+        let egress_proxy_url = self.ensure_proxy().await?;
+
+        let mut origin_pinned = BTreeMap::new();
+        if !extra_headers.is_empty()
+            && let Some(norm_orig) = crate::vault::normalize_origin_entry(parsed_start.as_str())
+        {
+            origin_pinned.insert(norm_orig, extra_headers.clone());
+        }
+
+        let slot = self
+            .browser_manager
+            .create_ephemeral_slot(
+                &format!("verify-{verifier_id}"),
+                &egress_proxy_url,
+                origin_pinned,
+            )
+            .await?;
+
+        let check_run: Result<(
+            String,
+            String,
+            Vec<serde_json::Value>,
+            Vec<String>,
+            Vec<crate::browser::CapturedJsDialog>,
+        )> = async {
+            let nav = slot.navigate(parsed_start.as_str(), 1_200).await?;
+            let mut cur_url = nav
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(parsed_start.as_str())
+                .to_string();
+            let mut step_log = Vec::with_capacity(steps.len());
+
+            for raw_step in steps {
+                let s = raw_step.trim();
+                if s.is_empty()
+                    || matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "navigate_and_dump_dom" | "dump_dom" | "noop"
+                    )
+                {
+                    step_log.push(serde_json::json!({ "step": s, "status": "noop" }));
+                    continue;
+                }
+                let outcome = self.run_single_browser_check_step(state, &slot, s).await?;
+                if let Some(u) = outcome.get("url").and_then(serde_json::Value::as_str) {
+                    cur_url = u.to_string();
+                }
+                step_log.push(outcome);
+            }
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let dom = slot.outer_html().await?;
+            let raw_cookies = slot.get_cookies().await.unwrap_or_default();
+            let target_host_lc = parsed_start.host_str().unwrap_or("").to_ascii_lowercase();
+            let mut origin_cookies = Vec::new();
+            for c in &raw_cookies {
+                let cname = c
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let cval = c
+                    .get("value")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let cdom = c
+                    .get("domain")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                if !cname.is_empty()
+                    && (cdom.is_empty()
+                        || cdom == target_host_lc
+                        || target_host_lc.ends_with(&format!(".{cdom}")))
+                {
+                    origin_cookies.push(format!("{cname}={cval}"));
+                }
+            }
+            let dialogs = slot.dialogs();
+            Ok((dom, cur_url, step_log, origin_cookies, dialogs))
+        }
+        .await;
+
+        let _ = slot.close().await;
+        let (rendered_dom, final_url, step_log, origin_cookies, dialogs) = check_run?;
+
+        let cookie_summary = origin_cookies.join("; ");
+        let dialog_summary: String = dialogs
+            .iter()
+            .map(|d| format!("{}:{}", d.dialog_type, d.message))
+            .collect::<Vec<_>>()
+            .join(" | ");
+
+        let has_dom_exp = !expect_dom_or_cookie.trim().is_empty();
+        let has_cookie_exp = expect_cookie_contains.is_some_and(|s| !s.trim().is_empty());
+        let has_dialog_exp = expect_dialog_contains.is_some_and(|s| !s.trim().is_empty());
+
+        let dom_ok = if has_dom_exp {
+            rendered_dom.contains(expect_dom_or_cookie)
+                || cookie_summary.contains(expect_dom_or_cookie)
+                || dialogs
+                    .iter()
+                    .any(|d| d.message.contains(expect_dom_or_cookie))
+        } else {
+            true
+        };
+        let cookie_ok = match expect_cookie_contains.filter(|s| !s.trim().is_empty()) {
+            Some(exp_c) => cookie_summary.contains(exp_c),
+            None => true,
+        };
+        let dialog_ok = match expect_dialog_contains.filter(|s| !s.trim().is_empty()) {
+            Some(exp_d) => dialogs
+                .iter()
+                .any(|d| d.message.contains(exp_d) || d.dialog_type.contains(exp_d)),
+            None => true,
+        };
+
+        let matched =
+            (has_dom_exp || has_cookie_exp || has_dialog_exp) && dom_ok && cookie_ok && dialog_ok;
+
+        let capture = serde_json::json!({
+            "url": parsed_start.as_str(),
+            "final_url": final_url,
+            "steps_executed": step_log,
+            "cookies": origin_cookies,
+            "dialogs": dialogs,
+            "rendered_dom": rendered_dom,
+        });
+        let art = self.store.store_artifact(
+            ActorRole::Verifier,
+            verifier_id,
+            "application/vnd.holmes.dom+json",
+            format!("BrowserCheck {start_url}"),
+            &serde_json::to_vec_pretty(&capture)?,
+        )?;
+
+        let verdict = if matched {
+            VerificationOutcome::Verified
+        } else {
+            VerificationOutcome::Falsified
+        };
+        let summary = format!(
+            "native CDP BrowserCheck matched={matched} (dom_ok={dom_ok}, cookie_ok={cookie_ok}, dialog_ok={dialog_ok}, dom_bytes={}, cookies={}, dialogs={}, dialog_preview='{}')",
+            rendered_dom.len(),
+            origin_cookies.len(),
+            dialogs.len(),
+            dialog_summary.chars().take(120).collect::<String>(),
+        );
+        let receipt = serde_json::json!({
+            "kind": "browser_check",
+            "matched": matched,
+            "dom_ok": dom_ok,
+            "cookie_ok": cookie_ok,
+            "dialog_ok": dialog_ok,
+            "steps_count": step_log.len(),
+            "cookies_count": origin_cookies.len(),
+            "dialogs_count": dialogs.len(),
+            "artifact": art.hash,
+        });
+        Ok((verdict, summary, receipt))
+    }
+
+    async fn run_single_browser_check_step(
+        &self,
+        state: &CaseState,
+        slot: &crate::browser::BrowserSlot,
+        step: &str,
+    ) -> Result<serde_json::Value> {
+        let trimmed = step.trim();
+        // 1. Structured JSON step object: `{"kind":"click","selector":"#btn"}` / `{"goto":"..."}` / `{"eval":"..."}`.
+        if trimmed.starts_with('{')
+            && let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            if let Some(u) = obj
+                .get("goto")
+                .or_else(|| obj.get("url"))
+                .and_then(serde_json::Value::as_str)
+            {
+                let validated = self.validate_effective_url_target(state, u).await?;
+                return slot.navigate(validated.as_str(), 900).await;
+            }
+            if let Some(expr) = obj
+                .get("eval")
+                .or_else(|| obj.get("js"))
+                .or_else(|| obj.get("expression"))
+                .and_then(serde_json::Value::as_str)
+            {
+                return slot.eval_js(Some(expr), false).await;
+            }
+            if let Some(ms) = obj
+                .get("wait")
+                .or_else(|| obj.get("wait_ms"))
+                .and_then(serde_json::Value::as_u64)
+            {
+                tokio::time::sleep(Duration::from_millis(ms.clamp(10, 5_000))).await;
+                return Ok(serde_json::json!({ "step": trimmed, "status": "waited", "ms": ms }));
+            }
+            let kind = obj
+                .get("kind")
+                .or_else(|| obj.get("action"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let req = crate::browser::BrowserActionRequest {
+                action_id: obj
+                    .get("action_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                kind,
+                selector: obj
+                    .get("selector")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                text: obj
+                    .get("text")
+                    .or_else(|| obj.get("value"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                key: obj
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                url: None,
+                x: obj.get("x").and_then(serde_json::Value::as_f64),
+                y: obj.get("y").and_then(serde_json::Value::as_f64),
+                submit: obj
+                    .get("submit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                observe: false,
+                wait_ms: obj.get("wait_ms").and_then(serde_json::Value::as_u64),
+            };
+            return slot.perform_action(req).await;
+        }
+
+        // 2. Concise imperative step DSL: `goto <url>`, `wait <ms>`, `click <sel>`, `fill <sel> <val>`, `type <sel> <val>`, `press <key>`, `eval <js>`.
+        let (verb_raw, rest_raw) = match trimmed.split_once(|c: char| c.is_whitespace() || c == ':')
+        {
+            Some((v, r)) => (v.trim(), r.trim()),
+            None => (trimmed, ""),
+        };
+        let verb = verb_raw.to_ascii_lowercase();
+        match verb.as_str() {
+            "goto" | "navigate"
+                if rest_raw.starts_with("http://")
+                    || rest_raw.starts_with("https://")
+                    || rest_raw.starts_with("//") =>
+            {
+                // Note: if `split_once(':')` split `goto:http://...`, `rest_raw` is `http://...`; if `goto http://...`, `rest_raw` is `http://...`.
+                let validated = self.validate_effective_url_target(state, rest_raw).await?;
+                slot.navigate(validated.as_str(), 900).await
+            }
+            "wait" | "sleep" => {
+                let ms = rest_raw
+                    .trim_end_matches("ms")
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(300)
+                    .clamp(10, 5_000);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok(serde_json::json!({ "step": trimmed, "status": "waited", "ms": ms }))
+            }
+            "click" if !rest_raw.is_empty() => {
+                let is_jev_id = rest_raw.starts_with('e')
+                    && rest_raw.len() <= 5
+                    && rest_raw[1..].bytes().all(|b| b.is_ascii_digit());
+                let req = crate::browser::BrowserActionRequest {
+                    action_id: is_jev_id.then(|| rest_raw.to_string()),
+                    kind: Some("click".into()),
+                    selector: (!is_jev_id).then(|| rest_raw.to_string()),
+                    observe: false,
+                    ..Default::default()
+                };
+                slot.perform_action(req).await
+            }
+            "fill" | "type" if !rest_raw.is_empty() => {
+                if let Some((sel, val)) = split_selector_and_value(rest_raw) {
+                    let req = crate::browser::BrowserActionRequest {
+                        kind: Some("fill".into()),
+                        selector: Some(sel),
+                        text: Some(val),
+                        observe: false,
+                        ..Default::default()
+                    };
+                    slot.perform_action(req).await
+                } else {
+                    let req = crate::browser::BrowserActionRequest {
+                        kind: Some("type".into()),
+                        text: Some(rest_raw.trim_matches(['"', '\'']).to_string()),
+                        observe: false,
+                        ..Default::default()
+                    };
+                    slot.perform_action(req).await
+                }
+            }
+            "press" | "key" if !rest_raw.is_empty() => {
+                let req = crate::browser::BrowserActionRequest {
+                    kind: Some("press".into()),
+                    key: Some(rest_raw.trim_matches(['"', '\'']).to_string()),
+                    observe: false,
+                    ..Default::default()
+                };
+                slot.perform_action(req).await
+            }
+            "eval" | "js" if !rest_raw.is_empty() => slot.eval_js(Some(rest_raw), false).await,
+            _ => {
+                // Free-text narrative step description: allow brief settle without failing.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(serde_json::json!({ "step": trimmed, "status": "narrative_noop" }))
+            }
+        }
+    }
+
+    /// Native `browser_replay` execution inside `RuntimeBroker`: resolves captured event from `slot`,
+    /// merges live origin-scoped cookies, and executes through `http_request` (enforcing Case Scope,
+    /// `denied_by`, DNS SSRF, and `Risk Gate #1` `NetworkRead`/`NetworkWrite`).
+    pub async fn browser_replay(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        intent_id: Option<String>,
+        slot_name: &str,
+        event_id: &str,
+        overrides: crate::browser::ReplayOverrides,
+    ) -> Result<serde_json::Value> {
+        let state = self.ensure_runnable(actor)?;
+        let slot = self
+            .browser_manager
+            .get_slot(slot_name)
+            .await
+            .ok_or_else(|| {
+                RuntimeError::Denied(format!(
+                    "browser slot '{slot_name}' is not active — call `browser_launch` first"
+                ))
+            })?;
+
+        let resolved = slot.resolve_replay(event_id, &overrides)?;
+        let validated_url = self
+            .validate_effective_url_target(&state, &resolved.url)
+            .await?;
+
+        let mut headers = resolved.headers;
+        if !headers.keys().any(|k| k.eq_ignore_ascii_case("cookie")) {
+            let cookies = extract_slot_origin_cookies(&slot, &validated_url).await;
+            if !cookies.is_empty() {
+                headers.insert("Cookie".into(), cookies);
+            }
+        }
+
+        let probe = self
+            .http_request(
+                actor,
+                actor_id,
+                HttpProbeRequest {
+                    method: resolved.method.clone(),
+                    url: validated_url.as_str().to_string(),
+                    headers,
+                    body: resolved.body,
+                    timeout_secs: Some(30),
+                    intent_id,
+                    session_slot: Some(format!("browser:{slot_name}")),
+                    follow_redirects: false,
+                    auth_role: Some(format!(
+                        "browser_{}",
+                        crate::browser::sanitize_slot_name(slot_name)
+                    )),
+                },
+            )
+            .await?;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "slot": slot_name,
+            "source_event": resolved.resolved_event_id,
+            "method": resolved.method,
+            "url": validated_url.as_str(),
+            "status": probe.status,
+            "headers": probe.headers,
+            "body_preview": probe.body_preview,
+            "body_len": probe.body_len,
+            "artifact_hash": probe.artifact_hash,
+            "execution_id": probe.execution_id,
+        }))
+    }
+
+    /// Native `browser_request_dual` execution inside `RuntimeBroker`: compares the same HTTP request
+    /// across `slot_a` and `slot_b` (or `"anon"`), enforcing Case Scope, `denied_by`, and `Risk Gate #1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn browser_request_dual(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        intent_id: Option<String>,
+        slot_a_name: &str,
+        slot_b_name: &str,
+        method: &str,
+        url_str: &str,
+        extra_headers: BTreeMap<String, String>,
+        body: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let state = self.ensure_runnable(actor)?;
+        let validated_url = self.validate_effective_url_target(&state, url_str).await?;
+        let method_upper = method.trim().to_ascii_uppercase();
+
+        let slot_a = self
+            .browser_manager
+            .get_slot(slot_a_name)
+            .await
+            .ok_or_else(|| {
+                RuntimeError::Denied(format!(
+                    "browser `slot_a` '{slot_a_name}' is not active — call `browser_launch` first"
+                ))
+            })?;
+        let hdrs_a = build_slot_request_headers(&slot_a, &validated_url, &extra_headers).await;
+
+        let is_b_anon = matches!(
+            slot_b_name.trim().to_ascii_lowercase().as_str(),
+            "anon" | "anonymous" | "none" | "unauth"
+        );
+        let hdrs_b = if is_b_anon {
+            let mut stripped = extra_headers.clone();
+            stripped.retain(|k, _| {
+                !matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "cookie" | "authorization" | "x-api-key" | "x-auth-token"
+                )
+            });
+            stripped
+        } else if let Some(slot_b) = self.browser_manager.get_slot(slot_b_name).await {
+            build_slot_request_headers(&slot_b, &validated_url, &extra_headers).await
+        } else {
+            return Err(RuntimeError::Denied(format!(
+                "browser `slot_b` '{slot_b_name}' is not active (pass `slot_b=\"anon\"` for unauthenticated comparison or launch `{slot_b_name}` first)"
+            )));
+        };
+
+        let resp_a = self
+            .http_request(
+                actor,
+                actor_id,
+                HttpProbeRequest {
+                    method: method_upper.clone(),
+                    url: validated_url.as_str().to_string(),
+                    headers: hdrs_a,
+                    body: body.clone(),
+                    timeout_secs: Some(30),
+                    intent_id: intent_id.clone(),
+                    session_slot: Some(format!("browser:{slot_a_name}")),
+                    follow_redirects: false,
+                    auth_role: Some(format!(
+                        "browser_{}",
+                        crate::browser::sanitize_slot_name(slot_a_name)
+                    )),
+                },
+            )
+            .await?;
+
+        let resp_b = self
+            .http_request(
+                actor,
+                actor_id,
+                HttpProbeRequest {
+                    method: method_upper.clone(),
+                    url: validated_url.as_str().to_string(),
+                    headers: hdrs_b,
+                    body,
+                    timeout_secs: Some(30),
+                    intent_id,
+                    session_slot: Some(format!("browser:{slot_b_name}")),
+                    follow_redirects: false,
+                    auth_role: Some(if is_b_anon {
+                        "anon".into()
+                    } else {
+                        format!(
+                            "browser_{}",
+                            crate::browser::sanitize_slot_name(slot_b_name)
+                        )
+                    }),
+                },
+            )
+            .await?;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "method": method_upper,
+            "url": validated_url.as_str(),
+            "slot_a": {
+                "slot": slot_a_name,
+                "status": resp_a.status,
+                "body_len": resp_a.body_len,
+                "body_preview": resp_a.body_preview,
+                "artifact_hash": resp_a.artifact_hash,
+            },
+            "slot_b": {
+                "slot": slot_b_name,
+                "status": resp_b.status,
+                "body_len": resp_b.body_len,
+                "body_preview": resp_b.body_preview,
+                "artifact_hash": resp_b.artifact_hash,
+            },
+            "diff": {
+                "same_status": resp_a.status == resp_b.status,
+                "len_delta": resp_a.body_len as isize - resp_b.body_len as isize,
+                "identical_preview": resp_a.body_preview == resp_b.body_preview,
+            }
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_browser_render_non_html_fast_path(
+        &self,
+        state: &CaseState,
+        actor: ActorRole,
+        actor_id: &str,
+        exec_id: &str,
+        parsed: &Url,
+        host: &str,
+        canonical_url: &str,
+        pattern_key: &str,
+        initial_addrs: &[SocketAddr],
+        sanitized_extra: &BTreeMap<String, String>,
+        started_at_ms: u64,
+        started_inst: Instant,
+    ) -> Result<Option<HttpProbeResponse>> {
+        let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+        let up_proxy_opt = if is_loopback {
+            None
+        } else {
+            Self::effective_upstream_proxy_checked(state)?
+        };
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(true)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8));
+        if let Some(ref up_str) = up_proxy_opt {
+            let px = reqwest::Proxy::all(up_str).map_err(|e| {
+                RuntimeError::Denied(format!(
+                    "upstream proxy '{up_str}' failed to initialize (fail-closed): {e}"
+                ))
+            })?;
+            builder = builder.proxy(px);
+        } else {
+            builder = builder.no_proxy();
+        }
+        if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() && !initial_addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host.trim_matches(['[', ']']), initial_addrs);
+        }
+        let Ok(client) = builder.build() else {
+            return Ok(None);
+        };
+        let mut req_builder = client.get(canonical_url);
+        for (k, v) in sanitized_extra {
+            req_builder = req_builder.header(k.as_str(), v.as_str());
+        }
+        let Ok(resp) = req_builder.send().await else {
+            return Ok(None);
+        };
+        let status_code = resp.status().as_u16();
+        // Do not short-circuit 3xx redirects; let Chrome + EgressProxy follow/gate navigation.
+        if (300..400).contains(&status_code) {
+            return Ok(None);
+        }
+        let ct_opt = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(ref ct_raw) = ct_opt else {
+            return Ok(None);
+        };
+        let ct_lc = ct_raw.to_ascii_lowercase();
+        if ct_lc.contains("text/html")
+            || ct_lc.contains("application/xhtml")
+            || ct_lc.contains("image/svg")
+        {
+            return Ok(None);
+        }
+
+        let mut resp_headers: BTreeMap<String, String> = BTreeMap::new();
+        let mut set_cookies: Vec<String> = Vec::new();
+        for (k, v) in resp.headers().iter() {
+            let name = k.as_str().to_string();
+            let val = v.to_str().unwrap_or("").to_string();
+            if name.eq_ignore_ascii_case("set-cookie") {
+                set_cookies.push(val.clone());
+            }
+            resp_headers
+                .entry(name)
+                .and_modify(|existing| {
+                    existing.push('\n');
+                    existing.push_str(&val);
+                })
+                .or_insert(val);
+        }
+        let Ok((resp_bytes, total_body_len, _)) =
+            read_bounded_response_body(resp, MAX_HTTP_CAPTURE_BYTES).await
+        else {
+            return Ok(None);
+        };
+        let is_binary = detect_binary_response(&resp_headers, &resp_bytes);
+        let body_full = if is_binary {
+            format!(
+                "[BINARY RESPONSE: {} bytes, content-type={}; raw bytes preserved in artifact — use shell_exec/curl to download to workspace for binary analysis]",
+                total_body_len, ct_raw
+            )
+        } else {
+            let clean_bytes = resp_bytes
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(&resp_bytes);
+            String::from_utf8_lossy(&clean_bytes[..clean_bytes.len().min(MAX_HTTP_CAPTURE_BYTES)])
+                .into_owned()
+        };
+        let capture = serde_json::json!({
+            "request": {
+                "method": "GET",
+                "url": canonical_url,
+                "headers": sanitized_extra,
+                "body": serde_json::Value::Null,
+                "follow_redirects": false,
+            },
+            "response": {
+                "status": status_code,
+                "final_url": serde_json::Value::Null,
+                "redirect_location": serde_json::Value::Null,
+                "headers": resp_headers,
+                "set_cookies": set_cookies,
+                "is_binary": is_binary,
+                "body_len": total_body_len,
+                "body": body_full,
+            }
+        });
+        let meta = self.store.store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            format!("GET {}", parsed.path()),
+            &serde_json::to_vec_pretty(&capture)?,
+        )?;
+        let body_preview: String = body_full.chars().take(16_000).collect();
+        let telemetry = crate::telemetry::harvest_http_telemetry(
+            &self.store,
+            actor,
+            actor_id,
+            "GET",
+            canonical_url,
+            status_code,
+            &resp_headers,
+            &set_cookies,
+            &body_preview,
+            Some(&meta.hash),
+        );
+        let content_type = Some(ct_raw.chars().take(128).collect::<String>());
+        let endpoint = wire_observation(
+            exec_id,
+            "GET",
+            parsed,
+            None,
+            None,
+            None,
+            actor,
+            Some(status_code),
+            EndpointSignal::classify(
+                Some(status_code),
+                telemetry.waf_warning.is_some(),
+                telemetry.soft_404_hint.is_some(),
+            ),
+            content_type,
+            total_body_len as u64,
+            Some(meta.hash.clone()),
+        );
+        let updated = self.store.record_execution(ExecutionRecord {
+            id: exec_id.to_string(),
+            actor,
+            actor_id: actor_id.to_string(),
+            tool: "browser_render".into(),
+            target: Some(host.to_string()),
+            args_preview: pattern_key.to_string(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(status_code as i32),
+            artifact_hashes: [meta.hash.clone()].into(),
+            started_at_ms,
+            finished_at_ms: Some(now_ms()),
+            intent_id: None,
+            error: None,
+            endpoint,
+            intel_usage: None,
+        })?;
+        let _ = self.sync_traffic_index();
+        let _ = self.events.send(RuntimeEvent::TrafficCaptured {
+            case_id: updated.case_id.clone(),
+            execution_id: exec_id.to_string(),
+            method: "GET".into(),
+            url: canonical_url.to_string(),
+            status: status_code,
+            artifact_hash: meta.hash.clone(),
+        });
+        let _ = self.events.send(RuntimeEvent::ExecutionFinished {
+            case_id: updated.case_id.clone(),
+            execution_id: exec_id.to_string(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(status_code as i32),
+            artifact_hashes: vec![meta.hash.clone()],
+            duration_ms: started_inst.elapsed().as_millis() as u64,
+        });
+        let _ = self.events.send(RuntimeEvent::CaseUpdated {
+            case_id: updated.case_id.clone(),
+            revision: updated.revision,
+        });
+        Ok(Some(HttpProbeResponse {
+            execution_id: exec_id.to_string(),
+            status: status_code,
+            final_url: None,
+            redirect_location: None,
+            headers: resp_headers,
+            set_cookies,
+            is_binary,
+            body_preview,
+            body_len: total_body_len,
+            artifact_hash: meta.hash,
+            waf_warning: telemetry.waf_warning,
+            soft_404_hint: telemetry.soft_404_hint,
+        }))
+    }
 }
 
+#[allow(dead_code)]
 fn locate_headless_browser_binary(hint_dir: Option<&Path>) -> Option<String> {
     crate::browser_bundle::locate_best_browser_binary(hint_dir)
 }
 
-fn detect_binary_response(headers: &BTreeMap<String, String>, bytes: &[u8]) -> bool {
+fn split_selector_and_value(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if let Some((lhs, rhs)) = trimmed.split_once(char::is_whitespace) {
+        let sel = lhs.trim();
+        let val = rhs.trim().trim_matches(['"', '\'']);
+        if !sel.is_empty() {
+            return Some((sel.to_string(), val.to_string()));
+        }
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('=')
+        && !lhs.contains('[')
+        && !lhs.trim().is_empty()
+    {
+        return Some((
+            lhs.trim().to_string(),
+            rhs.trim().trim_matches(['"', '\'']).to_string(),
+        ));
+    }
+    None
+}
+
+async fn extract_slot_origin_cookies(
+    slot: &crate::browser::BrowserSlot,
+    target_url: &Url,
+) -> String {
+    let Ok(cookies) = slot.get_cookies().await else {
+        return String::new();
+    };
+    let host_lc = target_url.host_str().unwrap_or("").to_ascii_lowercase();
+    let mut pairs = Vec::new();
+    for c in &cookies {
+        let Some(name) = c
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(val) = c.get("value").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let dom = c
+            .get("domain")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if dom.is_empty() || dom == host_lc || host_lc.ends_with(&format!(".{dom}")) {
+            pairs.push(format!("{name}={val}"));
+        }
+    }
+    pairs.join("; ")
+}
+
+async fn build_slot_request_headers(
+    slot: &crate::browser::BrowserSlot,
+    target_url: &Url,
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = extra.clone();
+    if !out.keys().any(|k| k.eq_ignore_ascii_case("cookie")) {
+        let cookie_str = extract_slot_origin_cookies(slot, target_url).await;
+        if !cookie_str.is_empty() {
+            out.insert("Cookie".into(), cookie_str);
+        }
+    }
+    if !out.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+        && let Ok(res) = slot
+            .eval_js(
+                Some(
+                    "(() => { try { for (const k of ['jwt','token','access_token','id_token','authorization']) { const v = localStorage.getItem(k); if (v) return v; } } catch (_) {} return null; })()",
+                ),
+                false,
+            )
+            .await
+        && let Some(tok) = res
+            .get("result")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let auth_v = if tok.starts_with("Bearer ") || tok.starts_with("bearer ") {
+            tok.to_string()
+        } else {
+            format!("Bearer {tok}")
+        };
+        out.insert("Authorization".into(), auth_v);
+    }
+    out
+}
+
+pub(crate) fn detect_binary_response(headers: &BTreeMap<String, String>, bytes: &[u8]) -> bool {
     if let Some((_, ct)) = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
     {
         let lower = ct.to_ascii_lowercase();
-        if lower.starts_with("image/")
-            || lower.starts_with("audio/")
-            || lower.starts_with("video/")
-            || lower.starts_with("font/")
-            || lower.contains("octet-stream")
+        let media = lower.split(';').next().unwrap_or(&lower).trim();
+        if (media.starts_with("image/") && !media.contains("svg"))
+            || media.starts_with("audio/")
+            || media.starts_with("video/")
+            || media.starts_with("font/")
             || lower.contains("application/pdf")
             || lower.contains("application/zip")
             || lower.contains("application/gzip")
+            || lower.contains("application/x-gzip")
             || lower.contains("application/wasm")
             || lower.contains("application/x-elf")
             || lower.contains("application/x-mach-binary")
         {
             return true;
         }
-        if lower.starts_with("text/")
+        if media.starts_with("text/")
             || lower.contains("json")
             || lower.contains("xml")
             || lower.contains("javascript")
             || lower.contains("html")
+            || lower.contains("svg")
         {
             return false;
         }
     }
-    let sample = &bytes[..bytes.len().min(4096)];
+    // #94 Item 8: Byte-content-first UTF-8 check for `application/octet-stream` and missing/unknown
+    // `Content-Type` so Nginx-served `/.env`, `/think`, `/.git/HEAD`, etc. preserve cleartext.
+    let raw_sample = &bytes[..bytes.len().min(8192)];
+    let sample = raw_sample
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(raw_sample);
     if sample.is_empty() {
         return false;
     }
     if sample.contains(&0) {
         return true;
     }
-    let non_text = sample
-        .iter()
-        .filter(|&&b| b < 0x09 || (b > 0x0d && b < 0x20))
-        .count();
-    non_text * 5 > sample.len()
+    let valid_utf8 = match std::str::from_utf8(sample) {
+        Ok(_) => true,
+        Err(err) => {
+            bytes.len() > 8192
+                && err.error_len().is_none()
+                && sample.len().saturating_sub(err.valid_up_to()) <= 3
+        }
+    };
+    if valid_utf8 {
+        let ctrl_bytes = sample
+            .iter()
+            .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+            .count();
+        return ctrl_bytes > sample.len() / 50;
+    }
+    true
 }
 
 /// Extract a UTF-8 safe snippet centered around byte span `[match_start..match_end]`,
@@ -5567,7 +7071,136 @@ fn is_compound_shell_command(cmd: &str) -> bool {
     })
 }
 
+const OFFLINE_READONLY_ALLOWLIST: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "jq",
+    "file",
+    "strings",
+    "objdump",
+    "wc",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "sha256sum",
+];
+
+fn is_system_readonly_binary(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.starts_with("./") || trimmed.starts_with("../") {
+        return false;
+    }
+    let basename = if let Some((dir, base)) = trimmed.rsplit_once('/') {
+        if !matches!(
+            dir,
+            "/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin"
+        ) {
+            return false;
+        }
+        base
+    } else {
+        trimmed
+    };
+    OFFLINE_READONLY_ALLOWLIST.contains(&basename)
+}
+
+/// Parse a simple POSIX single-command string into literal `argv` tokens ONLY when there are
+/// ZERO unquoted shell metacharacters (`|`, `&`, `;`, `<`, `>`, `(`, `)`, `$`, `` ` ``, `*`, `?`,
+/// `~`, `#`, `\n`, `\r`), balanced quotes, no variable/command expansion inside `"..."`, and
+/// `argv[0]` is a system binary in `OFFLINE_READONLY_ALLOWLIST`.
+///
+/// This lets single-string read-only invocations like `grep 'a|b' file` or `jq . a.json` execute
+/// directly via `execve` without spawning `sh -c`, while any real pipeline (`grep a | sh`) or
+/// expansion (`curl -X"$M"`) falls back to shell handling and escalates cleanly.
+pub fn try_split_readonly_offline_argv(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut mode = 0u8; // 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    for ch in trimmed.chars() {
+        match mode {
+            0 => {
+                if ch.is_ascii_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if ch == '\'' {
+                    mode = 1;
+                    in_token = true;
+                } else if ch == '"' {
+                    mode = 2;
+                    in_token = true;
+                } else if matches!(
+                    ch,
+                    '|' | '&'
+                        | ';'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '$'
+                        | '`'
+                        | '*'
+                        | '?'
+                        | '~'
+                        | '#'
+                        | '\\'
+                ) {
+                    return None;
+                } else {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+            1 => {
+                if ch == '\'' {
+                    mode = 0;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            2 => {
+                if ch == '"' {
+                    mode = 0;
+                } else if matches!(ch, '$' | '`' | '\\') {
+                    return None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    if mode != 0 {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    let first = tokens.first()?;
+    if first.contains('=') || !is_system_readonly_binary(first) {
+        return None;
+    }
+    let cmd = tokens.remove(0);
+    Some((cmd, tokens))
+}
+
 fn normalize_shell_command_and_args(command: &str, args: &[String]) -> (String, Vec<String>) {
+    if args.is_empty()
+        && let Some((bin, parsed_args)) = try_split_readonly_offline_argv(command)
+    {
+        return (bin, parsed_args);
+    }
     if is_compound_shell_command(command) {
         if args.is_empty() {
             (
@@ -6416,35 +8049,59 @@ fn xss_needle_has_unescaped_reflection_context(body: &str, needle: &str) -> bool
 
 fn collect_command_and_referenced_scripts(
     workspace_dir: &Path,
+    cwd: Option<&str>,
     command: &str,
     args: &[String],
+    stdin: Option<&str>,
 ) -> String {
     let mut inspect = format!("{command} {}", args.join(" "));
+    if let Some(s) = stdin.filter(|s| !s.is_empty()) {
+        inspect.push('\n');
+        inspect.push_str(s);
+    }
+    let norm_cwd = cwd
+        .map(normalize_workspace_rel_path)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     for tok in std::iter::once(command).chain(args.iter().map(String::as_str)) {
         for cand in tok.split_whitespace() {
             let trimmed = cand.trim_matches(['\'', '"', ';', ')', '(', ',']);
             let norm_rel = normalize_workspace_rel_path(trimmed);
-            if !norm_rel.is_empty()
-                && !norm_rel.starts_with('-')
-                && (norm_rel.ends_with(".py")
-                    || norm_rel.ends_with(".sh")
-                    || norm_rel.ends_with(".js")
-                    || norm_rel.ends_with(".mjs")
-                    || norm_rel.contains("tools/")
-                    || norm_rel.contains("intents/")
-                    || norm_rel.contains("scratch/"))
-                && let Ok(p) = crate::sandbox::resolve_jailed_path_within(
+            if norm_rel.is_empty() || norm_rel.starts_with('-') {
+                continue;
+            }
+            let looks_script = norm_rel.ends_with(".py")
+                || norm_rel.ends_with(".sh")
+                || norm_rel.ends_with(".js")
+                || norm_rel.ends_with(".mjs")
+                || norm_rel.ends_with(".rb")
+                || norm_rel.ends_with(".pl")
+                || norm_rel.ends_with(".php")
+                || norm_rel.contains("tools/")
+                || norm_rel.contains("intents/")
+                || norm_rel.contains("scratch/");
+            if !looks_script {
+                continue;
+            }
+            let mut candidate_rels = Vec::with_capacity(2);
+            if let Some(ref c) = norm_cwd {
+                candidate_rels.push(format!("{c}/{norm_rel}"));
+            }
+            candidate_rels.push(norm_rel.to_string());
+            for rel in candidate_rels {
+                if let Ok(p) = crate::sandbox::resolve_jailed_path_within(
                     workspace_dir,
                     workspace_dir,
-                    norm_rel,
+                    &rel,
                     true,
-                )
-                && let Ok(f) = open_nofollow_read(&p)
-            {
-                let mut buf = Vec::with_capacity(4096);
-                if f.take(65_536).read_to_end(&mut buf).is_ok() {
-                    inspect.push('\n');
-                    inspect.push_str(&String::from_utf8_lossy(&buf));
+                ) && let Ok(f) = open_nofollow_read(&p)
+                {
+                    let mut buf = Vec::with_capacity(4096);
+                    if f.take(65_536).read_to_end(&mut buf).is_ok() {
+                        inspect.push('\n');
+                        inspect.push_str(&String::from_utf8_lossy(&buf));
+                        break;
+                    }
                 }
             }
         }
@@ -6452,12 +8109,89 @@ fn collect_command_and_referenced_scripts(
     inspect
 }
 
+fn risk_action_rank(class: RiskActionClass) -> u8 {
+    match class {
+        RiskActionClass::LocalAnalysis => 0,
+        RiskActionClass::OsintQuery => 1,
+        RiskActionClass::NetworkRead => 2,
+        RiskActionClass::CredentialUse => 3,
+        RiskActionClass::NetworkWrite => 4,
+        RiskActionClass::ExploitDelivery => 5,
+        RiskActionClass::OutOfScopeEgress => 6,
+        RiskActionClass::DestructiveOp => 7,
+    }
+}
+
+pub fn max_risk_action_class(a: RiskActionClass, b: RiskActionClass) -> RiskActionClass {
+    if risk_action_rank(b) > risk_action_rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// `#83` v6 Phase 0.1 default-inverted command risk classifier for non-Operator actors:
+/// - Grants `LocalAnalysis` ONLY when `argv[0]` is a system binary in `OFFLINE_READONLY_ALLOWLIST`
+///   AND no argument contains `--compress-program` (`sort`), `--pre` (`rg`), or `://` URL literals
+///   (does NOT escalate `|` / `` ` `` / `$(` / `-exec` on `grep 'a|b' file`).
+/// - Classifies everything else (including `awk`, `sed`, `python3`, `node`, `sh`, `bash`, `perl`,
+///   `ruby`, `php`) at least `NetworkRead`.
+/// - Escalates inline commands AND workspace scripts (read via `open_nofollow_read`) containing
+///   dynamic or mutating HTTP verbs (`curl -X"$M"`, `wget --method=DELETE`, `fetch(url,{method:'DELETE'})`,
+///   `r.request(M,...)`, `requests.post(...)`, etc.) to `NetworkWrite`.
+pub fn classify_non_operator_command(
+    workspace_dir: &Path,
+    cwd: Option<&str>,
+    command: &str,
+    args: &[String],
+    stdin: Option<&str>,
+) -> RiskActionClass {
+    let (norm_cmd, norm_args) = normalize_shell_command_and_args(command, args);
+    if is_system_readonly_binary(&norm_cmd) {
+        let disallowed_arg = norm_args.iter().any(|arg| {
+            let trimmed = arg.trim();
+            trimmed == "--compress-program"
+                || trimmed.starts_with("--compress-program=")
+                || trimmed == "--pre"
+                || trimmed.starts_with("--pre=")
+                || trimmed.contains("://")
+        });
+        if !disallowed_arg {
+            return RiskActionClass::LocalAnalysis;
+        }
+    }
+
+    let inspect =
+        collect_command_and_referenced_scripts(workspace_dir, cwd, &norm_cmd, &norm_args, stdin);
+    if holmes_kernel::script_contains_mutating_or_dynamic_http(&inspect) {
+        return RiskActionClass::NetworkWrite;
+    }
+    RiskActionClass::NetworkRead
+}
+
+/// Exempts `ActorRole::Operator` (`run_shell`), otherwise applies `max_risk(declared, classified)`.
+pub fn reclassify_shell_action_class(
+    actor: ActorRole,
+    declared: RiskActionClass,
+    workspace_dir: &Path,
+    cwd: Option<&str>,
+    command: &str,
+    args: &[String],
+    stdin: Option<&str>,
+) -> RiskActionClass {
+    if actor == ActorRole::Operator {
+        return declared;
+    }
+    let classified = classify_non_operator_command(workspace_dir, cwd, command, args, stdin);
+    max_risk_action_class(declared, classified)
+}
+
 pub(crate) fn verifier_command_action_class(
     workspace_dir: &Path,
     command: &str,
     args: &[String],
 ) -> RiskActionClass {
-    let inspect = collect_command_and_referenced_scripts(workspace_dir, command, args);
+    let inspect = collect_command_and_referenced_scripts(workspace_dir, None, command, args, None);
     let lc = inspect.to_ascii_lowercase();
     let delete_or_opaque = lc.contains(".delete")
         || lc.contains("getattr(")
@@ -6960,6 +8694,30 @@ impl RuntimeBroker {
                 }
             }
 
+            // #94 Item 9: Tier-1 Deterministic OriginResponseBaseline Guard on final step.
+            if idx + 1 == steps.len()
+                && resp.status >= 500
+                && is_origin_baseline_guarded_class(finding.class)
+                && let Ok(cur_state) = self.store.read_arc()
+                && let Some(sig) = match_origin_fault_baseline(
+                    &cur_state,
+                    &step_url,
+                    resp.status,
+                    resp.body_len,
+                    &full_body,
+                )
+            {
+                ok = false;
+                notes.push(format!(
+                    "step {idx}: falsified by OriginResponseBaseline guard: status={} len={} matches target origin '{}' uniform fault template (fingerprint='{}', sample_paths={}) across multiple routes rather than endpoint-specific data/authorization bypass",
+                    resp.status,
+                    resp.body_len,
+                    sig.origin,
+                    sig.body_fingerprint,
+                    sig.sample_paths.len()
+                ));
+            }
+
             // Guard against SPA Soft-404 catch-all on 2xx final step.
             if ok
                 && idx + 1 == steps.len()
@@ -7313,6 +9071,9 @@ impl RuntimeBroker {
             .map(|i| i.location.clone())
             .unwrap_or_else(|| finding.target.clone());
 
+        let origin_fault_baselines =
+            self.collect_origin_fault_baselines_for_judge(finding, target_spec, &eff_target);
+
         BlindJudgePacket {
             finding_id: finding.id.clone(),
             instance_id: instance_id.map(ToOwned::to_owned),
@@ -7326,8 +9087,114 @@ impl RuntimeBroker {
             tier1_wire_evidence,
             original_wire_artifacts,
             command_poc_audit,
+            origin_fault_baselines,
         }
     }
+
+    fn collect_origin_fault_baselines_for_judge(
+        &self,
+        finding: &holmes_kernel::Finding,
+        target_spec: &VerificationSpec,
+        eff_target: &str,
+    ) -> Vec<serde_json::Value> {
+        let Ok(st) = self.store.read_arc() else {
+            return Vec::new();
+        };
+        let mut origins: BTreeSet<String> = holmes_kernel::extract_finding_origins(finding);
+        if let Some(o) = holmes_kernel::normalize_web_origin_url(eff_target) {
+            origins.insert(o);
+        }
+        match target_spec {
+            VerificationSpec::HttpReplay { url, .. } => {
+                if let Some(o) = holmes_kernel::normalize_web_origin_url(url) {
+                    origins.insert(o);
+                }
+            }
+            VerificationSpec::HttpSequence { steps } => {
+                for s in steps {
+                    if let Some(o) = holmes_kernel::normalize_web_origin_url(&s.url) {
+                        origins.insert(o);
+                    }
+                }
+            }
+            VerificationSpec::BrowserCheck { start_url, .. } => {
+                if let Some(o) = holmes_kernel::normalize_web_origin_url(start_url) {
+                    origins.insert(o);
+                }
+            }
+            _ => {}
+        }
+        let mut out = Vec::new();
+        for origin in origins {
+            let sigs = st
+                .origin_fault_baselines
+                .get(&origin)
+                .cloned()
+                .unwrap_or_default();
+            let distinct_5xx_paths = st
+                .endpoints
+                .values()
+                .filter(|node| {
+                    node.origin == origin
+                        && node.methods.values().any(|mc| {
+                            mc.vectors.values().any(|vc| {
+                                vc.roles.values().any(|ro| {
+                                    matches!(
+                                        ro.signal,
+                                        EndpointSignal::Soft500 | EndpointSignal::ServerError
+                                    )
+                                })
+                            })
+                        })
+                })
+                .count();
+            if !sigs.is_empty() || distinct_5xx_paths > 0 {
+                out.push(serde_json::json!({
+                    "origin": origin,
+                    "signatures": sigs,
+                    "distinct_5xx_paths": distinct_5xx_paths,
+                }));
+            }
+        }
+        out
+    }
+}
+
+fn is_origin_baseline_guarded_class(class: holmes_kernel::FindingClass) -> bool {
+    matches!(
+        class,
+        holmes_kernel::FindingClass::BrokenAccessControl
+            | holmes_kernel::FindingClass::PrivilegeEscalation
+            | holmes_kernel::FindingClass::AuthenticationBypass
+            | holmes_kernel::FindingClass::SensitiveDataExposure
+            | holmes_kernel::FindingClass::Injection
+            | holmes_kernel::FindingClass::ServerSideRequestForgery
+            | holmes_kernel::FindingClass::BusinessLogicFlaw
+    )
+}
+
+fn match_origin_fault_baseline<'a>(
+    state: &'a CaseState,
+    url_str: &str,
+    status: u16,
+    body_len: usize,
+    body_text: &str,
+) -> Option<&'a holmes_kernel::OriginFaultSignature> {
+    let norm_origin = holmes_kernel::normalize_web_origin_url(url_str)?;
+    if !state.matches_origin_fault_baseline(&norm_origin, status, body_len as u64) {
+        return None;
+    }
+    let sigs = state.origin_fault_baselines.get(&norm_origin)?;
+    sigs.iter().find(|sig| {
+        if sig.status != status || (sig.body_len != 0 && sig.body_len != body_len as u64) {
+            return false;
+        }
+        let fp = sig.body_fingerprint.trim();
+        if !fp.is_empty() && !fp.starts_with("auto:") && !fp.starts_with("calibrated:") {
+            return body_text.contains(fp);
+        }
+        true
+    })
 }
 
 fn clip_str_utf8(raw: &str, max_bytes: usize) -> String {
@@ -7473,6 +9340,7 @@ fn extract_jwt_identity_claims(raw: &str, out: &mut BTreeSet<String>) {
 /// Spawn an ephemeral loopback HTTP proxy wrapping `egress_proxy_url` that injects `extra_headers`
 /// ONLY onto plaintext HTTP requests targeting `target_url`'s exact `(host, port)`, while forwarding
 /// all cross-origin and `CONNECT` traffic untouched through `EgressProxy` (`#88`).
+#[allow(dead_code)]
 pub(crate) async fn spawn_ephemeral_origin_header_proxy(
     target_url: &Url,
     extra_headers: BTreeMap<String, String>,
@@ -7579,6 +9447,7 @@ pub(crate) async fn spawn_ephemeral_origin_header_proxy(
     Ok((proxy_url, handle))
 }
 
+#[allow(dead_code)]
 pub(crate) fn write_ephemeral_mv3_header_extension(
     profile_dir: &Path,
     target_url: &Url,

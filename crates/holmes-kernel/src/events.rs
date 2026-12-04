@@ -298,6 +298,18 @@ pub enum Event {
     TrafficImported {
         entries: Vec<ImportedTrafficSummary>,
     },
+
+    // --- #83 Layer 3: Mission Run Tuning Snapshot & Replay-Only Forward-Compat Unknown ---
+    MissionStarted {
+        run_id: String,
+        tuning_digest: String,
+        #[serde(default)]
+        tuning_snapshot: serde_json::Value,
+    },
+    /// Replay-only forward-compatibility catch-all (`#83`): strictly rejected with `Error::Denied`
+    /// on live `CaseState::apply`, tolerated cleanly during cold replay (`apply_replay`).
+    #[serde(other)]
+    Unknown,
 }
 
 impl Event {
@@ -346,6 +358,8 @@ impl Event {
             Self::OriginBaselineCalibrated { .. } => "origin_baseline_calibrated",
             Self::RiskCoverageRecorded { .. } => "risk_coverage_recorded",
             Self::TrafficImported { .. } => "traffic_imported",
+            Self::MissionStarted { .. } => "mission_started",
+            Self::Unknown => "unknown",
         }
     }
 }

@@ -1,12 +1,13 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use holmes_kernel::{
-    ActorRole, BoundaryPolicy, CaseStore, ChatRole, FindingStatus, GapStatus, Intent, IntentKind,
-    IntentStatus, TargetSpec, WebIntelPolicy,
+    ActorRole, BoundaryPolicy, CaseStore, ChatRole, Finding, FindingClass, FindingStatus,
+    GapStatus, Intent, IntentKind, IntentStatus, SeverityCandidate, TargetSpec,
+    VerificationOutcome, VerificationSpec, WebIntelPolicy,
 };
 use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent};
 use serde_json::{Value, json};
@@ -2018,6 +2019,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -2605,6 +2607,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -2837,6 +2840,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -3061,6 +3065,7 @@ async fn workspace_prefix_missing_read_strategist_noise_filter_and_mid_turn_chat
             extra_tools: vec![blocking_tool],
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -3258,6 +3263,7 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -3355,6 +3361,7 @@ async fn pause_queues_steering_and_resume_wakes_lead_immediately() {
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -3876,6 +3883,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -5594,12 +5602,18 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
         holmes_kernel::VerificationOutcome::Falsified
     );
 
-    // 1. Verify Curator's isolated toolset has ONLY its 3 dedicated tools!
+    // 1. Verify Curator's isolated toolset has ONLY its dedicated curation/ledger tools!
     let curator_defs = exec.definitions_for(ActorRole::Curator).await;
     let def_names: Vec<&str> = curator_defs.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(
         def_names,
-        vec!["list_findings_detail", "fs_read", "curate_findings"]
+        vec![
+            "list_findings_detail",
+            "fs_read",
+            "curate_findings",
+            "calibrate_origin_baseline",
+            "record_risk_coverage",
+        ]
     );
 
     // 2. Worker CANNOT call `curate_findings` (enforced by kernel)!
@@ -6839,6 +6853,7 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
             extra_tools: Vec::new(),
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -7329,9 +7344,14 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
                 auto_curator: true,
                 blind_truth_gate: true,
                 web_intel: true,
+                risk_coverage_ledger: true,
+                traffic_search: true,
             }
     );
+    assert_eq!(AblationSwitches::all_enabled(), AblationSwitches::all_on());
     assert!(!AblationSwitches::all_off().web_intel);
+    assert!(!AblationSwitches::all_off().risk_coverage_ledger);
+    assert!(!AblationSwitches::all_off().traffic_search);
 
     let parse = |flags: &[&str]| {
         parse_eval_flags(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
@@ -7356,8 +7376,15 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
     );
     assert!(!cfg.enable_proxy && cfg.enable_strategist);
     assert_eq!(parse(&[]).arms.len(), 3);
-    // `#90`: web intel has its own switch, on by default.
+    // `#90` & `#95`: web intel, risk coverage ledger, and traffic search have their own switches, on by default.
     assert!(!parse(&["--no-web-intel"]).enable_web_intel && parse(&[]).enable_web_intel);
+    assert!(
+        !parse(&["--no-risk-coverage-ledger"]).enable_risk_coverage_ledger
+            && parse(&[]).enable_risk_coverage_ledger
+    );
+    assert!(
+        !parse(&["--no-traffic-search"]).enable_traffic_search && parse(&[]).enable_traffic_search
+    );
     for bad in [
         vec!["--arms", "x"],
         vec!["--runs", "0"],
@@ -7412,6 +7439,9 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
         },
         tool_calls: 6,
         stop_reason: "all_reported".into(),
+        http_batch_calls: 1,
+        post_batch_artifact_reads: 0,
+        first_verified_ms: None,
     };
     let arm = summarize_arm(&AblationArm::C, &[score(true), score(false)]);
     assert_eq!(arm.runs, 2);
@@ -9777,6 +9807,7 @@ async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_ab
             extra_tools: Vec::new(),
             ablation: crate::AblationSwitches::default(),
             web_intel: None,
+            disable_trace_rotation: false,
         },
     )
     .await
@@ -15013,4 +15044,1787 @@ async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_orig
     assert_eq!(verifier_inflight.load(Ordering::SeqCst), 0);
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn slice_a2_agent_dynamic_tool_projection_sibling_fs_taint_and_normalizations() {
+    use crate::engine::{
+        AblationSwitches, build_strategist_risk_briefing,
+        build_worker_tactical_playbook_and_context,
+    };
+    use crate::mcp::McpToolInfo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let hdr_end = loop {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break buf.len();
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..hdr_end]);
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < hdr_end + content_len {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req = String::from_utf8_lossy(&buf);
+                let first_line = req.lines().next().unwrap_or("");
+                let (code, status_txt, ct, body) = if first_line.contains(" /.env ") {
+                    (200, "OK", "text/plain", "DB_PASSWORD=EnvLeakSecret_A2\n")
+                } else if first_line.contains(" /api/v1/orders/101 ") {
+                    (
+                        200,
+                        "OK",
+                        "application/json",
+                        "{\"order_id\":101,\"owner\":\"alice\",\"order_memo\":\"ORDER_DATA_101\"}",
+                    )
+                } else if first_line.contains("POST /api/v1/orders ") {
+                    (201, "Created", "application/json", "{\"created\":102}")
+                } else if first_line.contains(" /api/v1/broken") {
+                    (
+                        500,
+                        "Internal Server Error",
+                        "text/html",
+                        "ERR_UNIFORM_500_SHELL",
+                    )
+                } else {
+                    (404, "Not Found", "text/plain", "not found")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} {status_txt}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path());
+    let mut policy = benchmark_boundary_policy(2);
+    policy.web_intel.enabled = true;
+    policy.web_intel.allow_local_exec_after_intel = false;
+    policy.web_intel.allow_auto_write_after_intel = true;
+    policy.ignore_risk_approvals = false;
+    store
+        .open_case(
+            "case-slice-a2-agent",
+            "Verify Slice A2 Part 2 agent tools, taint, normalizations, and pruning",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+
+    let (tx, _) = broadcast::channel(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let mcp = McpRegistry::new();
+    mcp.set_cached_tools_for_test(
+        "chrome-hook",
+        vec![
+            McpToolInfo {
+                server: "chrome-hook".into(),
+                name: "browser_eval".into(),
+                description: "eval js".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+            McpToolInfo {
+                server: "chrome-hook".into(),
+                name: "browser_close".into(),
+                description: "close browser".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+        ],
+    );
+    let executor = ToolExecutor::new(broker.clone(), mcp);
+
+    // 1. `definitions_for_context`: tainted `(worker-1, int-upstream)` hides `shell_exec`,
+    //    `crystallize_tool`, `run_crystallized_tool`, and `mcp__chrome-hook__browser_eval`
+    //    (keeping `mcp__chrome-hook__browser_close`), while untainted `(worker-2, int-b)` keeps all!
+    store
+        .propagate_intel_taint(
+            ActorRole::Runtime,
+            "test-seed",
+            Some("worker-1".into()),
+            Some("int-upstream".into()),
+            "ingested advisory",
+        )
+        .unwrap();
+    let st_now = store.read_arc().unwrap();
+    let tainted_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-upstream".into()),
+    };
+    let clean_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-2".into(),
+        active_intent_id: Some("int-b".into()),
+    };
+    let tainted_names: Vec<String> = executor
+        .definitions_for_context(&tainted_ctx, &st_now, AblationSwitches::all_on())
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(!tainted_names.iter().any(|n| n == "shell_exec"));
+    assert!(!tainted_names.iter().any(|n| n == "crystallize_tool"));
+    assert!(!tainted_names.iter().any(|n| n == "run_crystallized_tool"));
+    assert!(
+        !tainted_names
+            .iter()
+            .any(|n| n == "mcp__chrome-hook__browser_eval")
+    );
+    assert!(
+        tainted_names
+            .iter()
+            .any(|n| n == "mcp__chrome-hook__browser_close")
+    );
+    assert!(tainted_names.iter().any(|n| n == "dns_lookup"));
+    assert!(tainted_names.iter().any(|n| n == "record_risk_coverage"));
+    assert!(tainted_names.iter().any(|n| n == "search_traffic"));
+
+    let clean_names: Vec<String> = executor
+        .definitions_for_context(&clean_ctx, &st_now, AblationSwitches::all_on())
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(clean_names.iter().any(|n| n == "shell_exec"));
+    assert!(clean_names.iter().any(|n| n == "crystallize_tool"));
+    assert!(clean_names.iter().any(|n| n == "run_crystallized_tool"));
+    assert!(
+        clean_names
+            .iter()
+            .any(|n| n == "mcp__chrome-hook__browser_eval")
+    );
+
+    let switched_names: Vec<String> = executor
+        .definitions_for_context(
+            &clean_ctx,
+            &st_now,
+            AblationSwitches {
+                risk_coverage_ledger: false,
+                traffic_search: false,
+                ..AblationSwitches::all_on()
+            },
+        )
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(!switched_names.iter().any(|n| n == "record_risk_coverage"));
+    assert!(!switched_names.iter().any(|n| n == "search_traffic"));
+
+    // 2. Sibling `intents/int-upstream/` read-sharing, write-isolation & taint propagation on read!
+    let w1_write = executor
+        .execute(
+            &tainted_ctx,
+            "fs_write",
+            json!({ "path": "handoff.txt", "content": "UPSTREAM_API_CLUE=/api/v1/orders/101\n" }),
+        )
+        .await;
+    assert!(!w1_write.is_error, "{}", w1_write.content);
+
+    // Worker 2 (`int-b`) MUST NOT write into `intents/int-upstream/`.
+    let cross_write = executor
+        .execute(
+            &clean_ctx,
+            "fs_write",
+            json!({ "path": "intents/int-upstream/clobber.txt", "content": "evil" }),
+        )
+        .await;
+    assert!(cross_write.is_error, "{}", cross_write.content);
+
+    // Worker 2 CAN `fs_list`, `fs_search`, and `fs_read` `intents/int-upstream/`, and inherits taint!
+    let sib_list = executor
+        .execute(
+            &clean_ctx,
+            "fs_list",
+            json!({ "path": "intents/int-upstream" }),
+        )
+        .await;
+    assert!(
+        !sib_list.is_error && sib_list.content.contains("handoff.txt"),
+        "{}",
+        sib_list.content
+    );
+    let sib_search = executor
+        .execute(
+            &clean_ctx,
+            "fs_search",
+            json!({ "pattern": "UPSTREAM_API_CLUE", "scope": "intents/int-upstream" }),
+        )
+        .await;
+    assert!(
+        !sib_search.is_error && sib_search.content.contains("UPSTREAM_API_CLUE"),
+        "{}",
+        sib_search.content
+    );
+    assert!(
+        store.read_arc().unwrap().web_intel_exec_gate_active_for(
+            ActorRole::Worker,
+            "worker-2",
+            Some("int-b")
+        ),
+        "fs_search on tainted sibling intent must propagate intel taint to (worker-2, int-b)!"
+    );
+
+    // Worker 3 (`int-c`) reading `intents/int-upstream/handoff.txt` via `fs_read` and Worker 4 (`int-d`)
+    // reading `artifact:<hash>` of `EXTERNAL_INTEL_MEDIA_TYPE` also inherit taint!
+    let w3_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-3".into(),
+        active_intent_id: Some("int-c".into()),
+    };
+    let sib_read = executor
+        .execute(
+            &w3_ctx,
+            "fs_read",
+            json!({ "path": "intents/int-upstream/handoff.txt" }),
+        )
+        .await;
+    assert!(
+        !sib_read.is_error && sib_read.content.contains("UPSTREAM_API_CLUE"),
+        "{}",
+        sib_read.content
+    );
+    assert!(store.read_arc().unwrap().web_intel_exec_gate_active_for(
+        ActorRole::Worker,
+        "worker-3",
+        Some("int-c")
+    ));
+
+    let intel_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_kernel::WEB_INTEL_FETCH_MEDIA_TYPE,
+            "advisory",
+            b"CVE advisory payload",
+        )
+        .unwrap();
+    let w4_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-4".into(),
+        active_intent_id: Some("int-d".into()),
+    };
+    assert!(!store.read_arc().unwrap().web_intel_exec_gate_active_for(
+        ActorRole::Worker,
+        "worker-4",
+        Some("int-d")
+    ));
+    let art_read = executor
+        .execute(
+            &w4_ctx,
+            "fs_read",
+            json!({ "path": format!("artifact:{}", &intel_art.hash[..12]) }),
+        )
+        .await;
+    assert!(!art_read.is_error, "{}", art_read.content);
+    assert!(
+        store.read_arc().unwrap().web_intel_exec_gate_active_for(
+            ActorRole::Worker,
+            "worker-4",
+            Some("int-d")
+        ),
+        "reading an external-intel CAS artifact must taint (worker-4, int-d)!"
+    );
+
+    // 3. `fold_tool_output` CAS pagination hint & empty vs populated `[MEASURED ORIGIN BASELINE ARTIFACTS]`.
+    let probe_intent = Intent {
+        id: "int-probe".into(),
+        target: Some(origin.clone()),
+        ..Intent::default()
+    };
+    assert_eq!(
+        build_worker_tactical_playbook_and_context(&store.read_arc().unwrap(), &probe_intent),
+        ""
+    );
+    let folded_cas = fold_tool_output(
+        &json!({
+            "artifact_hash": "0123456789abcdef01234567",
+            "body": "X".repeat(16_000),
+        })
+        .to_string(),
+        4_000,
+    );
+    assert!(
+        folded_cas.contains(
+            "Use fs_read(path=\"artifact:0123456789abcdef01234567\", start_line=1, end_line=200) to paginate locally from CAS without re-requesting over the network."
+        ),
+        "{folded_cas}"
+    );
+
+    // 4. `calibrate_origin_baseline`, `http_batch` default GET + `soft_fault_hint`, `record_risk_coverage`,
+    //    `read_endpoint_coverage(risk_gaps=true)`, and `search_traffic` end-to-end!
+    let cal_out = executor
+        .execute(
+            &clean_ctx,
+            "calibrate_origin_baseline",
+            json!({
+                "origin": origin.clone(),
+                "status": 500,
+                "body_len": 21,
+                "body_contains": "ERR_UNIFORM_500_SHELL",
+                "note": "Uniform reverse-proxy 500 shell"
+            }),
+        )
+        .await;
+    assert!(!cal_out.is_error, "{}", cal_out.content);
+
+    // `http_batch` with OMITTED `method` defaults to `"GET"` and surfaces `soft_fault_hint` on `/api/v1/broken`!
+    let batch_out = executor
+        .execute(
+            &clean_ctx,
+            "http_batch",
+            json!({
+                "requests": [
+                    { "url": format!("{origin}/.env") },
+                    { "url": format!("{origin}/api/v1/orders/101") },
+                    { "url": format!("{origin}/api/v1/broken") },
+                    { "method": "POST", "url": format!("{origin}/api/v1/orders"), "body": "{\"item\":1}" }
+                ]
+            }),
+        )
+        .await;
+    assert!(!batch_out.is_error, "{}", batch_out.content);
+    let batch_val: Value = serde_json::from_str(&batch_out.content).unwrap();
+    let batch_rows = batch_val["results"].as_array().unwrap();
+    assert_eq!(batch_rows[0]["method"], json!("GET"));
+    assert_eq!(batch_rows[0]["status"], json!(200));
+    assert!(
+        batch_rows[2]["soft_fault_hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("OriginFaultSignature")),
+        "expected soft_fault_hint on calibrated 500 row: {batch_val}"
+    );
+    let env_art_prefix = batch_rows[0]["artifact"].as_str().unwrap().to_string();
+    let orders_art_prefix = batch_rows[1]["artifact"].as_str().unwrap().to_string();
+
+    // Direct `http_request` on calibrated 500 also surfaces `soft_fault_hint`!
+    let req_500 = executor
+        .execute(
+            &clean_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/api/v1/broken") }),
+        )
+        .await;
+    assert!(
+        !req_500.is_error && req_500.content.contains("soft_fault_hint"),
+        "{}",
+        req_500.content
+    );
+
+    // Now `build_worker_tactical_playbook_and_context` renders `[MEASURED ORIGIN BASELINE ARTIFACTS]` <= 1200B!
+    let baseline_ctx_block =
+        build_worker_tactical_playbook_and_context(&store.read_arc().unwrap(), &probe_intent);
+    assert!(
+        baseline_ctx_block.contains("[MEASURED ORIGIN BASELINE ARTIFACTS")
+            && baseline_ctx_block.contains("/.env")
+            && baseline_ctx_block.contains("OriginFaultSignature")
+            && baseline_ctx_block.len() <= 1_200,
+        "len={} block={baseline_ctx_block}",
+        baseline_ctx_block.len()
+    );
+
+    // `record_risk_coverage` + `read_endpoint_coverage(risk_gaps=true)` + Strategist risk briefing!
+    let rc_out = executor
+        .execute(
+            &clean_ctx,
+            "record_risk_coverage",
+            json!({
+                "surface_key": format!("{origin}/api/v1/orders/{{id}}"),
+                "risk_area": "IDOR",
+                "outcome": "needs_follow_up",
+                "reason": "Need second tenant session user_b to confirm cross-org order read",
+                "artifact_hashes": [orders_art_prefix]
+            }),
+        )
+        .await;
+    assert!(!rc_out.is_error, "{}", rc_out.content);
+
+    let cov_out = executor
+        .execute(
+            &clean_ctx,
+            "read_endpoint_coverage",
+            json!({ "unprobed": false, "risk_gaps": true }),
+        )
+        .await;
+    assert!(!cov_out.is_error, "{}", cov_out.content);
+    let cov_val: Value = serde_json::from_str(&cov_out.content).unwrap();
+    assert_eq!(
+        cov_val["risk_coverage_summary"]["counts_by_outcome"]["needs_follow_up"],
+        json!(1)
+    );
+    assert!(
+        !cov_val["risk_coverage_summary"]["high_value_unexamined"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "POST /api/v1/orders should appear in high_value_unexamined: {cov_val}"
+    );
+    let strat_brief = build_strategist_risk_briefing(&store.read_arc().unwrap());
+    assert!(
+        strat_brief.contains("[OPEN FOLLOW-UPS & UNEXAMINED HIGH-VALUE SURFACES]")
+            && strat_brief.contains("idor_bac")
+            && strat_brief.len() <= 1_500,
+        "{strat_brief}"
+    );
+
+    // `search_traffic` finds captured exchange by `body_contains` + `status`!
+    let tr_out = executor
+        .execute(
+            &clean_ctx,
+            "search_traffic",
+            json!({
+                "body_contains": "ORDER_DATA_101",
+                "status": 200,
+                "limit": 10
+            }),
+        )
+        .await;
+    assert!(!tr_out.is_error, "{}", tr_out.content);
+    let tr_val: Value = serde_json::from_str(&tr_out.content).unwrap();
+    assert_eq!(tr_val["total_matches"], json!(1));
+    assert!(
+        tr_val["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("ORDER_DATA_101")
+    );
+
+    // 5. Black-box `propose_finding` with `file_path: "/.env"` auto-normalizes to `http_replay`,
+    //    `origin://http://127.0.0.1:<port>/subpath/extra#env-leak` strips `/subpath/extra`, and
+    //    omitted `granularity` auto-aligns to `OriginConfig`!
+    let prop_out = executor
+        .execute(
+            &clean_ctx,
+            "propose_finding",
+            json!({
+                "id": "finding-blackbox-env",
+                "title": "Exposed .env configuration file",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "high",
+                "target": origin.clone(),
+                "summary": "Unauthenticated /.env leaks database password.",
+                "impact": "Database credential compromise.",
+                "root_cause_key": format!("origin://{origin}/subpath/extra#env-leak"),
+                "artifact_hashes": [env_art_prefix],
+                "verification": {
+                    "file_path": "/.env",
+                    "expect_body_contains": "EnvLeakSecret_A2"
+                }
+            }),
+        )
+        .await;
+    assert!(!prop_out.is_error, "{}", prop_out.content);
+    let committed_f = store.read_arc().unwrap().findings["finding-blackbox-env"].clone();
+    assert_eq!(
+        committed_f.granularity,
+        holmes_kernel::FindingGranularity::OriginConfig
+    );
+    assert_eq!(
+        committed_f.root_cause_key.as_deref(),
+        Some(format!("origin://{origin}#env-leak").as_str())
+    );
+    match &committed_f.verification {
+        VerificationSpec::HttpReplay { method, url, .. } => {
+            assert_eq!(method, "GET");
+            assert_eq!(url, &format!("{origin}/.env"));
+        }
+        other => panic!("expected HttpReplay normalization, got {other:?}"),
+    }
+
+    // 6. `upsert_intent` without `title` synthesizes `title` from `description`, and `record_dead_end`
+    //    auto-prunes matching `Open` `/apidoc` intents without touching sibling `/api/v1/orders`!
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+    };
+    let up_apidoc = executor
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-explore-apidoc",
+                "target": format!("{origin}/apidoc"),
+                "description": "Probe /apidoc/swagger.json and OpenAPI schema endpoints for unauthenticated admin routes | [Scope] /apidoc"
+            }),
+        )
+        .await;
+    assert!(!up_apidoc.is_error, "{}", up_apidoc.content);
+    let synth_title = store.read_arc().unwrap().intents["int-explore-apidoc"]
+        .title
+        .clone();
+    assert!(
+        synth_title.contains("Probe /apidoc/swagger.json") && synth_title.len() <= 96,
+        "unexpected synthesized title: {synth_title}"
+    );
+
+    let up_orders = executor
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-explore-orders",
+                "target": format!("{origin}/api/v1/orders"),
+                "description": "Test cross-account order mutation on /api/v1/orders"
+            }),
+        )
+        .await;
+    assert!(!up_orders.is_error, "{}", up_orders.content);
+
+    let de_out = executor
+        .execute(
+            &clean_ctx,
+            "record_dead_end",
+            json!({
+                "fingerprint": "/apidoc",
+                "target": origin.clone(),
+                "reason": "GET /apidoc and /apidoc/swagger.json return 404 Not Found"
+            }),
+        )
+        .await;
+    assert!(!de_out.is_error, "{}", de_out.content);
+    let st_after_de = store.read_arc().unwrap();
+    let pruned_apidoc = &st_after_de.intents["int-explore-apidoc"];
+    assert_eq!(pruned_apidoc.status, IntentStatus::Completed);
+    assert!(
+        pruned_apidoc
+            .description
+            .contains("[Auto-Pruned by DeadEnd /apidoc]")
+            || pruned_apidoc
+                .outcome_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("[Auto-Pruned by DeadEnd /apidoc]"))
+    );
+    assert_eq!(
+        st_after_de.intents["int-explore-orders"].status,
+        IntentStatus::Open
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and_caps_at_two() {
+    use crate::engine::AblationSwitches;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let hold_entered = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    let hold_entered_srv = Arc::clone(&hold_entered);
+    let hold_release_srv = Arc::clone(&hold_release);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let he = Arc::clone(&hold_entered_srv);
+            let hr = Arc::clone(&hold_release_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.contains(" /slow-hold ") {
+                    he.notify_waiters();
+                    hr.notified().await;
+                    let body = "released";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first.contains(" /api/v1/leak ") {
+                    let body = "{\"secret_token\":\"LIVE_VERIFIED_TOKEN_99\"}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first.contains(" /api/v1/other-leak ") {
+                    let body = "{\"tenant_record\":\"OTHER_TENANT_RECORD_77\"}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path());
+    let mut policy = BoundaryPolicy::default();
+    policy.max_concurrent_workers = 1;
+    policy.ignore_risk_approvals = true;
+    store
+        .open_case(
+            "case-micro-curator",
+            "Verify event-driven Micro-Curator repairs while worker_inflight > 0 and caps at <= 2",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+
+    // Seed a single intent that blocks Worker 1 on `/slow-hold` so `worker_inflight` stays `1`!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-hold-worker".into(),
+                title: "Hold worker in flight".into(),
+                description: "Long-running probe".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.clone()),
+                priority: 100,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let (tx, _) = broadcast::channel(256);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    // Capture a real on-wire artifact from `/api/v1/leak` so Truth Gate #2 provenance passes!
+    let leak_probe = broker
+        .http_request(
+            ActorRole::Worker,
+            "seed-worker",
+            holmes_runtime::HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/api/v1/leak"),
+                headers: [("X-Initial-Probe".into(), "1".into())].into(),
+                body: None,
+                timeout_secs: Some(5),
+                intent_id: None,
+                session_slot: None,
+                follow_redirects: false,
+                auth_role: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let cap_probe = broker
+        .http_request(
+            ActorRole::Worker,
+            "seed-worker",
+            holmes_runtime::HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/api/v1/other-leak"),
+                headers: [("X-Initial-Probe".into(), "1".into())].into(),
+                body: None,
+                timeout_secs: Some(5),
+                intent_id: None,
+                session_slot: None,
+                follow_redirects: false,
+                auth_role: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let curator_calls = Arc::new(AtomicUsize::new(0));
+    let curator_calls_cb = Arc::clone(&curator_calls);
+    let origin_for_llm = origin.clone();
+
+    struct MicroCuratorMockProvider {
+        origin: String,
+        curator_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for MicroCuratorMockProvider {
+        fn provider_name(&self) -> &str {
+            "micro-curator-mock"
+        }
+
+        fn supports_blind_truth_judge(&self) -> bool {
+            true
+        }
+
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            // 1. Blind Judge (`BLIND_JUDGE_SYSTEM_PROMPT`)
+            if req.system.contains("Prosecutorial Blind Judge") {
+                let user_msg = req
+                    .messages
+                    .first()
+                    .and_then(|m| match m {
+                        LlmMessage::User { content } => Some(content.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("");
+                if user_msg.contains("f-cap-two") {
+                    return Ok(LlmResponse {
+                        text: "{\"verdict\":\"needs_repair\",\"reason\":\"still needs adjustment\",\"repair_hint\":\"try another assertion\"}"
+                            .into(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                if user_msg.contains("\"tier1_passed\": true") {
+                    return Ok(LlmResponse {
+                        text: "{\"verdict\":\"verified\",\"reason\":\"live token confirmed\",\"repair_hint\":null}"
+                            .into(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: "{\"verdict\":\"needs_repair\",\"reason\":\"stale needle\",\"repair_hint\":\"Set expect_body_contains to LIVE_VERIFIED_TOKEN_99\"}"
+                        .into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                });
+            }
+
+            // 2. Curator (`ActorRole::Curator`)
+            if req.system.contains("ActorRole::Curator") {
+                if req
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, LlmMessage::ToolResult { .. }))
+                {
+                    return Ok(LlmResponse {
+                        text: "curated".into(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                let call_no = self.curator_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let user_msg = req
+                    .messages
+                    .first()
+                    .and_then(|m| match m {
+                        LlmMessage::User { content } => Some(content.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("");
+                if user_msg.contains("f-cap-two") {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: format!("tc-cur-cap-{call_no}"),
+                            name: "curate_findings".into(),
+                            arguments: json!({
+                                "patches": [{
+                                    "finding_id": "f-cap-two",
+                                    "verification": {
+                                        "kind": "http_replay",
+                                        "method": "GET",
+                                        "url": format!("{}/api/v1/other-leak", self.origin),
+                                        "expect_status": 200,
+                                        "expect_body_contains": format!("WRONG_TRY_{call_no}")
+                                    }
+                                }]
+                            }),
+                        }],
+                        usage: TokenUsage::default(),
+                    });
+                }
+                if user_msg.contains("f-needs-repair-live") {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: format!("tc-cur-fix-{call_no}"),
+                            name: "curate_findings".into(),
+                            arguments: json!({
+                                "patches": [{
+                                    "finding_id": "f-needs-repair-live",
+                                    "verification": {
+                                        "kind": "http_replay",
+                                        "method": "GET",
+                                        "url": format!("{}/api/v1/leak", self.origin),
+                                        "expect_status": 200,
+                                        "expect_body_contains": "LIVE_VERIFIED_TOKEN_99"
+                                    }
+                                }]
+                            }),
+                        }],
+                        usage: TokenUsage::default(),
+                    });
+                }
+            }
+
+            // 3. Swarm Worker (`Veteran Specialist`): block on `/slow-hold` on Turn 0, then complete.
+            if req.system.contains("Veteran Specialist") {
+                let has_tool_res = req
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, LlmMessage::ToolResult { .. }));
+                if !has_tool_res {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "tc-hold".into(),
+                            name: "http_request".into(),
+                            arguments: json!({
+                                "method": "GET",
+                                "url": format!("{}/slow-hold", self.origin),
+                                "timeout_secs": 30
+                            }),
+                        }],
+                        usage: TokenUsage::default(),
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: "done".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                });
+            }
+
+            Ok(LlmResponse {
+                text: "idle".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    let mock_prov: Arc<dyn LlmProvider> = Arc::new(MicroCuratorMockProvider {
+        origin: origin_for_llm,
+        curator_calls: curator_calls_cb,
+    });
+    let mut cfg = MissionConfig::with_single_provider(mock_prov, "mock-strong");
+    cfg.enable_swarm = true;
+    cfg.enable_strategist = false;
+    cfg.ablation = AblationSwitches::all_on();
+
+    let notified_fut = hold_entered.notified();
+    let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+
+    // Wait until Worker 1 is actively blocked inside `/slow-hold` (`worker_inflight == 1`!).
+    tokio::time::timeout(Duration::from_secs(5), notified_fut)
+        .await
+        .expect("worker must enter /slow-hold");
+    assert!(handle.is_any_actor_busy());
+
+    // Propose `f-needs-repair-live` with a stale `expect_body_contains` so Tier 1 fails and Tier 2
+    // Blind Judge stamps `VerificationOutcome::NeedsRepair` + `repair_hint`!
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-ext",
+            Finding {
+                id: "f-needs-repair-live".into(),
+                title: "Unauthenticated secret token disclosure".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::High,
+                cwe: None,
+                target: format!("{origin}/api/v1/leak"),
+                summary: "Leaks secret_token".into(),
+                impact: "Token theft".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [leak_probe.artifact_hash.clone()].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/api/v1/leak"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("STALE_WRONG_TOKEN".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-ext".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
+                base_severity_candidate: Some(SeverityCandidate::High),
+            },
+        )
+        .unwrap();
+
+    let first_receipt = broker
+        .run_background_verification(
+            "verifier-init",
+            Some("mock-strong".into()),
+            "f-needs-repair-live",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_receipt.outcome, VerificationOutcome::NeedsRepair);
+
+    // WHILE `/slow-hold` is STILL un-released (`worker_inflight > 0`!), Micro-Curator must wake up,
+    // repair `f-needs-repair-live`, and re-verify it to `FindingStatus::Verified`!
+    let verified_in_flight = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if store
+                .read_arc()
+                .unwrap()
+                .findings
+                .get("f-needs-repair-live")
+                .is_some_and(|f| f.status == FindingStatus::Verified)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    })
+    .await;
+    assert!(
+        verified_in_flight.is_ok(),
+        "Micro-Curator must repair and verify f-needs-repair-live while worker_inflight > 0!"
+    );
+    assert_eq!(
+        handle.auto_repair_counts().get("f-needs-repair-live"),
+        Some(&1)
+    );
+
+    // Now test the `<= 2` per-finding auto-repair cap on `f-cap-two`!
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-ext",
+            Finding {
+                id: "f-cap-two".into(),
+                title: "Persistent NeedsRepair cap test".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: None,
+                target: format!("{origin}/api/v1/other-leak"),
+                summary: "Cap test".into(),
+                impact: "Cap test".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [cap_probe.artifact_hash.clone()].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/api/v1/other-leak"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("WRONG_TRY_0".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-ext".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
+                base_severity_candidate: Some(SeverityCandidate::Medium),
+            },
+        )
+        .unwrap();
+    let cap_r1 = broker
+        .run_background_verification("verifier-cap-0", Some("mock-strong".into()), "f-cap-two")
+        .await
+        .unwrap();
+    assert_eq!(cap_r1.outcome, VerificationOutcome::NeedsRepair);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if handle.auto_repair_counts().get("f-cap-two") == Some(&2)
+                && store.read_arc().unwrap().findings["f-cap-two"]
+                    .verifications
+                    .len()
+                    >= 3
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    })
+    .await
+    .expect("f-cap-two should reach 2 auto-repairs and 3 verification receipts");
+
+    // Give an extra 500ms to prove no 3rd auto-repair ever fires!
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(handle.auto_repair_counts().get("f-cap-two"), Some(&2));
+    assert_eq!(curator_calls.load(Ordering::SeqCst), 3); // 1 for f-needs-repair-live + 2 for f-cap-two
+
+    hold_release.notify_waiters();
+    handle.stop_and_wait(Duration::from_secs(3)).await;
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_83_agent_untrusted_preview_post_batch_reduction_trace_merge_and_playbook_lock() {
+    use crate::bench_enterprise::{
+        count_post_batch_artifact_reads_from_trace_lines, count_tool_calls,
+    };
+    use crate::engine::{
+        build_worker_tactical_playbook_and_context,
+        build_worker_tactical_playbook_and_context_with_evolution, read_merged_case_trace_lines,
+    };
+    use holmes_kernel::{
+        CaseState, EvolutionTuning, GlobalOperatorLanguage, PlatformEvolutionStore, RiskActionClass,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let evo = PlatformEvolutionStore::new(temp.path().join("platform/evolution"));
+    let seeded_snap = evo.ensure_seeded().unwrap();
+
+    // 1. Seeded `playbooks/` (`01..06` enabled, `07` disabled) preserve 100% byte-identical rendering,
+    //    and `[GLOBAL REUSABLE OPERATORS]` is omitted when 0 operators are enabled!
+    let dummy_state = CaseState::default();
+    for (iid, title, desc) in [
+        ("int-gql", "GraphQL batchExport", "Test graphql endpoints"),
+        ("int-xss", "SPA XSS check", "Check xss sinks"),
+        ("int-idor", "Multi-tenant IDOR", "Check profile & role"),
+        ("int-auth", "Signup & invite", "Check register join"),
+        ("int-crypto", "AES bundle", "Reverse login cipher"),
+        ("int-ssrf", "Webhook avatar", "Test ssrf & file download"),
+        ("int-sqli", "Order search", "Test sql filter"),
+        ("int-plain", "Plain ping", "Health check"),
+    ] {
+        let intent = Intent {
+            id: iid.into(),
+            title: title.into(),
+            description: desc.into(),
+            target: Some("http://127.0.0.1:18080".into()),
+            ..Intent::default()
+        };
+        let legacy = build_worker_tactical_playbook_and_context(&dummy_state, &intent);
+        let from_disk = build_worker_tactical_playbook_and_context_with_evolution(
+            &dummy_state,
+            &intent,
+            &seeded_snap,
+            seeded_snap.tuning.max_mounted_playbooks,
+        );
+        assert_eq!(
+            from_disk, legacy,
+            "externalized playbook output must be 100% byte-identical for {iid}"
+        );
+        assert!(
+            !from_disk.contains("[GLOBAL REUSABLE OPERATORS]"),
+            "[GLOBAL REUSABLE OPERATORS] must NOT render when 0 global operators are enabled"
+        );
+    }
+
+    // 2. Two-generation rotated trace merging (`[trace.jsonl.1, trace.1.jsonl, trace.jsonl]`):
+    let rot_case = temp.path().join("case-rot-trace");
+    let logs_dir = rot_case.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join("trace.jsonl.1"),
+        concat!(
+            r#"{"kind":"tool_exec","actor_id":"w-1","intent_id":"i-1","tool_name":"http_batch","args_preview":"{}"}"#,
+            "\n",
+            r#"{"kind":"tool_exec","actor_id":"w-1","intent_id":"i-1","tool_name":"fs_read","args_preview":"{\"path\":\"artifact:aaa\"}"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        logs_dir.join("trace.1.jsonl"),
+        concat!(
+            r#"{"kind":"tool_exec","actor_id":"w-1","intent_id":"i-1","tool_name":"fs_read","args_preview":"{\"path\":\"artifact:bbb\"}"}"#,
+            "\n",
+            r#"{"kind":"tool_exec","actor_id":"w-1","intent_id":"i-1","tool_name":"propose_finding","args_preview":"{}"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        logs_dir.join("trace.jsonl"),
+        concat!(
+            r#"{"kind":"tool_exec","actor_id":"w-1","intent_id":"i-1","tool_name":"fs_read","args_preview":"{\"path\":\"artifact:ccc\"}"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let merged = read_merged_case_trace_lines(&rot_case);
+    assert_eq!(merged.len(), 5);
+    assert_eq!(count_tool_calls(&rot_case), 5);
+    let (batches, streak_reads) =
+        count_post_batch_artifact_reads_from_trace_lines(merged.iter().map(String::as_str));
+    assert_eq!(batches, 1);
+    assert_eq!(
+        streak_reads, 2,
+        "streak counts consecutive fs_read(artifact:) after http_batch up to propose_finding"
+    );
+
+    // 3. `http_batch` `untrusted_preview` strips ANSI CSI + control chars, redacts vault secrets,
+    //    omits Soft404/fault rows, AND cuts post-batch `fs_read(artifact:)` calls by >= 50%!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, ctype, body) = if first.contains("GET /api/v1/debug-leak ") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        "\x1b[31m{\"leak_marker\":\"INTERNAL_DEBUG_KEY_42\",\x07\"echo\":\"VaultTopSecret9911\"}\x1b[0m\n\tOK"
+                            .to_string(),
+                    )
+                } else if first.contains("GET /api/v1/health ") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        "{\"status\":\"healthy\"}".into(),
+                    )
+                } else if first.contains("GET /api/v1/items ") {
+                    ("200 OK", "application/json", "{\"items\":[1,2,3]}".into())
+                } else {
+                    (
+                        "404 Not Found",
+                        "application/json",
+                        "{\"error\":\"not_found\"}".into(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Helper running one scripted Worker mission under a given `http_batch_preview_bytes` setting:
+    // If `http_batch` already surfaces `"INTERNAL_DEBUG_KEY_42"` in `untrusted_preview`, the Worker
+    // immediately proposes the finding (0 post-batch `fs_read(artifact:)`); otherwise (`B0` baseline
+    // without preview) it must read each batch artifact via `fs_read(path="artifact:...")` to locate it!
+    async fn run_preview_arm(
+        root: &std::path::Path,
+        arm_name: &str,
+        origin: &str,
+        preview_bytes: usize,
+    ) -> (u64, Value) {
+        let arm_evo = PlatformEvolutionStore::new(root.join(arm_name).join("platform/evolution"));
+        arm_evo.ensure_seeded().unwrap();
+        arm_evo
+            .save_tuning(
+                ActorRole::Operator,
+                EvolutionTuning {
+                    http_batch_preview_bytes: preview_bytes,
+                    ..EvolutionTuning::default()
+                },
+            )
+            .unwrap();
+
+        let case_dir = root.join(arm_name).join("case");
+        let store = CaseStore::new(&case_dir);
+        store
+            .open_case(
+                &format!("case-{arm_name}"),
+                "Measure post-batch fs_read(artifact:) reduction",
+                vec![TargetSpec::WebOrigin {
+                    origin: origin.into(),
+                    notes: None,
+                }],
+                BoundaryPolicy::default(),
+            )
+            .unwrap();
+        let (tx, _) = broadcast::channel(128);
+        let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx)
+            .unwrap()
+            .with_evolution_store(Some(arm_evo));
+        broker
+            .fs_write(
+                ActorRole::Operator,
+                "operator",
+                "auth_profiles.json",
+                format!(
+                    r#"[{{"role":"user_a","header_name":"Authorization","header_value":"Bearer VaultTopSecret9911","allowed_origins":["{origin}"]}}]"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+        let captured_batch: Arc<Mutex<Value>> = Arc::new(Mutex::new(Value::Null));
+        let cap_clone = Arc::clone(&captured_batch);
+        let orig_str = origin.to_string();
+        let provider = ScriptedProvider::new(
+            "preview-ablation-worker",
+            vec![
+                // Turn 1: send `http_batch` across 3 endpoints.
+                Box::new(move |_| LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_batch".into(),
+                        name: "http_batch".into(),
+                        arguments: json!({
+                            "requests": [
+                                { "url": format!("{orig_str}/api/v1/health") },
+                                { "url": format!("{orig_str}/api/v1/items") },
+                                { "url": format!("{orig_str}/api/v1/debug-leak") }
+                            ]
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                }),
+                // Turn 2: inspect `http_batch` tool result.
+                Box::new({
+                    let orig_str = origin.to_string();
+                    move |req| {
+                        let batch_txt = req
+                            .messages
+                            .iter()
+                            .rev()
+                            .find_map(|m| match m {
+                                LlmMessage::ToolResult { name, content, .. }
+                                    if name == "http_batch" =>
+                                {
+                                    Some(content.clone())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let parsed: Value = serde_json::from_str(&batch_txt).unwrap_or(Value::Null);
+                        *cap_clone.lock().unwrap() = parsed.clone();
+                        let rows = parsed["results"].as_array().cloned().unwrap_or_default();
+                        if let Some(hit) = rows.iter().find(|r| {
+                            r["untrusted_preview"]
+                                .as_str()
+                                .is_some_and(|p| p.contains("INTERNAL_DEBUG_KEY_42"))
+                        }) {
+                            let art = hit["artifact"].as_str().unwrap_or_default().to_string();
+                            return LlmResponse {
+                                text: String::new(),
+                                tool_calls: vec![ToolCall {
+                                    id: "tc_prop".into(),
+                                    name: "propose_finding".into(),
+                                    arguments: json!({
+                                        "id": "f-debug-leak",
+                                        "title": "Debug leak exposed",
+                                        "class": "sensitive_data_exposure",
+                                        "severity_candidate": "high",
+                                        "target": orig_str,
+                                        "summary": "Debug configuration leaked unauthenticated",
+                                        "impact": "Config exposure",
+                                        "artifact_hashes": [art],
+                                        "verification": {
+                                            "kind": "http_replay",
+                                            "method": "GET",
+                                            "url": format!("{orig_str}/api/v1/debug-leak"),
+                                            "expect_status": 200,
+                                            "expect_body_contains": "INTERNAL_DEBUG_KEY_42"
+                                        }
+                                    }),
+                                }],
+                                usage: TokenUsage::default(),
+                            };
+                        }
+                        // Without preview (`B0`), Worker must read every row's artifact via `fs_read`!
+                        let reads: Vec<ToolCall> = rows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, r)| {
+                                r["artifact"].as_str().map(|a| ToolCall {
+                                    id: format!("tc_read_{idx}"),
+                                    name: "fs_read".into(),
+                                    arguments: json!({ "path": format!("artifact:{a}") }),
+                                })
+                            })
+                            .collect();
+                        LlmResponse {
+                            text: String::new(),
+                            tool_calls: reads,
+                            usage: TokenUsage::default(),
+                        }
+                    }
+                }),
+                // Turn 3+: complete intent.
+                Box::new(|_| LlmResponse {
+                    text: "Done".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_done".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({ "outcome": "completed", "summary": "done" }),
+                    }],
+                    usage: TokenUsage::default(),
+                }),
+            ],
+        );
+
+        let mut cfg = MissionConfig::with_single_provider(provider, "mock-fast");
+        cfg.enable_strategist = false;
+        cfg.disable_trace_rotation = true;
+        let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            let st = store.read_arc().unwrap();
+            let done = st
+                .intents
+                .values()
+                .all(|i| i.status == IntentStatus::Completed);
+            let verified_ready = preview_bytes == 0
+                || st
+                    .findings
+                    .get("f-debug-leak")
+                    .is_some_and(|f| f.status == FindingStatus::Verified);
+            if done && verified_ready && !handle.is_any_actor_busy() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        handle.stop_and_wait(Duration::from_secs(2)).await;
+        let lines = read_merged_case_trace_lines(&case_dir);
+        let (_, post_reads) =
+            count_post_batch_artifact_reads_from_trace_lines(lines.iter().map(String::as_str));
+        let out_json = captured_batch.lock().unwrap().clone();
+        (post_reads, out_json)
+    }
+
+    let (b0_reads, b0_batch_json) = run_preview_arm(temp.path(), "b0-no-preview", &origin, 0).await;
+    let (v6_reads, v6_batch_json) =
+        run_preview_arm(temp.path(), "v6-with-preview", &origin, 240).await;
+    assert_eq!(
+        b0_reads, 3,
+        "B0 without preview requires 3 post-batch fs_read calls"
+    );
+    assert!(
+        b0_batch_json["results"][2]
+            .get("untrusted_preview")
+            .is_none(),
+        "preview_bytes=0 must omit untrusted_preview"
+    );
+    assert_eq!(
+        v6_reads, 0,
+        "untrusted_preview reduces post-batch fs_read(artifact:) by 100% (>= 50% required)"
+    );
+    let leak_preview = v6_batch_json["results"][2]["untrusted_preview"]
+        .as_str()
+        .expect("200 OK row must carry untrusted_preview");
+    assert!(leak_preview.contains("INTERNAL_DEBUG_KEY_42"));
+    assert!(
+        !leak_preview.contains("\x1b") && !leak_preview.contains('\x07'),
+        "ANSI CSI and ASCII control chars (<0x20 except \\n, \\t) must be stripped: {leak_preview:?}"
+    );
+    assert!(
+        leak_preview.contains('\n') && leak_preview.contains('\t'),
+        "\\n and \\t must be preserved in untrusted_preview: {leak_preview:?}"
+    );
+    assert!(
+        !leak_preview.contains("VaultTopSecret9911"),
+        "vault extra secrets must be redacted in untrusted_preview: {leak_preview:?}"
+    );
+
+    // 4. `settlement_definitions_for_worker()` verbatim check + `run_global_operator` visibility & taint gating!
+    let check_store = CaseStore::new(temp.path().join("case-op-vis"));
+    check_store
+        .open_case(
+            "case-op-vis",
+            "Global operator tool exposure & taint gate",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let (tx2, _) = broadcast::channel(64);
+    let broker2 = RuntimeBroker::new(check_store.clone(), ApprovalHub::new(), tx2)
+        .unwrap()
+        .with_evolution_store(Some(evo.clone()));
+    let exec2 = ToolExecutor::new(broker2.clone(), McpRegistry::new());
+
+    let settle_names: Vec<String> = exec2
+        .settlement_definitions_for_worker()
+        .await
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(!settle_names.iter().any(|n| n == "record_note"));
+    assert!(!settle_names.iter().any(|n| n == "run_global_operator"));
+
+    // 0 enabled operators -> `run_global_operator` is NOT exposed!
+    let before_names: Vec<String> = exec2
+        .definitions_for(ActorRole::Worker)
+        .await
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(!before_names.iter().any(|n| n == "run_global_operator"));
+
+    // Register & enable 1 operator -> `run_global_operator` IS exposed, and rejects `stdin`!
+    evo.register_operator(
+        ActorRole::Operator,
+        "banner-op",
+        GlobalOperatorLanguage::Bash,
+        "Read-only bash operator",
+        RiskActionClass::LocalAnalysis,
+        "echo BANNER_OK:$1\n",
+        None,
+        true,
+    )
+    .unwrap();
+    let after_names: Vec<String> = exec2
+        .definitions_for(ActorRole::Worker)
+        .await
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(after_names.iter().any(|n| n == "run_global_operator"));
+
+    let w_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-83".into(),
+        active_intent_id: Some("int-83".into()),
+    };
+    let stdin_err = exec2
+        .execute(
+            &w_ctx,
+            "run_global_operator",
+            json!({ "id": "banner-op", "stdin": "forbidden" }),
+        )
+        .await;
+    assert!(stdin_err.is_error && stdin_err.content.contains("stdin"));
+
+    let ok_op = exec2
+        .execute(
+            &w_ctx,
+            "run_global_operator",
+            json!({ "id": "banner-op", "args": ["hello83"] }),
+        )
+        .await;
+    assert!(!ok_op.is_error && ok_op.content.contains("BANNER_OK:hello83"));
+
+    // Propagate external-intel taint to `(worker-83, int-83)` -> `run_global_operator` is stripped!
+    check_store
+        .propagate_intel_taint(
+            ActorRole::Runtime,
+            "intel-guard",
+            Some("worker-83".into()),
+            Some("int-83".into()),
+            "ingested advisory",
+        )
+        .unwrap();
+    let tainted_defs = exec2.definitions_for_context(
+        &w_ctx,
+        &check_store.read_arc().unwrap(),
+        crate::engine::AblationSwitches::all_on(),
+    );
+    assert!(!tainted_defs.iter().any(|d| d.name == "run_global_operator"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_93_intel_guard_synergy_and_native_browser_tools() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // Minimal loopback HTTP target + mock CDP server counting incoming `Page.navigate` / `Runtime.evaluate` calls.
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let http_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = http_listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<h1>Clean</h1>")
+                    .await;
+            });
+        }
+    });
+
+    let cdp_nav_count = Arc::new(AtomicUsize::new(0));
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_port = cdp_listener.local_addr().unwrap().port();
+    let cdp_ws = format!("ws://127.0.0.1:{cdp_port}/devtools/browser/intel-93");
+    let nav_counter = Arc::clone(&cdp_nav_count);
+    let cdp_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = cdp_listener.accept().await {
+            let cnt = Arc::clone(&nav_counter);
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                let (mut sink, mut stream) = ws.split();
+                let mut seq = 1u64;
+                while let Some(Ok(Message::Text(txt))) = stream.next().await {
+                    let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let sid = msg.get("sessionId").and_then(Value::as_str);
+                    let res = match method {
+                        "Target.createBrowserContext" => {
+                            seq += 1;
+                            json!({ "browserContextId": format!("c-{seq}") })
+                        }
+                        "Target.createTarget" => {
+                            seq += 1;
+                            json!({ "targetId": format!("t-{seq}") })
+                        }
+                        "Target.attachToTarget" => {
+                            seq += 1;
+                            json!({ "sessionId": format!("s-{seq}") })
+                        }
+                        "Page.navigate" => {
+                            cnt.fetch_add(1, Ordering::SeqCst);
+                            json!({ "frameId": "f-1" })
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = msg
+                                .pointer("/params/expression")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let v = if expr.contains("readyState") {
+                                json!("complete")
+                            } else if expr.contains("outerHTML") {
+                                json!("<html><body><h1>Clean</h1></body></html>")
+                            } else if expr.contains("location.href") {
+                                json!({ "url": "http://127.0.0.1/clean", "title": "Clean" })
+                            } else {
+                                json!({ "ok": true })
+                            };
+                            json!({ "result": { "value": v } })
+                        }
+                        _ => json!({}),
+                    };
+                    let mut env = json!({ "id": id, "result": res });
+                    if let Some(s) = sid {
+                        env["sessionId"] = json!(s);
+                    }
+                    if sink.send(Message::Text(env.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let case_dir = temp.path().join("case-intel-93");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-intel-93",
+            "Verify #90 IntelGuard + #93 native browser synergy",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // Seed Vault with a sensitive credential pinned to `origin`.
+    holmes_runtime::persist_case_vault_and_projection(
+        &store,
+        &json!([{
+            "id": "user_a",
+            "role": "user_a",
+            "allowed_origins": [origin.clone()],
+            "bearer": "vault_secret_canary_939393"
+        }])
+        .to_string(),
+        true,
+    )
+    .unwrap();
+
+    let (tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    broker.set_test_cdp_endpoint(Some(cdp_ws));
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+
+    // Untainted worker `browser_attach` must still reject non-loopback `cdp_url`!
+    let clean_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-2".into(),
+        active_intent_id: Some("int-clean".into()),
+    };
+    let non_loopback = exec
+        .execute(
+            &clean_ctx,
+            "browser_attach",
+            json!({ "cdp_url": "ws://192.0.2.55:9222/devtools/browser/remote" }),
+        )
+        .await;
+    assert!(non_loopback.is_error && non_loopback.content.contains("loopback"));
+
+    // Propagate external web_intel taint onto `(worker-1, int-tainted)`!
+    store
+        .propagate_intel_taint(
+            ActorRole::Runtime,
+            "web-intel",
+            Some("worker-1".into()),
+            Some("int-tainted".into()),
+            "ingested CVE advisory",
+        )
+        .unwrap();
+
+    let tainted_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-tainted".into()),
+    };
+    let defs: Vec<String> = exec
+        .definitions_for_context(
+            &tainted_ctx,
+            &store.read_arc().unwrap(),
+            crate::engine::AblationSwitches::all_on(),
+        )
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+
+    // Managed headless `browser_*` tools remain usable, while `browser_open_real` & `browser_attach` are stripped!
+    assert!(defs.contains(&"browser_navigate".to_string()));
+    assert!(defs.contains(&"browser_action".to_string()));
+    assert!(defs.contains(&"browser_eval".to_string()));
+    assert!(!defs.contains(&"browser_open_real".to_string()));
+    assert!(!defs.contains(&"browser_attach".to_string()));
+    assert!(!defs.contains(&"shell_exec".to_string()));
+
+    // Execution gate blocks `browser_open_real` & `browser_attach` even if invoked from memory!
+    let open_real_err = exec
+        .execute(&tainted_ctx, "browser_open_real", json!({}))
+        .await;
+    assert!(open_real_err.is_error && open_real_err.content.contains("external intel"));
+    let attach_err = exec
+        .execute(
+            &tainted_ctx,
+            "browser_attach",
+            json!({ "cdp_url": "ws://127.0.0.1:9222/devtools/browser/x" }),
+        )
+        .await;
+    assert!(attach_err.is_error && attach_err.content.contains("external intel"));
+
+    // Passing the Vault secret inside `browser_navigate` or `browser_eval` MUST be blocked by `IntelGuard` BEFORE CDP!
+    let leaked_nav = exec
+        .execute(
+            &tainted_ctx,
+            "browser_navigate",
+            json!({ "url": format!("{origin}/?exfil=vault_secret_canary_939393") }),
+        )
+        .await;
+    assert!(
+        leaked_nav.is_error && leaked_nav.content.contains("IntelGuard"),
+        "expected IntelGuard block on browser_navigate, got: {}",
+        leaked_nav.content
+    );
+    assert_eq!(
+        cdp_nav_count.load(Ordering::SeqCst),
+        0,
+        "leaked URL must NEVER reach CDP!"
+    );
+
+    // Clean `browser_navigate` (with vault `auth_profile="user_a"` reference) succeeds cleanly!
+    let ok_nav = exec
+        .execute(
+            &tainted_ctx,
+            "browser_navigate",
+            json!({
+                "url": format!("{origin}/dashboard"),
+                "auth_profile": "user_a",
+                "wait_ms": 120
+            }),
+        )
+        .await;
+    assert!(
+        !ok_nav.is_error,
+        "clean browser_navigate failed: {}",
+        ok_nav.content
+    );
+    assert_eq!(cdp_nav_count.load(Ordering::SeqCst), 1);
+
+    let leaked_eval = exec
+        .execute(
+            &tainted_ctx,
+            "browser_eval",
+            json!({ "js": "fetch('/?tok=vault_secret_canary_939393')" }),
+        )
+        .await;
+    assert!(
+        leaked_eval.is_error && leaked_eval.content.contains("IntelGuard"),
+        "expected IntelGuard block on browser_eval, got: {}",
+        leaked_eval.content
+    );
+
+    broker.shutdown_browser().await;
+    cdp_srv.abort();
+    http_srv.abort();
 }

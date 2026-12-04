@@ -229,6 +229,7 @@ pub fn ensure_bundled_browser_runtime(
 
     let python_bin = discover_driver_python(Some(platform_root));
     let (browser_bin, browser_source) = provision_bundled_chromium(
+        platform_root,
         &browsers_dir,
         python_bin.as_deref(),
         auto_download_if_missing,
@@ -251,68 +252,28 @@ pub fn ensure_bundled_browser_runtime(
     })
 }
 
-fn read_trusted_bundled_marker(browsers_dir: &Path) -> Option<PathBuf> {
-    let marker = browsers_dir.join(".bundled-exe-path");
-    let raw = fs::read_to_string(&marker).ok()?;
-    let p = PathBuf::from(raw.trim());
-    let canon_bin = fs::canonicalize(&p).ok()?;
-    let canon_browsers = fs::canonicalize(browsers_dir).ok()?;
-    if canon_bin.is_file() && canon_bin.starts_with(&canon_browsers) {
-        Some(canon_bin)
-    } else {
-        None
-    }
-}
-
 fn provision_bundled_chromium(
+    platform_root: &Path,
     browsers_dir: &Path,
     python_bin: Option<&Path>,
     auto_download_if_missing: bool,
 ) -> (Option<PathBuf>, String) {
-    if let Ok(explicit) = std::env::var("HOLMES_BUNDLED_BROWSER_BIN")
-        && !explicit.trim().is_empty()
-    {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return (Some(p), "env:HOLMES_BUNDLED_BROWSER_BIN".into());
+    let status = crate::browser::installer::browser_status(Some(platform_root));
+    if let Some(bin) = status.binary_path {
+        if bin.starts_with(browsers_dir) {
+            let marker = browsers_dir.join(".bundled-exe-path");
+            let _ = fs::write(&marker, bin.to_string_lossy().as_bytes());
         }
+        return (Some(bin), status.source);
     }
 
-    let marker = browsers_dir.join(".bundled-exe-path");
-    if let Some(canon_bin) = read_trusted_bundled_marker(browsers_dir) {
-        return (Some(canon_bin), "bundled-cache".into());
-    }
-
-    // Check any previously downloaded standalone ms-playwright cache inside `<browsers_dir>/ms-playwright`.
     let local_pw_dir = browsers_dir.join("ms-playwright");
-    if let Some(exe) = find_playwright_chromium_in_dir(&local_pw_dir) {
-        let _ = fs::write(&marker, exe.to_string_lossy().as_bytes());
-        return (Some(exe), "bundled-ms-playwright".into());
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some((src_app, src_label)) = find_macos_source_browser_bundle()
-            && let Ok(cloned_exe) = package_macos_isolated_app_bundle(&src_app, browsers_dir)
-        {
-            let _ = fs::write(&marker, cloned_exe.to_string_lossy().as_bytes());
-            return (Some(cloned_exe), format!("packaged-apfs:{src_label}"));
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some((exe, label)) = find_linux_source_browser_binary() {
-            let _ = fs::write(&marker, exe.to_string_lossy().as_bytes());
-            return (Some(exe), label);
-        }
-    }
-
     if auto_download_if_missing
         && let Some(py) = python_bin
         && download_chromium_into(py, &local_pw_dir).is_ok()
         && let Some(exe) = find_playwright_chromium_in_dir(&local_pw_dir)
     {
+        let marker = browsers_dir.join(".bundled-exe-path");
         let _ = fs::write(&marker, exe.to_string_lossy().as_bytes());
         return (Some(exe), "downloaded-ms-playwright".into());
     }
@@ -353,181 +314,6 @@ fn find_playwright_chromium_in_dir(ms_pw_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "macos")]
-fn find_macos_source_browser_bundle() -> Option<(PathBuf, String)> {
-    if let Ok(home) = std::env::var("HOME") {
-        let pw_cache = Path::new(&home).join("Library/Caches/ms-playwright");
-        if let Ok(entries) = fs::read_dir(&pw_cache) {
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("chromium-"))
-                })
-                .collect();
-            dirs.sort();
-            dirs.reverse();
-            for d in dirs {
-                for rel in [
-                    "chrome-mac-arm64/Google Chrome for Testing.app",
-                    "chrome-mac-x64/Google Chrome for Testing.app",
-                    "chrome-mac/Google Chrome for Testing.app",
-                    "chrome-mac-arm64/Chromium.app",
-                    "chrome-mac/Chromium.app",
-                ] {
-                    let app = d.join(rel);
-                    if app.join("Contents/Info.plist").is_file() {
-                        let tag = d
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("ms-playwright");
-                        return Some((app, format!("ms-playwright/{tag}")));
-                    }
-                }
-            }
-        }
-    }
-    for (app_str, label) in [
-        (
-            "/Applications/Google Chrome for Testing.app",
-            "Google Chrome for Testing",
-        ),
-        ("/Applications/Chromium.app", "Chromium"),
-        ("/Applications/Google Chrome.app", "Google Chrome"),
-        ("/Applications/Brave Browser.app", "Brave Browser"),
-    ] {
-        let app = PathBuf::from(app_str);
-        if app.join("Contents/Info.plist").is_file() {
-            return Some((app, label.to_string()));
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn package_macos_isolated_app_bundle(src_app: &Path, browsers_dir: &Path) -> Result<PathBuf> {
-    let slot_dir = browsers_dir.join("chromium-bundled");
-    let app_name = src_app
-        .file_name()
-        .ok_or_else(|| RuntimeError::Sandbox("invalid .app bundle path".into()))?;
-    let dest_app = slot_dir.join(app_name);
-    if slot_dir.exists() {
-        let _ = fs::remove_dir_all(&slot_dir);
-    }
-    fs::create_dir_all(&slot_dir)?;
-
-    // Prefer instant zero-space APFS clonefile (`cp -cR`), falling back to `cp -R`.
-    let cloned = Command::new("cp")
-        .args(["-cR"])
-        .arg(src_app)
-        .arg(&dest_app)
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !cloned {
-        let copied = Command::new("cp")
-            .args(["-R"])
-            .arg(src_app)
-            .arg(&dest_app)
-            .output()
-            .map_err(RuntimeError::Io)?;
-        if !copied.status.success() {
-            return Err(RuntimeError::Sandbox(format!(
-                "failed to copy browser bundle: {}",
-                String::from_utf8_lossy(&copied.stderr)
-            )));
-        }
-    }
-
-    let plist_path = dest_app.join("Contents/Info.plist");
-    let py_patch = r#"
-import plistlib, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-info = plistlib.loads(p.read_bytes())
-exe = str(info.get("CFBundleExecutable") or "")
-info["CFBundleIdentifier"] = "local.holmes.chromium.bundled"
-info["CFBundleName"] = "Holmes Chromium"
-info["CFBundleDisplayName"] = "Holmes Chromium"
-info["CFBundleGetInfoString"] = "Holmes Chromium — Bundled Security Research Browser"
-info["CFBundleDocumentTypes"] = []
-info["CFBundleURLTypes"] = []
-p.write_bytes(plistlib.dumps(info))
-print(exe)
-"#;
-    let plist_out = Command::new("/usr/bin/python3")
-        .args(["-c", py_patch])
-        .arg(&plist_path)
-        .output()
-        .or_else(|_| {
-            Command::new("python3")
-                .args(["-c", py_patch])
-                .arg(&plist_path)
-                .output()
-        })
-        .map_err(RuntimeError::Io)?;
-    if !plist_out.status.success() {
-        return Err(RuntimeError::Sandbox(format!(
-            "failed to rewrite bundled Info.plist: {}",
-            String::from_utf8_lossy(&plist_out.stderr)
-        )));
-    }
-    let exe_name = String::from_utf8_lossy(&plist_out.stdout)
-        .trim()
-        .to_string();
-    if exe_name.is_empty() {
-        return Err(RuntimeError::Sandbox(
-            "CFBundleExecutable missing from browser Info.plist".into(),
-        ));
-    }
-
-    let _ = Command::new("xattr").args(["-cr"]).arg(&dest_app).output();
-    let sign_out = Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&dest_app)
-        .output()
-        .map_err(RuntimeError::Io)?;
-    if !sign_out.status.success() {
-        let _ = fs::remove_dir_all(&slot_dir);
-        return Err(RuntimeError::Sandbox(format!(
-            "codesign failed for bundled Chromium: {}",
-            String::from_utf8_lossy(&sign_out.stderr)
-        )));
-    }
-
-    let exe_path = dest_app.join("Contents/MacOS").join(exe_name);
-    if !exe_path.is_file() {
-        return Err(RuntimeError::Sandbox(format!(
-            "bundled browser executable not found at {}",
-            exe_path.display()
-        )));
-    }
-    Ok(exe_path)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn find_linux_source_browser_binary() -> Option<(PathBuf, String)> {
-    if let Ok(home) = std::env::var("HOME") {
-        let pw_cache = Path::new(&home).join(".cache/ms-playwright");
-        if let Some(exe) = find_playwright_chromium_in_dir(&pw_cache) {
-            return Some((exe, "ms-playwright".into()));
-        }
-    }
-    for cand in [
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-    ] {
-        let p = PathBuf::from(cand);
-        if p.is_file() {
-            return Some((p, format!("system:{cand}")));
-        }
-    }
-    None
-}
-
 fn download_chromium_into(py: &Path, target_ms_pw_dir: &Path) -> Result<()> {
     fs::create_dir_all(target_ms_pw_dir)?;
     for driver in ["patchright", "playwright"] {
@@ -544,9 +330,7 @@ fn download_chromium_into(py: &Path, target_ms_pw_dir: &Path) -> Result<()> {
     ))
 }
 
-/// Resolve cached driver Python & bundled Chromium env vars for `LocalWorkspaceSandbox`
-/// so Worker Python scripts can `import patchright` / `playwright` and launch the
-/// isolated bundled browser out-of-the-box.
+/// Resolve cached driver Python & bundled Chromium env vars for `LocalWorkspaceSandbox`.
 pub fn resolve_sandbox_browser_env(workspace_dir: &Path) -> SandboxBrowserEnv {
     let platform_root = workspace_dir.parent().and_then(Path::parent);
     let python_bin_dir = discover_driver_python(platform_root)
@@ -567,50 +351,16 @@ pub fn resolve_sandbox_browser_env(workspace_dir: &Path) -> SandboxBrowserEnv {
 
 /// Locate the isolated bundled Chromium binary first, falling back to host Playwright/Chrome.
 ///
-/// Only trusts `.bundled-exe-path` markers located under `<platform_root>/runtime/browsers/`
-/// pointing inside that trusted runtime directory (never inside a Case's writable `workspace/`).
+/// Strictly enforces `#30` via [`crate::browser::installer::browser_status`] (never trusting
+/// binaries inside a Case's writable `workspace/`).
 pub fn locate_best_browser_binary(platform_root: Option<&Path>) -> Option<String> {
-    for env_key in ["HOLMES_BUNDLED_BROWSER_BIN", "HOLMES_CHROME_BIN"] {
-        if let Ok(custom) = std::env::var(env_key)
-            && !custom.trim().is_empty()
-            && Path::new(custom.trim()).is_file()
-        {
-            return Some(custom.trim().to_string());
-        }
-    }
     if let Ok(g) = LAST_BUNDLED_BROWSER_BIN.lock()
         && let Some(ref p) = *g
         && p.is_file()
+        && !crate::browser::installer::is_inside_case_workspace(p)
     {
         return Some(p.to_string_lossy().into_owned());
     }
-    if let Some(root) = platform_root {
-        let browsers_dir = root.join("runtime/browsers");
-        if let Some(canon_bin) = read_trusted_bundled_marker(&browsers_dir) {
-            return Some(canon_bin.to_string_lossy().into_owned());
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        for sub in ["Library/Caches/ms-playwright", ".cache/ms-playwright"] {
-            if let Some(exe) = find_playwright_chromium_in_dir(&Path::new(&home).join(sub)) {
-                return Some(exe.to_string_lossy().into_owned());
-            }
-        }
-    }
-    for c in [
-        "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-    ] {
-        if Path::new(c).is_file() {
-            return Some(c.to_string());
-        }
-    }
-    None
+    crate::browser::installer::locate_managed_or_system_browser_binary(platform_root)
+        .map(|p| p.to_string_lossy().into_owned())
 }

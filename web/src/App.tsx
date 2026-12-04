@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, getStoredToken, setStoredToken } from "./api";
 import { CaseWorkbench, type WorkbenchTab } from "./components/CaseWorkbench";
+import { EvolutionPanel } from "./components/EvolutionPanel";
 import {
   HolmesMark,
   IconActivity,
@@ -39,6 +40,7 @@ type NavPage = "dashboard" | "cases" | "findings" | "mind_palace" | "settings";
 const VALID_NAV_PAGES: NavPage[] = ["dashboard", "cases", "findings", "mind_palace", "settings"];
 const VALID_WB_TABS: WorkbenchTab[] = [
   "exec",
+  "browser",
   "traffic",
   "trace",
   "workspace",
@@ -2477,6 +2479,11 @@ export function App() {
                       </button>
                     </form>
                   </div>
+
+                  <EvolutionPanel
+                    lang={lang}
+                    onError={(msg) => setFormMsg(msg)}
+                  />
                 </>
               )}
             </div>

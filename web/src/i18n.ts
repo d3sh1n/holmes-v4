@@ -189,6 +189,7 @@ const DICT = {
 
   // Workbench Tabs
   tabExec: { zh: "执行", en: "Exec" },
+  tabBrowser: { zh: "浏览器", en: "Browser" },
   tabTraffic: { zh: "流量", en: "Traffic" },
   tabTrace: { zh: "追踪", en: "Trace" },
   tabWorkspace: { zh: "源码", en: "Files" },
@@ -542,6 +543,17 @@ const DICT = {
   },
   ignoreRiskEnabledNotice: { zh: "已开启忽略风险模式（所有审批自动放行）", en: "Ignore Risk enabled (all approvals auto-pass)" },
   ignoreRiskDisabledNotice: { zh: "已恢复标准风险门禁审批", en: "Standard Risk Gate restored" },
+  policyDenials: { zh: "策略阻断", en: "Policy Denials" },
+  trafficIndexTitle: { zh: "流量检索与 HAR 导入", en: "Traffic Search & HAR Import" },
+  importHarBtn: { zh: "导入 HAR", en: "Import HAR" },
+  riskCoverageTitle: { zh: "二维风险覆盖矩阵摘要", en: "2D Risk Coverage Summary" },
+  browserRuntimeReady: { zh: "内置浏览器就绪", en: "Native Browser Ready" },
+  browserRuntimeMissing: { zh: "未检测到浏览器二进制", en: "Browser Binary Missing" },
+  browserInstallCft: { zh: "一键安装独立 CfT", en: "Install Standalone CfT" },
+  browserInstallingCft: { zh: "正在下载校验 CfT…", en: "Installing CfT…" },
+  browserSyncVaultBtn: { zh: "同步登录态至凭证箱", en: "Sync Session to Vault" },
+  browserSyncSuccess: { zh: "已同步登录态至凭证箱", en: "Synced session to Case Vault" },
+  browserSyncEmpty: { zh: "当前槽位尚未捕获目标域有效 Cookie 或 Token", en: "No in-scope session cookies or auth tokens found in this slot yet" },
 } as const;
 
 export type I18nKey = keyof typeof DICT;

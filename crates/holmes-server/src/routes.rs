@@ -10,7 +10,7 @@ use axum::http::{StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use holmes_agent::{
     ChatRequest, LlmMessage, McpServerConfig, MissionConfig, MissionEngine, ProviderConfig,
@@ -23,7 +23,9 @@ use holmes_kernel::{
     MindPalaceStore, NoteKind, RiskActionClass, SandboxMode, TargetSpec, WebIntelPolicy,
     derive_program_seed_from_case, normalize_deny_rule, sanitize_slug,
 };
-use holmes_runtime::{HttpProbeRequest, RuntimeEvent, ShellExecRequest};
+use holmes_runtime::{
+    HttpProbeRequest, RuntimeError, RuntimeEvent, ShellExecRequest, TrafficSearchQuery,
+};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,6 +65,9 @@ pub fn router(state: AppState) -> Router {
         .route("/cases/{id}/events", get(get_case_events))
         .route("/cases/{id}/graph", get(get_case_graph))
         .route("/cases/{id}/endpoints", get(get_case_endpoints))
+        .route("/cases/{id}/traffic", get(get_case_traffic))
+        .route("/cases/{id}/traffic/import", post(import_case_traffic))
+        .route("/cases/{id}/risk-coverage", get(get_case_risk_coverage))
         .route("/cases/{id}/trace", get(get_case_trace))
         .route("/cases/{id}/artifacts/{hash}", get(get_artifact))
         .route("/cases/{id}/workspace", get(list_workspace))
@@ -104,6 +109,17 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/cases/{id}/report", get(export_report))
         .route("/cases/{id}/stream", get(case_stream))
+        .route("/cases/{id}/browser/slots", get(get_case_browser_slots))
+        .route(
+            "/cases/{id}/browser/slots/{slot}/screenshot",
+            post(post_case_browser_slot_screenshot),
+        )
+        .route(
+            "/cases/{id}/browser/slots/{slot}/interact",
+            post(post_case_browser_slot_interact),
+        )
+        .route("/browser/status", get(get_browser_status))
+        .route("/browser/install", post(post_browser_install))
         .route("/findings", get(all_findings))
         .route(
             "/mind-palace",
@@ -118,6 +134,12 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/providers/{provider_id}", delete(delete_provider))
         .route("/settings/mcp", get(list_mcp).post(add_mcp))
         .route("/settings/mcp/{server_name}", delete(delete_mcp))
+        .route("/evolution", get(get_evolution))
+        .route("/evolution/tuning", put(put_evolution_tuning))
+        .route("/evolution/playbooks/{id}", put(put_evolution_playbook))
+        .route("/evolution/operators", post(post_evolution_operator))
+        .route("/evolution/operators/{id}", patch(patch_evolution_operator))
+        .route("/evolution/snapshot", post(post_evolution_snapshot))
         .fallback(|| async { api_err(StatusCode::NOT_FOUND, "API route not found") })
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -221,7 +243,9 @@ async fn get_overview(State(state): State<AppState>) -> impl IntoResponse {
 
     let providers_configured = state.providers.lock().await.len();
     let mcp_servers_connected = state.mcp_registry.server_count().await;
-    let bundled_browser_ready = state.mcp_registry.has_server("chrome-hook").await;
+    let browser_rt = holmes_runtime::browser_status(Some(&state.root_dir));
+    let bundled_browser_ready =
+        browser_rt.ready || state.mcp_registry.has_server("chrome-hook").await;
     let docker_available = std::process::Command::new("docker")
         .arg("--version")
         .output()
@@ -236,6 +260,7 @@ async fn get_overview(State(state): State<AppState>) -> impl IntoResponse {
         "providers_configured": providers_configured,
         "mcp_servers_connected": mcp_servers_connected,
         "bundled_browser_ready": bundled_browser_ready,
+        "browser_runtime": browser_rt,
         "docker_available": docker_available,
     }))
 }
@@ -493,6 +518,7 @@ async fn delete_program(
                     h.stop_and_wait(Duration::from_secs(3)).await;
                 }
                 live.broker.approvals().cancel_all();
+                live.broker.shutdown_browser().await;
                 live.broker.shutdown_proxy().await;
             }
             let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&cid).await;
@@ -979,6 +1005,7 @@ async fn delete_case(
             handle.stop_and_wait(Duration::from_secs(3)).await;
         }
         live.broker.approvals().cancel_all();
+        live.broker.shutdown_browser().await;
         live.broker.shutdown_proxy().await;
     }
     let _ = tokio::time::timeout(
@@ -1336,6 +1363,7 @@ async fn get_case(
         "mission_running": mission_running,
         "token_usage": token_usage,
         "curator_status": curator_status,
+        "risk_coverage_count": case_state.risk_coverage.len(),
         "overview": overview,
         "program": program,
         "state": *case_state,
@@ -1441,6 +1469,152 @@ async fn get_case_graph(
         .attack_graph()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::to_value(graph).unwrap_or(Value::Null)))
+}
+
+#[derive(Deserialize, Default)]
+struct TrafficSearchParams {
+    origin: Option<String>,
+    path_template: Option<String>,
+    method: Option<String>,
+    status: Option<u16>,
+    role: Option<String>,
+    min_resp_len: Option<u64>,
+    max_resp_len: Option<u64>,
+    header_name: Option<String>,
+    param_name: Option<String>,
+    body_contains: Option<String>,
+    on_wire: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+fn parse_optional_bool_param(raw: &Option<String>) -> Option<bool> {
+    let s = raw.as_deref()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+async fn get_case_traffic(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<TrafficSearchParams>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let query = TrafficSearchQuery {
+        origin: q.origin.filter(|s| !s.trim().is_empty()),
+        path_template: q.path_template.filter(|s| !s.trim().is_empty()),
+        method: q.method.filter(|s| !s.trim().is_empty()),
+        status: q.status,
+        role: q.role.filter(|s| !s.trim().is_empty()),
+        min_resp_len: q.min_resp_len,
+        max_resp_len: q.max_resp_len,
+        header_name: q.header_name.filter(|s| !s.trim().is_empty()),
+        param_name: q.param_name.filter(|s| !s.trim().is_empty()),
+        body_contains: q.body_contains.filter(|s| !s.trim().is_empty()),
+        on_wire: parse_optional_bool_param(&q.on_wire),
+        limit: q.limit,
+        offset: q.offset.unwrap_or(0),
+    };
+    let res = tokio::task::spawn_blocking(move || broker.search_traffic(&query))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::to_value(res).unwrap_or(Value::Null)))
+}
+
+#[derive(Deserialize)]
+struct TrafficImportReq {
+    har: Option<Value>,
+    #[serde(default)]
+    strict: bool,
+    source_label: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+async fn import_case_traffic(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TrafficImportReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let har_payload = match req.har {
+        Some(v) => v,
+        None if req.extra.contains_key("log") => Value::Object(req.extra),
+        None => {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "missing `har` field in request body (expected HAR 1.2 object or entry array)",
+            ));
+        }
+    };
+    let strict = req.strict;
+    let source_label = req.source_label;
+    let report = tokio::task::spawn_blocking(move || {
+        broker.import_har_traffic(
+            ActorRole::Operator,
+            "operator",
+            &har_payload,
+            strict,
+            source_label,
+        )
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| match e {
+        RuntimeError::Denied(msg) => api_err(StatusCode::BAD_REQUEST, msg),
+        other => api_err(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    })?;
+    Ok(Json(serde_json::to_value(report).unwrap_or(Value::Null)))
+}
+
+#[derive(Deserialize, Default)]
+struct RiskCoverageParams {
+    origin: Option<String>,
+}
+
+async fn get_case_risk_coverage(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<RiskCoverageParams>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(dir) = state.case_dir(&id) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let case_state = CaseStore::new(dir)
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let origin_filter = q.origin.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let entries: Vec<_> = case_state
+        .risk_coverage
+        .values()
+        .filter(|e| {
+            origin_filter.is_none_or(|want| {
+                e.surface_key
+                    .to_ascii_lowercase()
+                    .contains(&want.to_ascii_lowercase())
+            })
+        })
+        .cloned()
+        .collect();
+    let summary = holmes_agent::build_risk_coverage_summary_json(&case_state, origin_filter);
+    Ok(Json(json!({
+        "case_id": case_state.case_id,
+        "revision": case_state.revision,
+        "risk_coverage_count": entries.len(),
+        "entries": entries,
+        "summary": summary,
+    })))
 }
 
 async fn get_artifact(
@@ -1887,6 +2061,8 @@ async fn write_workspace_file(
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PersistedTraceStats {
     #[serde(default)]
+    stats_version: u32,
+    #[serde(default)]
     scanned_bytes: u64,
     #[serde(default)]
     first_line_sig: String,
@@ -1901,6 +2077,8 @@ struct PersistedTraceStats {
     #[serde(default)]
     tool_errors: u64,
     #[serde(default)]
+    policy_denials: u64,
+    #[serde(default)]
     folded_outputs: u64,
     #[serde(default)]
     total_input_tokens: u64,
@@ -1908,6 +2086,43 @@ struct PersistedTraceStats {
     total_output_tokens: u64,
     #[serde(default)]
     by_actor: BTreeMap<String, [u64; 4]>,
+}
+
+const TRACE_STATS_SCHEMA_VERSION: u32 = 2;
+
+/// True when a `tool_exec` error reflects normal `BoundaryPolicy` / `RiskGate` / `Origin-Pinning` /
+/// `Operator ban` / `IntelGuard` enforcement rather than a broken tool or malformed schema (`#94` Item 7).
+pub fn is_policy_denial_trace(v: &Value) -> bool {
+    let preview = v
+        .get("error_preview")
+        .and_then(Value::as_str)
+        .or_else(|| v.get("error").and_then(Value::as_str))
+        .unwrap_or("");
+    if preview.is_empty() {
+        return false;
+    }
+    let lc = preview.to_ascii_lowercase();
+    lc.contains("boundarypolicy")
+        || lc.contains("outside authorized case scope")
+        || lc.contains("out-of-scope")
+        || lc.contains("out of scope")
+        || lc.contains("risk gate")
+        || lc.contains("riskgate")
+        || lc.contains("denied by operator")
+        || lc.contains("approval denied")
+        || lc.contains("approval timed out")
+        || lc.contains("requires interactive approval")
+        || lc.contains("origin-pinning")
+        || lc.contains("origin pinning")
+        || lc.contains("operator ban")
+        || lc.contains("hard ban")
+        || lc.contains("banned by operator")
+        || lc.contains("blocked by operator")
+        || lc.contains("deny rule")
+        || lc.contains("intelguard")
+        || lc.contains("external intel has been ingested")
+        || lc.contains("role permission denied")
+        || lc.contains("zero-touch seed guard")
 }
 
 impl PersistedTraceStats {
@@ -1942,7 +2157,11 @@ impl PersistedTraceStats {
             "tool_exec" => {
                 self.tool_calls += 1;
                 if v["is_error"].as_bool().unwrap_or(false) {
-                    self.tool_errors += 1;
+                    if is_policy_denial_trace(&v) {
+                        self.policy_denials += 1;
+                    } else {
+                        self.tool_errors += 1;
+                    }
                 }
                 if v["folded"].as_bool().unwrap_or(false) {
                     self.folded_outputs += 1;
@@ -2013,18 +2232,31 @@ async fn get_case_trace(
         let trace_path = logs_dir.join("trace.jsonl");
         let rotated_primary = logs_dir.join("trace.1.jsonl");
         let rotated_legacy = logs_dir.join("trace.jsonl.1");
-        let rotated_path = if rotated_primary.is_file() || !rotated_legacy.is_file() {
-            rotated_primary
-        } else {
-            rotated_legacy
-        };
+        let rotated_paths = [&rotated_legacy, &rotated_primary];
         let stats_path = logs_dir.join("trace_stats.json");
 
-        let exists = trace_path.is_file() || rotated_path.is_file();
+        let exists = trace_path.is_file() || rotated_primary.is_file() || rotated_legacy.is_file();
+        let stats_file_existed = stats_path.is_file();
         let mut stats: PersistedTraceStats = std::fs::read(&stats_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+            .filter(|s: &PersistedTraceStats| s.stats_version == TRACE_STATS_SCHEMA_VERSION)
+            .unwrap_or_else(|| PersistedTraceStats {
+                stats_version: TRACE_STATS_SCHEMA_VERSION,
+                ..PersistedTraceStats::default()
+            });
+
+        // Cold-start backfill across `[trace.jsonl.1, trace.1.jsonl]` in exact order (`#83` v6)
+        // when `trace_stats.json` was not yet created on disk.
+        if !stats_file_existed {
+            for rot in rotated_paths {
+                if let Ok(raw_rot) = std::fs::read_to_string(rot) {
+                    for line in raw_rot.lines().filter(|l| !l.trim().is_empty()) {
+                        stats.absorb_line(line);
+                    }
+                }
+            }
+        }
 
         if let Ok(mut tf) = std::fs::File::open(&trace_path)
             && let Ok(meta) = tf.metadata()
@@ -2038,8 +2270,11 @@ async fn get_case_trace(
             {
                 // When `append_case_trace` rotated `trace.jsonl` -> `trace.1.jsonl` (`#79.2`),
                 // preserve cumulative `stats.by_actor` and scan the fresh active file from byte 0.
-                if !rotated_path.is_file() {
-                    stats = PersistedTraceStats::default();
+                if !rotated_primary.is_file() && !rotated_legacy.is_file() {
+                    stats = PersistedTraceStats {
+                        stats_version: TRACE_STATS_SCHEMA_VERSION,
+                        ..PersistedTraceStats::default()
+                    };
                 } else {
                     stats.scanned_bytes = 0;
                 }
@@ -2068,11 +2303,13 @@ async fn get_case_trace(
         }
 
         let mut recent = read_tail_json_lines(&trace_path, TAIL_READ_BYTES, 150);
-        if recent.len() < 150 && rotated_path.is_file() {
-            let needed = 150 - recent.len();
-            let mut older = read_tail_json_lines(&rotated_path, TAIL_READ_BYTES, needed);
-            older.extend(recent);
-            recent = older;
+        for rot in [&rotated_primary, &rotated_legacy] {
+            if recent.len() < 150 && rot.is_file() {
+                let needed = 150 - recent.len();
+                let mut older = read_tail_json_lines(rot, TAIL_READ_BYTES, needed);
+                older.extend(recent);
+                recent = older;
+            }
         }
 
         let actors: Vec<Value> = stats
@@ -2125,6 +2362,7 @@ async fn get_case_trace(
             "compactions": stats.compactions,
             "tool_calls": stats.tool_calls,
             "tool_errors": stats.tool_errors,
+            "policy_denials": stats.policy_denials,
             "folded_outputs": stats.folded_outputs,
             "total_input_tokens": stats.total_input_tokens,
             "total_output_tokens": stats.total_output_tokens,
@@ -2415,6 +2653,7 @@ async fn start_mission(
             ..holmes_agent::AblationSwitches::all_on()
         },
         web_intel,
+        disable_trace_rotation: false,
     };
 
     // Stop and wait for any previous mission BEFORE starting the new one so two MissionEngines never overlap (#48.3).
@@ -2457,6 +2696,7 @@ async fn stop_mission(
     }
     if let Some(broker) = broker_opt {
         broker.approvals().cancel_all();
+        broker.shutdown_browser().await;
         broker.shutdown_proxy().await;
     }
     let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&id).await;
@@ -2584,6 +2824,7 @@ async fn control_case(
     }
     if is_stop {
         broker.approvals().cancel_all();
+        broker.shutdown_browser().await;
         broker.shutdown_proxy().await;
         let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&id).await;
     }
@@ -4404,9 +4645,555 @@ async fn delete_mcp(
     Ok(Json(json!({ "deleted": true })))
 }
 
+// ---------------------------------------------------------------------------
+// #83 Operator-Curated Platform Evolution Assets (`/api/evolution/*`)
+// ---------------------------------------------------------------------------
+
+async fn get_evolution(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let snap = evo
+        .load_snapshot()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let nominations = evo
+        .list_nominations()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let audit = evo
+        .verify_audit_chain()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut operator_scripts = BTreeMap::new();
+    for op in &snap.operators {
+        if let Ok(txt) = evo.read_operator_script_plain_text(&op.id) {
+            operator_scripts.insert(op.id.clone(), txt);
+        }
+    }
+    let mut nomination_diffs = BTreeMap::new();
+    for nom in &nominations {
+        let existing = operator_scripts
+            .get(&nom.proposed_operator_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        nomination_diffs.insert(
+            nom.id.clone(),
+            holmes_kernel::compute_plain_text_diff(existing, &nom.script),
+        );
+    }
+
+    Ok(Json(json!({
+        "manifest": snap.manifest,
+        "tuning": snap.tuning,
+        "playbooks": snap.playbooks,
+        "operators": snap.operators,
+        "operator_scripts": operator_scripts,
+        "nominations": nominations,
+        "nomination_diffs": nomination_diffs,
+        "audit": audit,
+    })))
+}
+
+async fn put_evolution_tuning(
+    State(state): State<AppState>,
+    Json(req): Json<holmes_kernel::EvolutionTuning>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let saved = evo
+        .save_tuning(ActorRole::Operator, req)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let snap = evo
+        .load_snapshot()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "tuning": saved,
+        "manifest": snap.manifest,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PlaybookUpdateReq {
+    title: String,
+    #[serde(default)]
+    priority: i32,
+    enabled: bool,
+    #[serde(default)]
+    triggers: Vec<String>,
+    content: String,
+}
+
+async fn put_evolution_playbook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PlaybookUpdateReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let spec = holmes_kernel::TacticalPlaybookSpec {
+        id,
+        title: req.title,
+        priority: req.priority,
+        enabled: req.enabled,
+        triggers: req.triggers,
+        content: req.content,
+    };
+    let saved = evo
+        .save_playbook(ActorRole::Operator, spec)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let snap = evo
+        .load_snapshot()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "playbook": saved,
+        "manifest": snap.manifest,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CreateEvolutionOperatorReq {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    nomination_id: Option<String>,
+    #[serde(default)]
+    language: Option<holmes_kernel::GlobalOperatorLanguage>,
+    description: String,
+    #[serde(default)]
+    enforced_action_class: Option<RiskActionClass>,
+    #[serde(default)]
+    script: Option<String>,
+    #[serde(default)]
+    source_case_id: Option<String>,
+}
+
+async fn post_evolution_operator(
+    State(state): State<AppState>,
+    Json(req): Json<CreateEvolutionOperatorReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let (op_id, lang, action_class, script, src_case) = if let Some(ref nom_id) = req
+        .nomination_id
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let noms = evo
+            .list_nominations()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let found = noms
+            .into_iter()
+            .find(|n| &n.id == nom_id)
+            .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "nomination not found"))?;
+        (
+            req.id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(found.proposed_operator_id),
+            req.language.unwrap_or(found.language),
+            req.enforced_action_class
+                .unwrap_or(found.proposed_action_class),
+            req.script
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(found.script),
+            req.source_case_id.or(Some(found.case_id)),
+        )
+    } else {
+        let id = req
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "missing operator `id`"))?;
+        let language = req
+            .language
+            .unwrap_or(holmes_kernel::GlobalOperatorLanguage::Python);
+        let action_class = req
+            .enforced_action_class
+            .unwrap_or(RiskActionClass::NetworkRead);
+        let script = req
+            .script
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "missing operator `script`"))?;
+        (id, language, action_class, script, req.source_case_id)
+    };
+
+    // Newly registered or promoted global operators ALWAYS default to `enabled: false` until
+    // explicitly toggled via `PATCH /api/evolution/operators/{id}`.
+    let created = evo
+        .register_operator(
+            ActorRole::Operator,
+            &op_id,
+            lang,
+            &req.description,
+            action_class,
+            &script,
+            src_case,
+            false,
+        )
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let snap = evo
+        .load_snapshot()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "operator": created,
+        "manifest": snap.manifest,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PatchEvolutionOperatorReq {
+    enabled: bool,
+}
+
+async fn patch_evolution_operator(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchEvolutionOperatorReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let updated = evo
+        .set_operator_enabled(ActorRole::Operator, &id, req.enabled)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let snap = evo
+        .load_snapshot()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "operator": updated,
+        "manifest": snap.manifest,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+struct SnapshotEvolutionReq {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn post_evolution_snapshot(
+    State(state): State<AppState>,
+    body: Option<Json<SnapshotEvolutionReq>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let note = body.and_then(|Json(r)| r.note);
+    let manifest = evo
+        .create_generation_snapshot(ActorRole::Operator, note.as_deref())
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "generation": format!("gen-{:04}", manifest.active_generation),
+        "manifest": manifest,
+    })))
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Native Browser Runtime & Live Operator Takeover (`#93`)
+// ---------------------------------------------------------------------------
+
+async fn get_browser_status(State(state): State<AppState>) -> impl IntoResponse {
+    let report = holmes_runtime::browser_doctor(Some(&state.root_dir));
+    let mut out = serde_json::to_value(&report.status).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("doctor_ok".into(), json!(report.ok));
+        obj.insert("checks".into(), json!(report.checks));
+        obj.insert("remediation".into(), json!(report.remediation));
+    }
+    Json(out)
+}
+
+#[derive(Default, Deserialize)]
+struct InstallBrowserReq {
+    #[serde(default)]
+    mirror_base_url: Option<String>,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn post_browser_install(
+    State(state): State<AppState>,
+    body: Option<Json<InstallBrowserReq>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let status = holmes_runtime::browser_install(
+        &state.root_dir,
+        holmes_runtime::BrowserInstallOptions {
+            mirror_base_url: req.mirror_base_url,
+            expected_sha256: req.expected_sha256,
+            target_platform: None,
+            force: req.force,
+        },
+    )
+    .await
+    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(
+        serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+async fn get_case_browser_slots(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let runtime = holmes_runtime::browser_status(Some(&state.root_dir));
+    let slots = broker.browser_manager().list_slots().await;
+    Ok(Json(json!({
+        "case_id": id,
+        "runtime": runtime,
+        "slots": slots,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+struct ScreenshotBrowserSlotReq {
+    #[serde(default)]
+    auto_create: Option<bool>,
+}
+
+async fn post_case_browser_slot_screenshot(
+    State(state): State<AppState>,
+    Path((id, slot_raw)): Path<(String, String)>,
+    body: Option<Json<ScreenshotBrowserSlotReq>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let slot_name = holmes_runtime::sanitize_slot_name(&slot_raw);
+    let auto_create = body
+        .and_then(|Json(b)| b.auto_create)
+        .unwrap_or(slot_name == "operator");
+
+    let slot = match broker.browser_manager().get_slot(&slot_name).await {
+        Some(s) => s,
+        None if auto_create => {
+            let egress = broker
+                .ensure_proxy()
+                .await
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            broker
+                .browser_manager()
+                .get_or_create_slot(&slot_name, &egress)
+                .await
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+        }
+        None => {
+            return Err(api_err(
+                StatusCode::NOT_FOUND,
+                format!("browser slot '{slot_name}' is not open"),
+            ));
+        }
+    };
+
+    let shot = slot
+        .capture_screenshot()
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut val = serde_json::to_value(shot).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+    }
+    Ok(Json(val))
+}
+
+#[derive(Deserialize)]
+struct InteractBrowserSlotReq {
+    #[serde(alias = "kind")]
+    action: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    action_id: Option<String>,
+    #[serde(default, alias = "value")]
+    text: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    submit: bool,
+    #[serde(default)]
+    auth_profile: Option<String>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+    #[serde(default)]
+    capture_screenshot: bool,
+}
+
+async fn post_case_browser_slot_interact(
+    State(state): State<AppState>,
+    Path((id, slot_raw)): Path<(String, String)>,
+    Json(req): Json<InteractBrowserSlotReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let slot_name = holmes_runtime::sanitize_slot_name(&slot_raw);
+    let act = req.action.trim().to_ascii_lowercase();
+
+    if act == "close" {
+        if let Some(existing) = broker.browser_manager().get_slot(&slot_name).await {
+            let _ = existing
+                .sync_slot_to_vault(ActorRole::Operator, "operator", &BTreeSet::new(), false)
+                .await;
+        }
+        let closed = broker.browser_manager().close_slot(&slot_name).await;
+        return Ok(Json(json!({
+            "ok": true,
+            "slot": slot_name,
+            "action": "close",
+            "closed": closed,
+        })));
+    }
+
+    if act == "sync_vault" {
+        let Some(slot) = broker.browser_manager().get_slot(&slot_name).await else {
+            return Err(api_err(
+                StatusCode::NOT_FOUND,
+                format!("browser slot '{slot_name}' is not open"),
+            ));
+        };
+        let synced = slot
+            .sync_slot_to_vault(ActorRole::Operator, "operator", &BTreeSet::new(), true)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let cur = broker
+            .store()
+            .read_arc()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+            case_id: cur.case_id.clone(),
+            revision: cur.revision,
+        });
+        return Ok(Json(json!({
+            "ok": true,
+            "slot": slot_name,
+            "action": "sync_vault",
+            "synced_profile": synced,
+            "revision": cur.revision,
+        })));
+    }
+
+    let case_state = broker
+        .store()
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if act == "goto" {
+        let raw_url = req
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "`goto` requires `url`"))?;
+        let validated = broker
+            .validate_effective_url_target(&case_state, raw_url)
+            .await
+            .map_err(|e| api_err(StatusCode::FORBIDDEN, e.to_string()))?;
+        let egress = broker
+            .ensure_proxy()
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let slot = broker
+            .browser_manager()
+            .get_or_create_slot(&slot_name, &egress)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if let Some(ref prof) = req.auth_profile {
+            slot.apply_vault_auth_role(prof, validated.as_str())
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        let nav = slot
+            .navigate(validated.as_str(), req.wait_ms.unwrap_or(900))
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let shot = if req.capture_screenshot {
+            slot.capture_screenshot().await.ok()
+        } else {
+            None
+        };
+        return Ok(Json(json!({
+            "ok": true,
+            "slot": slot_name,
+            "action": "goto",
+            "result": nav,
+            "screenshot": shot,
+        })));
+    }
+
+    let slot = match broker.browser_manager().get_slot(&slot_name).await {
+        Some(s) => s,
+        None if slot_name == "operator" => {
+            let egress = broker
+                .ensure_proxy()
+                .await
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            broker
+                .browser_manager()
+                .get_or_create_slot(&slot_name, &egress)
+                .await
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+        }
+        None => {
+            return Err(api_err(
+                StatusCode::NOT_FOUND,
+                format!("browser slot '{slot_name}' is not open"),
+            ));
+        }
+    };
+
+    if matches!(
+        act.as_str(),
+        "click_xy" | "click" | "fill" | "type" | "press" | "reload" | "wait" | "scroll" | "select"
+    ) {
+        let out = slot
+            .perform_action(holmes_runtime::BrowserActionRequest {
+                action_id: req.action_id,
+                kind: Some(act.clone()),
+                selector: req.selector,
+                text: req.text,
+                key: req.key,
+                url: req.url,
+                x: req.x,
+                y: req.y,
+                submit: req.submit,
+                observe: false,
+                wait_ms: req.wait_ms,
+            })
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let shot = if req.capture_screenshot {
+            slot.capture_screenshot().await.ok()
+        } else {
+            None
+        };
+        return Ok(Json(json!({
+            "ok": true,
+            "slot": slot_name,
+            "action": act,
+            "result": out,
+            "screenshot": shot,
+        })));
+    }
+
+    Err(api_err(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "unsupported browser interact action '{act}' (expected: goto, click_xy, click, fill, type, press, reload, close, sync_vault)"
+        ),
+    ))
 }

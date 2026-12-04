@@ -15,11 +15,14 @@
 
 pub mod approval;
 pub mod broker;
+pub mod browser;
 pub mod browser_bundle;
+pub mod dns;
 pub mod proxy;
 pub mod redaction;
 pub mod sandbox;
 pub mod telemetry;
+pub mod traffic;
 pub mod vault;
 pub mod web_fetch;
 pub mod web_intel;
@@ -34,12 +37,28 @@ pub use broker::{
     BlindJudgeDecision, BlindJudgePacket, BlindJudgeVerdict, FileSearchHit, HttpBatchItemOutcome,
     HttpBatchResponse, HttpProbeRequest, HttpProbeResponse, MAX_HTTP_BATCH_ITEMS, RuntimeBroker,
     SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge, ShellExecRequest,
-    ShellExecResponse, classify_http_action, endpoint_role, is_forbidden_non_public_ip,
-    normalize_workspace_rel_path,
+    ShellExecResponse, classify_http_action, classify_non_operator_command, endpoint_role,
+    is_forbidden_non_public_ip, max_risk_action_class, normalize_workspace_rel_path,
+    reclassify_shell_action_class, try_split_readonly_offline_argv,
+};
+pub use browser::{
+    BrowserActionRequest, BrowserDoctorCheck, BrowserDoctorReport, BrowserInstallOptions,
+    BrowserLauncher, BrowserManager, BrowserPlatform, BrowserRuntimeStatus,
+    BrowserScreenshotPayload, BrowserSlot, BrowserSlotSummary, CapturedJsDialog,
+    CapturedNetworkExchange, CdpClient, CdpEvent, DEFAULT_CFT_MIRROR, NetworkCaptureRing,
+    PINNED_CFT_VERSION, ReplayOverrides, ResolvedReplaySpec, Sha256Receipt,
+    ZERO_KEYRING_MANDATORY_FLAGS, browser_doctor, browser_install, browser_status,
+    extract_zip_safely, is_inside_case_workspace, locate_managed_or_system_browser_binary,
+    sanitize_slot_name,
 };
 pub use browser_bundle::{
     BundledBrowserRuntime, discover_driver_python, ensure_bundled_browser_runtime,
     locate_best_browser_binary, seed_workspace_browser_tools,
+};
+pub use dns::{
+    DEFAULT_OSINT_CIRCUIT_COOLDOWN_MS, DanglingCnameHint, DnsLookupRequest, DnsLookupResponse,
+    DnsNameResolution, DnsRecord, MAX_DNS_LOOKUP_NAMES, OSINT_CIRCUIT_FAILURE_THRESHOLD,
+    SUPPORTED_DNS_RECORD_TYPES,
 };
 pub use proxy::EgressProxy;
 pub use sandbox::{
@@ -49,6 +68,12 @@ pub use sandbox::{
 pub use telemetry::{
     HttpTelemetryOutcome, detect_spa_soft_404, detect_waf_or_ratelimit, harvest_http_telemetry,
     is_anonymous_or_failed_auth_response,
+};
+pub use traffic::{
+    DEFAULT_TRAFFIC_SEARCH_LIMIT, MAX_BODY_SEARCH_TEXT_BYTES, MAX_HAR_ENTRY_BYTES,
+    MAX_HAR_IMPORT_ENTRIES, MAX_TRAFFIC_SEARCH_LIMIT, MAX_TRAFFIC_SNIPPET_BYTES,
+    TRAFFIC_INDEX_SCHEMA_VERSION, TrafficImportReport, TrafficIndexEntry, TrafficIndexHeader,
+    TrafficSearchHit, TrafficSearchQuery, TrafficSearchResult,
 };
 pub use vault::{
     build_redacted_projection_array, delete_case_vault_role, ensure_case_vault_synced,
@@ -70,7 +95,7 @@ pub enum RuntimeError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(String),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("regex error: {0}")]
@@ -83,6 +108,12 @@ pub enum RuntimeError {
     ApprovalTimedOut(String),
     #[error("sandbox error: {0}")]
     Sandbox(String),
+}
+
+impl From<reqwest::Error> for RuntimeError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err.to_string())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;

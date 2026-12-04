@@ -1362,6 +1362,7 @@ async fn execute_started_challenge(
         } else {
             None
         },
+        disable_trace_rotation: false,
     };
 
     // Track Lead activity SEPARATELY from Worker/Strategist activity so busy Swarm Workers

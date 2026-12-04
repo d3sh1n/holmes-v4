@@ -91,6 +91,7 @@ impl AppState {
             mcp_configs: Arc::new(Mutex::new(mcp_configs)),
             mcp_registry: McpRegistry::new(),
         };
+        let _ = state.evolution_store().ensure_seeded();
         state.sync_programs_and_migrate_orphans();
         Ok(state)
     }
@@ -116,6 +117,14 @@ impl AppState {
 
     pub fn program_store(&self) -> AssetProgramStore {
         AssetProgramStore::new(self.programs_dir())
+    }
+
+    pub fn evolution_dir(&self) -> PathBuf {
+        self.root_dir.join("platform/evolution")
+    }
+
+    pub fn evolution_store(&self) -> holmes_kernel::PlatformEvolutionStore {
+        holmes_kernel::PlatformEvolutionStore::new(self.evolution_dir())
     }
 
     /// Record the program's display name on one of its Cases when the Case does not have it
@@ -231,6 +240,7 @@ impl AppState {
         let store = CaseStore::new(dir);
         let (tx, _) = broadcast::channel::<RuntimeEvent>(256);
         let broker = RuntimeBroker::new(store, ApprovalHub::new(), tx).ok()?;
+        broker.set_evolution_store(Some(self.evolution_store()));
         guard.insert(
             case_id.to_string(),
             LiveCase {
@@ -253,37 +263,30 @@ impl AppState {
         atomic_write_0600(&path, &bytes)
     }
 
-    /// Best-effort reconnect of bundled `chrome-hook` browser engine + persisted MCP servers on startup.
+    /// Inspect native Rust CDP browser runtime readiness + reconnect persisted MCP servers on startup.
     pub async fn reconnect_saved_mcp_servers(&self) {
         let opt_out_env = std::env::var("HOLMES_DISABLE_BUNDLED_BROWSER")
             .ok()
             .is_some_and(|v| {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             });
-        let configs = self.mcp_configs.lock().await.clone();
-        let has_explicit_chrome_hook_entry = configs.iter().any(|c| c.name == "chrome-hook");
-        if !opt_out_env && !has_explicit_chrome_hook_entry {
-            match self
-                .mcp_registry
-                .connect_bundled_chrome_hook(&self.root_dir)
-                .await
-            {
-                Ok(rt) => {
-                    tracing::info!(
-                        browser_source = %rt.browser_source,
-                        browser_bin = ?rt.browser_bin,
-                        python_bin = ?rt.python_bin,
-                        "Connected built-in bundled chrome-hook browser runtime"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Bundled chrome-hook browser runtime unavailable (run `holmes browser-pack` to provision)"
-                    );
-                }
+        if !opt_out_env {
+            let native_status = holmes_runtime::browser_status(Some(&self.root_dir));
+            if native_status.ready {
+                tracing::info!(
+                    source = %native_status.source,
+                    binary = ?native_status.binary_path,
+                    sha256_verified = native_status.sha256_verified,
+                    "Native Rust CDP browser runtime ready (Zero-Keyring isolated)"
+                );
+            } else {
+                tracing::warn!(
+                    platform = %native_status.platform,
+                    "Native browser binary not yet installed (run `holmes browser install` to provision standalone Chrome for Testing)"
+                );
             }
         }
+        let configs = self.mcp_configs.lock().await.clone();
         for cfg in configs {
             if !cfg.is_active() {
                 continue;

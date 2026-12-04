@@ -22,5 +22,6 @@ regex = "1"
 
 [dev-dependencies]
 tempfile = "3"
+tokio-tungstenite = "0.24"
 # Compile-time seams of the `#90` strict-public transport, for loopback stand-ins only.
 holmes-runtime = { path = "../holmes-runtime", features = ["test-hooks"] }
