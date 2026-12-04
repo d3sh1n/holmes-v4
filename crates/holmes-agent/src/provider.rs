@@ -3,7 +3,7 @@
 //! Anthropic Messages API, and Google Gemini API — with real SSE streaming
 //! and exponential-backoff retries on transient 429 / 5xx errors.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,11 @@ use crate::{AgentError, Result};
 const MAX_TRANSIENT_RETRIES: usize = 5;
 const MAX_RETRY_DELAY_SECS: u64 = 25;
 const DEFAULT_LLM_CONCURRENCY: usize = 2;
+/// Maximum consecutive whitespace characters allowed inside a single streaming tool-call
+/// argument before aborting runaway repetition degeneration (`#94` Item 7).
+const MAX_CONSECUTIVE_TOOL_ARG_WHITESPACE: usize = 1024;
+/// Hard ceiling on a single streaming tool-call argument buffer (`#94` Item 7).
+const MAX_SINGLE_TOOL_ARG_STREAM_BYTES: usize = 262_144;
 
 /// Process-wide per-(endpoint, api_key) concurrency limiter so Lead + Strategist + Swarm Workers
 /// sharing one provider key (e.g. BigModel GLM Coding API) queue smoothly in-memory instead of
@@ -42,6 +47,39 @@ fn shared_provider_semaphore(base_url: &str, api_key: &str) -> Arc<Semaphore> {
 
 tokio::task_local! {
     static VIP_LLM_CALL: bool;
+    static LLM_SESSION_ID: String;
+}
+
+/// Bind a deterministic session identifier (e.g. `"{case_id}:{actor_id}"`) across all LLM calls
+/// within `fut` so gateways like OpenCode (`x-opencode-session`) preserve KV prompt caching and
+/// session affinity (`#96`).
+pub async fn with_llm_session_id<F: std::future::Future>(session_id: String, fut: F) -> F::Output {
+    LLM_SESSION_ID.scope(session_id, fut).await
+}
+
+/// Active session identifier for `x-opencode-session` headers (`#96`).
+pub fn current_llm_session_id() -> String {
+    if let Ok(s) = LLM_SESSION_ID.try_with(|v| v.clone())
+        && !s.trim().is_empty()
+    {
+        return s;
+    }
+    static FALLBACK_SES: OnceLock<String> = OnceLock::new();
+    FALLBACK_SES
+        .get_or_init(|| {
+            format!(
+                "ses_holmes_{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            )
+        })
+        .clone()
+}
+
+fn current_llm_project_id() -> Option<String> {
+    LLM_SESSION_ID.try_with(|v| v.clone()).ok().and_then(|s| {
+        let proj = s.split(':').next().unwrap_or("").trim();
+        (!proj.is_empty()).then(|| proj.to_string())
+    })
 }
 
 /// Run `fut` on the dedicated VIP LLM concurrency lane (used by interactive `Lead`
@@ -79,8 +117,41 @@ pub type DeltaCallback = Arc<dyn Fn(&str) + Send + Sync>;
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     OpenAiCompatible,
+    #[serde(alias = "opencode")]
+    OpenCode,
     Anthropic,
     Gemini,
+}
+
+fn is_secret_header_name(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    lc.contains("authorization")
+        || lc.contains("api-key")
+        || lc.contains("apikey")
+        || lc.contains("token")
+        || lc.contains("secret")
+        || lc.contains("cookie")
+        || lc.contains("password")
+}
+
+fn mask_secret_string(raw: &str) -> String {
+    let char_count = raw.chars().count();
+    if char_count > 8 {
+        let prefix: String = raw.chars().take(4).collect();
+        let suffix: String = raw
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{prefix}...{suffix}")
+    } else if raw.is_empty() {
+        String::new()
+    } else {
+        "***".to_string()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,8 +159,8 @@ pub struct ProviderConfig {
     pub id: String,
     pub name: String,
     pub kind: ProviderKind,
-    /// Base URL (e.g. `https://api.openai.com/v1`, `https://open.bigmodel.cn/api/paas/v4`,
-    /// `https://api.anthropic.com`, `https://generativelanguage.googleapis.com/v1beta`).
+    /// Base URL or full custom endpoint URL (e.g. `https://api.openai.com/v1`,
+    /// `https://opencode.ai/zen/v1`, `https://api.anthropic.com`, or custom gateway link).
     pub base_url: String,
     pub api_key: String,
     pub default_model: String,
@@ -102,31 +173,46 @@ pub struct ProviderConfig {
     /// Optional per-provider output token budget override (`#91` Item 6).
     #[serde(default, alias = "max_tokens", skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Optional custom HTTP headers (e.g. `x-opencode-session`, `x-opencode-project`,
+    /// or custom proxy routing headers, `#96`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: String::new(),
+            api_key: String::new(),
+            default_model: String::new(),
+            fast_model: None,
+            web_intel: None,
+            max_output_tokens: None,
+            headers: BTreeMap::new(),
+        }
+    }
 }
 
 impl ProviderConfig {
-    /// Return a UI-safe clone with `api_key` masked (UTF-8 character boundary safe).
+    /// Return a UI-safe clone with `api_key` and secret headers masked (UTF-8 boundary safe).
     pub fn masked(&self) -> Self {
-        let char_count = self.api_key.chars().count();
-        let masked = if char_count > 8 {
-            let prefix: String = self.api_key.chars().take(4).collect();
-            let suffix: String = self
-                .api_key
-                .chars()
-                .rev()
-                .take(4)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("{prefix}...{suffix}")
-        } else if self.api_key.is_empty() {
-            String::new()
-        } else {
-            "***".to_string()
-        };
         let mut copy = self.clone();
-        copy.api_key = masked;
+        copy.api_key = mask_secret_string(&self.api_key);
+        copy.headers = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let mv = if is_secret_header_name(k) {
+                    mask_secret_string(v)
+                } else {
+                    v.clone()
+                };
+                (k.clone(), mv)
+            })
+            .collect();
         copy
     }
 }
@@ -218,23 +304,170 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
+pub fn is_opencode_endpoint(base_url: &str) -> bool {
+    let lc = base_url.trim().to_ascii_lowercase();
+    lc.contains("opencode.ai") || lc.contains("opencode.")
+}
+
+fn has_opencode_header(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .keys()
+        .any(|k| k.trim().to_ascii_lowercase().starts_with("x-opencode-"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAiWireProtocol {
+    ChatCompletions,
+    AnthropicMessages,
+    Responses,
+}
+
+fn split_url_path_and_query(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('?') {
+        Some((p, q)) => (p.trim_end_matches('/'), Some(q)),
+        None => (raw.trim_end_matches('/'), None),
+    }
+}
+
+fn join_url_suffix(base_url: &str, suffix: &str) -> String {
+    let (path, query) = split_url_path_and_query(base_url);
+    match query {
+        Some(q) if !q.is_empty() => format!("{path}{suffix}?{q}"),
+        _ => format!("{path}{suffix}"),
+    }
+}
+
+/// Resolve the concrete HTTP URL and wire protocol for `OpenAiCompatibleProvider` / `OpenCode` (`#96`).
+/// Preserves full custom endpoint URLs verbatim (`/chat/completions`, `/messages`, `/responses`)
+/// and performs model-family multi-route dispatch on OpenCode endpoints (`claude-*` -> `/messages`,
+/// `gpt-5*`/`o1*`/`o3*`/`o4*`/`codex*` -> `/responses`, others -> `/chat/completions`).
+pub fn resolve_openai_wire_route(
+    base_url: &str,
+    model: &str,
+    opencode_mode: bool,
+) -> (String, OpenAiWireProtocol) {
+    let trimmed = base_url.trim();
+    let (path_no_slash, _) = split_url_path_and_query(trimmed);
+    let path_lc = path_no_slash.to_ascii_lowercase();
+    if path_lc.ends_with("/chat/completions") {
+        return (trimmed.to_string(), OpenAiWireProtocol::ChatCompletions);
+    }
+    if path_lc.ends_with("/messages") {
+        return (trimmed.to_string(), OpenAiWireProtocol::AnthropicMessages);
+    }
+    if path_lc.ends_with("/responses") {
+        return (trimmed.to_string(), OpenAiWireProtocol::Responses);
+    }
+    if opencode_mode {
+        let leaf = model
+            .rsplit('/')
+            .next()
+            .unwrap_or(model)
+            .trim()
+            .to_ascii_lowercase();
+        if leaf.starts_with("claude-") || leaf == "claude" {
+            return (
+                join_url_suffix(trimmed, "/messages"),
+                OpenAiWireProtocol::AnthropicMessages,
+            );
+        }
+        if is_openai_reasoning_model(&leaf) || leaf.contains("codex") {
+            return (
+                join_url_suffix(trimmed, "/responses"),
+                OpenAiWireProtocol::Responses,
+            );
+        }
+    }
+    (
+        join_url_suffix(trimmed, "/chat/completions"),
+        OpenAiWireProtocol::ChatCompletions,
+    )
+}
+
+pub(crate) fn resolve_anthropic_messages_url(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let (path_no_slash, _) = split_url_path_and_query(trimmed);
+    let path_lc = path_no_slash.to_ascii_lowercase();
+    if path_lc.ends_with("/messages") {
+        trimmed.to_string()
+    } else if path_lc.ends_with("/v1") {
+        join_url_suffix(trimmed, "/messages")
+    } else {
+        join_url_suffix(trimmed, "/v1/messages")
+    }
+}
+
+fn sanitize_header_pair(k: &str, v: &str) -> Option<(String, String)> {
+    let ck: String = k
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    let cv: String = v
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    (!ck.is_empty() && !cv.is_empty()).then_some((ck, cv))
+}
+
+fn apply_custom_and_opencode_headers(
+    mut builder: reqwest::RequestBuilder,
+    extra_headers: &BTreeMap<String, String>,
+    opencode_mode: bool,
+) -> reqwest::RequestBuilder {
+    let mut seen_lc = BTreeSet::new();
+    for (k, v) in extra_headers {
+        if let Some((ck, cv)) = sanitize_header_pair(k, v) {
+            seen_lc.insert(ck.to_ascii_lowercase());
+            builder = builder.header(&ck, &cv);
+        }
+    }
+    if opencode_mode {
+        if !seen_lc.contains("x-opencode-session") {
+            builder = builder.header("x-opencode-session", current_llm_session_id());
+        }
+        if !seen_lc.contains("x-opencode-request") {
+            let req_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+            builder = builder.header("x-opencode-request", req_id);
+        }
+        if !seen_lc.contains("x-opencode-client") {
+            builder = builder.header("x-opencode-client", "holmes-v4");
+        }
+        if !seen_lc.contains("x-opencode-project")
+            && let Some(proj) = current_llm_project_id()
+        {
+            builder = builder.header("x-opencode-project", proj);
+        }
+    }
+    builder
+}
+
 pub fn build_provider(cfg: &ProviderConfig) -> Result<Arc<dyn LlmProvider>> {
+    let opencode_auto = cfg.kind == ProviderKind::OpenCode
+        || is_opencode_endpoint(&cfg.base_url)
+        || has_opencode_header(&cfg.headers);
     match cfg.kind {
-        ProviderKind::OpenAiCompatible => Ok(Arc::new(
+        ProviderKind::OpenAiCompatible | ProviderKind::OpenCode => Ok(Arc::new(
             OpenAiCompatibleProvider::new(
                 cfg.name.clone(),
                 cfg.base_url.clone(),
                 cfg.api_key.clone(),
             )?
-            .with_max_output_tokens(cfg.max_output_tokens),
+            .with_max_output_tokens(cfg.max_output_tokens)
+            .with_opencode_mode(opencode_auto)
+            .with_extra_headers(cfg.headers.clone()),
         )),
         ProviderKind::Anthropic => Ok(Arc::new(
             AnthropicProvider::new(cfg.name.clone(), cfg.base_url.clone(), cfg.api_key.clone())?
-                .with_max_output_tokens(cfg.max_output_tokens),
+                .with_max_output_tokens(cfg.max_output_tokens)
+                .with_opencode_mode(opencode_auto)
+                .with_extra_headers(cfg.headers.clone()),
         )),
         ProviderKind::Gemini => Ok(Arc::new(
             GeminiProvider::new(cfg.name.clone(), cfg.base_url.clone(), cfg.api_key.clone())?
-                .with_max_output_tokens(cfg.max_output_tokens),
+                .with_max_output_tokens(cfg.max_output_tokens)
+                .with_extra_headers(cfg.headers.clone()),
         )),
     }
 }
@@ -416,6 +649,8 @@ fn wrap_delta_tracker(
 }
 
 /// Parse tool-call JSON arguments without silently swallowing truncation/syntax errors.
+/// Also treats `serde_json` `EOF while parsing ...` as implicit truncation even when
+/// OpenAI-compatible gateways report `finish_reason == "tool_calls"` (`#94` Item 7).
 pub(crate) fn parse_tool_args_json_with_reason(raw: &str, finish_reason: Option<&str>) -> Value {
     let trimmed = raw.trim();
     let truncated_by_length = is_length_truncation_reason(finish_reason);
@@ -436,11 +671,12 @@ pub(crate) fn parse_tool_args_json_with_reason(raw: &str, finish_reason: Option<
     match serde_json::from_str::<Value>(trimmed) {
         Ok(val) => val,
         Err(err) => {
+            let implicit_eof = err.is_eof();
             let mut obj = json!({
                 "__malformed_json_args": trimmed.chars().take(500).collect::<String>(),
                 "__parse_error": err.to_string(),
             });
-            if truncated_by_length {
+            if truncated_by_length || implicit_eof {
                 obj["__truncated_by_max_tokens"] = Value::Bool(true);
                 if let Some(r) = finish_reason {
                     obj["__finish_reason"] = Value::String(r.to_string());
@@ -449,6 +685,31 @@ pub(crate) fn parse_tool_args_json_with_reason(raw: &str, finish_reason: Option<
             obj
         }
     }
+}
+
+fn has_degenerate_tool_arg_tail(buf: &str) -> bool {
+    if buf.len() > MAX_SINGLE_TOOL_ARG_STREAM_BYTES {
+        return true;
+    }
+    if buf.len() <= MAX_CONSECUTIVE_TOOL_ARG_WHITESPACE {
+        return false;
+    }
+    let tail_ws = buf
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|&&b| matches!(b, b'\n' | b'\r' | b' ' | b'\t'))
+        .count();
+    tail_ws > MAX_CONSECUTIVE_TOOL_ARG_WHITESPACE
+}
+
+fn degenerated_tool_arg_value(raw: &str) -> Value {
+    json!({
+        "__malformed_json_args": raw.chars().take(320).collect::<String>(),
+        "__parse_error": "stream aborted early: degenerate runaway whitespace/size loop in tool arguments",
+        "__truncated_by_max_tokens": true,
+        "__stream_degenerated": true,
+    })
 }
 
 struct SseStreamSummary {
@@ -460,17 +721,19 @@ struct SseStreamSummary {
 /// Drive a raw byte stream through an SSE line parser, accumulating raw bytes up to `\n`
 /// before UTF-8 decoding so multi-byte characters (e.g. CJK/emoji) split across TCP chunks
 /// are NEVER corrupted into U+FFFD replacement characters.
+/// When `on_data` returns `Ok(false)`, the stream is cleanly terminated immediately (`#94` Item 7).
 async fn read_sse_data_stream<F>(
     resp: reqwest::Response,
     mut on_data: F,
 ) -> Result<SseStreamSummary>
 where
-    F: FnMut(&str) -> Result<()>,
+    F: FnMut(&str) -> Result<bool>,
 {
     let mut stream = resp.bytes_stream();
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut saw_data_frame = false;
     let mut saw_done_marker = false;
+    let mut aborted_degenerated = false;
     let mut non_sse_bytes: Vec<u8> = Vec::new();
     let ttft_secs = std::env::var("HOLMES_LLM_TTFT_TIMEOUT_SECS")
         .ok()
@@ -480,7 +743,7 @@ where
     let first_chunk_timeout = Duration::from_secs(ttft_secs);
     let chunk_idle_timeout = Duration::from_secs(60);
 
-    loop {
+    'outer: loop {
         let wait_limit = if saw_data_frame {
             chunk_idle_timeout
         } else {
@@ -525,21 +788,23 @@ where
                 let trimmed = data.trim();
                 if trimmed == "[DONE]" {
                     saw_done_marker = true;
-                } else if !trimmed.is_empty() {
-                    on_data(trimmed)?;
+                } else if !trimmed.is_empty() && !on_data(trimmed)? {
+                    saw_done_marker = true;
+                    aborted_degenerated = true;
+                    break 'outer;
                 }
             }
         }
     }
-    if !raw_buf.is_empty() {
+    if !aborted_degenerated && !raw_buf.is_empty() {
         let line = String::from_utf8_lossy(&raw_buf);
         if let Some(data) = line.trim().strip_prefix("data:") {
             saw_data_frame = true;
             let trimmed = data.trim();
             if trimmed == "[DONE]" {
                 saw_done_marker = true;
-            } else if !trimmed.is_empty() {
-                on_data(trimmed)?;
+            } else if !trimmed.is_empty() && !on_data(trimmed)? {
+                saw_done_marker = true;
             }
         }
     }
@@ -636,12 +901,16 @@ pub struct OpenAiCompatibleProvider {
     semaphore: Arc<Semaphore>,
     vip_semaphore: Arc<Semaphore>,
     max_output_tokens: Option<u32>,
+    opencode_mode: bool,
+    extra_headers: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
 pub struct OpenAiStreamAccumulator {
     text: String,
+    reasoning: String,
     tool_calls: BTreeMap<usize, (String, String, String)>,
+    degenerated_slots: BTreeSet<usize>,
     usage: TokenUsage,
     saw_finish: bool,
     finish_reason: Option<String>,
@@ -674,6 +943,15 @@ impl OpenAiStreamAccumulator {
         let Some(delta) = val.pointer("/choices/0/delta") else {
             return;
         };
+        if let Some(rc) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+            && !rc.is_empty()
+            && self.reasoning.len() < 131_072
+        {
+            self.reasoning.push_str(rc);
+        }
         if let Some(piece) = delta.get("content").and_then(Value::as_str)
             && !piece.is_empty()
         {
@@ -691,8 +969,6 @@ impl OpenAiStreamAccumulator {
                 let idx = if let Some(explicit) = item.get("index").and_then(Value::as_u64) {
                     explicit as usize
                 } else if let Some(id) = incoming_id {
-                    // Some OpenAI-compatible gateways omit `index` when emitting multiple calls.
-                    // Match existing slot by ID or allocate a fresh slot instead of clobbering slot 0.
                     self.tool_calls
                         .iter()
                         .find_map(|(&k, (existing_id, _, _))| (existing_id == id).then_some(k))
@@ -710,17 +986,27 @@ impl OpenAiStreamAccumulator {
                 if let Some(name) = item.pointer("/function/name").and_then(Value::as_str) {
                     entry.1.push_str(name);
                 }
-                match item.pointer("/function/arguments") {
-                    Some(Value::String(args)) => entry.2.push_str(args),
-                    Some(Value::Object(_) | Value::Array(_)) => {
-                        if let Some(v) = item.pointer("/function/arguments") {
-                            entry.2.push_str(&v.to_string());
+                if !self.degenerated_slots.contains(&idx) {
+                    match item.pointer("/function/arguments") {
+                        Some(Value::String(args)) => entry.2.push_str(args),
+                        Some(Value::Object(_) | Value::Array(_)) => {
+                            if let Some(v) = item.pointer("/function/arguments") {
+                                entry.2.push_str(&v.to_string());
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    if has_degenerate_tool_arg_tail(&entry.2) {
+                        self.degenerated_slots.insert(idx);
+                        self.saw_finish = true;
+                    }
                 }
             }
         }
+    }
+
+    pub fn has_stream_degeneration(&self) -> bool {
+        !self.degenerated_slots.is_empty()
     }
 
     pub fn push_chunk_checked(
@@ -740,16 +1026,27 @@ impl OpenAiStreamAccumulator {
 
     pub fn finish(self) -> LlmResponse {
         let finish_reason = self.finish_reason;
-        let tool_calls = self
+        let degenerated = self.degenerated_slots;
+        let reasoning = self.reasoning;
+        let tool_calls: Vec<ToolCall> = self
             .tool_calls
-            .into_values()
-            .filter(|(_, name, _)| !name.is_empty())
-            .map(|(id, name, args_raw)| ToolCall {
+            .into_iter()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, args_raw))| ToolCall {
                 id,
                 name,
-                arguments: parse_tool_args_json_with_reason(&args_raw, finish_reason.as_deref()),
+                arguments: if degenerated.contains(&idx) {
+                    degenerated_tool_arg_value(&args_raw)
+                } else {
+                    parse_tool_args_json_with_reason(&args_raw, finish_reason.as_deref())
+                },
             })
             .collect();
+        if !reasoning.is_empty()
+            && let Some(first) = tool_calls.first()
+        {
+            record_openai_reasoning_content(&first.id, &reasoning);
+        }
         LlmResponse {
             text: self.text,
             tool_calls,
@@ -772,6 +1069,192 @@ impl OpenAiStreamAccumulator {
     }
 }
 
+/// Streaming accumulator for the OpenAI `/responses` wire protocol (`#96`).
+#[derive(Default)]
+pub struct ResponsesStreamAccumulator {
+    text: String,
+    calls: BTreeMap<usize, (String, String, String)>,
+    degenerated_slots: BTreeSet<usize>,
+    usage: TokenUsage,
+    saw_finish: bool,
+    finish_reason: Option<String>,
+    stream_error: Option<String>,
+}
+
+impl ResponsesStreamAccumulator {
+    pub fn push_event(&mut self, val: &Value, on_delta: Option<&DeltaCallback>) {
+        if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+            self.stream_error = Some(format_stream_error_json(err_val));
+            return;
+        }
+        match val.get("type").and_then(Value::as_str) {
+            Some("error") | Some("response.failed") => {
+                let err_obj = val
+                    .pointer("/response/error")
+                    .or_else(|| val.get("error"))
+                    .unwrap_or(val);
+                self.stream_error = Some(format_stream_error_json(err_obj));
+            }
+            Some("response.output_text.delta") => {
+                if let Some(piece) = val.get("delta").and_then(Value::as_str)
+                    && !piece.is_empty()
+                {
+                    self.text.push_str(piece);
+                    if let Some(cb) = on_delta {
+                        cb(piece);
+                    }
+                }
+            }
+            Some("response.output_item.added") => {
+                let idx = val.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if val.pointer("/item/type").and_then(Value::as_str) == Some("function_call") {
+                    let call_id = val
+                        .pointer("/item/call_id")
+                        .or_else(|| val.pointer("/item/id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_0")
+                        .to_string();
+                    let name = val
+                        .pointer("/item/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let init_args = val
+                        .pointer("/item/arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    self.calls.insert(idx, (call_id, name, init_args));
+                }
+            }
+            Some("response.function_call_arguments.delta") => {
+                let idx = val.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if !self.degenerated_slots.contains(&idx)
+                    && let Some(delta) = val.get("delta").and_then(Value::as_str)
+                {
+                    let entry = self
+                        .calls
+                        .entry(idx)
+                        .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+                    entry.2.push_str(delta);
+                    if has_degenerate_tool_arg_tail(&entry.2) {
+                        self.degenerated_slots.insert(idx);
+                        self.saw_finish = true;
+                    }
+                }
+            }
+            Some("response.output_item.done") => {
+                let idx = val.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if val.pointer("/item/type").and_then(Value::as_str) == Some("function_call") {
+                    let entry = self
+                        .calls
+                        .entry(idx)
+                        .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+                    if let Some(cid) = val
+                        .pointer("/item/call_id")
+                        .or_else(|| val.pointer("/item/id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.0 = cid.to_string();
+                    }
+                    if entry.1.is_empty()
+                        && let Some(n) = val.pointer("/item/name").and_then(Value::as_str)
+                    {
+                        entry.1 = n.to_string();
+                    }
+                    if entry.2.is_empty()
+                        && !self.degenerated_slots.contains(&idx)
+                        && let Some(a) = val.pointer("/item/arguments").and_then(Value::as_str)
+                    {
+                        entry.2 = a.to_string();
+                    }
+                }
+            }
+            Some("response.completed") | Some("response.incomplete") => {
+                self.saw_finish = true;
+                if val.get("type").and_then(Value::as_str) == Some("response.incomplete") {
+                    let reason = val
+                        .pointer("/response/incomplete_details/reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("max_output_tokens");
+                    self.finish_reason = Some(reason.to_string());
+                }
+                if let Some(i) = val
+                    .pointer("/response/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    self.usage.input_tokens = i;
+                }
+                if let Some(o) = val
+                    .pointer("/response/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    self.usage.output_tokens = o;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn has_stream_degeneration(&self) -> bool {
+        !self.degenerated_slots.is_empty()
+    }
+
+    pub fn push_event_checked(
+        &mut self,
+        provider_name: &str,
+        val: &Value,
+        on_delta: Option<&DeltaCallback>,
+    ) -> Result<()> {
+        self.push_event(val, on_delta);
+        if let Some(ref err) = self.stream_error {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE error event: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> LlmResponse {
+        let fr = self.finish_reason;
+        let degenerated = self.degenerated_slots;
+        let tool_calls = self
+            .calls
+            .into_iter()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, raw))| ToolCall {
+                id,
+                name,
+                arguments: if degenerated.contains(&idx) {
+                    degenerated_tool_arg_value(&raw)
+                } else {
+                    parse_tool_args_json_with_reason(&raw, fr.as_deref())
+                },
+            })
+            .collect();
+        LlmResponse {
+            text: self.text,
+            tool_calls,
+            usage: self.usage,
+        }
+    }
+
+    pub fn finish_checked(self, provider_name: &str, saw_done_marker: bool) -> Result<LlmResponse> {
+        if let Some(err) = self.stream_error {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE error event: {err}"
+            )));
+        }
+        if !saw_done_marker && !self.saw_finish {
+            return Err(AgentError::Provider(format!(
+                "{provider_name} SSE stream ended prematurely before response.completed"
+            )));
+        }
+        Ok(self.finish())
+    }
+}
+
 impl OpenAiCompatibleProvider {
     pub fn new(name: String, base_url: String, api_key: String) -> Result<Self> {
         let client = reqwest::Client::builder()
@@ -780,6 +1263,7 @@ impl OpenAiCompatibleProvider {
             .timeout(Duration::from_secs(180))
             .build()?;
         let norm_url = base_url.trim_end_matches('/').to_string();
+        let opencode_mode = is_opencode_endpoint(&norm_url);
         let semaphore = shared_provider_semaphore(&norm_url, &api_key);
         let vip_semaphore = shared_vip_provider_semaphore(&norm_url, &api_key);
         Ok(Self {
@@ -790,6 +1274,8 @@ impl OpenAiCompatibleProvider {
             semaphore,
             vip_semaphore,
             max_output_tokens: None,
+            opencode_mode,
+            extra_headers: BTreeMap::new(),
         })
     }
 
@@ -798,11 +1284,47 @@ impl OpenAiCompatibleProvider {
         self
     }
 
+    pub fn with_opencode_mode(mut self, enabled: bool) -> Self {
+        self.opencode_mode = enabled;
+        self
+    }
+
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        if has_opencode_header(&headers) {
+            self.opencode_mode = true;
+        }
+        self.extra_headers = headers;
+        self
+    }
+
+    fn decorate_request(
+        &self,
+        mut r: reqwest::RequestBuilder,
+        proto: OpenAiWireProtocol,
+    ) -> reqwest::RequestBuilder {
+        if !self.api_key.is_empty() {
+            r = r.bearer_auth(&self.api_key);
+            if proto == OpenAiWireProtocol::AnthropicMessages {
+                r = r.header("x-api-key", &self.api_key);
+            }
+        }
+        if proto == OpenAiWireProtocol::AnthropicMessages {
+            r = r.header("anthropic-version", "2023-06-01");
+        }
+        apply_custom_and_opencode_headers(r, &self.extra_headers, self.opencode_mode)
+    }
+
     pub fn build_payload(request: &ChatRequest) -> Value {
+        Self::build_chat_payload(request, false)
+    }
+
+    pub fn build_chat_payload(request: &ChatRequest, opencode_mode: bool) -> Value {
         let mut msgs: Vec<Value> = Vec::with_capacity(request.messages.len() + 1);
         if !request.system.is_empty() {
             msgs.push(json!({ "role": "system", "content": request.system }));
         }
+        let needs_interleaved_rc =
+            requires_interleaved_reasoning_content(&request.model, opencode_mode);
         for m in &request.messages {
             match m {
                 LlmMessage::User { content } => {
@@ -825,6 +1347,14 @@ impl OpenAiCompatibleProvider {
                         "content": if text.is_empty() && !tool_calls.is_empty() { Value::Null } else { json!(text) },
                     });
                     if !tool_calls.is_empty() {
+                        if let Some(rc) = tool_calls
+                            .iter()
+                            .find_map(|tc| lookup_openai_reasoning_content(&tc.id))
+                        {
+                            obj["reasoning_content"] = Value::String(rc);
+                        } else if needs_interleaved_rc {
+                            obj["reasoning_content"] = Value::String(String::new());
+                        }
                         let calls: Vec<Value> = tool_calls
                             .iter()
                             .map(|tc| {
@@ -893,6 +1423,160 @@ impl OpenAiCompatibleProvider {
         payload
     }
 
+    pub fn build_responses_payload(request: &ChatRequest) -> Value {
+        let mut input: Vec<Value> = Vec::new();
+        for m in &request.messages {
+            match m {
+                LlmMessage::User { content } => {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": content,
+                    }));
+                }
+                LlmMessage::Assistant { text, tool_calls } => {
+                    if !text.is_empty() {
+                        input.push(json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": text }],
+                        }));
+                    }
+                    for tc in tool_calls {
+                        input.push(json!({
+                            "type": "function_call",
+                            "call_id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments.to_string(),
+                        }));
+                    }
+                }
+                LlmMessage::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } => {
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": tool_call_id,
+                        "output": content,
+                    }));
+                }
+            }
+        }
+        let mut payload = json!({
+            "model": request.model,
+            "input": input,
+        });
+        if !request.system.is_empty() {
+            payload["instructions"] = Value::String(request.system.clone());
+        }
+        if !request.tools.is_empty() {
+            payload["tools"] = Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "type": "function",
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        let reasoning_model = is_openai_reasoning_model(&request.model);
+        if let Some(temp) = request.temperature
+            && (!reasoning_model || (temp - 1.0).abs() < f32::EPSILON)
+        {
+            payload["temperature"] = json!(temp);
+        }
+        if let Some(max_tok) = request.max_tokens {
+            payload["max_output_tokens"] = json!(max_tok);
+        }
+        payload
+    }
+
+    pub fn parse_responses_body(val: &Value) -> Result<LlmResponse> {
+        let items = val
+            .get("output")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AgentError::Provider(format!("missing Responses output[]: {val}")))?;
+        let finish_reason = if val.get("status").and_then(Value::as_str) == Some("incomplete") {
+            Some(
+                val.pointer("/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("max_output_tokens"),
+            )
+        } else {
+            None
+        };
+        let mut text_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+        for item in items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                        for c in content {
+                            if matches!(
+                                c.get("type").and_then(Value::as_str),
+                                Some("output_text" | "text")
+                            ) && let Some(t) = c.get("text").and_then(Value::as_str)
+                            {
+                                text_parts.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    let id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_0")
+                        .to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let arguments = match item.get("arguments") {
+                        Some(Value::String(s)) => {
+                            parse_tool_args_json_with_reason(s, finish_reason)
+                        }
+                        Some(obj @ (Value::Object(_) | Value::Array(_))) => obj.clone(),
+                        _ => parse_tool_args_json_with_reason("", finish_reason),
+                    };
+                    if !name.is_empty() {
+                        tool_calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let usage = TokenUsage {
+            input_tokens: val
+                .pointer("/usage/input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: val
+                .pointer("/usage/output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+        Ok(LlmResponse {
+            text: text_parts.join("\n"),
+            tool_calls,
+            usage,
+        })
+    }
+
     pub fn parse_response(val: &Value) -> Result<LlmResponse> {
         let msg = val
             .pointer("/choices/0/message")
@@ -905,6 +1589,11 @@ impl OpenAiCompatibleProvider {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let reasoning = msg
+            .get("reasoning_content")
+            .or_else(|| msg.get("reasoning"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let mut tool_calls = Vec::new();
         if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
             for item in arr {
@@ -932,6 +1621,11 @@ impl OpenAiCompatibleProvider {
                 }
             }
         }
+        if !reasoning.is_empty()
+            && let Some(first) = tool_calls.first()
+        {
+            record_openai_reasoning_content(&first.id, reasoning);
+        }
         let usage = TokenUsage {
             input_tokens: val
                 .pointer("/usage/prompt_tokens")
@@ -947,6 +1641,28 @@ impl OpenAiCompatibleProvider {
             tool_calls,
             usage,
         })
+    }
+
+    fn build_payload_for_protocol(
+        &self,
+        request: &ChatRequest,
+        proto: OpenAiWireProtocol,
+    ) -> Value {
+        match proto {
+            OpenAiWireProtocol::ChatCompletions => {
+                Self::build_chat_payload(request, self.opencode_mode)
+            }
+            OpenAiWireProtocol::AnthropicMessages => AnthropicProvider::build_payload(request),
+            OpenAiWireProtocol::Responses => Self::build_responses_payload(request),
+        }
+    }
+
+    fn parse_body_for_protocol(body: &Value, proto: OpenAiWireProtocol) -> Result<LlmResponse> {
+        match proto {
+            OpenAiWireProtocol::ChatCompletions => Self::parse_response(body),
+            OpenAiWireProtocol::AnthropicMessages => AnthropicProvider::parse_response(body),
+            OpenAiWireProtocol::Responses => Self::parse_responses_body(body),
+        }
     }
 }
 
@@ -965,16 +1681,14 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
-        let url = format!("{}/chat/completions", self.base_url);
+        let (url, proto) =
+            resolve_openai_wire_route(&self.base_url, &request.model, self.opencode_mode);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         loop {
-            let payload = Self::build_payload(&request);
+            let payload = self.build_payload_for_protocol(&request, proto);
             let (status, text) = send_and_read_text_with_retry(&self.name, || {
-                let mut r = self.client.post(&url).json(&payload);
-                if !self.api_key.is_empty() {
-                    r = r.bearer_auth(&self.api_key);
-                }
-                r
+                let r = self.client.post(&url).json(&payload);
+                self.decorate_request(r, proto)
             })
             .await?;
             if !status.is_success() {
@@ -1003,7 +1717,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     self.name
                 ))
             })?;
-            return Self::parse_response(&body);
+            return Self::parse_body_for_protocol(&body, proto);
         }
     }
 
@@ -1019,11 +1733,14 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
-        let url = format!("{}/chat/completions", self.base_url);
+        let (url, proto) =
+            resolve_openai_wire_route(&self.base_url, &request.model, self.opencode_mode);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
-        let mut payload = Self::build_payload(&request);
+        let mut payload = self.build_payload_for_protocol(&request, proto);
         payload["stream"] = json!(true);
-        payload["stream_options"] = json!({ "include_usage": true });
+        if proto == OpenAiWireProtocol::ChatCompletions {
+            payload["stream_options"] = json!({ "include_usage": true });
+        }
 
         let emitted = Arc::new(AtomicBool::new(false));
         let tracked_cb = wrap_delta_tracker(on_delta.as_ref(), &emitted);
@@ -1033,11 +1750,8 @@ impl LlmProvider for OpenAiCompatibleProvider {
         while stream_attempt <= 3 {
             emitted.store(false, Ordering::Relaxed);
             let resp = send_with_retry(&self.name, || {
-                let mut r = self.client.post(&url).json(&payload);
-                if !self.api_key.is_empty() {
-                    r = r.bearer_auth(&self.api_key);
-                }
-                r
+                let r = self.client.post(&url).json(&payload);
+                self.decorate_request(r, proto)
             })
             .await?;
             let status = resp.status();
@@ -1055,9 +1769,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         "OpenAI-compatible streaming gateway rejected max_tokens with HTTP 400; retrying with lower limit"
                     );
                     request.max_tokens = Some(fallback_tok);
-                    payload = Self::build_payload(&request);
+                    payload = self.build_payload_for_protocol(&request, proto);
                     payload["stream"] = json!(true);
-                    payload["stream_options"] = json!({ "include_usage": true });
+                    if proto == OpenAiWireProtocol::ChatCompletions {
+                        payload["stream_options"] = json!({ "include_usage": true });
+                    }
                     continue;
                 }
                 let preview: String = text.chars().take(600).collect();
@@ -1074,7 +1790,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 .to_ascii_lowercase();
             if ct.contains("application/json") {
                 let body: Value = resp.json().await?;
-                let parsed = Self::parse_response(&body)?;
+                let parsed = Self::parse_body_for_protocol(&body, proto)?;
                 if let Some(cb) = &tracked_cb
                     && !parsed.text.is_empty()
                 {
@@ -1083,44 +1799,121 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 return Ok(parsed);
             }
 
-            let mut acc = OpenAiStreamAccumulator::default();
-            let stream_outcome = read_sse_data_stream(resp, |data| {
-                let val = serde_json::from_str::<Value>(data).map_err(|e| {
-                    let preview: String = data.chars().take(300).collect();
-                    AgentError::Provider(format!(
-                        "invalid JSON in {} SSE frame ({e}): {preview}",
-                        self.name
-                    ))
-                })?;
-                acc.push_chunk_checked(&self.name, &val, tracked_cb.as_ref())
-            })
-            .await;
-
-            let final_res = match stream_outcome {
-                Ok(summary) => {
-                    if !summary.saw_data_frame {
-                        let trimmed = summary.non_sse_preview.trim();
-                        if trimmed.starts_with('{')
-                            && let Ok(body) = serde_json::from_str::<Value>(trimmed)
-                            && let Ok(parsed) = Self::parse_response(&body)
-                        {
-                            if let Some(cb) = &tracked_cb
-                                && !parsed.text.is_empty()
+            let final_res = match proto {
+                OpenAiWireProtocol::ChatCompletions => {
+                    let mut acc = OpenAiStreamAccumulator::default();
+                    let stream_outcome = read_sse_data_stream(resp, |data| {
+                        let val = serde_json::from_str::<Value>(data).map_err(|e| {
+                            let preview: String = data.chars().take(300).collect();
+                            AgentError::Provider(format!(
+                                "invalid JSON in {} SSE frame ({e}): {preview}",
+                                self.name
+                            ))
+                        })?;
+                        acc.push_chunk_checked(&self.name, &val, tracked_cb.as_ref())?;
+                        Ok(!acc.has_stream_degeneration())
+                    })
+                    .await;
+                    match stream_outcome {
+                        Ok(summary) if !summary.saw_data_frame => {
+                            let trimmed = summary.non_sse_preview.trim();
+                            if trimmed.starts_with('{')
+                                && let Ok(body) = serde_json::from_str::<Value>(trimmed)
+                                && let Ok(parsed) = Self::parse_response(&body)
                             {
-                                cb(&parsed.text);
+                                if let Some(cb) = &tracked_cb
+                                    && !parsed.text.is_empty()
+                                {
+                                    cb(&parsed.text);
+                                }
+                                return Ok(parsed);
                             }
-                            return Ok(parsed);
+                            let preview: String = trimmed.chars().take(300).collect();
+                            Err(AgentError::Provider(format!(
+                                "{} returned non-SSE HTTP 200 payload: {preview}",
+                                self.name
+                            )))
                         }
-                        let preview: String = trimmed.chars().take(300).collect();
-                        Err(AgentError::Provider(format!(
-                            "{} returned non-SSE HTTP 200 payload: {preview}",
-                            self.name
-                        )))
-                    } else {
-                        acc.finish_checked(&self.name, summary.saw_done_marker)
+                        Ok(summary) => acc.finish_checked(&self.name, summary.saw_done_marker),
+                        Err(err) => Err(err),
                     }
                 }
-                Err(err) => Err(err),
+                OpenAiWireProtocol::AnthropicMessages => {
+                    let mut acc = AnthropicStreamAccumulator::default();
+                    let stream_outcome = read_sse_data_stream(resp, |data| {
+                        let val = serde_json::from_str::<Value>(data).map_err(|e| {
+                            let preview: String = data.chars().take(300).collect();
+                            AgentError::Provider(format!(
+                                "invalid JSON in {} SSE frame ({e}): {preview}",
+                                self.name
+                            ))
+                        })?;
+                        acc.push_event_checked(&self.name, &val, tracked_cb.as_ref())?;
+                        Ok(!acc.has_stream_degeneration())
+                    })
+                    .await;
+                    match stream_outcome {
+                        Ok(summary) if !summary.saw_data_frame => {
+                            let trimmed = summary.non_sse_preview.trim();
+                            if trimmed.starts_with('{')
+                                && let Ok(body) = serde_json::from_str::<Value>(trimmed)
+                                && let Ok(parsed) = AnthropicProvider::parse_response(&body)
+                            {
+                                if let Some(cb) = &tracked_cb
+                                    && !parsed.text.is_empty()
+                                {
+                                    cb(&parsed.text);
+                                }
+                                return Ok(parsed);
+                            }
+                            let preview: String = trimmed.chars().take(300).collect();
+                            Err(AgentError::Provider(format!(
+                                "{} returned non-SSE HTTP 200 payload: {preview}",
+                                self.name
+                            )))
+                        }
+                        Ok(summary) => acc.finish_checked(&self.name, summary.saw_done_marker),
+                        Err(err) => Err(err),
+                    }
+                }
+                OpenAiWireProtocol::Responses => {
+                    let mut acc = ResponsesStreamAccumulator::default();
+                    let stream_outcome = read_sse_data_stream(resp, |data| {
+                        let val = serde_json::from_str::<Value>(data).map_err(|e| {
+                            let preview: String = data.chars().take(300).collect();
+                            AgentError::Provider(format!(
+                                "invalid JSON in {} SSE frame ({e}): {preview}",
+                                self.name
+                            ))
+                        })?;
+                        acc.push_event_checked(&self.name, &val, tracked_cb.as_ref())?;
+                        Ok(!acc.has_stream_degeneration())
+                    })
+                    .await;
+                    match stream_outcome {
+                        Ok(summary) if !summary.saw_data_frame => {
+                            let trimmed = summary.non_sse_preview.trim();
+                            if trimmed.starts_with('{')
+                                && let Ok(body) = serde_json::from_str::<Value>(trimmed)
+                                && let Ok(parsed) = Self::parse_responses_body(&body)
+                            {
+                                if let Some(cb) = &tracked_cb
+                                    && !parsed.text.is_empty()
+                                {
+                                    cb(&parsed.text);
+                                }
+                                return Ok(parsed);
+                            }
+                            let preview: String = trimmed.chars().take(300).collect();
+                            Err(AgentError::Provider(format!(
+                                "{} returned non-SSE HTTP 200 payload: {preview}",
+                                self.name
+                            )))
+                        }
+                        Ok(summary) => acc.finish_checked(&self.name, summary.saw_done_marker),
+                        Err(err) => Err(err),
+                    }
+                }
             };
 
             match final_res {
@@ -1164,12 +1957,15 @@ pub struct AnthropicProvider {
     semaphore: Arc<Semaphore>,
     vip_semaphore: Arc<Semaphore>,
     max_output_tokens: Option<u32>,
+    opencode_mode: bool,
+    extra_headers: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
 pub struct AnthropicStreamAccumulator {
     text: String,
     blocks: BTreeMap<usize, (String, String, String)>,
+    degenerated_slots: BTreeSet<usize>,
     usage: TokenUsage,
     saw_finish: bool,
     stop_reason: Option<String>,
@@ -1231,11 +2027,16 @@ impl AnthropicStreamAccumulator {
                         }
                     }
                     Some("input_json_delta") => {
-                        if let Some(piece) =
-                            val.pointer("/delta/partial_json").and_then(Value::as_str)
+                        if !self.degenerated_slots.contains(&idx)
+                            && let Some(piece) =
+                                val.pointer("/delta/partial_json").and_then(Value::as_str)
                             && let Some(entry) = self.blocks.get_mut(&idx)
                         {
                             entry.2.push_str(piece);
+                            if has_degenerate_tool_arg_tail(&entry.2) {
+                                self.degenerated_slots.insert(idx);
+                                self.saw_finish = true;
+                            }
                         }
                     }
                     _ => {}
@@ -1263,6 +2064,10 @@ impl AnthropicStreamAccumulator {
         }
     }
 
+    pub fn has_stream_degeneration(&self) -> bool {
+        !self.degenerated_slots.is_empty()
+    }
+
     pub fn push_event_checked(
         &mut self,
         provider_name: &str,
@@ -1280,14 +2085,19 @@ impl AnthropicStreamAccumulator {
 
     pub fn finish(self) -> LlmResponse {
         let stop_reason = self.stop_reason;
+        let degenerated = self.degenerated_slots;
         let tool_calls = self
             .blocks
-            .into_values()
-            .filter(|(_, name, _)| !name.is_empty())
-            .map(|(id, name, raw)| ToolCall {
+            .into_iter()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, raw))| ToolCall {
                 id,
                 name,
-                arguments: parse_tool_args_json_with_reason(&raw, stop_reason.as_deref()),
+                arguments: if degenerated.contains(&idx) {
+                    degenerated_tool_arg_value(&raw)
+                } else {
+                    parse_tool_args_json_with_reason(&raw, stop_reason.as_deref())
+                },
             })
             .collect();
         LlmResponse {
@@ -1320,6 +2130,7 @@ impl AnthropicProvider {
             .timeout(Duration::from_secs(180))
             .build()?;
         let norm_url = base_url.trim_end_matches('/').to_string();
+        let opencode_mode = is_opencode_endpoint(&norm_url);
         let semaphore = shared_provider_semaphore(&norm_url, &api_key);
         let vip_semaphore = shared_vip_provider_semaphore(&norm_url, &api_key);
         Ok(Self {
@@ -1330,12 +2141,38 @@ impl AnthropicProvider {
             semaphore,
             vip_semaphore,
             max_output_tokens: None,
+            opencode_mode,
+            extra_headers: BTreeMap::new(),
         })
     }
 
     pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
         self.max_output_tokens = max_output_tokens;
         self
+    }
+
+    pub fn with_opencode_mode(mut self, enabled: bool) -> Self {
+        self.opencode_mode = enabled;
+        self
+    }
+
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        if has_opencode_header(&headers) {
+            self.opencode_mode = true;
+        }
+        self.extra_headers = headers;
+        self
+    }
+
+    fn decorate_request(&self, mut r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if !self.api_key.is_empty() {
+            r = r.header("x-api-key", &self.api_key);
+            if self.opencode_mode {
+                r = r.bearer_auth(&self.api_key);
+            }
+        }
+        r = r.header("anthropic-version", "2023-06-01");
+        apply_custom_and_opencode_headers(r, &self.extra_headers, self.opencode_mode)
     }
 
     pub fn build_payload(request: &ChatRequest) -> Value {
@@ -1493,15 +2330,11 @@ impl LlmProvider for AnthropicProvider {
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
-        let url = format!("{}/v1/messages", self.base_url);
+        let url = resolve_anthropic_messages_url(&self.base_url);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
         let (status, text) = send_and_read_text_with_retry(&self.name, || {
-            self.client
-                .post(&url)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&payload)
+            self.decorate_request(self.client.post(&url).json(&payload))
         })
         .await?;
         if !status.is_success() {
@@ -1533,7 +2366,7 @@ impl LlmProvider for AnthropicProvider {
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
-        let url = format!("{}/v1/messages", self.base_url);
+        let url = resolve_anthropic_messages_url(&self.base_url);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let mut payload = Self::build_payload(&request);
         payload["stream"] = json!(true);
@@ -1544,11 +2377,7 @@ impl LlmProvider for AnthropicProvider {
         for stream_attempt in 0..=3usize {
             emitted.store(false, Ordering::Relaxed);
             let resp = send_with_retry(&self.name, || {
-                self.client
-                    .post(&url)
-                    .header("x-api-key", &self.api_key)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&payload)
+                self.decorate_request(self.client.post(&url).json(&payload))
             })
             .await?;
             let status = resp.status();
@@ -1569,7 +2398,8 @@ impl LlmProvider for AnthropicProvider {
                         self.name
                     ))
                 })?;
-                acc.push_event_checked(&self.name, &val, tracked_cb.as_ref())
+                acc.push_event_checked(&self.name, &val, tracked_cb.as_ref())?;
+                Ok(!acc.has_stream_degeneration())
             })
             .await;
 
@@ -1640,6 +2470,7 @@ pub struct GeminiProvider {
     semaphore: Arc<Semaphore>,
     vip_semaphore: Arc<Semaphore>,
     max_output_tokens: Option<u32>,
+    extra_headers: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -1793,12 +2624,27 @@ impl GeminiProvider {
             semaphore,
             vip_semaphore,
             max_output_tokens: None,
+            extra_headers: BTreeMap::new(),
         })
     }
 
     pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
         self.max_output_tokens = max_output_tokens;
         self
+    }
+
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    fn decorate_request(&self, mut r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if !self.api_key.is_empty() {
+            r = r.header("x-goog-api-key", &self.api_key);
+        }
+        let opencode =
+            is_opencode_endpoint(&self.base_url) || has_opencode_header(&self.extra_headers);
+        apply_custom_and_opencode_headers(r, &self.extra_headers, opencode)
     }
 
     pub fn build_payload(request: &ChatRequest) -> Value {
@@ -1959,15 +2805,15 @@ impl LlmProvider for GeminiProvider {
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
-        let url = format!("{}/models/{}:generateContent", self.base_url, request.model);
+        let url = if self.base_url.contains(":generateContent") {
+            self.base_url.clone()
+        } else {
+            format!("{}/models/{}:generateContent", self.base_url, request.model)
+        };
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
         let (status, text) = send_and_read_text_with_retry(&self.name, || {
-            let mut r = self.client.post(&url).json(&payload);
-            if !self.api_key.is_empty() {
-                r = r.header("x-goog-api-key", &self.api_key);
-            }
-            r
+            self.decorate_request(self.client.post(&url).json(&payload))
         })
         .await?;
         if !status.is_success() {
@@ -1999,10 +2845,14 @@ impl LlmProvider for GeminiProvider {
             .acquire()
             .await
             .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
-        let url = format!(
-            "{}/models/{}:streamGenerateContent?alt=sse",
-            self.base_url, request.model
-        );
+        let url = if self.base_url.contains(":streamGenerateContent") {
+            self.base_url.clone()
+        } else {
+            format!(
+                "{}/models/{}:streamGenerateContent?alt=sse",
+                self.base_url, request.model
+            )
+        };
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
 
@@ -2012,11 +2862,7 @@ impl LlmProvider for GeminiProvider {
         for stream_attempt in 0..=3usize {
             emitted.store(false, Ordering::Relaxed);
             let resp = send_with_retry(&self.name, || {
-                let mut r = self.client.post(&url).json(&payload);
-                if !self.api_key.is_empty() {
-                    r = r.header("x-goog-api-key", &self.api_key);
-                }
-                r
+                self.decorate_request(self.client.post(&url).json(&payload))
             })
             .await?;
             let status = resp.status();
@@ -2037,7 +2883,8 @@ impl LlmProvider for GeminiProvider {
                         self.name
                     ))
                 })?;
-                acc.push_chunk_checked(&self.name, &val, tracked_cb.as_ref())
+                acc.push_chunk_checked(&self.name, &val, tracked_cb.as_ref())?;
+                Ok(true)
             })
             .await;
 
@@ -2113,6 +2960,78 @@ pub fn is_openai_reasoning_model(model: &str) -> bool {
         || leaf.starts_with("o4-")
         || leaf == "gpt-5"
         || leaf.starts_with("gpt-5-")
+        || leaf.starts_with("gpt-5.")
+}
+
+/// True for interleaved reasoning models (OpenCode Zen `interleaved.field = "reasoning_content"`,
+/// `deepseek-reasoner`, `kimi-*`, `glm-5*`, `glm-4.7*`, `minimax-*`, `qwq*`) that expect
+/// `reasoning_content` on historical assistant `tool_calls` turns (`#96`).
+pub fn requires_interleaved_reasoning_content(model: &str, opencode_mode: bool) -> bool {
+    let leaf = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    if opencode_mode
+        && (leaf.starts_with("glm-")
+            || leaf.starts_with("kimi-")
+            || leaf.starts_with("minimax-")
+            || leaf.starts_with("deepseek-")
+            || leaf.starts_with("qwen")
+            || leaf == "big-pickle")
+    {
+        return true;
+    }
+    leaf.contains("reasoner")
+        || leaf.starts_with("deepseek-r1")
+        || leaf.starts_with("kimi-k2")
+        || leaf.starts_with("qwq")
+}
+
+fn openai_reasoning_store() -> &'static std::sync::Mutex<(
+    std::collections::VecDeque<String>,
+    std::collections::HashMap<String, String>,
+)> {
+    static RC_STORE: std::sync::OnceLock<
+        std::sync::Mutex<(
+            std::collections::VecDeque<String>,
+            std::collections::HashMap<String, String>,
+        )>,
+    > = std::sync::OnceLock::new();
+    RC_STORE.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::collections::VecDeque::new(),
+            std::collections::HashMap::new(),
+        ))
+    })
+}
+
+pub(crate) fn record_openai_reasoning_content(call_id: &str, reasoning: &str) {
+    if call_id.is_empty() || reasoning.is_empty() {
+        return;
+    }
+    let mut guard = openai_reasoning_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !guard.1.contains_key(call_id) {
+        if guard.0.len() >= 2048
+            && let Some(oldest) = guard.0.pop_front()
+        {
+            guard.1.remove(&oldest);
+        }
+        guard.0.push_back(call_id.to_string());
+    }
+    guard.1.insert(call_id.to_string(), reasoning.to_string());
+}
+
+pub(crate) fn lookup_openai_reasoning_content(call_id: &str) -> Option<String> {
+    openai_reasoning_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .1
+        .get(call_id)
+        .cloned()
 }
 
 fn gemini_sig_store() -> &'static std::sync::Mutex<(

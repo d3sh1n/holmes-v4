@@ -681,6 +681,27 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
         }
     }
     let mut seeded = Vec::new();
+    if let Ok(key) = std::env::var("OPENCODE_API_KEY")
+        && !key.is_empty()
+    {
+        seeded.push(ProviderConfig {
+            id: "opencode".into(),
+            name: "OpenCode Zen".into(),
+            kind: ProviderKind::OpenCode,
+            base_url: std::env::var("OPENCODE_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://opencode.ai/zen/v1".into()),
+            api_key: key,
+            default_model: std::env::var("HOLMES_MODEL").unwrap_or_else(|_| "glm-5".into()),
+            fast_model: Some(
+                std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "glm-4.7-flash".into()),
+            ),
+            web_intel: None,
+            max_output_tokens: None,
+            headers: Default::default(),
+        });
+    }
     if let Ok(key) = std::env::var("OPENAI_API_KEY")
         && !key.is_empty()
     {
@@ -695,6 +716,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             fast_model: Some("gpt-4.1-mini".into()),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     if let Ok(key) = std::env::var("BIGMODEL_API_KEY")
@@ -715,6 +737,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             ),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
@@ -730,6 +753,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             fast_model: Some("claude-3-5-haiku-latest".into()),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     if let Ok(key) = std::env::var("GEMINI_API_KEY")
@@ -748,6 +772,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             fast_model: Some("gemini-2.5-flash".into()),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     append_search_provider(&mut seeded, xai_search_provider_from_env());
@@ -779,6 +804,7 @@ pub(crate) fn xai_search_provider(
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
         max_output_tokens: None,
+        headers: Default::default(),
     }
 }
 

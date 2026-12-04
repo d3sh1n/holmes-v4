@@ -39,8 +39,9 @@ pub use mcp::{McpClient, McpRegistry, McpServerConfig, McpToolInfo};
 pub use provider::{
     AnthropicProvider, AnthropicStreamAccumulator, ChatRequest, DeltaCallback, GeminiProvider,
     GeminiStreamAccumulator, LlmMessage, LlmProvider, LlmResponse, OpenAiCompatibleProvider,
-    OpenAiStreamAccumulator, ProviderConfig, ProviderKind, TokenUsage, ToolCall, ToolDefinition,
-    build_provider, is_vip_llm_call, with_vip_llm_priority,
+    OpenAiStreamAccumulator, ProviderConfig, ProviderKind, ResponsesStreamAccumulator, TokenUsage,
+    ToolCall, ToolDefinition, build_provider, current_llm_session_id, is_vip_llm_call,
+    with_llm_session_id, with_vip_llm_priority,
 };
 pub use tools::{
     ExtraToolHandler, ToolContext, ToolExecutor, enforce_hygiene_and_operator_bans_on_open_queue,

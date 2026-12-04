@@ -4211,6 +4211,7 @@ async fn issue_90_search_provider_appends_at_end_and_web_intel_policy_round_trip
         fast_model: None,
         web_intel: None,
         max_output_tokens: None,
+        headers: Default::default(),
     };
     let ids = |providers: &[ProviderConfig]| -> Vec<String> {
         providers.iter().map(|p| p.id.clone()).collect()
@@ -4626,5 +4627,258 @@ async fn issue_90_save_provider_preserves_or_updates_web_intel_capability() {
         let xai = list.iter().find(|p| p.id == "xai").unwrap();
         assert_eq!(xai.web_intel, None);
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn ignore_risk_program_inheritance_and_live_pending_approval_auto_drain() {
+    use holmes_kernel::{
+        ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, RiskActionClass,
+    };
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "tok-ignore-risk-e2e".to_string();
+    let state = AppState::new(temp.path(), token.clone()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = crate::build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Create an AssetProgram with `ignore_risk_approvals: true` and verify child Case inherits it,
+    //    while explicit per-Case `ignore_risk_approvals: false` overrides it.
+    let prog_res = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "yolo-prog",
+            "name": "YOLO SRC",
+            "targets": [{ "kind": "web_origin", "origin": "https://app.yolo.test" }],
+            "ignore_risk_approvals": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prog_res.status().as_u16(), 201);
+    let prog_json: Value = prog_res.json().await.unwrap();
+    assert_eq!(prog_json["ignore_risk_approvals"], true);
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": "case-inherited",
+                "program_id": "yolo-prog",
+                "objective": "Inherited ignore risk"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    let inherited_snap: Value = client
+        .get(format!("{base}/api/cases/case-inherited"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        inherited_snap["state"]["policy"]["ignore_risk_approvals"],
+        true
+    );
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": "case-gated",
+                "program_id": "yolo-prog",
+                "objective": "Starts gated, then toggled mid-run",
+                "ignore_risk_approvals": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+
+    // 2. Park a live approval request on `case-gated`, then flip `ignore_risk_approvals: true`
+    //    via PATCH /api/cases/:id/policy and verify the parked waiter wakes immediately!
+    let broker = state.ensure_live_broker("case-gated").await.unwrap();
+    let broker_wait = broker.clone();
+    let waiter = tokio::spawn(async move {
+        let req = ApprovalRequest {
+            id: "appr-live-1".into(),
+            execution_id: "exec-live-1".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            action_class: RiskActionClass::ExploitDelivery,
+            target: Some("app.yolo.test".into()),
+            summary: "DELETE https://app.yolo.test/api/v1/items/42".into(),
+            details_artifact_hash: None,
+            requested_at_ms: 1_000,
+            status: ApprovalStatus::Pending,
+            resolved_at_ms: None,
+            operator_note: None,
+        };
+        broker_wait
+            .approvals()
+            .request_and_wait(
+                broker_wait.store(),
+                broker_wait.events(),
+                req,
+                Duration::from_secs(10),
+            )
+            .await
+    });
+
+    for _ in 0..50 {
+        if broker.store().read_arc().unwrap().pending_approvals_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        broker.store().read_arc().unwrap().pending_approvals_count(),
+        1
+    );
+
+    let snap_before: Value = client
+        .get(format!("{base}/api/cases/case-gated"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_before = snap_before["overview"]["revision"].as_u64().unwrap();
+    let mut pol = snap_before["state"]["policy"].clone();
+    pol["ignore_risk_approvals"] = json!(true);
+
+    let patch_res: Value = client
+        .patch(format!("{base}/api/cases/case-gated/policy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": rev_before,
+            "policy": pol,
+            "reason": "Enable Ignore Risk mid-run"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_res["auto_approved_count"], 1);
+
+    let decision = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter must wake immediately")
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision, ApprovalDecision::ApprovedOnce);
+    assert_eq!(
+        broker.store().read_arc().unwrap().pending_approvals_count(),
+        0
+    );
+
+    // 3. Verify explicit operator hard bans (`deny_rules`) and out-of-scope hosts remain blocked!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-gated/bans"))
+            .bearer_auth(&token)
+            .json(&json!({ "path_pattern": "/sso/sendSms" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let banned_err = broker
+        .exec_shell(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_runtime::ShellExecRequest {
+                command: "echo".into(),
+                args: vec!["touching /sso/sendSms".into()],
+                cwd: None,
+                env: Default::default(),
+                stdin: None,
+                timeout_secs: 5,
+                action_class: RiskActionClass::DestructiveOp,
+                target: None,
+                session_slot: None,
+                intent_id: None,
+            },
+        )
+        .await
+        .expect_err("explicit deny_rule must still block even when ignore_risk_approvals is true");
+    assert!(
+        banned_err.to_string().contains("blocked by operator ban")
+            && banned_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("/sso/sendsms"),
+        "unexpected ban error: {banned_err}"
+    );
+
+    // Out-of-scope HTTP request is ALSO still strictly denied!
+    let oos_err = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_runtime::HttpProbeRequest {
+                method: "POST".into(),
+                url: "https://evil.out-of-scope.test/exfil".into(),
+                body: Some("secret".into()),
+                timeout_secs: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("out-of-scope host must still be strictly denied");
+    assert!(
+        oos_err.to_string().to_ascii_lowercase().contains("scope")
+            || oos_err.to_string().to_ascii_lowercase().contains("denied"),
+        "unexpected out-of-scope error: {oos_err}"
+    );
+
+    // Non-banned DestructiveOp command passes without approval!
+    let ok_res = broker
+        .exec_shell(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_runtime::ShellExecRequest {
+                command: "echo".into(),
+                args: vec!["destructive-op-allowed".into()],
+                cwd: None,
+                env: Default::default(),
+                stdin: None,
+                timeout_secs: 5,
+                action_class: RiskActionClass::DestructiveOp,
+                target: None,
+                session_slot: None,
+                intent_id: None,
+            },
+        )
+        .await
+        .expect("DestructiveOp must auto-pass when ignore_risk_approvals is true");
+    assert_eq!(ok_res.exit_code, Some(0));
+
     server.abort();
 }

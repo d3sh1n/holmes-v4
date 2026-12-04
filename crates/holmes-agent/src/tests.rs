@@ -9028,6 +9028,7 @@ async fn sse_error_truncation_utf8_mask_capsule_budget_and_eval_flags_regression
         fast_model: None,
         web_intel: None,
         max_output_tokens: None,
+        headers: Default::default(),
     };
     assert_eq!(cfg.masked().api_key, "密钥前缀...后缀测试");
 
@@ -13134,6 +13135,7 @@ async fn issue_90_web_intel_tools_follow_policy_switch_guard_and_wrap_results() 
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
         max_output_tokens: None,
+        headers: Default::default(),
     };
     let executor = executor.with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
     assert_eq!(
@@ -13555,7 +13557,7 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
     .await;
     let provider = ProviderConfig {
         id: "xai-test".into(),
-        name: "xAI test".into(),
+        name: "xai test".into(),
         kind: ProviderKind::OpenAiCompatible,
         base_url: prov_base,
         api_key: "test-key".into(),
@@ -13563,6 +13565,7 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
         max_output_tokens: None,
+        headers: Default::default(),
     };
     let executor = ToolExecutor::new(broker.clone(), McpRegistry::new())
         .with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
@@ -14176,4 +14179,313 @@ async fn issue_91_end_to_end_digest_seed_guard_truncation_strategist_and_crystal
     assert_eq!(ok_resp.text, "fallback_ok");
     assert_eq!(*seen_max_tokens.lock().unwrap(), vec![16384, 8192]);
     gw.abort();
+}
+
+#[tokio::test]
+async fn opencode_protocol_and_stream_degeneration_guards_work() {
+    use crate::provider::{
+        OpenAiCompatibleProvider, OpenAiStreamAccumulator, OpenAiWireProtocol, ProviderConfig,
+        ProviderKind, ResponsesStreamAccumulator, build_provider, parse_tool_args_json_with_reason,
+        resolve_openai_wire_route, with_llm_session_id,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Multi-route & custom endpoint preservation (`#96`).
+    assert_eq!(
+        resolve_openai_wire_route("https://opencode.ai/zen/v1", "glm-5", true),
+        (
+            "https://opencode.ai/zen/v1/chat/completions".into(),
+            OpenAiWireProtocol::ChatCompletions
+        )
+    );
+    assert_eq!(
+        resolve_openai_wire_route("https://opencode.ai/zen/v1", "claude-sonnet-4-5", true),
+        (
+            "https://opencode.ai/zen/v1/messages".into(),
+            OpenAiWireProtocol::AnthropicMessages
+        )
+    );
+    assert_eq!(
+        resolve_openai_wire_route("https://opencode.ai/zen/v1", "gpt-5.4", true),
+        (
+            "https://opencode.ai/zen/v1/responses".into(),
+            OpenAiWireProtocol::Responses
+        )
+    );
+    assert_eq!(
+        resolve_openai_wire_route(
+            "https://my-gw.example.internal/custom/opencode/chat/completions?ver=2",
+            "claude-sonnet-4-5",
+            true
+        ),
+        (
+            "https://my-gw.example.internal/custom/opencode/chat/completions?ver=2".into(),
+            OpenAiWireProtocol::ChatCompletions
+        )
+    );
+
+    // 2. Interleaved `reasoning_content` round-tripping across multi-turn `tool_calls` (`#96`).
+    let turn1_resp = OpenAiCompatibleProvider::parse_response(&json!({
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "先检查 .env 再验证鉴权绕过",
+                "tool_calls": [{
+                    "id": "call_oc_rc_1",
+                    "type": "function",
+                    "function": { "name": "http_request", "arguments": "{\"method\":\"GET\",\"url\":\"https://t.test/.env\"}" }
+                }]
+            }
+        }],
+        "usage": { "prompt_tokens": 12, "completion_tokens": 9 }
+    }))
+    .unwrap();
+    let turn2_payload = OpenAiCompatibleProvider::build_chat_payload(
+        &ChatRequest {
+            model: "glm-5".into(),
+            system: "sys".into(),
+            messages: vec![
+                LlmMessage::User {
+                    content: "audit".into(),
+                },
+                LlmMessage::Assistant {
+                    text: turn1_resp.text,
+                    tool_calls: turn1_resp.tool_calls,
+                },
+                LlmMessage::ToolResult {
+                    tool_call_id: "call_oc_rc_1".into(),
+                    name: "http_request".into(),
+                    content: "{\"status\":200}".into(),
+                    is_error: false,
+                },
+            ],
+            tools: Vec::new(),
+            temperature: Some(0.1),
+            max_tokens: Some(1024),
+        },
+        true,
+    );
+    assert_eq!(
+        turn2_payload["messages"][2]["reasoning_content"].as_str(),
+        Some("先检查 .env 再验证鉴权绕过"),
+        "historical assistant tool_calls turn must preserve interleaved reasoning_content"
+    );
+
+    // 3. Implicit EOF truncation under `finish_reason == "tool_calls"` & streaming degeneration (`#94` Item 7).
+    let eof_args = parse_tool_args_json_with_reason("{\"query\":\"unfinished", Some("tool_calls"));
+    assert_eq!(
+        eof_args
+            .get("__truncated_by_max_tokens")
+            .and_then(Value::as_bool),
+        Some(true),
+        "EOF JSON cutoff must be flagged as max_tokens truncation even when gateway reports finish_reason='tool_calls'"
+    );
+
+    let mut degen_acc = OpenAiStreamAccumulator::default();
+    degen_acc
+        .push_chunk_checked(
+            "glm-flash",
+            &json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_good_0",
+                                "function": { "name": "http_request", "arguments": "{\"method\":\"GET\",\"url\":\"https://a.test\"}" }
+                            },
+                            {
+                                "index": 1,
+                                "id": "call_bad_1",
+                                "function": { "name": "web_search", "arguments": format!("{{\"query\":\"x{}", "\n".repeat(1200)) }
+                            }
+                        ]
+                    }
+                }]
+            }),
+            None,
+        )
+        .unwrap();
+    assert!(degen_acc.has_stream_degeneration());
+    let degen_done = degen_acc.finish();
+    assert_eq!(degen_done.tool_calls.len(), 2);
+    assert_eq!(degen_done.tool_calls[0].arguments["method"], "GET");
+    assert_eq!(
+        degen_done.tool_calls[1].arguments["__stream_degenerated"].as_bool(),
+        Some(true)
+    );
+
+    // 4. Live loopback wire test: `x-opencode-session` stability, `x-opencode-request` uniqueness,
+    //    custom headers, AND `/responses` tool-calling wire round-trip (`#96`).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_reqs: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_reqs);
+    let srv = tokio::spawn(async move {
+        for i in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = Arc::clone(&cap_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let mut total = 0usize;
+                loop {
+                    let n = sock.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let cl = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf[..total]).into_owned();
+                let (hdrs, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                cap.lock()
+                    .unwrap()
+                    .push((hdrs.to_ascii_lowercase(), body.to_string()));
+                let resp_body = if i == 0 {
+                    r#"{"output":[{"type":"function_call","call_id":"call_resp_1","name":"http_request","arguments":"{\"method\":\"GET\",\"url\":\"https://t.test/\"}"}],"usage":{"input_tokens":15,"output_tokens":7}}"#
+                } else {
+                    r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"DONE_OPENCODE"}]}],"usage":{"input_tokens":20,"output_tokens":4}}"#
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut hdrs = std::collections::BTreeMap::new();
+    hdrs.insert("X-Custom-Gateway".into(), "corp-edge-1".into());
+    let cfg = ProviderConfig {
+        id: "oc".into(),
+        name: "OpenCode Test".into(),
+        kind: ProviderKind::OpenCode,
+        base_url: format!("http://{addr}/zen/v1"),
+        api_key: "oc-secret-key-9999".into(),
+        default_model: "gpt-5.4".into(),
+        fast_model: Some("glm-4.7-flash".into()),
+        web_intel: None,
+        max_output_tokens: None,
+        headers: hdrs,
+    };
+    let prov = build_provider(&cfg).unwrap();
+    with_llm_session_id("case-demo:worker-1".into(), async {
+        let r1 = prov
+            .complete(ChatRequest {
+                model: "gpt-5.4".into(),
+                system: "You are a pentester.".into(),
+                messages: vec![LlmMessage::User {
+                    content: "Start".into(),
+                }],
+                tools: vec![crate::provider::ToolDefinition {
+                    name: "http_request".into(),
+                    description: "probe".into(),
+                    parameters: json!({"type":"object"}),
+                }],
+                temperature: Some(1.0),
+                max_tokens: Some(512),
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.tool_calls.len(), 1);
+        assert_eq!(r1.tool_calls[0].name, "http_request");
+
+        let r2 = prov
+            .complete(ChatRequest {
+                model: "gpt-5.4".into(),
+                system: "You are a pentester.".into(),
+                messages: vec![
+                    LlmMessage::User {
+                        content: "Start".into(),
+                    },
+                    LlmMessage::Assistant {
+                        text: r1.text,
+                        tool_calls: r1.tool_calls,
+                    },
+                    LlmMessage::ToolResult {
+                        tool_call_id: "call_resp_1".into(),
+                        name: "http_request".into(),
+                        content: "{\"status\":200}".into(),
+                        is_error: false,
+                    },
+                ],
+                tools: Vec::new(),
+                temperature: Some(1.0),
+                max_tokens: Some(512),
+            })
+            .await
+            .unwrap();
+        assert_eq!(r2.text, "DONE_OPENCODE");
+    })
+    .await;
+
+    let seen = captured_reqs.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].0.starts_with("post /zen/v1/responses "));
+    assert!(seen[0].0.contains("x-opencode-session: case-demo:worker-1"));
+    assert!(seen[1].0.contains("x-opencode-session: case-demo:worker-1"));
+    assert!(seen[0].0.contains("x-opencode-project: case-demo"));
+    assert!(seen[0].0.contains("x-custom-gateway: corp-edge-1"));
+    let extract_req_id = |h: &str| -> String {
+        h.lines()
+            .find_map(|l| {
+                l.strip_prefix("x-opencode-request:")
+                    .map(|v| v.trim().to_string())
+            })
+            .unwrap_or_default()
+    };
+    let req_id_1 = extract_req_id(&seen[0].0);
+    let req_id_2 = extract_req_id(&seen[1].0);
+    assert!(req_id_1.starts_with("req_") && req_id_2.starts_with("req_"));
+    assert_ne!(
+        req_id_1, req_id_2,
+        "x-opencode-request must be unique per HTTP call"
+    );
+    assert!(seen[1].1.contains("\"function_call_output\""));
+
+    let mut resp_acc = ResponsesStreamAccumulator::default();
+    resp_acc
+        .push_event_checked(
+            "oc",
+            &json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"fc_1","name":"dns_lookup","arguments":""}}),
+            None,
+        )
+        .unwrap();
+    resp_acc
+        .push_event_checked(
+            "oc",
+            &json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"domain\":\"example.com\"}"}),
+            None,
+        )
+        .unwrap();
+    resp_acc
+        .push_event_checked(
+            "oc",
+            &json!({"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":6}}}),
+            None,
+        )
+        .unwrap();
+    let streamed = resp_acc.finish_checked("oc", false).unwrap();
+    assert_eq!(streamed.tool_calls[0].name, "dns_lookup");
+    assert_eq!(streamed.tool_calls[0].arguments["domain"], "example.com");
+    srv.abort();
 }

@@ -165,6 +165,14 @@ const PROVIDER_PRESETS: Array<{
   web_intel?: WebIntelBackendKind | null;
 }> = [
   {
+    label: "OpenCode (Zen / Custom)",
+    name: "OpenCode Zen",
+    kind: "open_code",
+    base_url: "https://opencode.ai/zen/v1",
+    default_model: "glm-5",
+    fast_model: "glm-4.7-flash",
+  },
+  {
     label: "BigModel GLM (Coding Plan)",
     name: "BigModel GLM Coding",
     kind: "open_ai_compatible",
@@ -267,6 +275,7 @@ export function App() {
   const [newWildcardExcl, setNewWildcardExcl] = useState("");
   const [stagedTargets, setStagedTargets] = useState<TargetSpec[]>([]);
   const [newAutoPromote, setNewAutoPromote] = useState(true);
+  const [newIgnoreRisk, setNewIgnoreRisk] = useState(false);
   const [formMsg, setFormMsg] = useState<string | null>(null);
 
   // Provider form state
@@ -278,6 +287,7 @@ export function App() {
   const [provModel, setProvModel] = useState("glm-5.3");
   const [provFast, setProvFast] = useState("glm-5.3-flash");
   const [provWebIntel, setProvWebIntel] = useState<WebIntelBackendKind | "">("");
+  const [provHeadersText, setProvHeadersText] = useState("");
   const [provTestingId, setProvTestingId] = useState<string | null>(null);
   const [provTestResult, setProvTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
@@ -473,6 +483,7 @@ export function App() {
         description: progFormDesc.trim(),
         targets,
         auto_promote_high_confidence_assets: newAutoPromote,
+        ignore_risk_approvals: newIgnoreRisk,
       });
       setProgFormId("");
       setProgFormName("");
@@ -482,6 +493,7 @@ export function App() {
       setNewOrgIcp("");
       setNewWildcardExcl("");
       setStagedTargets([]);
+      setNewIgnoreRisk(false);
       await loadAll();
       setActiveCaseId(null);
       setActiveProgramTab("cases");
@@ -506,6 +518,39 @@ export function App() {
     }
   }
 
+  function parseHeadersInput(raw: string): Record<string, string> {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    if (trimmed.startsWith("{")) {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (k.trim() && v !== undefined && v !== null && String(v).trim()) {
+          out[k.trim()] = String(v).trim();
+        }
+      }
+      return out;
+    }
+    const out: Record<string, string> = {};
+    for (const line of trimmed.split(/\r?\n/)) {
+      const l = line.trim();
+      if (!l) continue;
+      const idx = l.indexOf(":");
+      if (idx <= 0) continue;
+      const k = l.slice(0, idx).trim();
+      const v = l.slice(idx + 1).trim();
+      if (k && v) out[k] = v;
+    }
+    return out;
+  }
+
+  function formatHeadersInput(headers?: Record<string, string>): string {
+    if (!headers) return "";
+    return Object.entries(headers)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join("\n");
+  }
+
   async function handleTestProviderRow(p: ProviderConfig) {
     setProvTestingId(p.id);
     setProvTestResult(null);
@@ -518,6 +563,7 @@ export function App() {
         api_key: "",
         default_model: p.default_model,
         fast_model: p.fast_model,
+        headers: p.headers,
       });
       if (res.ok) {
         setProvTestResult({
@@ -545,6 +591,7 @@ export function App() {
     setProvTestingId("__form__");
     setProvTestResult(null);
     try {
+      const headers = parseHeadersInput(provHeadersText);
       const res = await api.testProvider({
         id: editingProvId || undefined,
         name: provName,
@@ -553,6 +600,7 @@ export function App() {
         api_key: provKey,
         default_model: provModel,
         fast_model: provFast || undefined,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
       });
       if (res.ok) {
         setProvTestResult({
@@ -585,6 +633,7 @@ export function App() {
     setProvModel(p.default_model);
     setProvFast(p.fast_model || "");
     setProvWebIntel(p.web_intel ?? "");
+    setProvHeadersText(formatHeadersInput(p.headers));
   }
 
   async function handleSaveProvider(e: React.FormEvent) {
@@ -604,6 +653,7 @@ export function App() {
         );
         return;
       }
+      const headers = parseHeadersInput(provHeadersText);
       await api.saveProvider(
         {
           id: providerId,
@@ -614,12 +664,14 @@ export function App() {
           default_model: provModel,
           fast_model: provFast || undefined,
           web_intel: provWebIntel || null,
+          headers,
         },
         !editingProvId
       );
       setEditingProvId(null);
       setProvKey("");
       setProvWebIntel("");
+      setProvHeadersText("");
       const r = await api.listProviders();
       setProviders(r.providers);
       await loadAll();
@@ -1673,11 +1725,17 @@ export function App() {
                         )}
                       </div>
 
-                      <div className="row" style={{ marginTop: 12, marginBottom: 12 }}>
+                      <div className="row" style={{ marginTop: 12, marginBottom: 12, gap: 18 }}>
                         <Switch
                           checked={newAutoPromote}
                           onChange={setNewAutoPromote}
                           label={t(lang, "autoPromoteAssetsLabel")}
+                        />
+                        <Switch
+                          checked={newIgnoreRisk}
+                          onChange={setNewIgnoreRisk}
+                          label={t(lang, "ignoreRiskLabel")}
+                          title={t(lang, "ignoreRiskHint")}
                         />
                       </div>
 
@@ -2201,6 +2259,7 @@ export function App() {
                             setProvModel(pre.default_model);
                             setProvFast(pre.fast_model);
                             setProvWebIntel(pre.web_intel ?? "");
+                            setProvHeadersText("");
                           }}
                         >
                           {pre.label}
@@ -2226,6 +2285,7 @@ export function App() {
                             onChange={(e) => setProvKind(e.target.value as ProviderConfig["kind"])}
                           >
                             <option value="open_ai_compatible">OpenAI / GLM / DeepSeek</option>
+                            <option value="open_code">OpenCode (Zen / Multi-Route)</option>
                             <option value="anthropic">Anthropic Messages</option>
                             <option value="gemini">Google Gemini</option>
                           </select>
@@ -2281,6 +2341,16 @@ export function App() {
                               {t(lang, "provWebIntelOpenai")}
                             </option>
                           </select>
+                        </div>
+                        <div className="form-field">
+                          <label>{t(lang, "provHeadersLabel")}</label>
+                          <textarea
+                            className="input mono"
+                            rows={2}
+                            placeholder="x-opencode-session: ses_optional_override"
+                            value={provHeadersText}
+                            onChange={(e) => setProvHeadersText(e.target.value)}
+                          />
                         </div>
                       </div>
                       <div className="row">

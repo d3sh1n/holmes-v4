@@ -30,6 +30,8 @@ export interface BoundaryPolicy {
   osint_allowed_hosts?: string[];
   /** `#90` external web vulnerability-intel retrieval (Operator-only; closed by default). */
   web_intel?: WebIntelPolicy;
+  /** Auto-pass all Risk Gate #1 tiers except `out_of_scope_egress` and explicit `deny_rules`. */
+  ignore_risk_approvals?: boolean;
   upstream_proxy?: string | null;
   /** Operator hard bans: the runtime refuses every request to these paths. */
   deny_rules?: DenyRule[];
@@ -191,6 +193,7 @@ export interface AssetProgramOverview {
   active_missions_count: number;
   findings_total: number;
   findings_verified: number;
+  ignore_risk_approvals?: boolean;
   updated_at_ms: number;
 }
 
@@ -205,6 +208,8 @@ export interface AssetProgram {
   osint_allowed_hosts: string[];
   /** Default web-intel policy for Cases created under this program (`#90`). */
   web_intel?: WebIntelPolicy;
+  /** Default risk-approval bypass inherited by new Cases under this program. */
+  ignore_risk_approvals?: boolean;
   discovered_assets: Record<string, DiscoveredAsset>;
   product_models: Record<
     string,
@@ -565,12 +570,13 @@ export type WebIntelBackendKind = "xai_responses" | "openai_responses";
 export interface ProviderConfig {
   id: string;
   name: string;
-  kind: "open_ai_compatible" | "anthropic" | "gemini";
+  kind: "open_ai_compatible" | "open_code" | "anthropic" | "gemini";
   base_url: string;
   api_key: string;
   default_model: string;
   fast_model?: string;
   web_intel?: WebIntelBackendKind | null;
+  headers?: Record<string, string>;
 }
 
 export interface McpServerConfig {

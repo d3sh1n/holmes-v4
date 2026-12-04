@@ -269,12 +269,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut targets: Vec<TargetSpec> = Vec::new();
             let mut goals: Vec<String> = Vec::new();
             let mut program_id: Option<String> = None;
+            let mut cli_ignore_risk: Option<bool> = None;
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--program" => {
                         i += 1;
                         program_id = Some(rest.get(i).ok_or("--program requires an ID")?.clone());
+                    }
+                    "--ignore-risk" => {
+                        cli_ignore_risk = Some(true);
                     }
                     "--org" => {
                         i += 1;
@@ -421,6 +425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             prog.auto_promote_high_confidence_assets;
                         policy.osint_allowed_hosts = prog.osint_allowed_hosts;
                         policy.web_intel = prog.web_intel;
+                        policy.ignore_risk_approvals = prog.ignore_risk_approvals;
                         let trimmed = prog.name.trim().to_string();
                         if !trimmed.is_empty() {
                             resolved_prog_name = Some(trimmed);
@@ -428,6 +433,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                 }
+            }
+            if let Some(ignore_risk) = cli_ignore_risk {
+                policy.ignore_risk_approvals = ignore_risk;
             }
             let focus_keys: Vec<String> = targets.iter().map(TargetSpec::canonical_key).collect();
             let opened = store.open_case_in_program(
@@ -798,11 +806,13 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
         {
             "anthropic" => ProviderKind::Anthropic,
             "gemini" => ProviderKind::Gemini,
+            "opencode" | "open_code" => ProviderKind::OpenCode,
             _ => ProviderKind::OpenAiCompatible,
         };
         let base_url = std::env::var("HOLMES_LLM_BASE_URL").unwrap_or_else(|_| match kind {
             ProviderKind::Anthropic => "https://api.anthropic.com".into(),
             ProviderKind::Gemini => "https://generativelanguage.googleapis.com/v1beta".into(),
+            ProviderKind::OpenCode => "https://opencode.ai/zen/v1".into(),
             ProviderKind::OpenAiCompatible => "https://api.openai.com/v1".into(),
         });
         let default_model =
@@ -820,6 +830,28 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             fast_model,
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
+        });
+    }
+    if let Ok(key) = std::env::var("OPENCODE_API_KEY")
+        && !key.trim().is_empty()
+    {
+        return Ok(ProviderConfig {
+            id: "opencode".into(),
+            name: "OpenCode Zen".into(),
+            kind: ProviderKind::OpenCode,
+            base_url: std::env::var("OPENCODE_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://opencode.ai/zen/v1".into()),
+            api_key: key,
+            default_model: std::env::var("HOLMES_MODEL").unwrap_or_else(|_| "glm-5".into()),
+            fast_model: Some(
+                std::env::var("HOLMES_FAST_MODEL").unwrap_or_else(|_| "glm-4.7-flash".into()),
+            ),
+            web_intel: None,
+            max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
@@ -838,6 +870,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
                 .filter(|s| !s.trim().is_empty()),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     if let Ok(key) = std::env::var("BIGMODEL_API_KEY")
@@ -858,6 +891,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     if let Ok(key) = std::env::var("OPENAI_API_KEY")
@@ -876,6 +910,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
@@ -896,6 +931,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     if let Ok(key) = std::env::var("GEMINI_API_KEY")
@@ -917,6 +953,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            headers: Default::default(),
         });
     }
     // Fall back to saved Web Console provider configuration (`platform/providers.json`)

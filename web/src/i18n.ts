@@ -508,6 +508,10 @@ const DICT = {
   provWebIntelNone: { zh: "不启用（使用免 Key OSV / GHSA / NVD）", en: "Off (use key-free OSV / GHSA / NVD)" },
   provWebIntelXai: { zh: "xAI Responses (web_search / x_search)", en: "xAI Responses (web_search / x_search)" },
   provWebIntelOpenai: { zh: "OpenAI Responses (web_search)", en: "OpenAI Responses (web_search)" },
+  provHeadersLabel: {
+    zh: "自定义请求头（可选，如 x-opencode-session: ses_xxx，每行 Key: Value）",
+    en: "Custom Headers (Optional, Key: Value per line, e.g. x-opencode-session)",
+  },
   colServer: { zh: "服务名", en: "Server" },
   colCommand: { zh: "启动命令", en: "Command" },
   colArgs: { zh: "参数", en: "Args" },
@@ -530,6 +534,14 @@ const DICT = {
   webIntelExecAfterLabel: { zh: "风险接受：摄入情报后仍允许宿主机脚本执行", en: "Risk acceptance: keep host-side script execution after intel ingestion" },
   webIntelAutoWriteLabel: { zh: "风险接受：摄入情报后写操作保持自动", en: "Risk acceptance: keep writes on auto after intel ingestion" },
   webIntelSaveAsProgramDefault: { zh: "同时保存为该项目默认策略（之后新建的 Case 继承）", en: "Also save as this program's default (new Cases inherit it)" },
+  ignoreRiskShort: { zh: "忽略风险", en: "Ignore Risk" },
+  ignoreRiskLabel: { zh: "忽略风险门禁（所有审批默认自动通过）", en: "Ignore Risk Gate (auto-approve all operations)" },
+  ignoreRiskHint: {
+    zh: "开启后除越界外部域名（Out-of-Scope）与手工硬禁令外，全部高风险及破坏性操作均自动放行，无需人工确认。",
+    en: "Auto-approves all gated and destructive actions; only out-of-scope hosts and explicit hard bans remain blocked.",
+  },
+  ignoreRiskEnabledNotice: { zh: "已开启忽略风险模式（所有审批自动放行）", en: "Ignore Risk enabled (all approvals auto-pass)" },
+  ignoreRiskDisabledNotice: { zh: "已恢复标准风险门禁审批", en: "Standard Risk Gate restored" },
 } as const;
 
 export type I18nKey = keyof typeof DICT;

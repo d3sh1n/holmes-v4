@@ -913,6 +913,11 @@ impl MissionEngine {
         let mut spawned_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut worker_ids_vec: Vec<String> = Vec::new();
         let run_tag = Uuid::new_v4().simple().to_string()[..6].to_string();
+        let mission_case_id = broker
+            .store()
+            .read_arc()
+            .map(|s| s.case_id.clone())
+            .unwrap_or_else(|_| "holmes".into());
         let initial_prompt = config
             .initial_prompt
             .clone()
@@ -927,20 +932,24 @@ impl MissionEngine {
             let lead_inflight_cnt = Arc::clone(&lead_inflight);
             let lead_verifier_inflight = Arc::clone(&verifier_inflight);
             let lead_resume_pending = Arc::clone(&resume_pending);
-            spawned_tasks.push(tokio::spawn(async move {
-                run_lead_loop(
-                    lead_exec,
-                    lead_cfg,
-                    chat_rx,
-                    steer_rx,
-                    lead_cancel,
-                    lead_usage,
-                    lead_inflight_cnt,
-                    lead_verifier_inflight,
-                    lead_resume_pending,
-                )
-                .await;
-            }));
+            let lead_ses = format!("{mission_case_id}:lead-1");
+            spawned_tasks.push(tokio::spawn(crate::provider::with_llm_session_id(
+                lead_ses,
+                async move {
+                    run_lead_loop(
+                        lead_exec,
+                        lead_cfg,
+                        chat_rx,
+                        steer_rx,
+                        lead_cancel,
+                        lead_usage,
+                        lead_inflight_cnt,
+                        lead_verifier_inflight,
+                        lead_resume_pending,
+                    )
+                    .await;
+                },
+            )));
         }
 
         // 2. Spawn Fast-Frequency Swarm Workers (respecting BoundaryPolicy::max_concurrent_workers).
@@ -969,21 +978,25 @@ impl MissionEngine {
                 let w_worker_inflight = Arc::clone(&worker_inflight);
                 let w_verifier_inflight = Arc::clone(&verifier_inflight);
                 let w_guard = Arc::clone(&guard);
-                spawned_tasks.push(tokio::spawn(async move {
-                    run_swarm_worker(
-                        worker_id,
-                        w_exec,
-                        w_cfg,
-                        w_cancel,
-                        w_usage,
-                        w_failures,
-                        w_lead_inflight,
-                        w_worker_inflight,
-                        w_verifier_inflight,
-                        w_guard,
-                    )
-                    .await;
-                }));
+                let w_ses = format!("{mission_case_id}:{worker_id}");
+                spawned_tasks.push(tokio::spawn(crate::provider::with_llm_session_id(
+                    w_ses,
+                    async move {
+                        run_swarm_worker(
+                            worker_id,
+                            w_exec,
+                            w_cfg,
+                            w_cancel,
+                            w_usage,
+                            w_failures,
+                            w_lead_inflight,
+                            w_worker_inflight,
+                            w_verifier_inflight,
+                            w_guard,
+                        )
+                        .await;
+                    },
+                )));
             }
         } else {
             clear_stale_sticky_affinities(&broker, &[]);
@@ -997,17 +1010,21 @@ impl MissionEngine {
             let s_usage = Arc::clone(&usage);
             let s_lead_inflight = Arc::clone(&lead_inflight);
             let s_inflight = Arc::clone(&strategist_inflight);
-            spawned_tasks.push(tokio::spawn(async move {
-                run_async_strategist(
-                    s_exec,
-                    s_cfg,
-                    s_cancel,
-                    s_usage,
-                    s_lead_inflight,
-                    s_inflight,
-                )
-                .await;
-            }));
+            let s_ses = format!("{mission_case_id}:strategist-1");
+            spawned_tasks.push(tokio::spawn(crate::provider::with_llm_session_id(
+                s_ses,
+                async move {
+                    run_async_strategist(
+                        s_exec,
+                        s_cfg,
+                        s_cancel,
+                        s_usage,
+                        s_lead_inflight,
+                        s_inflight,
+                    )
+                    .await;
+                },
+            )));
         }
 
         // 4. Spawn Managed Auto-Curator on queue-drain settlement (`#84` Step 4):
@@ -1022,12 +1039,16 @@ impl MissionEngine {
             let c_strat = Arc::clone(&strategist_inflight);
             let c_worker = Arc::clone(&worker_inflight);
             let c_ver = Arc::clone(&verifier_inflight);
-            spawned_tasks.push(tokio::spawn(async move {
-                run_managed_auto_curator(
-                    c_broker, c_cfg, c_cancel, c_usage, c_lead, c_strat, c_worker, c_ver,
-                )
-                .await;
-            }));
+            let c_ses = format!("{mission_case_id}:curator-1");
+            spawned_tasks.push(tokio::spawn(crate::provider::with_llm_session_id(
+                c_ses,
+                async move {
+                    run_managed_auto_curator(
+                        c_broker, c_cfg, c_cancel, c_usage, c_lead, c_strat, c_worker, c_ver,
+                    )
+                    .await;
+                },
+            )));
         }
 
         let handle = MissionHandle {

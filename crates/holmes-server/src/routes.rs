@@ -260,6 +260,9 @@ struct CreateOrPatchProgramReq {
     /// Default web-intel policy for Cases created under this program (`#90`).
     #[serde(default)]
     web_intel: Option<WebIntelPolicy>,
+    /// Default risk-approval bypass inherited by new Cases under this program.
+    #[serde(default)]
+    ignore_risk_approvals: Option<bool>,
 }
 
 async fn list_programs(State(state): State<AppState>) -> impl IntoResponse {
@@ -341,7 +344,7 @@ async fn create_program(
         ));
     }
     let prog = pstore
-        .create_new(
+        .create_new_with_risk(
             &prog_id,
             req.name,
             req.description,
@@ -349,6 +352,7 @@ async fn create_program(
             req.auto_promote_high_confidence_assets,
             req.osint_allowed_hosts,
             req.web_intel,
+            req.ignore_risk_approvals,
         )
         .map_err(|e| match e {
             holmes_kernel::Error::Conflict { .. } => api_err(
@@ -429,7 +433,7 @@ async fn patch_program(
         .load(&program_id)
         .map_err(|_| api_err(StatusCode::NOT_FOUND, "asset program not found"))?;
     let prog = pstore
-        .create_or_update(
+        .create_or_update_with_risk(
             &program_id,
             req.name,
             req.description,
@@ -437,6 +441,7 @@ async fn patch_program(
             req.auto_promote_high_confidence_assets,
             req.osint_allowed_hosts,
             req.web_intel,
+            req.ignore_risk_approvals,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     // A rename reaches the linked Cases, whose ledgers carry the names the leak guard refuses.
@@ -994,6 +999,9 @@ struct CreateCaseReq {
     /// `#90`: overrides the program's default web-intel policy for this Case.
     #[serde(default)]
     web_intel: Option<WebIntelPolicy>,
+    /// Overrides the program's default `ignore_risk_approvals` setting for this Case.
+    #[serde(default)]
+    ignore_risk_approvals: Option<bool>,
     #[serde(default)]
     initial_goals: Vec<InitialGoalReq>,
 }
@@ -1035,6 +1043,7 @@ async fn create_case(
         prog_auto_promote,
         prog_osint_hosts,
         prog_web_intel,
+        prog_ignore_risk,
     ) = if let Some(pid) = explicit_prog_id {
         if !valid_case_id(&pid) {
             return Err(api_err(StatusCode::BAD_REQUEST, "invalid program_id"));
@@ -1062,6 +1071,7 @@ async fn create_case(
                     updated_prog.auto_promote_high_confidence_assets,
                     updated_prog.osint_allowed_hosts,
                     updated_prog.web_intel,
+                    updated_prog.ignore_risk_approvals,
                 )
             }
             Err(_) => {
@@ -1076,7 +1086,7 @@ async fn create_case(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| pid.clone());
                 let created = pstore
-                    .create_or_update(
+                    .create_or_update_with_risk(
                         &pid,
                         pname,
                         String::new(),
@@ -1084,6 +1094,7 @@ async fn create_case(
                         req.auto_promote_high_confidence_assets,
                         req.osint_allowed_hosts.clone(),
                         req.web_intel.clone(),
+                        req.ignore_risk_approvals,
                     )
                     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
                 let focus = if !req.focus_target_keys.is_empty() {
@@ -1098,6 +1109,7 @@ async fn create_case(
                     created.auto_promote_high_confidence_assets,
                     created.osint_allowed_hosts,
                     created.web_intel,
+                    created.ignore_risk_approvals,
                 )
             }
         }
@@ -1125,7 +1137,7 @@ async fn create_case(
                 .update_targets(&derived_pid, req.targets.clone(), Vec::new())
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
             Err(_) => pstore
-                .create_or_update(
+                .create_or_update_with_risk(
                     &derived_pid,
                     pname,
                     String::new(),
@@ -1133,6 +1145,7 @@ async fn create_case(
                     req.auto_promote_high_confidence_assets,
                     req.osint_allowed_hosts.clone(),
                     req.web_intel.clone(),
+                    req.ignore_risk_approvals,
                 )
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
         };
@@ -1148,6 +1161,7 @@ async fn create_case(
             prog.auto_promote_high_confidence_assets,
             prog.osint_allowed_hosts,
             prog.web_intel,
+            prog.ignore_risk_approvals,
         )
     };
 
@@ -1159,6 +1173,7 @@ async fn create_case(
             .unwrap_or(prog_auto_promote),
         osint_allowed_hosts: req.osint_allowed_hosts.unwrap_or(prog_osint_hosts),
         web_intel: req.web_intel.unwrap_or(prog_web_intel),
+        ignore_risk_approvals: req.ignore_risk_approvals.unwrap_or(prog_ignore_risk),
         ..BoundaryPolicy::authorized_assessment_default()
     };
     if let Some(w) = req.max_concurrent_workers {
@@ -2790,11 +2805,24 @@ async fn patch_policy(
             });
         }
     }
+    let auto_approved_count = if updated.policy.ignore_risk_approvals {
+        broker.approve_all_pending("Auto-approved: operator enabled Ignore Risk mode")
+    } else {
+        0
+    };
+    let final_revision = broker
+        .store()
+        .read_arc()
+        .map(|s| s.revision)
+        .unwrap_or(updated.revision);
     let _ = broker.events().send(RuntimeEvent::CaseUpdated {
         case_id: updated.case_id.clone(),
-        revision: updated.revision,
+        revision: final_revision,
     });
-    Ok(Json(json!({ "revision": updated.revision })))
+    Ok(Json(json!({
+        "revision": final_revision,
+        "auto_approved_count": auto_approved_count
+    })))
 }
 
 #[derive(Deserialize)]
@@ -4010,6 +4038,7 @@ async fn save_provider(
     let has_max_tokens_field = raw
         .as_object()
         .is_some_and(|m| m.contains_key("max_output_tokens") || m.contains_key("max_tokens"));
+    let has_headers_field = raw.as_object().is_some_and(|m| m.contains_key("headers"));
     let mut cfg: ProviderConfig = serde_json::from_value(raw).map_err(|e| {
         api_err(
             StatusCode::BAD_REQUEST,
@@ -4028,8 +4057,9 @@ async fn save_provider(
                 ),
             ));
         }
+        let existing_masked = existing.masked();
         let incoming = cfg.api_key.trim();
-        if incoming.is_empty() || incoming == "***" || incoming == existing.masked().api_key {
+        if incoming.is_empty() || incoming == "***" || incoming == existing_masked.api_key {
             cfg.api_key = existing.api_key.clone();
         }
         if !has_web_intel_field {
@@ -4037,6 +4067,18 @@ async fn save_provider(
         }
         if !has_max_tokens_field {
             cfg.max_output_tokens = existing.max_output_tokens;
+        }
+        if !has_headers_field {
+            cfg.headers = existing.headers.clone();
+        } else {
+            for (k, v) in &mut cfg.headers {
+                if let Some(masked_v) = existing_masked.headers.get(k)
+                    && (v == "***" || v == masked_v)
+                    && let Some(orig_v) = existing.headers.get(k)
+                {
+                    *v = orig_v.clone();
+                }
+            }
         }
         *existing = cfg;
     } else {
@@ -4061,6 +4103,8 @@ struct TestProviderReq {
     default_model: String,
     #[serde(default)]
     fast_model: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
 }
 
 async fn test_provider(
@@ -4081,12 +4125,14 @@ async fn test_provider(
         fast_model: req.fast_model,
         web_intel: None,
         max_output_tokens: None,
+        headers: req.headers,
     };
     {
         let list = state.providers.lock().await;
         if let Some(existing) = list.iter().find(|p| p.id == cfg.id) {
+            let existing_masked = existing.masked();
             let incoming = cfg.api_key.trim();
-            if incoming.is_empty() || incoming == "***" || incoming == existing.masked().api_key {
+            if incoming.is_empty() || incoming == "***" || incoming == existing_masked.api_key {
                 // Issue #10.3: refuse to forward stored secret to a different `base_url`!
                 if normalize_provider_base_url(&cfg.base_url)
                     != normalize_provider_base_url(&existing.base_url)
@@ -4097,6 +4143,24 @@ async fn test_provider(
                     ));
                 }
                 cfg.api_key = existing.api_key.clone();
+            }
+            if cfg.headers.is_empty() && !existing.headers.is_empty() {
+                if normalize_provider_base_url(&cfg.base_url)
+                    == normalize_provider_base_url(&existing.base_url)
+                {
+                    cfg.headers = existing.headers.clone();
+                }
+            } else if normalize_provider_base_url(&cfg.base_url)
+                == normalize_provider_base_url(&existing.base_url)
+            {
+                for (k, v) in &mut cfg.headers {
+                    if let Some(masked_v) = existing_masked.headers.get(k)
+                        && (v == "***" || v == masked_v)
+                        && let Some(orig_v) = existing.headers.get(k)
+                    {
+                        *v = orig_v.clone();
+                    }
+                }
             }
         }
     }
