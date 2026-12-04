@@ -20,7 +20,7 @@ fn print_cli_help() {
     println!(
         "Holmes v{VERSION} CLI\n\
          Usage:\n  \
-           holmes serve [--root DIR] [--port PORT] [--token TOKEN]   # Or positional: holmes serve [DIR] [PORT]\n  \
+           holmes serve [--root DIR] [--host IP] [--port PORT] [--token TOKEN]   # Or positional: holmes serve [DIR] [PORT]\n  \
            holmes browser-pack [--root DIR]                          # Package/download isolated bundled Chromium runtime\n  \
            holmes bench tsec [OPTIONS]                               # Target-range testing adapter for TSecBench\n  \
            holmes eval-ablation [OPTIONS]                            # Ablation ruler on a loopback synthetic enterprise target\n  \
@@ -57,6 +57,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "serve" => {
             let rest: Vec<String> = args.collect();
             let mut root: Option<PathBuf> = None;
+            let mut bind_ip: std::net::IpAddr = std::env::var("HOLMES_BIND_HOST")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<std::net::IpAddr>()
+                        .map_err(|_| format!("invalid HOLMES_BIND_HOST '{s}'"))
+                })
+                .transpose()?
+                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
             let mut port: u16 = 8090;
             let mut explicit_token: Option<String> = None;
             let mut pos_idx = 0usize;
@@ -71,6 +81,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         i += 1;
                         let val = rest.get(i).ok_or("--root requires a directory path")?;
                         root = Some(PathBuf::from(val));
+                    }
+                    "--host" | "--bind" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or("--host requires an IP address (e.g. 127.0.0.1 or 0.0.0.0)")?;
+                        bind_ip = val
+                            .parse()
+                            .map_err(|_| format!("invalid bind IP '{val}'"))?;
                     }
                     "-p" | "--port" => {
                         i += 1;
@@ -89,7 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     flag if flag.starts_with('-') => {
                         return Err(format!(
-                            "unknown flag '{flag}' for `holmes serve` (supported: --root, --port, --token)"
+                            "unknown flag '{flag}' for `holmes serve` (supported: --root, --host, --port, --token)"
                         )
                         .into());
                     }
@@ -124,11 +143,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             };
 
-            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let addr = SocketAddr::new(bind_ip, port);
             let listener = tokio::net::TcpListener::bind(addr).await?;
             let bound = listener.local_addr()?;
 
-            let state = AppState::new(&root, token.clone())?.with_bound_port(bound.port());
+            let state = AppState::new(&root, token.clone())?.with_bound_addr(bound);
             tokio::spawn(async {
                 holmes_runtime::DockerSandbox::cleanup_all_orphan_containers().await;
             });
@@ -145,9 +164,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Operator Token: (supplied via --token / HOLMES_OPERATOR_TOKEN; hidden from stdout)"
                 );
             }
-            println!(
-                "(Loopback-only bind · Host DNS-Rebinding guard · Bearer Auth enforced on all /api/* routes)"
-            );
+            if bound.ip().is_loopback() {
+                println!(
+                    "(Loopback-only bind · Host DNS-Rebinding guard · Bearer Auth enforced on all /api/* routes)"
+                );
+            } else {
+                println!(
+                    "(Network bind {} · Port-pinned Host guard · Bearer Auth enforced on all /api/* routes)",
+                    bound.ip()
+                );
+            }
 
             axum::serve(listener, app).await?;
         }

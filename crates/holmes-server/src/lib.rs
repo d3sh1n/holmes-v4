@@ -56,6 +56,7 @@ pub struct LiveCase {
 pub struct AppState {
     pub root_dir: PathBuf,
     pub operator_token: String,
+    pub bound_host: Option<std::net::IpAddr>,
     pub bound_port: Option<u16>,
     pub live_cases: Arc<Mutex<HashMap<String, LiveCase>>>,
     pub starting_cases: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -82,6 +83,7 @@ impl AppState {
         let state = Self {
             root_dir,
             operator_token,
+            bound_host: None,
             bound_port: None,
             live_cases: Arc::new(Mutex::new(HashMap::new())),
             starting_cases: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -95,6 +97,12 @@ impl AppState {
 
     pub fn with_bound_port(mut self, port: u16) -> Self {
         self.bound_port = Some(port);
+        self
+    }
+
+    pub fn with_bound_addr(mut self, addr: std::net::SocketAddr) -> Self {
+        self.bound_host = Some(addr.ip());
+        self.bound_port = Some(addr.port());
         self
     }
 

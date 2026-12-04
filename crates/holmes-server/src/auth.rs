@@ -85,7 +85,8 @@ pub fn parse_host_header(raw: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
-/// Loopback-only `Host` header allowlist blocking DNS Rebinding attacks.
+/// `Host` header allowlist blocking DNS Rebinding attacks on loopback binds while permitting
+/// explicit operator non-loopback binds (`--host 0.0.0.0` or interface IP) on the bound port.
 pub async fn verify_host_header(
     State(state): State<AppState>,
     req: Request,
@@ -99,7 +100,18 @@ pub async fn verify_host_header(
         .is_some_and(|(host, port)| {
             let is_loopback =
                 host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
-            if !is_loopback {
+            let host_allowed = match state.bound_host {
+                Some(bind_ip) if bind_ip.is_unspecified() => !host.is_empty(),
+                Some(bind_ip) if !bind_ip.is_loopback() => {
+                    let unbracketed = host
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(host);
+                    is_loopback || unbracketed.parse::<std::net::IpAddr>().ok() == Some(bind_ip)
+                }
+                _ => is_loopback,
+            };
+            if !host_allowed {
                 return false;
             }
             match state.bound_port {
