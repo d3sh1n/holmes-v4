@@ -1,0 +1,803 @@
+//! Single-attempt `WorkerNode` (`#101` Slice 3).
+//!
+//! Executes ONE claimed `Intent` attempt (Active, Settlement, CAS finalize, `LineageCapsule`,
+//! and `StickyBranchState` update) and returns `WorkerAttemptOutcome` to `GraphReactor`.
+//! Reactive verification of proposed findings is handled declaratively by `GraphReactor` `E3`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use holmes_kernel::{ActorRole, Event, Intent, IntentKind, IntentStatus};
+use holmes_runtime::RuntimeBroker;
+use tokio::sync::watch;
+
+use super::lead::record_system_reply;
+use super::tier0::now_ms;
+use crate::context::{
+    CompiledWorkerContext, ContextCompiler, StickyBranchState, WorkerCompileParams,
+    is_sticky_continuation, load_shared_workspace_snapshot,
+};
+use crate::engine::{AblationSwitches, MissionConfig};
+use crate::loop_engine::{
+    AfterBatchAction, AfterToolAction, BeforeTurnContext, BeforeTurnFlow, CompactionSnapshot,
+    InFlightGuard, IntentLeaseGuard, LoopPhase, ModelRoute, NoToolCallsDecision, OperationalGate,
+    PhaseSpec, PhaseStopReason, PriorityLane, SettlementSpec, TokenEscalationPolicy, TurnHooks,
+    TurnRunner, TurnRunnerConfig, TurnToolContext, WORKER_INTENT_LEASE_MS, WorkerCleanupOnAbort,
+    effective_stream_idle_timeout, effective_worker_max_wall,
+};
+use crate::provider::{LlmMessage, LlmResponse, ToolCall, ToolDefinition};
+use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor};
+use crate::trace::{TraceRecorder, UsageTracker, preview_chars};
+
+pub struct WorkerAttemptOutcome {
+    pub worker_id: String,
+    pub sticky_branch: Option<StickyBranchState>,
+    pub consecutive_errors: u32,
+    pub backoff: Option<Duration>,
+}
+
+struct WorkerTurnHooks<'a> {
+    broker: &'a RuntimeBroker,
+    executor: &'a ToolExecutor,
+    ctx: &'a ToolContext,
+    intent: &'a Intent,
+    lens_json: &'a str,
+    ablation: AblationSwitches,
+    consecutive_errors: &'a mut u32,
+    intent_failures: &'a Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    settle_tools: Vec<ToolDefinition>,
+    aborted_by_error: bool,
+    stopped_externally_flag: bool,
+    last_llm_error: Option<String>,
+    final_worker_text: String,
+    settlement_summary: Option<String>,
+    worker_finished_cleanly: bool,
+    aborted_by_ban: Option<String>,
+    attempt_trace: crate::lineage::AttemptTrace,
+    attempt_stall: crate::stall_guard::AttemptStall,
+    stall_break: Option<String>,
+}
+
+#[async_trait]
+impl TurnHooks for WorkerTurnHooks<'_> {
+    async fn before_turn(
+        &mut self,
+        bt: &mut BeforeTurnContext,
+        _messages: &mut Vec<LlmMessage>,
+    ) -> BeforeTurnFlow {
+        if bt.phase == LoopPhase::Active
+            && let Ok(st_now) = self.broker.store().read_arc()
+            && let Some(reason) = crate::tools::operator_ban_reason_for_intent(&st_now, self.intent)
+        {
+            self.aborted_by_ban = Some(reason);
+            return BeforeTurnFlow::AbortPhase;
+        }
+        BeforeTurnFlow::Continue
+    }
+
+    fn compaction_snapshot(&mut self, phase: LoopPhase) -> Option<CompactionSnapshot> {
+        (phase == LoopPhase::Active).then(|| CompactionSnapshot {
+            anchor_json: format!(
+                "{{\"intent_id\":\"{}\",\"title\":\"{}\"}}",
+                self.intent.id, self.intent.title
+            ),
+            state_digest_json: self.lens_json.to_string(),
+            shared_recon: load_shared_workspace_snapshot(self.broker),
+        })
+    }
+
+    fn progress_event(&self, phase: LoopPhase, turn_index: usize) -> Option<(String, String)> {
+        match phase {
+            LoopPhase::Active => Some((
+                format!("intent:{}:turn_{}", self.intent.id, turn_index + 1),
+                self.intent.title.clone(),
+            )),
+            LoopPhase::Settlement => Some((
+                format!("intent:{}:settlement_{}", self.intent.id, turn_index + 1),
+                format!("Mandatory settlement write-back for {}", self.intent.title),
+            )),
+        }
+    }
+
+    async fn prepare_turn_tools(
+        &mut self,
+        tctx: TurnToolContext,
+        messages: &mut Vec<LlmMessage>,
+    ) -> Vec<ToolDefinition> {
+        if tctx.phase == LoopPhase::Settlement {
+            return self.settle_tools.clone();
+        }
+        if tctx.empty_retries == 0
+            && tctx.turn_budget >= 4
+            && tctx.turn_index + 2 == tctx.turn_budget
+        {
+            messages.push(LlmMessage::User {
+                content: "[SYSTEM WRAP-UP NOTICE: 2 turns remaining in this intent budget] Stop starting new broad scans. Immediately call `propose_finding` for EVERY reproducible security defect discovered so far (including Medium/Low config or info leaks, hardcoded JS keys, auth/enumeration/session flaws, CORS/redirect, or logic bugs), append concise takeaway bullets to `RECON_STATE.md`, and close with `complete_intent`.".into(),
+            });
+        }
+        let cur_tools_state = self.broker.store().read_arc().unwrap_or_default();
+        self.executor
+            .definitions_for_context(self.ctx, &cur_tools_state, self.ablation)
+    }
+
+    fn on_llm_success(
+        &mut self,
+        phase: LoopPhase,
+        _turn_index: usize,
+        _resp: &LlmResponse,
+        _used_model: &str,
+    ) {
+        if phase == LoopPhase::Active {
+            *self.consecutive_errors = 0;
+            if let Ok(mut g) = self.intent_failures.lock() {
+                g.remove(&self.intent.id);
+            }
+        }
+    }
+
+    fn on_llm_error(&mut self, phase: LoopPhase, _turn_index: usize, err: &str) {
+        match phase {
+            LoopPhase::Active => {
+                self.last_llm_error = Some(err.to_string());
+                self.aborted_by_error = true;
+            }
+            LoopPhase::Settlement => {
+                tracing::warn!(
+                    worker = %self.ctx.actor_id,
+                    intent_id = %self.intent.id,
+                    error = %err,
+                    "Worker settlement LLM call failed"
+                );
+            }
+        }
+    }
+
+    fn on_non_empty_turn(&mut self, phase: LoopPhase, _turn_index: usize, _resp: &LlmResponse) {
+        if phase == LoopPhase::Active {
+            self.attempt_trace.turns += 1;
+        }
+    }
+
+    fn on_no_tool_calls(
+        &mut self,
+        phase: LoopPhase,
+        _turn_index: usize,
+        resp: &LlmResponse,
+        messages: &mut Vec<LlmMessage>,
+    ) -> NoToolCallsDecision {
+        match phase {
+            LoopPhase::Active => {
+                messages.push(LlmMessage::Assistant {
+                    text: resp.text.clone(),
+                    tool_calls: Vec::new(),
+                });
+                self.final_worker_text = resp.text.trim().to_string();
+                self.worker_finished_cleanly = true;
+            }
+            LoopPhase::Settlement => {
+                if !resp.text.trim().is_empty() {
+                    self.settlement_summary = Some(resp.text.clone());
+                    self.final_worker_text = resp.text.clone();
+                }
+            }
+        }
+        NoToolCallsDecision::FinishPhase
+    }
+
+    fn on_assistant_tool_turn(&mut self, phase: LoopPhase, _turn_index: usize, resp: &LlmResponse) {
+        if phase == LoopPhase::Settlement && !resp.text.trim().is_empty() {
+            self.settlement_summary = Some(resp.text.clone());
+            self.final_worker_text = resp.text.clone();
+        }
+    }
+
+    async fn execute_tool(&mut self, phase: LoopPhase, tc: &ToolCall) -> ToolExecutionOutput {
+        match phase {
+            LoopPhase::Active => {
+                self.executor
+                    .execute(self.ctx, &tc.name, tc.arguments.clone())
+                    .await
+            }
+            LoopPhase::Settlement => {
+                self.executor
+                    .execute_settlement_only(self.ctx, &tc.name, tc.arguments.clone())
+                    .await
+            }
+        }
+    }
+
+    fn after_tool_call(
+        &mut self,
+        phase: LoopPhase,
+        tc: &ToolCall,
+        out: &ToolExecutionOutput,
+        duration_ms: u64,
+    ) -> AfterToolAction {
+        self.attempt_trace.record(
+            &tc.name,
+            &tc.arguments,
+            &out.content,
+            out.is_error,
+            duration_ms,
+        );
+        if phase == LoopPhase::Settlement {
+            if tc.name == "complete_intent" && !out.is_error {
+                self.worker_finished_cleanly = true;
+            }
+            return AfterToolAction::Continue;
+        }
+        if self.ablation.stall_guard
+            && let Some(reason) = crate::stall_guard::note_tool_result(
+                Some(self.broker),
+                &tc.name,
+                &out.content,
+                out.is_error,
+                &mut self.attempt_stall,
+            )
+        {
+            let prompt = format!(
+                "[STALLGUARD] {reason} Do not repeat this line: move to something different or wrap up."
+            );
+            self.stall_break = Some(reason);
+            return AfterToolAction::AbortBatchAndPhase {
+                skipped_tool_error_json: "{\"error\":\"skipped: StallGuard tripped earlier in batch\"}",
+                trailing_user_message: Some(prompt),
+            };
+        }
+        AfterToolAction::Continue
+    }
+
+    fn after_tool_batch(&mut self, phase: LoopPhase, _turn_index: usize) -> AfterBatchAction {
+        if phase == LoopPhase::Settlement {
+            let transitioned = self
+                .broker
+                .store()
+                .read_arc()
+                .ok()
+                .and_then(|st| st.intents.get(&self.intent.id).cloned())
+                .is_some_and(|ci| ci.status != IntentStatus::Claimed);
+            if transitioned {
+                self.worker_finished_cleanly = true;
+                return AfterBatchAction::FinishPhase;
+            }
+        }
+        AfterBatchAction::Continue
+    }
+
+    async fn prepare_settlement(
+        &mut self,
+        active_stop: &PhaseStopReason,
+        _final_turn_budget: usize,
+        messages: &mut Vec<LlmMessage>,
+    ) -> bool {
+        if matches!(
+            active_stop,
+            PhaseStopReason::Cancelled | PhaseStopReason::OperationalNotActive(_)
+        ) {
+            self.stopped_externally_flag = true;
+            return false;
+        }
+        let still_claimed_by_self = self
+            .broker
+            .store()
+            .read_arc()
+            .ok()
+            .and_then(|st| st.intents.get(&self.intent.id).cloned())
+            .is_some_and(|ci| {
+                ci.status == IntentStatus::Claimed
+                    && ci.claimed_by.as_deref() == Some(self.ctx.actor_id.as_str())
+            });
+        if self.worker_finished_cleanly
+            || self.aborted_by_error
+            || self.aborted_by_ban.is_some()
+            || !still_claimed_by_self
+        {
+            return false;
+        }
+        self.settle_tools = self.executor.settlement_definitions_for_worker().await;
+        messages.push(LlmMessage::User {
+            content: format!(
+                "{}[MANDATORY SETTLEMENT PHASE — PROBE BUDGET REACHED, ALL EXECUTION & NETWORK TOOLS PHYSICALLY DISABLED]\n\
+                      Stop probing immediately. Persist all results already identified in this run:\n\
+                      1. Call `propose_finding` for EVERY confirmed reproducible vulnerability (Critical/High/Medium/Low/Info) not yet logged.\n\
+                      2. Call `discover_asset` / `record_primitive` for newly verified assets or capabilities.\n\
+                      3. Append concise `[OBSERVED]` / `[INFERRED]` / `[LEAD-FOR-PLANNER]` takeaways to `RECON_STATE.md` (`mode=\"append\"`).\n\
+                      4. Only call `complete_intent` if this intent's verification is genuinely 100% finished; otherwise output a 1-sentence checkpoint summary of what was covered and what remains.",
+                self.stall_break
+                    .as_deref()
+                    .map(|reason| format!("[STALLGUARD] Probing was stopped early: {reason}\n"))
+                    .unwrap_or_default()
+            ),
+        });
+        true
+    }
+}
+
+/// Execute ONE already-claimed `Intent` attempt inside `GraphReactor`'s `JoinSet`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_worker_attempt(
+    worker_id: String,
+    intent: Intent,
+    mut sticky_branch: Option<StickyBranchState>,
+    mut consecutive_errors: u32,
+    executor: ToolExecutor,
+    config: MissionConfig,
+    mut cancel_rx: watch::Receiver<bool>,
+    usage: Arc<UsageTracker>,
+    intent_failures: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    lead_inflight: Arc<AtomicUsize>,
+    worker_inflight: Arc<AtomicUsize>,
+    pre_acquired_inflight: bool,
+) -> WorkerAttemptOutcome {
+    let broker = executor.broker().clone();
+    let _worker_busy_guard = if pre_acquired_inflight {
+        InFlightGuard::from_acquired(worker_inflight)
+    } else {
+        InFlightGuard::acquire(&worker_inflight)
+    };
+    let mut abort_cleanup_guard = WorkerCleanupOnAbort::new(
+        broker.clone(),
+        executor.mcp().clone(),
+        worker_id.clone(),
+        intent.id.clone(),
+    );
+    let lease_guard = IntentLeaseGuard::spawn(
+        broker.store().clone(),
+        intent.id.clone(),
+        worker_id.clone(),
+        WORKER_INTENT_LEASE_MS,
+    );
+
+    let use_strong = matches!(
+        intent.kind,
+        IntentKind::DeepDive | IntentKind::Chain | IntentKind::ProbeSynthesis
+    ) || intent.escalation_tier >= 2
+        || !intent.source_primitive_ids.is_empty();
+    let (provider, model) = if use_strong {
+        (
+            Arc::clone(&config.models.strong_provider),
+            config.models.strong_model.clone(),
+        )
+    } else {
+        (
+            Arc::clone(&config.models.fast_provider),
+            config.models.fast_model.clone(),
+        )
+    };
+
+    let ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: worker_id.clone(),
+        active_intent_id: Some(intent.id.clone()),
+    };
+    let intent_ws_rel = broker.ensure_intent_workspace(&intent.id);
+    let _ = executor.mcp().all_tools().await;
+    let frozen_evo = executor.effective_evolution_snapshot();
+    let worker_tuning = frozen_evo.tuning.resolve_for_model(&model);
+    let state_r = broker.store().read_arc().unwrap_or_default();
+    let CompiledWorkerContext {
+        system,
+        initial_messages: mut messages,
+        lens_json,
+    } = ContextCompiler::compile_worker_turn(
+        &state_r,
+        &broker,
+        WorkerCompileParams {
+            worker_id: &worker_id,
+            intent: &intent,
+            intent_ws_rel: &intent_ws_rel,
+            evolution: &frozen_evo,
+            max_mounted_playbooks: worker_tuning.max_mounted_playbooks,
+            ablation: config.ablation,
+            appendix: config.system_prompt_appendix.as_deref(),
+            sticky_branch: sticky_branch.as_ref(),
+        },
+    );
+    drop(state_r);
+    let worker_trace =
+        TraceRecorder::new(broker.clone(), "worker", worker_id.clone()).with_intent_id(&intent.id);
+
+    let mut hooks = WorkerTurnHooks {
+        broker: &broker,
+        executor: &executor,
+        ctx: &ctx,
+        intent: &intent,
+        lens_json: &lens_json,
+        ablation: config.ablation,
+        consecutive_errors: &mut consecutive_errors,
+        intent_failures: &intent_failures,
+        settle_tools: Vec::new(),
+        aborted_by_error: false,
+        stopped_externally_flag: false,
+        last_llm_error: None,
+        final_worker_text: String::new(),
+        settlement_summary: None,
+        worker_finished_cleanly: false,
+        aborted_by_ban: None,
+        attempt_trace: crate::lineage::AttemptTrace::start(now_ms()),
+        attempt_stall: crate::stall_guard::AttemptStall::default(),
+        stall_break: None,
+    };
+    let runner_cfg = TurnRunnerConfig {
+        broker: broker.clone(),
+        usage: Some(usage),
+        actor_role: ActorRole::Worker,
+        actor_id: worker_id.clone(),
+        system,
+        priority_lane: PriorityLane::BackgroundYielding { lead_inflight },
+        model_route: ModelRoute::Single { provider, model },
+        operational_gate: OperationalGate::WaitWhilePaused,
+        trace: worker_trace,
+        fallback_trace: None,
+        lease_lost: Some(lease_guard.lease_lost_flag()),
+        max_tool_output_chars: worker_tuning.max_tool_output_chars,
+        batch_cancel_error_json: "{\"error\":\"skipped: mission stopped or lease lost\"}",
+        active_phase: PhaseSpec {
+            initial_turn_budget: config.max_worker_turns_per_intent,
+            temperature: Some(0.2),
+            token_policy: TokenEscalationPolicy::worker_active(),
+            rate_limit_retry: None,
+            idle_timeout: effective_stream_idle_timeout(),
+            max_wall: effective_worker_max_wall(),
+            enable_sliding_compaction: true,
+            user_delta_cb: None,
+        },
+        settlement_phase: worker_tuning
+            .enable_two_stage_settlement
+            .then(|| SettlementSpec {
+                turn_budget: 2,
+                temperature: Some(0.1),
+                token_policy: TokenEscalationPolicy::worker_settlement(),
+                idle_timeout: effective_stream_idle_timeout(),
+                max_wall: effective_worker_max_wall(),
+                trace_phase_label: Some("settlement"),
+            }),
+    };
+    let outcome = TurnRunner::run(runner_cfg, &mut messages, &mut cancel_rx, &mut hooks).await;
+    if matches!(
+        outcome.active_stop,
+        PhaseStopReason::Cancelled | PhaseStopReason::OperationalNotActive(_)
+    ) || matches!(
+        outcome.settlement_stop,
+        Some(PhaseStopReason::Cancelled | PhaseStopReason::OperationalNotActive(_))
+    ) {
+        hooks.stopped_externally_flag = true;
+    }
+
+    let aborted_by_error = hooks.aborted_by_error;
+    let stopped_externally_flag = hooks.stopped_externally_flag;
+    let last_llm_error = hooks.last_llm_error;
+    let final_worker_text = hooks.final_worker_text;
+    let settlement_summary = hooks.settlement_summary;
+    let worker_finished_cleanly = hooks.worker_finished_cleanly;
+    let aborted_by_ban = hooks.aborted_by_ban;
+    let attempt_trace = hooks.attempt_trace;
+
+    let attach_capsule = |target: &mut Intent, status: IntentStatus, summary: Option<&str>| {
+        if config.ablation.lineage_capsule
+            && let Some(hash) = crate::lineage::persist_capsule(
+                &broker,
+                &worker_id,
+                target,
+                &attempt_trace,
+                status,
+                &final_worker_text,
+                summary,
+                now_ms(),
+            )
+        {
+            target.lineage_capsule_hash = Some(hash);
+        }
+    };
+    let settle_with_cas = |mut build_next: Box<dyn FnMut(&Intent) -> Intent>| -> bool {
+        matches!(
+            broker
+                .store()
+                .settle_claimed_intent_cas(&worker_id, &intent.id, |ci| {
+                    *ci = build_next(ci);
+                }),
+            Ok(Some(_))
+        )
+    };
+
+    if let Some(ref reason) = aborted_by_ban
+        && let Ok(cur_st) = broker.store().read_arc()
+        && let Some(cur_int) = cur_st.intents.get(&intent.id)
+        && cur_int.status == IntentStatus::Claimed
+        && cur_int.claimed_by.as_deref() == Some(worker_id.as_str())
+    {
+        let mut probe_pruned = cur_int.clone();
+        attach_capsule(&mut probe_pruned, IntentStatus::Pruned, None);
+        let cap_hash = probe_pruned.lineage_capsule_hash.clone();
+        let prune_note = preview_chars(reason, 240);
+        if settle_with_cas(Box::new(move |ci| {
+            let mut pruned = ci.clone();
+            pruned.status = IntentStatus::Pruned;
+            pruned.claimed_by = None;
+            pruned.lease_expires_at_ms = None;
+            pruned.parked_by_guard = false;
+            pruned.prune_reason = Some(prune_note.clone());
+            if cap_hash.is_some() {
+                pruned.lineage_capsule_hash = cap_hash.clone();
+            }
+            pruned
+        })) {
+            record_system_reply(
+                &broker,
+                format!(
+                    "🚫 Worker `{worker_id}` stopped intent `{}`: {reason}",
+                    intent.id
+                ),
+            );
+        }
+    }
+
+    abort_cleanup_guard.clear_active_intent();
+    if *cancel_rx.borrow() || stopped_externally_flag {
+        let _ = settle_with_cas(Box::new(|ci| {
+            let mut reopened = ci.clone();
+            reopened.status = IntentStatus::Open;
+            reopened.claimed_by = None;
+            reopened.lease_expires_at_ms = None;
+            reopened.parked_by_guard = false;
+            reopened
+        }));
+        abort_cleanup_guard.disarm();
+        return WorkerAttemptOutcome {
+            worker_id,
+            sticky_branch,
+            consecutive_errors,
+            backoff: None,
+        };
+    }
+
+    let mut backoff = None;
+    if aborted_by_error {
+        consecutive_errors = consecutive_errors.saturating_add(1);
+        let fail_count = {
+            let mut g = intent_failures.lock().unwrap_or_else(|e| e.into_inner());
+            let c = g.entry(intent.id.clone()).or_insert(0);
+            *c = c.saturating_add(1);
+            *c
+        };
+        if fail_count >= 3 {
+            let err_msg = last_llm_error.unwrap_or_else(|| "LLM provider error".into());
+            let mut probe_pruned = intent.clone();
+            attach_capsule(&mut probe_pruned, IntentStatus::Pruned, None);
+            let cap_hash = probe_pruned.lineage_capsule_hash.clone();
+            let prune_note = preview_chars(
+                &format!("Paused after {fail_count} consecutive LLM errors: {err_msg}"),
+                240,
+            );
+            let settled_ok = settle_with_cas(Box::new(move |ci| {
+                let mut pruned = ci.clone();
+                pruned.status = IntentStatus::Pruned;
+                pruned.claimed_by = None;
+                pruned.lease_expires_at_ms = None;
+                pruned.parked_by_guard = false;
+                pruned.prune_reason = Some(prune_note.clone());
+                if cap_hash.is_some() {
+                    pruned.lineage_capsule_hash = cap_hash.clone();
+                }
+                pruned
+            }));
+            if settled_ok && fail_count == 3 {
+                record_system_reply(
+                    &broker,
+                    format!(
+                        "⚠ Swarm worker `{worker_id}` paused intent `{}` after 3 consecutive LLM errors ({err_msg}). Verify your LLM Provider API key, Base URL, and model names in System Settings.",
+                        intent.id
+                    ),
+                );
+            }
+        } else {
+            let _ = settle_with_cas(Box::new(|ci| {
+                let mut reopened = ci.clone();
+                reopened.status = IntentStatus::Open;
+                reopened.claimed_by = None;
+                reopened.lease_expires_at_ms = None;
+                reopened.parked_by_guard = false;
+                reopened
+            }));
+        }
+        let backoff_ms = match consecutive_errors {
+            1 => 2_000,
+            2 => 5_000,
+            3 => 12_000,
+            _ => 30_000,
+        };
+        backoff = Some(Duration::from_millis(backoff_ms));
+    } else if let Ok(cur_st) = broker.store().read_arc()
+        && let Some(cur_int) = cur_st.intents.get(&intent.id)
+        && cur_int.status == IntentStatus::Claimed
+        && cur_int.claimed_by.as_deref() == Some(worker_id.as_str())
+    {
+        let mut probe_next = cur_int.clone();
+        let planned_status =
+            if !worker_finished_cleanly && !use_strong && cur_int.escalation_tier < 2 {
+                IntentStatus::Open
+            } else if !worker_finished_cleanly {
+                IntentStatus::Exhausted
+            } else {
+                IntentStatus::Completed
+            };
+        attach_capsule(
+            &mut probe_next,
+            planned_status,
+            settlement_summary.as_deref(),
+        );
+        let cap_hash = probe_next.lineage_capsule_hash.clone();
+        let settle_sum_cl = settlement_summary.clone();
+        let final_txt_cl = final_worker_text.clone();
+        let worker_id_cl = worker_id.clone();
+        let budget_turns = config.max_worker_turns_per_intent;
+        let _ = settle_with_cas(Box::new(move |ci| {
+            let mut next = ci.clone();
+            next.claimed_by = None;
+            next.lease_expires_at_ms = None;
+            next.parked_by_guard = false;
+            if !worker_finished_cleanly && !use_strong && ci.escalation_tier < 2 {
+                next.status = IntentStatus::Open;
+                next.attempt_count = ci.attempt_count.saturating_add(1);
+                next.escalation_tier = 2;
+                let checkpoint = settle_sum_cl
+                    .as_deref()
+                    .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                    .map(|l| preview_chars(l.trim(), 180));
+                next.outcome_summary = Some(match checkpoint {
+                    Some(cp) => format!(
+                        "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget ({cp}); escalated to Tier-2 General model."
+                    ),
+                    None => format!(
+                        "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget while actively probing; escalated to Tier-2 General model for continuation."
+                    ),
+                });
+            } else if !worker_finished_cleanly {
+                next.status = IntentStatus::Exhausted;
+                next.attempt_count = ci.attempt_count.saturating_add(1);
+                let checkpoint = settle_sum_cl
+                    .as_deref()
+                    .or_else(|| (!final_txt_cl.trim().is_empty()).then_some(final_txt_cl.as_str()))
+                    .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                    .map(|l| preview_chars(l.trim(), 240));
+                next.outcome_summary = Some(match checkpoint {
+                    Some(cp) => format!("[EXHAUSTED after {budget_turns} turns] {cp}"),
+                    None => format!(
+                        "Exhausted {budget_turns}-turn worker budget before completion; inspect RECON_STATE.md & artifacts and dispatch continuation intent."
+                    ),
+                });
+            } else {
+                next.status = IntentStatus::Completed;
+                if next.outcome_summary.is_none() && !final_txt_cl.is_empty() {
+                    let first_line = final_txt_cl
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or(&final_txt_cl);
+                    next.outcome_summary = Some(preview_chars(first_line.trim(), 280));
+                }
+            }
+            if cap_hash.is_some() {
+                next.lineage_capsule_hash = cap_hash.clone();
+            }
+            next
+        }));
+    }
+
+    if config.ablation.lineage_capsule && !attempt_trace.is_empty() {
+        let closed = broker.store().read_arc().ok().and_then(|cur_st| {
+            let cur_int = cur_st.intents.get(&intent.id)?;
+            let untouched = cur_int.lineage_capsule_hash == intent.lineage_capsule_hash;
+            (untouched && !matches!(cur_int.status, IntentStatus::Open | IntentStatus::Claimed))
+                .then(|| cur_int.clone())
+        });
+        if let Some(closed) = closed
+            && let Some(hash) = crate::lineage::persist_capsule(
+                &broker,
+                &worker_id,
+                &closed,
+                &attempt_trace,
+                closed.status,
+                &final_worker_text,
+                settlement_summary.as_deref(),
+                now_ms(),
+            )
+        {
+            for _ in 0..6 {
+                let Ok(cur_st) = broker.store().read_arc() else {
+                    break;
+                };
+                let Some(cur_int) = cur_st.intents.get(&intent.id) else {
+                    break;
+                };
+                if cur_int.lineage_capsule_hash != intent.lineage_capsule_hash
+                    || matches!(cur_int.status, IntentStatus::Open | IntentStatus::Claimed)
+                {
+                    break;
+                }
+                let mut next = cur_int.clone();
+                next.lineage_capsule_hash = Some(hash.clone());
+                match broker.store().append_event(
+                    cur_st.revision,
+                    ActorRole::Runtime,
+                    "lineage-capsule",
+                    Event::IntentUpserted { intent: next },
+                ) {
+                    Ok(_) => break,
+                    Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    if let Ok(st_after) = broker.store().read_arc() {
+        let unlocked_prims = st_after
+            .primitives
+            .keys()
+            .filter(|pid| {
+                attempt_trace.calls().iter().any(|c| {
+                    c.tool == "record_primitive"
+                        && (c.args.contains(pid.as_str()) || c.gist.contains(pid.as_str()))
+                })
+            })
+            .cloned()
+            .collect();
+        let recent_calls = attempt_trace
+            .calls()
+            .iter()
+            .rev()
+            .take(8)
+            .rev()
+            .map(|c| {
+                format!(
+                    "- #{}: {}({}) -> {}",
+                    c.seq,
+                    c.tool,
+                    preview_chars(&c.args, 90),
+                    preview_chars(&c.gist, 90)
+                )
+            })
+            .collect();
+        let takeaway = st_after
+            .intents
+            .get(&intent.id)
+            .and_then(|i| i.outcome_summary.clone())
+            .or_else(|| settlement_summary.clone())
+            .unwrap_or_else(|| preview_chars(final_worker_text.trim(), 200));
+        let next_sticky = StickyBranchState {
+            intent_id: intent.id.clone(),
+            intent_title: intent.title.clone(),
+            target: intent.target.clone(),
+            primitive_ids: unlocked_prims,
+            takeaway,
+            recent_calls,
+        };
+        let keep_browser_warm = config.ablation.lineage_capsule
+            && next_sticky.target.is_some()
+            && st_after
+                .next_claimable_intents(&worker_id, now_ms(), 8)
+                .iter()
+                .any(|cand| {
+                    cand.target == next_sticky.target && is_sticky_continuation(&next_sticky, cand)
+                });
+        sticky_branch = Some(next_sticky);
+        if !keep_browser_warm {
+            broker.browser_manager().close_actor_slots(&worker_id).await;
+            executor
+                .mcp()
+                .close_actor_chrome_hook_slots(&st_after.case_id, &worker_id)
+                .await;
+        }
+    }
+    abort_cleanup_guard.disarm();
+
+    WorkerAttemptOutcome {
+        worker_id,
+        sticky_branch,
+        consecutive_errors,
+        backoff,
+    }
+}

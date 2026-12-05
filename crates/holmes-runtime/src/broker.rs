@@ -256,6 +256,9 @@ pub struct RuntimeBroker {
     store: CaseStore,
     approvals: ApprovalHub,
     events: broadcast::Sender<RuntimeEvent>,
+    revision_tx: tokio::sync::watch::Sender<u64>,
+    _revision_sub: Arc<holmes_kernel::RevisionSubscription>,
+    verify_singleflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     http_client: reqwest::Client,
     host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
     slot_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -278,6 +281,8 @@ pub struct RuntimeBroker {
     intel_inflight: Arc<Mutex<(u32, u32)>>,
     /// `#83` Operator-curated platform evolution store (`<platform_root>/platform/evolution/`).
     evolution_store: Arc<std::sync::RwLock<Option<holmes_kernel::PlatformEvolutionStore>>>,
+    /// `#101` Cross-Case Target Estate & Knowledge Graph (`<platform_root>/platform/estate/`).
+    estate_graph: Arc<Mutex<Option<Arc<dyn holmes_kernel::EstateGraphStore>>>>,
     /// `#83` Phase 0.2: disable `trace.jsonl` -> `trace.1.jsonl` overwrite rotation during
     /// `eval-ablation` benchmark runs so long evaluation traces are 100% lossless.
     disable_trace_rotation: Arc<std::sync::atomic::AtomicBool>,
@@ -314,10 +319,35 @@ impl RuntimeBroker {
         let discovered_evo =
             holmes_kernel::PlatformEvolutionStore::discover_for_case_dir(store.directory());
         let browser_manager = Arc::new(crate::browser::BrowserManager::new(store.clone()));
+        let initial_rev = store.current_revision();
+        let (revision_tx, _revision_rx) = tokio::sync::watch::channel(initial_rev);
+        let tx_for_cb = revision_tx.clone();
+        let revision_sub = Arc::new(store.subscribe_revision_callback(Arc::new(move |rev| {
+            let _ = tx_for_cb.send_if_modified(|cur| {
+                if rev > *cur {
+                    *cur = rev;
+                    true
+                } else {
+                    false
+                }
+            });
+        })));
+        let post_sub_rev = store.current_revision();
+        let _ = revision_tx.send_if_modified(|cur| {
+            if post_sub_rev > *cur {
+                *cur = post_sub_rev;
+                true
+            } else {
+                false
+            }
+        });
         Ok(Self {
             store,
             approvals,
             events,
+            revision_tx,
+            _revision_sub: revision_sub,
+            verify_singleflight: Arc::new(Mutex::new(HashMap::new())),
             http_client,
             host_last_req: Arc::new(Mutex::new(HashMap::new())),
             slot_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -335,12 +365,18 @@ impl RuntimeBroker {
             web_fetch_cache: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             intel_inflight: Arc::new(Mutex::new((0, 0))),
             evolution_store: Arc::new(std::sync::RwLock::new(discovered_evo)),
+            estate_graph: Arc::new(Mutex::new(None)),
             disable_trace_rotation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-hooks"))]
             web_intel_test_dns: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-hooks"))]
             web_intel_test_endpoints: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Subscribe to monotonic store-level revision pulses without fixed-interval polling (`#101`).
+    pub fn subscribe_revision(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revision_tx.subscribe()
     }
 
     /// Attach or clear the Tier 2 narrative-blind semantic judge (`#88`).
@@ -388,6 +424,24 @@ impl RuntimeBroker {
             *g = discovered.clone();
         }
         discovered
+    }
+
+    pub fn set_estate_graph(&self, graph: Option<Arc<dyn holmes_kernel::EstateGraphStore>>) {
+        if let Ok(mut g) = self.estate_graph.lock() {
+            *g = graph;
+        }
+    }
+
+    pub fn with_estate_graph(
+        self,
+        graph: Option<Arc<dyn holmes_kernel::EstateGraphStore>>,
+    ) -> Self {
+        self.set_estate_graph(graph);
+        self
+    }
+
+    pub fn estate_graph(&self) -> Option<Arc<dyn holmes_kernel::EstateGraphStore>> {
+        self.estate_graph.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn set_disable_trace_rotation(&self, disable: bool) {
@@ -3848,6 +3902,45 @@ impl RuntimeBroker {
         instance_id: Option<&str>,
         require_active_case: bool,
     ) -> Result<VerificationReceipt> {
+        let (pre_wait_rev, pre_wait_receipts) = self
+            .store
+            .read_arc()
+            .ok()
+            .map(|st| {
+                let count = st
+                    .findings
+                    .get(raw_finding_id)
+                    .map(|f| match instance_id {
+                        Some(iid) => f
+                            .instances
+                            .iter()
+                            .find(|i| i.id == iid)
+                            .map(|i| i.verifications.len())
+                            .unwrap_or(0),
+                        None => f.verifications.len(),
+                    })
+                    .unwrap_or(0);
+                (st.revision, count)
+            })
+            .unwrap_or((0, 0));
+
+        let sf_key = match instance_id {
+            Some(iid) => format!("{raw_finding_id}#{iid}"),
+            None => raw_finding_id.to_string(),
+        };
+        let target_mutex = {
+            let mut guard = self
+                .verify_singleflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                guard
+                    .entry(sf_key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _sf_guard = target_mutex.lock().await;
+
         let state = self.store.read_arc()?;
         if require_active_case && state.operational_state != CaseOperationalState::Active {
             return Err(RuntimeError::Denied(format!(
@@ -3894,6 +3987,22 @@ impl RuntimeBroker {
             None => finding.proposed_by.as_str(),
         };
         let spec_hash = target_spec.canonical_hash();
+        let cur_verifications: &[VerificationReceipt] = match instance_id {
+            Some(iid) => finding
+                .instances
+                .iter()
+                .find(|i| i.id == iid)
+                .map(|i| i.verifications.as_slice())
+                .unwrap_or(&[]),
+            None => finding.verifications.as_slice(),
+        };
+        if cur_verifications.len() > pre_wait_receipts
+            && state.revision > pre_wait_rev
+            && let Some(last_receipt) = cur_verifications.last()
+            && last_receipt.verification_hash.as_deref() == Some(spec_hash.as_str())
+        {
+            return Ok(last_receipt.clone());
+        }
         let finding_id: (&str, Option<&str>) = (raw_finding_id, instance_id);
 
         let (mut outcome, mut summary, mut raw_report) = match &target_spec {

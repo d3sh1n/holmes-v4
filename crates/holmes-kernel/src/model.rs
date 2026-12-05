@@ -3710,6 +3710,45 @@ impl Finding {
         }
         Ok(())
     }
+
+    /// When `self.status == FindingStatus::Candidate`, returns `Some(spec_hash)` iff the latest
+    /// verification receipt is absent or does not match `self.verification.canonical_hash()` (`#101`).
+    pub fn needs_verification_for_current_spec(&self) -> Option<String> {
+        if self.status != FindingStatus::Candidate {
+            return None;
+        }
+        let h = self.verification.canonical_hash();
+        let already_verified = self
+            .verifications
+            .last()
+            .is_some_and(|last| last.verification_hash.as_deref() == Some(h.as_str()));
+        (!already_verified).then_some(h)
+    }
+
+    /// Returns `(instance_id, spec_hash)` for every non-`Verified` child instance carrying a
+    /// `VerificationSpec` whose latest receipt is absent or does not match `spec.canonical_hash()`,
+    /// provided the parent finding is neither `Rejected` nor `Signed` (`#101`).
+    pub fn instances_needing_verification(&self) -> Vec<(String, String)> {
+        if matches!(self.status, FindingStatus::Rejected | FindingStatus::Signed) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for inst in &self.instances {
+            if inst.status != InstanceVerificationStatus::Verified
+                && let Some(ref spec) = inst.verification
+            {
+                let h = spec.canonical_hash();
+                let already_verified = inst
+                    .verifications
+                    .last()
+                    .is_some_and(|last| last.verification_hash.as_deref() == Some(h.as_str()));
+                if !already_verified {
+                    out.push((inst.id.clone(), h));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// True when `raw_target` is a wildcard, bare path, or non-Web target prefix (`org:`, `cidr:`,

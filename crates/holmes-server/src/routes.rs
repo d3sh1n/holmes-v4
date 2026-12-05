@@ -964,6 +964,9 @@ async fn bind_case_program(
     }
     if let Ok(latest) = broker.store().read_arc() {
         let _ = pstore.sync_from_case(&req.program_id, &latest);
+        let _ = state
+            .estate_graph()
+            .sync_case_state(&req.program_id, &latest);
     }
     Ok(Json(json!({ "ok": true, "program_id": req.program_id })))
 }
@@ -1303,6 +1306,9 @@ async fn create_case(
 
     if let Ok(latest) = store.read_arc() {
         let _ = pstore.sync_from_case(&resolved_prog_id, &latest);
+        let _ = state
+            .estate_graph()
+            .sync_case_state(&resolved_prog_id, &latest);
     }
     let _ = state.ensure_live_broker(&case_id).await;
     Ok((
@@ -1342,6 +1348,7 @@ async fn get_case(
         .read_arc()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let program = if let Some(pid) = case_state.program_id.as_deref() {
+        let _ = state.estate_graph().sync_case_state(pid, &case_state);
         state.program_store().sync_from_case(pid, &case_state).ok()
     } else {
         None
@@ -4353,6 +4360,14 @@ async fn publish_mind_palace(
             req.ttl_days,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Ok(programs) = state.program_store().list() {
+        let ts = now_ms();
+        for prog in &programs {
+            let _ = state
+                .estate_graph()
+                .import_legacy_program_and_palace(prog, Some(&mp), ts);
+        }
+    }
     Ok(Json(serde_json::to_value(hit).unwrap_or(Value::Null)))
 }
 
@@ -4360,9 +4375,18 @@ async fn revoke_mind_palace(
     State(state): State<AppState>,
     Path(entry_id): Path<String>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let hit = MindPalaceStore::new(state.mind_palace_dir())
+    let mp = MindPalaceStore::new(state.mind_palace_dir());
+    let hit = mp
         .revoke(&entry_id)
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
+    if let Ok(programs) = state.program_store().list() {
+        let ts = now_ms();
+        for prog in &programs {
+            let _ = state
+                .estate_graph()
+                .import_legacy_program_and_palace(prog, Some(&mp), ts);
+        }
+    }
     Ok(Json(serde_json::to_value(hit).unwrap_or(Value::Null)))
 }
 

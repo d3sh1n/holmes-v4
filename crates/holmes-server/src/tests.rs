@@ -6555,3 +6555,182 @@ async fn issue_100_server_trace_concatenated_line_recovery_and_live_pattern_appr
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn issue_101_slice6_app_state_bootstraps_and_wires_embedded_estate_graph() {
+    use holmes_kernel::{
+        ActorRole, AssetProgramStore, BoundaryPolicy, CaseStore, DeadEnd, ESTATE_PRIOR_BANNER,
+        EpisodicCard, EstateNodeKind, EstateScopeFilter, FindingClass, MindPalaceKind,
+        MindPalaceStore, TargetSpec,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    // 1. Seed a pre-existing `AssetProgram` + `MindPalaceStore` + Case on disk BEFORE `AppState::load_from_root`.
+    let pstore = AssetProgramStore::new(root.join("platform/programs"));
+    let legacy_origin = TargetSpec::WebOrigin {
+        origin: "https://portal.legacy101.test".into(),
+        notes: None,
+    };
+    let mut legacy_prog = pstore
+        .create_new(
+            "prog-legacy-101",
+            "Legacy Acme Estate",
+            "Legacy enterprise scope",
+            vec![legacy_origin],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    legacy_prog.dead_ends.insert(
+        "legacy-waf-admin-block".into(),
+        DeadEnd {
+            fingerprint: "legacy-waf-admin-block".into(),
+            target: "https://portal.legacy101.test".into(),
+            reason: "Edge WAF blocks /internal/* without mTLS client cert".into(),
+            artifact_hashes: std::collections::BTreeSet::new(),
+            recorded_at_revision: 1,
+        },
+    );
+    std::fs::write(
+        root.join("platform/programs/prog-legacy-101/program.json"),
+        serde_json::to_vec_pretty(&legacy_prog).unwrap(),
+    )
+    .unwrap();
+
+    let mp_store = MindPalaceStore::new(root.join("platform/mind-palace"));
+    mp_store
+        .publish(
+            MindPalaceKind::EpisodicCard,
+            EpisodicCard {
+                id: "mp-legacy-jwt-kid".into(),
+                title: "Legacy JWT kid Path Traversal Mechanism".into(),
+                class: FindingClass::AuthenticationBypass,
+                mechanism: "JWKS kid header traverses to /dev/null HMAC empty secret".into(),
+                invariant_pattern: "JWT kid must map strictly to allowlisted key IDs".into(),
+                signals: vec!["kid".into()],
+                verification_hint: "Replay HS256 token signed with empty key".into(),
+                tags: ["jwt".to_string(), "sso".to_string()].into_iter().collect(),
+                source_case_id: "case-boot-101".into(),
+                published_at_ms: 1_700_000_000_000,
+            },
+            None,
+            ["case-boot-101".to_string()].into_iter().collect(),
+            90,
+        )
+        .unwrap();
+
+    let case_dir = root.join("case-boot-101");
+    let cstore = CaseStore::new(&case_dir);
+    cstore
+        .open_case(
+            "case-boot-101",
+            "Verify AppState bootstrap into EmbeddedEstateGraph",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://api.legacy101.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    cstore
+        .link_program(
+            ActorRole::Operator,
+            "operator",
+            "prog-legacy-101",
+            Some("Legacy Acme Estate".into()),
+            vec!["https://api.legacy101.test".into()],
+        )
+        .unwrap();
+
+    // 2. Load `AppState` from root and verify `platform/estate/estate_graph.db` (`0600`) + migration!
+    let state = AppState::load_from_root(root, "tok_slice6_estate_101").unwrap();
+    let db_path = root.join("platform/estate/estate_graph.db");
+    assert!(
+        db_path.is_file(),
+        "AppState::load_from_root must initialize platform/estate/estate_graph.db"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            db_mode, 0o600,
+            "estate_graph.db must enforce 0600 permissions"
+        );
+        let dir_mode = std::fs::metadata(root.join("platform/estate"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "platform/estate dir must enforce 0700 permissions"
+        );
+    }
+
+    let estate = state.estate_graph();
+    let projected_rev = estate
+        .case_projected_revision("prog-legacy-101", "case-boot-101")
+        .unwrap();
+    assert!(
+        projected_rev >= cstore.current_revision(),
+        "AppState bootstrap must sync existing Case revisions into estate_graph"
+    );
+
+    let scope = EstateScopeFilter::new(
+        "prog-legacy-101",
+        Some("case-boot-101".into()),
+        holmes_kernel::unix_millis(),
+    );
+    let sub = estate
+        .query_neighborhood(
+            &scope,
+            &[
+                "legacy101.test".into(),
+                "prog-legacy-101".into(),
+                "episodic:mp-legacy-jwt-kid".into(),
+            ],
+            2,
+            32,
+        )
+        .unwrap();
+    assert_eq!(sub.prior_banner, ESTATE_PRIOR_BANNER);
+    assert!(
+        sub.nodes.iter().any(|n| n.kind == EstateNodeKind::WebOrigin
+            && n.canonical_key == "https://portal.legacy101.test"),
+        "expected migrated AssetProgram target in {sub:?}"
+    );
+    assert!(
+        sub.nodes.iter().any(|n| n.kind == EstateNodeKind::WebOrigin
+            && n.canonical_key == "https://api.legacy101.test"),
+        "expected migrated Case target in {sub:?}"
+    );
+    assert!(
+        sub.nodes
+            .iter()
+            .any(|n| n.kind == EstateNodeKind::DeadEnd && n.label == "legacy-waf-admin-block"),
+        "expected migrated AssetProgram DeadEnd in {sub:?}"
+    );
+    assert!(
+        sub.nodes
+            .iter()
+            .any(|n| n.kind == EstateNodeKind::EpisodicMechanism
+                && n.canonical_key == "episodic:mp-legacy-jwt-kid"),
+        "expected migrated MindPalace EpisodicCard in {sub:?}"
+    );
+
+    // 3. Verify `ensure_live_broker` attaches `state.estate_graph()` to the live `RuntimeBroker`!
+    let broker = state
+        .ensure_live_broker("case-boot-101")
+        .await
+        .expect("live broker for case-boot-101");
+    let attached = broker
+        .estate_graph()
+        .expect("ensure_live_broker must attach estate_graph to RuntimeBroker");
+    let stats = attached.stats("prog-legacy-101").unwrap();
+    assert!(stats.total_nodes >= 5);
+    assert!(stats.tracked_cases >= 1);
+}

@@ -24,6 +24,73 @@ use crate::{Error, Result};
 
 const MAX_CACHED_CASES: usize = 64;
 
+/// Process-wide revision pulse listener invoked (outside all cache/observer locks) whenever
+/// a Case ledger advances in memory or via incremental tail-replay (`#101`).
+pub type RevisionCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// RAII handle that unregisters a [`RevisionCallback`] from the process-wide observer registry on drop.
+pub struct RevisionSubscription {
+    key: PathBuf,
+    id: u64,
+}
+
+impl std::fmt::Debug for RevisionSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevisionSubscription")
+            .field("key", &self.key)
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl Drop for RevisionSubscription {
+    fn drop(&mut self) {
+        let mut guard = observer_map().write().unwrap_or_else(|e| e.into_inner());
+        let remove_entry = if let Some(list) = guard.get_mut(&self.key) {
+            list.retain(|(id, _)| *id != self.id);
+            list.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
+
+type ObserverEntry = (u64, RevisionCallback);
+
+fn observer_map() -> &'static RwLock<HashMap<PathBuf, Vec<ObserverEntry>>> {
+    static OBSERVERS: OnceLock<RwLock<HashMap<PathBuf, Vec<ObserverEntry>>>> = OnceLock::new();
+    OBSERVERS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn subscribe_revision_callback(
+    log_path: &Path,
+    cb: RevisionCallback,
+) -> RevisionSubscription {
+    let key = cache_key(log_path);
+    let id = NEXT_OBSERVER_ID.fetch_add(1, Ordering::Relaxed);
+    let mut guard = observer_map().write().unwrap_or_else(|e| e.into_inner());
+    guard.entry(key.clone()).or_default().push((id, cb));
+    RevisionSubscription { key, id }
+}
+
+fn notify_revision_observers(key: &Path, revision: u64) {
+    let callbacks: Vec<RevisionCallback> = {
+        let guard = observer_map().read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(key)
+            .map(|list| list.iter().map(|(_, cb)| Arc::clone(cb)).collect())
+            .unwrap_or_default()
+    };
+    for cb in callbacks {
+        cb(revision);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
     #[cfg(unix)]
@@ -86,12 +153,22 @@ fn cache_map() -> &'static RwLock<HashMap<PathBuf, CachedLedger>> {
 }
 
 /// Canonicalize the parent directory while preserving the leaf filename so
-/// symlink swaps or relative aliases never collide in cache.
+/// symlink swaps or relative aliases never collide in cache (walking existing
+/// ancestors when the case directory has not been created yet).
 pub(crate) fn cache_key(log_path: &Path) -> PathBuf {
-    if let (Some(parent), Some(name)) = (log_path.parent(), log_path.file_name())
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
-    {
-        return canon_parent.join(name);
+    if let (Some(parent), Some(name)) = (log_path.parent(), log_path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+        let mut cur = parent;
+        while let Some(anc) = cur.parent() {
+            if let Ok(canon_anc) = std::fs::canonicalize(anc)
+                && let Ok(rel) = log_path.strip_prefix(anc)
+            {
+                return canon_anc.join(rel);
+            }
+            cur = anc;
+        }
     }
     log_path.to_path_buf()
 }
@@ -122,7 +199,15 @@ pub(crate) fn update_after_append(
     let line_count = views.len();
     let state_arc = Arc::new(next_state);
     let views_arc = Arc::new(views);
-    store_cached(key, stamp, line_count, Arc::clone(&state_arc), views_arc);
+    let rev = state_arc.revision;
+    store_cached(
+        key.clone(),
+        stamp,
+        line_count,
+        Arc::clone(&state_arc),
+        views_arc,
+    );
+    notify_revision_observers(&key, rev);
     Ok(state_arc)
 }
 
@@ -143,13 +228,15 @@ pub(crate) fn update_in_memory(
         .and_then(|g| g.get(&key).map(|c| c.line_count))
         .unwrap_or_else(|| prev_views.len());
     let state_arc = Arc::new(next_state);
+    let rev = state_arc.revision;
     store_cached(
-        key,
+        key.clone(),
         stamp,
         line_count,
         Arc::clone(&state_arc),
         Arc::clone(prev_views),
     );
+    notify_revision_observers(&key, rev);
     Ok(state_arc)
 }
 
@@ -181,15 +268,20 @@ pub(crate) fn load_or_replay(
         if let Ok(Some((next_state, next_events, next_lines))) =
             try_tail_replay(file, &cached, stamp.len)
         {
+            let prev_rev = cached.state.revision;
+            let new_rev = next_state.revision;
             let state = Arc::new(next_state);
             let events = Arc::new(next_events);
             store_cached(
-                key,
+                key.clone(),
                 stamp,
                 next_lines,
                 Arc::clone(&state),
                 Arc::clone(&events),
             );
+            if new_rev > prev_rev {
+                notify_revision_observers(&key, new_rev);
+            }
             return Ok((state, events));
         }
     }

@@ -17,27 +17,43 @@
 
 pub mod bench_enterprise;
 pub mod bench_tsec;
+pub mod context;
 pub mod engine;
+pub mod graph;
 pub mod lineage;
+pub mod loop_engine;
 pub mod mcp;
+pub mod prompts;
 pub mod provider;
 pub mod stall_guard;
 pub mod tools;
+pub mod trace;
 pub mod web_intel;
 
 #[cfg(test)]
 mod tests;
 
+pub use context::{
+    CompiledStrategistContext, CompiledWorkerContext, ContextCompiler, WorkerCompileParams,
+    compact_history_sliding, estimate_history_chars, fold_tool_output,
+    load_shared_workspace_snapshot,
+};
 pub use engine::{
     AblationSwitches, CuratorJobStatus, CuratorRunSummary, LlmSemanticTruthJudge, MissionConfig,
-    MissionEngine, MissionHandle, TieredModels, UsageSnapshot, append_case_trace_to_dir,
-    case_trace_generation_paths, compact_history_sliding, ensure_origin_baseline_intents,
-    estimate_history_chars, fold_tool_output, get_curator_status, load_shared_workspace_snapshot,
-    parse_blind_judge_json, parse_trace_json_line_lossless, read_merged_case_trace_lines,
-    render_deferred_directions_sitrep_section, run_curator_pass, run_curator_pass_tracked,
-    try_claim_curator_job,
+    MissionEngine, MissionHandle, TieredModels, ensure_origin_baseline_intents, get_curator_status,
+    run_curator_pass, run_curator_pass_tracked, try_claim_curator_job,
+};
+pub use graph::{
+    CuratorWatermark, GraphCommand, GraphCursors, GraphReactor, TopologyInflight,
+    load_curator_watermark, load_graph_cursors, save_curator_watermark, save_graph_cursors,
+};
+pub use loop_engine::{
+    IntentLeaseGuard, LoopOutcome, LoopPhase, ModelRoute, OperationalGate, PhaseSpec,
+    PhaseStopReason, PriorityLane, SettlementSpec, TokenEscalationPolicy, TurnHooks, TurnRunner,
+    TurnRunnerConfig, WorkerCleanupOnAbort,
 };
 pub use mcp::{McpClient, McpRegistry, McpServerConfig, McpToolInfo};
+pub use prompts::{parse_blind_judge_json, render_deferred_directions_sitrep_section};
 pub use provider::{
     AnthropicProvider, AnthropicStreamAccumulator, ChatRequest, DeltaCallback, GeminiProvider,
     GeminiStreamAccumulator, LlmMessage, LlmProvider, LlmResponse, OpenAiCompatibleProvider,
@@ -50,6 +66,11 @@ pub use tools::{
     CANONICAL_RISK_AREAS, ExtraToolHandler, ToolContext, ToolExecutor,
     build_risk_coverage_summary_json, enforce_hygiene_and_operator_bans_on_open_queue,
     sync_operator_ban_rules,
+};
+pub use trace::{
+    TraceRecorder, UsageSnapshot, UsageTracker, append_case_trace_to_dir,
+    case_trace_generation_paths, clip_chat_for_ledger, parse_trace_json_line_lossless,
+    read_merged_case_trace_lines,
 };
 pub use web_intel::{
     ResponsesWebIntelBackend, UNTRUSTED_INTEL_MARKER, WebCitation, WebIntelBackend,

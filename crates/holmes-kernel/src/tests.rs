@@ -8032,3 +8032,194 @@ fn issue_100_post_intel_approved_pattern_scoped_taint_program_sync_and_focus_tar
     let _ = BTreeMap::<String, String>::new();
     let _ = BTreeSet::<String>::new();
 }
+
+#[test]
+fn issue_101_slice1_revision_observer_pulse_and_finding_verification_helpers() {
+    use std::sync::{Arc, Mutex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-101");
+    let store = CaseStore::new(&case_dir);
+
+    // 1. `current_revision` is 0 before opening, and subscribing BEFORE `open_case` works
+    //    even when `case_dir` does not yet exist on disk!
+    assert_eq!(store.current_revision(), 0);
+    let seen: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let store_in_cb = store.clone();
+    let sub = store.subscribe_revision_callback(Arc::new(move |rev| {
+        // Registering + dropping a nested subscription inside a callback must NEVER deadlock!
+        let _nested = store_in_cb.subscribe_revision_callback(Arc::new(|_| {}));
+        seen_cb.lock().unwrap().push(rev);
+    }));
+
+    store
+        .open_case(
+            "case-101",
+            "Slice 1 kernel pulse test",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://app.example.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    assert_eq!(store.current_revision(), 1);
+    assert_eq!(*seen.lock().unwrap(), vec![1]);
+
+    // 2. Subsequent appends and `update_in_memory` (`renew_intent_lease`) pulse cleanly.
+    let intent = Intent {
+        id: "int-101".into(),
+        kind: IntentKind::Explore,
+        title: "Probe".into(),
+        description: "Probe".into(),
+        target: Some("https://app.example.test".into()),
+        priority: 100,
+        status: IntentStatus::Open,
+        affinity: IntentAffinity::Stateless,
+        ..Intent::default()
+    };
+    store
+        .upsert_intent(ActorRole::Lead, "lead-1", intent)
+        .unwrap();
+    store
+        .claim_intent(2, "int-101", "worker-1", 60_000)
+        .unwrap();
+    store
+        .renew_intent_lease("int-101", "worker-1", 120_000)
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![1, 2, 3, 3]);
+
+    // 3. Dropping `RevisionSubscription` unregisters the callback cleanly.
+    drop(sub);
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/json",
+            "GET https://app.example.test/api",
+            br#"{"status":200}"#,
+        )
+        .unwrap();
+    assert_eq!(store.current_revision(), 4);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![1, 2, 3, 3],
+        "dropped subscription must not receive further revision pulses"
+    );
+
+    // 4. `Finding::needs_verification_for_current_spec` & `instances_needing_verification`.
+    let mut f = intel_finding("f-101", std::slice::from_ref(&art.hash), &art.hash);
+    let spec_hash = f.verification.canonical_hash();
+    assert_eq!(
+        f.needs_verification_for_current_spec(),
+        Some(spec_hash.clone())
+    );
+
+    f.verifications.push(VerificationReceipt {
+        id: "vr-1".into(),
+        finding_id: "f-101".into(),
+        verifier_id: "verifier-1".into(),
+        verifier_model: None,
+        verification_hash: Some(spec_hash.clone()),
+        outcome: VerificationOutcome::NeedsRepair,
+        summary: "already ran this exact spec".into(),
+        repair_hint: None,
+        artifact_hashes: BTreeSet::new(),
+        verified_at_ms: 1,
+    });
+    assert_eq!(
+        f.needs_verification_for_current_spec(),
+        None,
+        "Candidate whose latest receipt matches current spec hash must return None"
+    );
+
+    // Mutating the spec changes `canonical_hash()`, so verification is needed again.
+    f.verification = VerificationSpec::CommandPoC {
+        command: "python3".into(),
+        args: vec!["poc_v2.py".into()],
+        cwd: None,
+        expect_exit_code: Some(0),
+        expect_stdout_contains: Some("CONFIRMED_V2".into()),
+        expect_stderr_contains: None,
+        script_artifact_hash: Some(art.hash.clone()),
+        timeout_secs: 30,
+    };
+    let spec_v2_hash = f.verification.canonical_hash();
+    assert_eq!(f.needs_verification_for_current_spec(), Some(spec_v2_hash));
+
+    // Once `Verified`, finding-level `needs_verification_for_current_spec` is `None`,
+    // while unverified child instances with specs are still surfaced!
+    f.status = FindingStatus::Verified;
+    assert_eq!(f.needs_verification_for_current_spec(), None);
+
+    let inst_spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: "https://app.example.test/api/v1".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("ok".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    let inst_spec_hash = inst_spec.canonical_hash();
+    f.instances = vec![
+        FindingInstance {
+            id: "inst-pending".into(),
+            location: "https://app.example.test/api/v1".into(),
+            symptom: "symptom".into(),
+            artifact_hashes: [art.hash.clone()].into(),
+            verification: Some(inst_spec.clone()),
+            status: InstanceVerificationStatus::Unverified,
+            severity_candidate: None,
+            proposed_by: "worker-1".into(),
+            proposed_at_revision: 4,
+            proposed_at_ms: 1,
+            verifications: Vec::new(),
+        },
+        FindingInstance {
+            id: "inst-verified".into(),
+            location: "https://app.example.test/api/v2".into(),
+            symptom: "symptom".into(),
+            artifact_hashes: [art.hash.clone()].into(),
+            verification: Some(inst_spec.clone()),
+            status: InstanceVerificationStatus::Verified,
+            severity_candidate: None,
+            proposed_by: "worker-1".into(),
+            proposed_at_revision: 4,
+            proposed_at_ms: 1,
+            verifications: Vec::new(),
+        },
+        FindingInstance {
+            id: "inst-no-spec".into(),
+            location: "https://app.example.test/api/v3".into(),
+            symptom: "symptom".into(),
+            artifact_hashes: [art.hash.clone()].into(),
+            verification: None,
+            status: InstanceVerificationStatus::Unverified,
+            severity_candidate: None,
+            proposed_by: "worker-1".into(),
+            proposed_at_revision: 4,
+            proposed_at_ms: 1,
+            verifications: Vec::new(),
+        },
+    ];
+    assert_eq!(
+        f.instances_needing_verification(),
+        vec![("inst-pending".to_string(), inst_spec_hash)]
+    );
+
+    // `Signed` or `Rejected` parent suppresses instance verification completely.
+    f.status = FindingStatus::Signed;
+    assert!(f.instances_needing_verification().is_empty());
+    f.status = FindingStatus::Rejected;
+    assert!(f.instances_needing_verification().is_empty());
+}

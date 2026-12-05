@@ -10926,3 +10926,176 @@ async fn issue_100_spoofed_image_jpeg_ssrf_preserves_cleartext_and_verifies() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn issue_101_slice1_broker_revision_watch_and_verify_singleflight_coalescing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let replay_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&replay_hits);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("GET /slow-vuln ") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let body = r#"{"leak":"secret-101-token"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = r#"{"public":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-101-rt"));
+    let (tx, _rx) = broadcast::channel(64);
+    // Construct broker BEFORE opening the Case so `subscribe_revision` starts at 0!
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let mut rev_rx = broker.subscribe_revision();
+    assert_eq!(*rev_rx.borrow(), 0);
+
+    store
+        .open_case(
+            "case-101-rt",
+            "Slice 1 singleflight & watch test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), rev_rx.changed())
+        .await
+        .expect("revision watch timed out")
+        .unwrap();
+    assert_eq!(*rev_rx.borrow(), 1);
+
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/vnd.holmes.http+json",
+            format!("GET {origin}/slow-vuln"),
+            br#"{"status":200,"body":"secret-101-token"}"#,
+        )
+        .unwrap();
+    assert_eq!(*rev_rx.borrow(), 2);
+
+    let spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("{origin}/slow-vuln"),
+        headers: Default::default(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("secret-101-token".into()),
+        expect_header_contains: None,
+        negative_control_url: Some(format!("{origin}/public")),
+        negative_control_method: None,
+        negative_control_headers: Default::default(),
+        negative_control_body: None,
+        negative_control_must_not_contain: Some("secret-101-token".into()),
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-101-sf".into(),
+                title: "Exposed secret endpoint".into(),
+                class: holmes_kernel::FindingClass::SensitiveDataExposure,
+                severity_candidate: holmes_kernel::SeverityCandidate::High,
+                cwe: Some("CWE-200".into()),
+                target: origin.clone(),
+                summary: "Secret leaked".into(),
+                impact: "Credential disclosure".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: spec,
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 2,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
+                base_severity_candidate: None,
+            },
+        )
+        .unwrap();
+
+    // Two concurrent background verifiers must coalesce into ONE single replay!
+    let b1 = broker.clone();
+    let b2 = broker.clone();
+    let (r1, r2) = tokio::join!(
+        b1.run_background_verification("verifier-a", None, "f-101-sf"),
+        b2.run_background_verification("verifier-b", None, "f-101-sf"),
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.outcome, VerificationOutcome::Verified);
+    assert_eq!(
+        r1.id, r2.id,
+        "second concurrent verifier must coalesce onto first receipt"
+    );
+    assert_eq!(
+        replay_hits.load(Ordering::SeqCst),
+        1,
+        "concurrent background verifications must send only 1 positive HTTP replay"
+    );
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-101-sf"]
+            .verifications
+            .len(),
+        1
+    );
+
+    // Manual Operator `run_verification` on an idle finding MUST still re-execute!
+    let r3 = broker
+        .run_verification("operator-reverify", None, "f-101-sf")
+        .await
+        .unwrap();
+    assert_eq!(r3.outcome, VerificationOutcome::Verified);
+    assert_ne!(r3.id, r1.id);
+    assert_eq!(replay_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-101-sf"]
+            .verifications
+            .len(),
+        2
+    );
+
+    srv.abort();
+}

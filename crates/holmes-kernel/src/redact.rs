@@ -585,6 +585,11 @@ pub fn redact_inline_credentials_in_text(raw: &str) -> String {
     redact_with_extra_secrets(raw, &[])
 }
 
+/// Alias for [`redact_inline_credentials_in_text`] used by cross-Case projections (`#101`).
+pub fn redact_secrets_in_text(raw: &str) -> String {
+    redact_inline_credentials_in_text(raw)
+}
+
 pub fn redact_with_extra_secrets(raw: &str, extra_secrets: &[String]) -> String {
     if raw.is_empty() {
         return String::new();

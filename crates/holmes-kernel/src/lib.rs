@@ -22,6 +22,7 @@
 
 mod cache;
 pub mod cognition;
+pub mod estate;
 pub mod events;
 pub mod evolution;
 pub mod mind_palace;
@@ -35,12 +36,18 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
+pub use cache::{RevisionCallback, RevisionSubscription};
 pub use cognition::{
     CognitionNote, CognitiveBasis, DeadEnd, Gap, GapStatus, Goal, GoalStatus, Hypothesis,
     HypothesisStatus, ImplementationAssumption, Intent, IntentAffinity, IntentKind, IntentStatus,
     Invariant, NoteKind, Primitive, ProductModel, ProductModelEntry, ProductModelEntryKind,
     RequirementSource, StaleReference, VersionedObject, VersionedObjectRef, capability_matches,
     is_target_scoped_capability,
+};
+pub use estate::{
+    ESTATE_PRIOR_BANNER, EmbeddedEstateGraph, EstateEdgeKind, EstateEdgeRecord, EstateGraphStats,
+    EstateGraphStore, EstateNodeKind, EstateNodeRecord, EstatePathHit, EstateScopeFilter,
+    EstateSearchHit, EstateSubgraphView,
 };
 pub use events::{Event, LedgerEntry};
 pub use evolution::{
@@ -99,8 +106,8 @@ pub use redact::{
     extract_auth_profiles_secret_literals, harvest_case_vault_secret_literals,
     is_sensitive_header_name, is_sensitive_json_key_name, json_secret_kv_regex,
     looks_like_inline_auth_token, mask_header_value, mask_token_atom,
-    redact_inline_credentials_in_text, redact_with_extra_secrets, scrub_extra_secrets,
-    scrub_extra_secrets_in_value,
+    redact_inline_credentials_in_text, redact_secrets_in_text, redact_with_extra_secrets,
+    scrub_extra_secrets, scrub_extra_secrets_in_value,
 };
 pub use state::CaseState;
 pub use store::CaseStore;

@@ -92,6 +92,9 @@ pub struct ToolExecutor {
     /// `reverify_queued` without spawning immediate verifiers so the pass dispatches stamped
     /// `verifier_model_label` verifiers once at pass end.
     defer_curator_reverify: bool,
+    /// When `true` inside `MissionEngine::start`, `GraphReactor` `E3` dispatches verifiers
+    /// reactively via `subscribe_revision()`, suppressing detached `tokio::spawn` in `tools.rs`.
+    reactor_managed_verifiers: bool,
     /// Frozen per-mission `EvolutionSnapshot` (`#83`: tuning, playbooks, and global operators).
     evolution_snapshot: Option<Arc<holmes_kernel::EvolutionSnapshot>>,
 }
@@ -105,6 +108,7 @@ impl ToolExecutor {
             ablation: crate::engine::AblationSwitches::all_on(),
             web_intel: None,
             defer_curator_reverify: false,
+            reactor_managed_verifiers: false,
             evolution_snapshot: None,
         }
     }
@@ -137,6 +141,11 @@ impl ToolExecutor {
 
     pub fn with_deferred_curator_reverify(mut self, defer: bool) -> Self {
         self.defer_curator_reverify = defer;
+        self
+    }
+
+    pub fn with_reactor_managed_verifiers(mut self, managed: bool) -> Self {
+        self.reactor_managed_verifiers = managed;
         self
     }
 
@@ -386,6 +395,7 @@ impl ToolExecutor {
                     | "upsert_hypothesis"
                     | "defer_direction"
                     | "search_mind_palace"
+                    | "query_estate_graph"
             ),
             ActorRole::Worker => {
                 matches!(
@@ -417,6 +427,7 @@ impl ToolExecutor {
                         | "record_dead_end"
                         | "save_auth_profile"
                         | "search_mind_palace"
+                        | "query_estate_graph"
                         | "propose_finding"
                         | "web_search"
                         | "web_fetch"
@@ -1094,6 +1105,19 @@ impl ToolExecutor {
                     }
                 }),
             });
+        }
+
+        if self.broker.estate_graph().is_some()
+            && state
+                .program_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && matches!(
+                role,
+                ActorRole::Lead | ActorRole::Strategist | ActorRole::Worker
+            )
+        {
+            defs.push(query_estate_graph_tool_def());
         }
 
         if allow_propose {
@@ -5275,6 +5299,12 @@ impl ToolExecutor {
                 Ok((serde_json::to_value(res).unwrap_or(Value::Null), None))
             }
 
+            "query_estate_graph" => {
+                let state = store.read_arc().map_err(|e| e.to_string())?;
+                let res = self.execute_query_estate_graph(&state, &args)?;
+                Ok((res, None))
+            }
+
             "propose_finding" => {
                 let class: FindingClass = serde_json::from_value(
                     args.get("class")
@@ -7860,6 +7890,7 @@ impl ToolExecutor {
         // unless running inside `run_curator_pass_internal` (`defer_curator_reverify == true`), which
         // dispatches stamped `verifier_model_label` verifiers once at pass end.
         if !self.defer_curator_reverify
+            && !self.reactor_managed_verifiers
             && let Ok(final_st) = store.read_arc()
             && final_st.operational_state == CaseOperationalState::Active
         {
@@ -13447,5 +13478,255 @@ impl ToolExecutor {
         });
 
         Ok(payload)
+    }
+
+    fn execute_query_estate_graph(
+        &self,
+        state: &CaseState,
+        args: &Value,
+    ) -> std::result::Result<Value, String> {
+        let estate = self
+            .broker
+            .estate_graph()
+            .ok_or_else(|| "estate graph store is not attached to this runtime".to_string())?;
+        // HARD TENANT ISOLATION: derive `program_id` strictly from the Case ledger;
+        // NEVER read or accept `program_id` from LLM tool arguments.
+        let program_id = state
+            .program_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "this Case is not linked to an AssetProgram; query_estate_graph is unavailable"
+                    .to_string()
+            })?;
+        let scope = holmes_kernel::EstateScopeFilter::new(
+            program_id,
+            Some(state.case_id.clone()),
+            now_ms(),
+        );
+        let strip_prefix = |raw: &str| -> String {
+            let t = raw.trim();
+            t.strip_prefix("web_origin:")
+                .or_else(|| t.strip_prefix("domain:"))
+                .or_else(|| t.strip_prefix("host_port:"))
+                .unwrap_or(t)
+                .trim_end_matches('/')
+                .to_string()
+        };
+        let mode = opt_str(args, "mode")
+            .unwrap_or_else(|| "neighborhood".into())
+            .trim()
+            .to_ascii_lowercase();
+        match mode.as_str() {
+            "" | "neighborhood" => {
+                let mut seeds: Vec<String> = match args.get("seeds") {
+                    Some(Value::String(s)) => {
+                        let cleaned = strip_prefix(s);
+                        if cleaned.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![cleaned]
+                        }
+                    }
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(strip_prefix)
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if seeds.is_empty() {
+                    let fallback_src: Vec<&str> = if !state.focus_targets.is_empty() {
+                        state.focus_targets.iter().map(String::as_str).collect()
+                    } else {
+                        state.targets.keys().map(String::as_str).collect()
+                    };
+                    for raw in fallback_src {
+                        let cleaned = strip_prefix(raw);
+                        if !cleaned.is_empty() && !seeds.iter().any(|x| x == &cleaned) {
+                            seeds.push(cleaned.clone());
+                        }
+                        if let Ok(u) = url::Url::parse(&cleaned)
+                            && let Some(h) = u.host_str()
+                        {
+                            let labels: Vec<&str> =
+                                h.split('.').filter(|p: &&str| !p.is_empty()).collect();
+                            let dom = if labels.len() >= 3 {
+                                Some(labels[1..].join("."))
+                            } else if labels.len() == 2 {
+                                Some(h.to_ascii_lowercase())
+                            } else {
+                                None
+                            };
+                            if let Some(d) = dom
+                                && !seeds.iter().any(|x| x == &d)
+                            {
+                                seeds.push(d);
+                            }
+                        }
+                    }
+                    if !seeds.iter().any(|x| x == program_id) {
+                        seeds.push(program_id.to_string());
+                    }
+                }
+                let max_hops = args
+                    .get("max_hops")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2)
+                    .clamp(1, 6) as usize;
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(24)
+                    .clamp(1, 64) as usize;
+                let sub = estate
+                    .query_neighborhood(&scope, &seeds, max_hops, limit)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "prior_notice": holmes_kernel::ESTATE_PRIOR_BANNER,
+                    "program_id": program_id,
+                    "mode": "neighborhood",
+                    "seeds": seeds,
+                    "max_hops": max_hops,
+                    "nodes": sub.nodes,
+                    "edges": sub.edges,
+                }))
+            }
+            "shortest_path" => {
+                let from = strip_prefix(&req_str(args, "from")?);
+                let to = strip_prefix(&req_str(args, "to")?);
+                let max_hops = args
+                    .get("max_hops")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 8) as usize;
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8)
+                    .clamp(1, 16) as usize;
+                let paths = estate
+                    .shortest_attack_paths(&scope, &from, &to, max_hops, limit)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "prior_notice": holmes_kernel::ESTATE_PRIOR_BANNER,
+                    "program_id": program_id,
+                    "mode": "shortest_path",
+                    "from": from,
+                    "to": to,
+                    "paths": paths,
+                }))
+            }
+            "shared_siblings" => {
+                let target = strip_prefix(&req_str(args, "target")?);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 48) as usize;
+                let siblings = estate
+                    .find_shared_boundary_siblings(&scope, &target, limit)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "prior_notice": holmes_kernel::ESTATE_PRIOR_BANNER,
+                    "program_id": program_id,
+                    "mode": "shared_siblings",
+                    "target": target,
+                    "siblings": siblings,
+                }))
+            }
+            "search" => {
+                let query = req_str(args, "query")?;
+                let kind = match opt_str(args, "kind").filter(|s| !s.trim().is_empty()) {
+                    Some(raw_k) => Some(
+                        holmes_kernel::EstateNodeKind::parse(&raw_k)
+                            .ok_or_else(|| format!("unknown estate node kind '{raw_k}'"))?,
+                    ),
+                    None => None,
+                };
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 48) as usize;
+                let hits = estate
+                    .search_estate(&scope, &query, kind, limit)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "prior_notice": holmes_kernel::ESTATE_PRIOR_BANNER,
+                    "program_id": program_id,
+                    "mode": "search",
+                    "query": query,
+                    "kind": kind.map(|k| k.as_str()),
+                    "hits": hits,
+                }))
+            }
+            other => Err(format!(
+                "unsupported query_estate_graph mode '{other}' (expected 'neighborhood', 'shortest_path', 'shared_siblings', or 'search')"
+            )),
+        }
+    }
+}
+
+fn query_estate_graph_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "query_estate_graph".into(),
+        description: "Query the tenant-isolated Cross-Case Estate Graph (`AssetProgram` scope) for sibling origins sharing an `AuthBoundary`/`Domain`, cross-Case `EndpointTemplate`s, verified `FindingRootCause` mechanisms, and `DeadEnd` exclusions. Results are epistemic priors ONLY — NEVER submit a finding without fresh current-Case on-wire artifact provenance and NEVER probe out-of-scope hosts.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["neighborhood", "shortest_path", "shared_siblings", "search"],
+                    "description": "Traversal mode (default 'neighborhood')"
+                },
+                "seeds": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "array", "items": { "type": "string" } }
+                    ],
+                    "description": "Seed origin/domain/key(s) for `neighborhood` (defaults to current Case `focus_targets` / `targets`)"
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Source node key/substring for `shortest_path`"
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Destination node key/substring for `shortest_path`"
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Origin or hostname for `shared_siblings` (discovers sibling origins sharing an AuthBoundary, TechComponent, or parent Domain)"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Full-text search query for `search` mode"
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": [
+                        "program", "case", "organization", "domain", "host_port", "web_origin",
+                        "endpoint_template", "auth_boundary", "tech_component", "product_model",
+                        "invariant", "primitive", "finding_root_cause", "dead_end", "episodic_mechanism"
+                    ],
+                    "description": "Optional vertex kind filter for `search` mode"
+                },
+                "max_hops": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "Max BFS hops (`1..=6` default 2 for `neighborhood`; `1..=8` default 5 for `shortest_path`)"
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64,
+                    "description": "Max returned items"
+                }
+            }
+        }),
     }
 }

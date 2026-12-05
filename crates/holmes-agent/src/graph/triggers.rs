@@ -1,0 +1,670 @@
+//! Pure declarative `E0..E7` edge trigger predicates for `GraphReactor` (`#101` Slice 3 & Slice 6).
+//!
+//! Zero LLM calls, zero I/O, deterministic functions over `&CaseState`, `&TopologyInflight`,
+//! and `&GraphCursors`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use holmes_kernel::{
+    CaseOperationalState, CaseState, Finding, FindingStatus, GapStatus, GoalStatus,
+    InstanceVerificationStatus, Intent, IntentKind, IntentStatus, TargetSpec, VerificationOutcome,
+};
+
+use super::cursors::{GraphCursors, compute_lead_signatures};
+use crate::context::{
+    StickyBranchState, active_primitive_count, is_sticky_continuation, operator_chat_cursor,
+    strategist_cognitive_signature,
+};
+
+pub const MAX_AUTO_CURATOR_RUNS_PER_MISSION: usize = 6;
+pub const MAX_AUTO_REPAIRS_PER_FINDING: u8 = 2;
+pub const LEAD_AUTO_WAKEUP_COOLDOWN: Duration = Duration::from_millis(1600);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TopologyInflight {
+    pub lead_busy: bool,
+    pub strategist_busy: bool,
+    pub curator_busy: bool,
+    pub estate_busy: bool,
+    pub busy_workers: BTreeSet<String>,
+    pub active_verifiers: BTreeSet<String>,
+}
+
+impl TopologyInflight {
+    pub fn all_idle(&self) -> bool {
+        !self.lead_busy
+            && !self.strategist_busy
+            && !self.curator_busy
+            && self.busy_workers.is_empty()
+            && self.active_verifiers.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifierTarget {
+    pub key: String,
+    pub spec_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrgentCuratorPlan {
+    pub target_ids: BTreeSet<String>,
+    pub repair_triggers: Vec<(String, usize)>,
+    pub triggered_origins: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeadWakeupDecision {
+    WaitCooldown(Duration),
+    Fire {
+        prompt: String,
+        next_blocked_sig: usize,
+        next_breakthrough_sig: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrategistDecision {
+    IdleAdvanceRev(u64),
+    WaitCooldown(Duration),
+    FireNow,
+}
+
+/// Pure gating helper for Strategist queue backpressure & StallGuard quiescence (`#91` Item 7).
+pub fn should_suppress_strategist_wakeup(
+    state: &CaseState,
+    stall_guard_enabled: bool,
+    seen_operator_msg_count: usize,
+    last_goal_scheduled_rev: u64,
+    last_prim_count: usize,
+) -> bool {
+    let worker_cap = state.policy.max_concurrent_workers.clamp(1, 16);
+    let open_ready_count = state
+        .intents
+        .values()
+        .filter(|i| i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
+        .count();
+    let new_prim_hit = active_primitive_count(state) > last_prim_count;
+    let new_op_directive = operator_chat_cursor(state) > seen_operator_msg_count;
+    let has_unscheduled_goal = state.goals.values().any(|g| {
+        matches!(g.status, GoalStatus::Open | GoalStatus::InProgress)
+            && (g.updated_at_revision > last_goal_scheduled_rev || open_ready_count == 0)
+            && !state.intents.values().any(|i| {
+                matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                    && (i.goal_id.as_deref() == Some(g.id.as_str())
+                        || i.description.contains(&g.id)
+                        || i.title.contains(&g.id))
+            })
+    });
+    if open_ready_count >= (worker_cap as usize).saturating_mul(2)
+        && !has_unscheduled_goal
+        && !new_prim_hit
+        && !new_op_directive
+    {
+        return true;
+    }
+    if stall_guard_enabled
+        && state
+            .intents
+            .values()
+            .any(crate::stall_guard::is_guard_parked)
+        && !new_op_directive
+    {
+        return true;
+    }
+    false
+}
+
+pub fn total_finding_verification_receipts(f: &Finding) -> usize {
+    f.verifications.len()
+        + f.instances
+            .iter()
+            .map(|inst| inst.verifications.len())
+            .sum::<usize>()
+}
+
+pub fn finding_has_urgent_needs_repair_with_hint(f: &Finding) -> bool {
+    if f.status == FindingStatus::Candidate
+        && f.verifications.last().is_some_and(|r| {
+            r.outcome == VerificationOutcome::NeedsRepair
+                && r.repair_hint
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty())
+        })
+    {
+        return true;
+    }
+    f.status != FindingStatus::Rejected
+        && f.status != FindingStatus::Signed
+        && f.instances.iter().any(|inst| {
+            inst.status == InstanceVerificationStatus::NeedsRepair
+                && inst.verifications.last().is_some_and(|r| {
+                    r.outcome == VerificationOutcome::NeedsRepair
+                        && r.repair_hint
+                            .as_deref()
+                            .is_some_and(|h| !h.trim().is_empty())
+                })
+        })
+}
+
+pub type UrgentCuratorTargets = (
+    BTreeSet<String>,
+    Vec<(String, usize)>,
+    BTreeMap<String, BTreeSet<String>>,
+);
+
+pub fn collect_urgent_micro_curator_targets(
+    state: &CaseState,
+    auto_repair_counts: &BTreeMap<String, u8>,
+    last_repaired_ver_counts: &BTreeMap<String, usize>,
+    last_urgent_origin_sets: &BTreeMap<String, BTreeSet<String>>,
+) -> UrgentCuratorTargets {
+    if state.operational_state != CaseOperationalState::Active {
+        return (BTreeSet::new(), Vec::new(), BTreeMap::new());
+    }
+    let mut target_ids = BTreeSet::new();
+    let mut repair_triggers = Vec::new();
+    let mut origin_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for f in state.findings.values() {
+        if finding_has_urgent_needs_repair_with_hint(f) {
+            let repairs_so_far = auto_repair_counts.get(&f.id).copied().unwrap_or(0);
+            let cur_ver_cnt = total_finding_verification_receipts(f);
+            let prev_ver_cnt = last_repaired_ver_counts.get(&f.id).copied().unwrap_or(0);
+            if repairs_so_far < MAX_AUTO_REPAIRS_PER_FINDING && cur_ver_cnt > prev_ver_cnt {
+                target_ids.insert(f.id.clone());
+                repair_triggers.push((f.id.clone(), cur_ver_cnt));
+            }
+        }
+        if f.status == FindingStatus::Candidate
+            && f.appends_to.is_none()
+            && let Some(orig) = holmes_kernel::extract_single_finding_origin(f)
+        {
+            origin_candidates
+                .entry(orig)
+                .or_default()
+                .insert(f.id.clone());
+        }
+    }
+
+    let mut triggered_origins = BTreeMap::new();
+    for (orig, ids) in origin_candidates {
+        if ids.len() >= 3 && last_urgent_origin_sets.get(&orig) != Some(&ids) {
+            target_ids.extend(ids.iter().cloned());
+            triggered_origins.insert(orig, ids);
+        }
+    }
+
+    (target_ids, repair_triggers, triggered_origins)
+}
+
+pub fn max_case_finding_or_instance_rev(state: &CaseState) -> u64 {
+    state
+        .findings
+        .values()
+        .filter(|f| f.status != FindingStatus::Rejected)
+        .map(|f| {
+            let max_inst_rev = f
+                .instances
+                .iter()
+                .map(|inst| inst.proposed_at_revision)
+                .max()
+                .unwrap_or(0);
+            f.proposed_at_revision.max(max_inst_rev)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+pub fn should_trigger_auto_curator(
+    state: &CaseState,
+    last_curated_finding_rev: u64,
+) -> Option<u64> {
+    if state.operational_state != CaseOperationalState::Active {
+        return None;
+    }
+    let any_ready_or_claimed_intent = state.intents.values().any(|i| {
+        i.status == IntentStatus::Claimed
+            || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
+    });
+    if any_ready_or_claimed_intent {
+        return None;
+    }
+    let max_proposal_rev = max_case_finding_or_instance_rev(state);
+    if max_proposal_rev == 0 || max_proposal_rev <= last_curated_finding_rev {
+        return None;
+    }
+
+    let mut origin_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut has_falsified_candidate = false;
+    for f in state.findings.values() {
+        if matches!(f.status, FindingStatus::Rejected | FindingStatus::Signed) {
+            continue;
+        }
+        if f.status == FindingStatus::Candidate
+            && f.verifications.last().is_some_and(|r| {
+                matches!(
+                    r.outcome,
+                    VerificationOutcome::Falsified | VerificationOutcome::NeedsRepair
+                )
+            })
+        {
+            has_falsified_candidate = true;
+        }
+        if f.instances.iter().any(|inst| {
+            matches!(
+                inst.status,
+                InstanceVerificationStatus::NeedsRepair | InstanceVerificationStatus::Falsified
+            )
+        }) {
+            has_falsified_candidate = true;
+        }
+        if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
+            *origin_counts.entry(orig).or_insert(0) += 1;
+        }
+    }
+    let has_multi_on_same_origin = origin_counts.values().any(|&cnt| cnt >= 2);
+    (has_multi_on_same_origin || has_falsified_candidate).then_some(max_proposal_rev)
+}
+
+/// Pure Lead checkpoint evaluation: returns `Some(prompt)` and mutates signature cursors
+/// when Swarm workers drain ready/claimed intents and hit a breakthrough or prerequisite wall.
+pub fn check_autonomous_lead_wakeup(
+    state: &CaseState,
+    baseline_blocked_sig: &mut usize,
+    baseline_breakthrough_sig: &mut usize,
+) -> Option<String> {
+    if state.operational_state != CaseOperationalState::Active {
+        return None;
+    }
+    let any_active_worker_intent = state.intents.values().any(|i| {
+        i.status == IntentStatus::Claimed
+            || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
+    });
+    if any_active_worker_intent {
+        return None;
+    }
+
+    let (cur_blocked, cur_breakthrough) = compute_lead_signatures(state);
+    if cur_breakthrough > *baseline_breakthrough_sig {
+        *baseline_breakthrough_sig = cur_breakthrough;
+        *baseline_blocked_sig = cur_blocked;
+        return Some(
+            "[AUTONOMOUS CHECKPOINT — NEW CAPABILITY OR FINDING]\n\
+             Swarm workers finished the current wave and recorded new Primitives or Candidate Findings. \
+             Review the `[LIVE ATTACK GRAPH WAR-BOARD]`, `RECON_STATE.md`, and `auth_profiles.json`: \
+             if multi-role credentials (`user_a`, `user_b`) are available, dispatch or run `auth_diff_probe` \
+             across discovered object/business APIs; otherwise synthesize follow-up `chain` intents or report verified results to the Operator."
+                .into(),
+        );
+    }
+    if cur_blocked > *baseline_blocked_sig {
+        *baseline_blocked_sig = cur_blocked;
+        if state
+            .intents
+            .values()
+            .any(crate::stall_guard::is_guard_parked)
+        {
+            return None;
+        }
+        return Some(
+            "[AUTONOMOUS CHECKPOINT — FRONTIER BLOCKED ON PREREQUISITES]\n\
+             Swarm workers have parked intents or hit authentication/capability walls (`Open` Gaps) with no ready tasks left. \
+             1) Review extracted JS/API routes in `RECON_STATE.md` and check if any unauthenticated registration, public token endpoint, or `.js.map` leak unlocks the gap; \
+             2) If genuine human SSO/MFA credentials are required, write a concise summary to the Operator listing the discovered API surface and requesting two test roles (`user_a`, `user_b`) in `auth_profiles.json` (Auth Credential Vault) for cross-account access-control verification."
+                .into(),
+        );
+    }
+    None
+}
+
+/// `E0 (OriginBaselineSeed)`: detects uncovered in-scope `WebOrigin`s or open queue ban/goal hygiene work.
+pub fn evaluate_e0_origin_baseline_seed(state: &CaseState) -> bool {
+    if state.operational_state == CaseOperationalState::Stopped {
+        return false;
+    }
+    let focus_set: BTreeSet<&str> = state.focus_targets.iter().map(String::as_str).collect();
+    let has_focus_filter =
+        !focus_set.is_empty() && state.targets.keys().any(|k| focus_set.contains(k.as_str()));
+    let mut seen_origins: BTreeSet<String> = BTreeSet::new();
+    for (key, target) in &state.targets {
+        if has_focus_filter && !focus_set.contains(key.as_str()) {
+            continue;
+        }
+        let Some(norm_orig) = holmes_kernel::canonical_origin_dedup_key(target) else {
+            continue;
+        };
+        if !seen_origins.insert(norm_orig.clone()) {
+            continue;
+        }
+        let covered = state.intents.values().any(|i| {
+            i.target.as_deref() == Some(key.as_str())
+                || i.target.as_deref() == Some(norm_orig.as_str())
+                || i.target.as_deref().is_some_and(|t| {
+                    holmes_kernel::extract_target_web_origins(t).contains(&norm_orig)
+                        || holmes_kernel::canonical_origin_dedup_key(
+                            &TargetSpec::Organization {
+                                id: "probe".into(),
+                                name: t.trim().to_string(),
+                                aliases: Vec::new(),
+                                icp_or_asn: None,
+                                notes: None,
+                            }
+                            .normalize_user_input(),
+                        )
+                        .as_deref()
+                            == Some(norm_orig.as_str())
+                })
+        });
+        if !covered {
+            return true;
+        }
+    }
+    state.intents.values().any(|i| {
+        i.status == IntentStatus::Open
+            && (crate::tools::operator_ban_reason_for_intent(state, i).is_some()
+                || (i.goal_id.is_some() && i.priority < 95))
+    })
+}
+
+/// `E1 (LeadCheckpointWakeup)`: pure autonomous Lead checkpoint evaluation.
+pub fn evaluate_e1_lead_checkpoint_wakeup(
+    state: &CaseState,
+    enable_swarm: bool,
+    lead_has_engaged: bool,
+    inflight: &TopologyInflight,
+    cursors: &GraphCursors,
+    elapsed_since_last_lead_turn: Duration,
+) -> Option<LeadWakeupDecision> {
+    if !enable_swarm
+        || !lead_has_engaged
+        || inflight.lead_busy
+        || cursors.lead_auto_wakeups_this_cycle >= 2
+    {
+        return None;
+    }
+    let mut next_blocked = cursors.lead_blocked_sig;
+    let mut next_breakthrough = cursors.lead_breakthrough_sig;
+    let prompt = check_autonomous_lead_wakeup(state, &mut next_blocked, &mut next_breakthrough)?;
+    if elapsed_since_last_lead_turn < LEAD_AUTO_WAKEUP_COOLDOWN {
+        return Some(LeadWakeupDecision::WaitCooldown(
+            LEAD_AUTO_WAKEUP_COOLDOWN.saturating_sub(elapsed_since_last_lead_turn),
+        ));
+    }
+    Some(LeadWakeupDecision::Fire {
+        prompt,
+        next_blocked_sig: next_blocked,
+        next_breakthrough_sig: next_breakthrough,
+    })
+}
+
+/// `E2 (WorkerIntentClaim)`: selects best claimable `(Intent, revision)` for an idle worker.
+pub fn evaluate_e2_worker_intent_claim(
+    state: &CaseState,
+    worker_id: &str,
+    sticky_branch: Option<&StickyBranchState>,
+    lineage_capsule_enabled: bool,
+    now_ms: u64,
+) -> Option<(Intent, u64)> {
+    if state.operational_state != CaseOperationalState::Active {
+        return None;
+    }
+    let candidates = state.next_claimable_intents(worker_id, now_ms, 8);
+    let has_primary_focus_candidate = !state.focus_targets.is_empty()
+        && candidates
+            .iter()
+            .any(|c| state.is_intent_in_primary_focus(c));
+    let chosen = if lineage_capsule_enabled
+        && let Some(prev) = sticky_branch
+        && prev
+            .target
+            .as_deref()
+            .is_none_or(|t| state.matches_focus_targets(t))
+    {
+        let top_score = candidates
+            .first()
+            .map(|c| state.intent_search_score(c))
+            .unwrap_or(0);
+        candidates
+            .iter()
+            .copied()
+            .find(|c| {
+                is_sticky_continuation(prev, c)
+                    && (!has_primary_focus_candidate || state.is_intent_in_primary_focus(c))
+            })
+            .or_else(|| {
+                candidates.iter().copied().find(|c| {
+                    prev.target.is_some()
+                        && c.target == prev.target
+                        && (!has_primary_focus_candidate || state.is_intent_in_primary_focus(c))
+                        && matches!(
+                            c.kind,
+                            IntentKind::DeepDive | IntentKind::Chain | IntentKind::ProbeSynthesis
+                        )
+                        && state.intent_search_score(c) + 50 >= top_score
+                })
+            })
+            .or_else(|| candidates.first().copied())
+    } else {
+        candidates.first().copied()
+    };
+    chosen.map(|i| (i.clone(), state.revision))
+}
+
+/// `E3 (PendingVerification)`: detects findings and child instances needing clean-context replay.
+pub fn evaluate_e3_pending_verification(
+    state: &CaseState,
+    auto_verify_findings: bool,
+    inflight: &TopologyInflight,
+    cursors: &GraphCursors,
+) -> Vec<VerifierTarget> {
+    if !auto_verify_findings || state.operational_state != CaseOperationalState::Active {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for f in state.findings.values() {
+        let finding_eligible = f.proposed_at_revision > cursors.mission_started_rev
+            || cursors.dispatched_verifier_specs.contains_key(&f.id)
+            || !f.verifications.is_empty();
+        if finding_eligible
+            && let Some(spec_hash) = f.needs_verification_for_current_spec()
+            && !inflight.active_verifiers.contains(&f.id)
+            && cursors.dispatched_verifier_specs.get(&f.id) != Some(&spec_hash)
+        {
+            out.push(VerifierTarget {
+                key: f.id.clone(),
+                spec_hash,
+            });
+        }
+        for (iid, spec_hash) in f.instances_needing_verification() {
+            let key = format!("{}#{}", f.id, iid);
+            let inst_eligible = finding_eligible
+                || cursors.dispatched_verifier_specs.contains_key(&key)
+                || f.instances.iter().any(|inst| {
+                    inst.id == iid
+                        && (inst.proposed_at_revision > cursors.mission_started_rev
+                            || !inst.verifications.is_empty())
+                });
+            if inst_eligible
+                && !inflight.active_verifiers.contains(&key)
+                && cursors.dispatched_verifier_specs.get(&key) != Some(&spec_hash)
+            {
+                out.push(VerifierTarget { key, spec_hash });
+            }
+        }
+    }
+    out
+}
+
+/// `E4 (UrgentMicroCurator)`: fires immediately on `NeedsRepair` hints or >= 3 unmerged origin candidates.
+pub fn evaluate_e4_urgent_micro_curator(
+    state: &CaseState,
+    auto_curator_enabled: bool,
+    inflight: &TopologyInflight,
+    cursors: &GraphCursors,
+) -> Option<UrgentCuratorPlan> {
+    if !auto_curator_enabled || inflight.curator_busy {
+        return None;
+    }
+    let (target_ids, repair_triggers, triggered_origins) = collect_urgent_micro_curator_targets(
+        state,
+        &cursors.auto_repair_counts,
+        &cursors.last_repaired_ver_counts,
+        &cursors.last_urgent_origin_sets,
+    );
+    (!target_ids.is_empty()).then_some(UrgentCuratorPlan {
+        target_ids,
+        repair_triggers,
+        triggered_origins,
+    })
+}
+
+/// `E5 (StrategistSchedule)`: pure cognitive-signature + backpressure + exact cooldown scheduler.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_e5_strategist_schedule(
+    state: &CaseState,
+    enable_strategist: bool,
+    stall_guard_enabled: bool,
+    cadence_revisions: u64,
+    inflight: &TopologyInflight,
+    cursors: &GraphCursors,
+    cur_recon_len: usize,
+    elapsed_since_last_run: Duration,
+    now_ms: u64,
+) -> Option<StrategistDecision> {
+    if !enable_strategist
+        || inflight.strategist_busy
+        || state.operational_state != CaseOperationalState::Active
+    {
+        return None;
+    }
+    let cur_cog_sig = strategist_cognitive_signature(state);
+    if cur_cog_sig == cursors.strategist_cog_sig && cur_recon_len == cursors.strategist_recon_len {
+        return (state.revision > cursors.strategist_last_rev)
+            .then_some(StrategistDecision::IdleAdvanceRev(state.revision));
+    }
+
+    let cur_active_prims = active_primitive_count(state);
+    let graph_non_trivial = cur_recon_len > 0
+        || cur_active_prims > 0
+        || !state.gaps.is_empty()
+        || !state.discovered_assets.is_empty()
+        || !state.dead_ends.is_empty()
+        || !state.notes.is_empty()
+        || !state.product_models.is_empty()
+        || !state.invariants.is_empty()
+        || !state.hypotheses.is_empty()
+        || state.intents.len() > 1
+        || state.intents.values().any(|i| {
+            matches!(
+                i.status,
+                IntentStatus::Completed | IntentStatus::Parked | IntentStatus::Exhausted
+            )
+        });
+    if !graph_non_trivial {
+        return None;
+    }
+
+    if should_suppress_strategist_wakeup(
+        state,
+        stall_guard_enabled,
+        cursors.strategist_seen_op_msgs,
+        cursors.strategist_last_goal_rev,
+        cursors.strategist_last_prim_count,
+    ) {
+        return Some(StrategistDecision::IdleAdvanceRev(state.revision));
+    }
+
+    let cadence = cadence_revisions.max(1);
+    let cur_op_cursor = operator_chat_cursor(state);
+    let new_op_directive = cur_op_cursor > cursors.strategist_seen_op_msgs;
+    let cadence_rev_ready = state.revision >= cursors.strategist_last_rev.saturating_add(cadence);
+    let cadence_cooldown = if new_op_directive {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(30)
+    };
+    let cadence_hit = cadence_rev_ready && elapsed_since_last_run >= cadence_cooldown;
+
+    let new_prim_hit = cur_active_prims > cursors.strategist_last_prim_count;
+    let ready_count = state
+        .next_claimable_intents("strategist-probe", now_ms, 1)
+        .len();
+    let active_or_claimed = state
+        .intents
+        .values()
+        .filter(|i| matches!(i.status, IntentStatus::Open | IntentStatus::Claimed))
+        .count();
+    let has_exhausted_or_unmet_goals = state
+        .intents
+        .values()
+        .any(|i| i.status == IntentStatus::Exhausted)
+        || state
+            .goals
+            .values()
+            .any(|g| !matches!(g.status, GoalStatus::Completed | GoalStatus::Abandoned));
+    let has_unresolved_graph = state
+        .intents
+        .values()
+        .any(|i| i.status == IntentStatus::Parked || !state.is_intent_dag_ready(i))
+        || state.gaps.values().any(|g| g.status == GapStatus::Open);
+    let min_reactive_cooldown = if new_op_directive {
+        Duration::from_secs(1)
+    } else if active_or_claimed == 0 {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(30)
+    };
+    let reactive_cond = state.revision > cursors.strategist_last_rev
+        && (new_op_directive
+            || new_prim_hit
+            || (ready_count == 0 && has_unresolved_graph)
+            || (active_or_claimed == 0 && has_exhausted_or_unmet_goals));
+    let reactive_wakeup = reactive_cond && elapsed_since_last_run >= min_reactive_cooldown;
+
+    if cadence_hit || reactive_wakeup {
+        return Some(StrategistDecision::FireNow);
+    }
+
+    let mut wait: Option<Duration> = None;
+    if cadence_rev_ready && elapsed_since_last_run < cadence_cooldown {
+        wait = Some(cadence_cooldown - elapsed_since_last_run);
+    }
+    if reactive_cond && elapsed_since_last_run < min_reactive_cooldown {
+        let rem = min_reactive_cooldown - elapsed_since_last_run;
+        wait = Some(wait.map_or(rem, |w| w.min(rem)));
+    }
+    wait.map(|w| StrategistDecision::WaitCooldown(w.max(Duration::from_millis(10))))
+}
+
+/// `E6 (DrainAutoCurator)`: triggers managed consolidation pass when all actors are idle.
+pub fn evaluate_e6_drain_auto_curator(
+    state: &CaseState,
+    auto_curator_enabled: bool,
+    inflight: &TopologyInflight,
+    cursors: &GraphCursors,
+) -> Option<u64> {
+    if !auto_curator_enabled
+        || !inflight.all_idle()
+        || cursors.curator_runs_done >= MAX_AUTO_CURATOR_RUNS_PER_MISSION
+    {
+        return None;
+    }
+    should_trigger_auto_curator(state, cursors.last_curated_finding_rev)
+}
+
+/// `E7 (EstateDeltaProject)`: pure sidecar projection trigger when an `EstateGraphStore`
+/// is attached, the Case has a non-empty `program_id`, and `state.revision > cursors.last_estate_projected_rev`.
+pub fn evaluate_e7_estate_delta_project(
+    state: &CaseState,
+    cursors: &GraphCursors,
+    estate_attached: bool,
+    estate_busy: bool,
+) -> Option<(String, u64)> {
+    if !estate_attached || estate_busy || state.operational_state == CaseOperationalState::Stopped {
+        return None;
+    }
+    let prog_id = state.program_id.as_ref().filter(|s| !s.trim().is_empty())?;
+    (state.revision > cursors.last_estate_projected_rev).then(|| (prog_id.clone(), state.revision))
+}

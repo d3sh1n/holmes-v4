@@ -18184,3 +18184,437 @@ async fn issue_100_program_sync_idempotency_set_focus_targets_atomic_trace_and_t
             .contains("https://prod.example.com/app.php/test/")
     );
 }
+
+#[test]
+fn issue_101_slice1_context_compiler_single_snapshot_and_trace_recorder() {
+    use crate::context::{ContextCompiler, StickyBranchState, WorkerCompileParams};
+    use crate::engine::AblationSwitches;
+    use crate::prompts::build_strategist_system_prompt;
+    use crate::trace::{
+        TraceRecorder, parse_trace_json_line_lossless, read_merged_case_trace_lines,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-101-agent");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-101-agent",
+            "Verify ContextCompiler & TraceRecorder",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://api.example.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _rx) = broadcast::channel(32);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    let intent = Intent {
+        id: "int-compile-1".into(),
+        kind: IntentKind::DeepDive,
+        title: "Test GraphQL IDOR".into(),
+        description: "Verify cross-tenant query".into(),
+        target: Some("https://api.example.test".into()),
+        priority: 200,
+        status: IntentStatus::Claimed,
+        ..Intent::default()
+    };
+    store
+        .upsert_intent(ActorRole::Lead, "lead-1", intent.clone())
+        .unwrap();
+
+    let state_r = store.read_arc().unwrap();
+    let evo = holmes_kernel::EvolutionSnapshot::default_seeded();
+    let sticky = StickyBranchState {
+        intent_id: "int-prev".into(),
+        intent_title: "Prior auth discovery".into(),
+        target: Some("https://api.example.test".into()),
+        primitive_ids: ["prim-auth".to_string()].into(),
+        takeaway: "Acquired user_a token".into(),
+        recent_calls: vec!["http_request GET /me -> 200".into()],
+    };
+    let worker_ctx = ContextCompiler::compile_worker_turn(
+        &state_r,
+        &broker,
+        WorkerCompileParams {
+            worker_id: "worker-1",
+            intent: &intent,
+            intent_ws_rel: "intents/int-compile-1",
+            evolution: &evo,
+            max_mounted_playbooks: 3,
+            ablation: AblationSwitches::all_on(),
+            appendix: Some("CUSTOM_APPENDIX"),
+            sticky_branch: Some(&sticky),
+        },
+    );
+    assert!(worker_ctx.system.contains("Veteran Specialist `worker-1`"));
+    assert!(worker_ctx.system.contains("CUSTOM_APPENDIX"));
+    assert_eq!(worker_ctx.initial_messages.len(), 1);
+    match &worker_ctx.initial_messages[0] {
+        LlmMessage::User { content } => {
+            assert!(content.contains("Execute intent `int-compile-1`"));
+            assert!(content.contains("[STICKY BRANCH HOT CONTEXT"));
+        }
+        other => panic!("unexpected initial message: {other:?}"),
+    }
+
+    let strat_ctx = ContextCompiler::compile_strategist_turn(
+        &state_r,
+        &broker,
+        AblationSwitches::all_on(),
+        Some("STRAT_APPENDIX"),
+    );
+    assert_eq!(
+        strat_ctx.system,
+        build_strategist_system_prompt(AblationSwitches::all_on(), Some("STRAT_APPENDIX"))
+    );
+    assert_eq!(strat_ctx.initial_messages.len(), 1);
+
+    let recorder = TraceRecorder::new(broker.clone(), "worker", "worker-1")
+        .with_intent_id("int-compile-1")
+        .with_phase("probe");
+    let resp = LlmResponse {
+        text: "probing endpoint".into(),
+        tool_calls: vec![ToolCall {
+            id: "tc-1".into(),
+            name: "http_request".into(),
+            arguments: json!({"url": "https://api.example.test/me"}),
+        }],
+        usage: TokenUsage {
+            input_tokens: 120,
+            output_tokens: 45,
+        },
+        reasoning_exhausted: false,
+    };
+    recorder.record_llm_call("mock-model", 1, 88, 1024, false, Ok(&resp));
+    recorder.record_tool_exec(
+        &resp.tool_calls[0],
+        34,
+        r#"{"status":200,"artifact_hash":"0123456789abcdef"}"#,
+        r#"{"status":200}"#,
+        false,
+    );
+
+    let lines = read_merged_case_trace_lines(&case_dir);
+    assert_eq!(lines.len(), 2);
+    let e0 = &parse_trace_json_line_lossless(&lines[0])[0];
+    assert_eq!(e0["kind"], "llm_call");
+    assert_eq!(e0["intent_id"], "int-compile-1");
+    assert_eq!(e0["phase"], "probe");
+    assert_eq!(e0["input_tokens"], 120);
+    let e1 = &parse_trace_json_line_lossless(&lines[1])[0];
+    assert_eq!(e1["kind"], "tool_exec");
+    assert_eq!(e1["folded"], true);
+    assert_eq!(e1["artifact_hash"], "0123456789abcdef");
+}
+
+#[tokio::test]
+async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_watchdog() {
+    use crate::trace::{parse_trace_json_line_lossless, read_merged_case_trace_lines};
+
+    struct ResetWatchdogGuard;
+    impl Drop for ResetWatchdogGuard {
+        fn drop(&mut self) {
+            crate::engine::set_test_stream_watchdog_overrides_ms(0, 0);
+        }
+    }
+
+    struct HungWorkerProvider;
+    #[async_trait]
+    impl LlmProvider for HungWorkerProvider {
+        fn provider_name(&self) -> &str {
+            "hung-worker-mock"
+        }
+        async fn complete(&self, _req: ChatRequest) -> Result<LlmResponse> {
+            unreachable!("TurnRunner must invoke complete_streaming, never raw complete")
+        }
+        async fn complete_streaming(
+            &self,
+            _req: ChatRequest,
+            _on_delta: Option<DeltaCallback>,
+        ) -> Result<LlmResponse> {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            Ok(LlmResponse::default())
+        }
+    }
+
+    struct RenewAndSettleProvider {
+        phase_tool_sets: Mutex<Vec<Vec<String>>>,
+        art_hash: String,
+    }
+    #[async_trait]
+    impl LlmProvider for RenewAndSettleProvider {
+        fn provider_name(&self) -> &str {
+            "renew-settle-mock"
+        }
+        async fn complete(&self, _req: ChatRequest) -> Result<LlmResponse> {
+            unreachable!("TurnRunner must invoke complete_streaming, never raw complete")
+        }
+        async fn complete_streaming(
+            &self,
+            req: ChatRequest,
+            on_delta: Option<DeltaCallback>,
+        ) -> Result<LlmResponse> {
+            let names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+            self.phase_tool_sets.lock().unwrap().push(names);
+            let is_settlement = req.messages.iter().any(|m| match m {
+                LlmMessage::User { content } => content.contains("[MANDATORY SETTLEMENT PHASE"),
+                _ => false,
+            });
+            if !is_settlement {
+                // Idle timeout is 120ms; stream 5 * 55ms = 275ms (> 2x idle window) with live deltas!
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    if let Some(ref cb) = on_delta {
+                        cb("");
+                    }
+                }
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc-probe-1".into(),
+                        name: "fs_list".into(),
+                        arguments: json!({"path": "."}),
+                    }],
+                    usage: TokenUsage {
+                        input_tokens: 90,
+                        output_tokens: 35,
+                    },
+                    reasoning_exhausted: false,
+                });
+            }
+            Ok(LlmResponse {
+                text: "Persisting settlement takeaway and closing intent.".into(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "tc-settle-write".into(),
+                        name: "fs_write".into(),
+                        arguments: json!({
+                            "path": "RECON_STATE.md",
+                            "mode": "append",
+                            "content": "- [OBSERVED] Slice 2 TurnRunner settlement verified\n"
+                        }),
+                    },
+                    ToolCall {
+                        id: "tc-settle-done".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "intent_id": "int-settle-101",
+                            "outcome": "completed",
+                            "summary": "Completed in SettlementPhase via TurnRunner",
+                            "artifact_hashes": [self.art_hash]
+                        }),
+                    },
+                ],
+                usage: TokenUsage {
+                    input_tokens: 140,
+                    output_tokens: 60,
+                },
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let _reset_guard = ResetWatchdogGuard;
+    crate::engine::set_test_stream_watchdog_overrides_ms(120, 3000);
+
+    // Part 1: Hung worker stream times out cleanly via `complete_streaming_with_idle_watchdog`
+    // and reopens the claimed intent without hanging!
+    let hung_dir = temp.path().join("case-101-hung");
+    let hung_store = CaseStore::new(&hung_dir);
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.max_concurrent_workers = 1;
+    hung_store
+        .open_case(
+            "case-101-hung",
+            "Verify Worker streaming idle watchdog timeout",
+            vec![TargetSpec::HostPort {
+                host: "127.0.0.1".into(),
+                port: Some(8080),
+                protocol: Some("tcp".into()),
+            }],
+            policy.clone(),
+        )
+        .unwrap();
+    hung_store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-hung-101".into(),
+                kind: IntentKind::Explore,
+                title: "Hung stream watchdog probe".into(),
+                description: "Verify hung SSE stream aborts cleanly".into(),
+                priority: 500,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let (tx1, _rx1) = broadcast::channel(64);
+    let hung_broker = RuntimeBroker::new(hung_store.clone(), ApprovalHub::new(), tx1).unwrap();
+    crate::engine::with_test_stream_watchdog_overrides_ms(120, 3000, async {
+        let mut cfg =
+            MissionConfig::with_single_provider(Arc::new(HungWorkerProvider), "mock-hung");
+        cfg.enable_swarm = true;
+        cfg.enable_strategist = false;
+        cfg.enable_proxy = false;
+        let handle = MissionEngine::start(hung_broker.clone(), McpRegistry::new(), cfg)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_idle_timeout = false;
+        while tokio::time::Instant::now() < deadline {
+            let entries: Vec<Value> = read_merged_case_trace_lines(&hung_dir)
+                .iter()
+                .flat_map(|l| parse_trace_json_line_lossless(l))
+                .collect();
+            if entries.iter().any(|e| {
+                e["kind"] == "llm_call"
+                    && e["actor"] == "worker"
+                    && e["intent_id"] == "int-hung-101"
+                    && e["error"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("idle-timed out"))
+            }) && hung_store.read_arc().unwrap().intents["int-hung-101"].status
+                == IntentStatus::Open
+            {
+                saw_idle_timeout = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        handle.stop_and_wait(Duration::from_secs(2)).await;
+        assert!(
+            saw_idle_timeout,
+            "Worker ActivePhase must enforce streaming idle watchdog and reopen intent on timeout"
+        );
+    })
+    .await;
+
+    // Part 2: Active streaming chunks renew the deadline, then `TurnRunner` transitions cleanly
+    // from `ActivePhase` (1 turn) into `SettlementPhase` (write-only tools) with canonical trace.jsonl!
+    let settle_dir = temp.path().join("case-101-settle");
+    let settle_store = CaseStore::new(&settle_dir);
+    settle_store
+        .open_case(
+            "case-101-settle",
+            "Verify TurnRunner ActivePhase -> SettlementPhase & trace.jsonl",
+            vec![TargetSpec::HostPort {
+                host: "127.0.0.1".into(),
+                port: Some(8080),
+                protocol: Some("tcp".into()),
+            }],
+            policy,
+        )
+        .unwrap();
+    let seed_art = settle_store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET /health",
+            br#"{"status":200}"#,
+        )
+        .unwrap();
+    settle_store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-settle-101".into(),
+                kind: IntentKind::Explore,
+                title: "Two-phase settlement verification".into(),
+                description: "Verify ActivePhase -> SettlementPhase transition".into(),
+                priority: 500,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let mock_settle = Arc::new(RenewAndSettleProvider {
+        phase_tool_sets: Mutex::new(Vec::new()),
+        art_hash: seed_art.hash.clone(),
+    });
+    let (tx2, _rx2) = broadcast::channel(64);
+    let settle_broker = RuntimeBroker::new(settle_store.clone(), ApprovalHub::new(), tx2).unwrap();
+    crate::engine::with_test_stream_watchdog_overrides_ms(120, 3000, async {
+        let mut cfg = MissionConfig::with_single_provider(
+            Arc::clone(&mock_settle) as Arc<dyn LlmProvider>,
+            "mock-settle",
+        );
+        cfg.enable_swarm = true;
+        cfg.enable_strategist = false;
+        cfg.enable_proxy = false;
+        cfg.max_worker_turns_per_intent = 1;
+        let handle = MissionEngine::start(settle_broker.clone(), McpRegistry::new(), cfg)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if settle_store.read_arc().unwrap().intents["int-settle-101"].status
+                == IntentStatus::Completed
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        handle.stop_and_wait(Duration::from_secs(2)).await;
+    })
+    .await;
+
+    crate::engine::set_test_stream_watchdog_overrides_ms(0, 0);
+
+    assert_eq!(
+        settle_store.read_arc().unwrap().intents["int-settle-101"].status,
+        IntentStatus::Completed
+    );
+    let recon = settle_broker.fs_read("RECON_STATE.md", None, None).unwrap();
+    assert!(recon.contains("Slice 2 TurnRunner settlement verified"));
+
+    let tool_sets = mock_settle.phase_tool_sets.lock().unwrap().clone();
+    assert_eq!(
+        tool_sets.len(),
+        2,
+        "Expected 1 ActivePhase turn + 1 SettlementPhase turn"
+    );
+    assert!(tool_sets[0].iter().any(|t| t == "shell_exec"));
+    assert!(tool_sets[0].iter().any(|t| t == "http_request"));
+    assert!(tool_sets[1].iter().any(|t| t == "propose_finding"));
+    assert!(tool_sets[1].iter().any(|t| t == "fs_write"));
+    assert!(tool_sets[1].iter().any(|t| t == "complete_intent"));
+    assert!(!tool_sets[1].iter().any(|t| t == "shell_exec"));
+    assert!(!tool_sets[1].iter().any(|t| t == "http_request"));
+
+    let trace_entries: Vec<Value> = read_merged_case_trace_lines(&settle_dir)
+        .iter()
+        .flat_map(|l| parse_trace_json_line_lossless(l))
+        .collect();
+    assert!(trace_entries.iter().any(|e| {
+        e["kind"] == "llm_call"
+            && e["actor"] == "worker"
+            && e["intent_id"] == "int-settle-101"
+            && e["phase"].is_null()
+    }));
+    assert!(trace_entries.iter().any(|e| {
+        e["kind"] == "tool_exec"
+            && e["actor"] == "worker"
+            && e["tool_name"] == "fs_list"
+            && e["phase"].is_null()
+    }));
+    assert!(trace_entries.iter().any(|e| {
+        e["kind"] == "llm_call"
+            && e["actor"] == "worker"
+            && e["intent_id"] == "int-settle-101"
+            && e["phase"] == "settlement"
+    }));
+    assert!(trace_entries.iter().any(|e| {
+        e["kind"] == "tool_exec"
+            && e["actor"] == "worker"
+            && e["tool_name"] == "complete_intent"
+            && e["phase"] == "settlement"
+    }));
+}

@@ -1,0 +1,24 @@
+//! Context compilation, sliding-window compaction, and compact blackboard digests (`#101`).
+
+pub mod compaction;
+pub mod compiler;
+pub mod digest;
+
+pub use compaction::{
+    COMPACTION_KEEP_TAIL, COMPACTION_TARGET_CHARS, COMPACTION_THRESHOLD_CHARS,
+    COMPACTION_THRESHOLD_MESSAGES, MAX_COMPACT_BLACKBOARD_CHARS, MAX_SHARED_RECON_CHARS,
+    clip_head_tail, compact_history_sliding, compile_estate_neighborhood_prior,
+    estimate_history_chars, fold_tool_output, load_shared_workspace_snapshot,
+    sync_and_load_program_context, sync_and_load_program_context_for_test,
+};
+pub use compiler::{
+    CompiledStrategistContext, CompiledWorkerContext, ContextCompiler, WorkerCompileParams,
+};
+pub use digest::{
+    StickyBranchState, active_primitive_count, build_strategist_compact_digest,
+    build_strategist_risk_briefing, build_worker_origin_baseline_artifacts_block,
+    build_worker_origin_findings_index, build_worker_switch_tools_note,
+    build_worker_tactical_playbook_and_context,
+    build_worker_tactical_playbook_and_context_with_evolution, is_sticky_continuation,
+    operator_chat_cursor, strategist_cognitive_signature,
+};

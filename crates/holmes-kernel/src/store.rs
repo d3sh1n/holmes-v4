@@ -190,6 +190,17 @@ impl CaseStore {
         Ok((*self.read_arc()?).clone())
     }
 
+    pub fn current_revision(&self) -> u64 {
+        self.read_arc().map(|s| s.revision).unwrap_or(0)
+    }
+
+    pub fn subscribe_revision_callback(
+        &self,
+        cb: crate::cache::RevisionCallback,
+    ) -> crate::cache::RevisionSubscription {
+        cache::subscribe_revision_callback(&self.ledger_path(), cb)
+    }
+
     /// Read raw `LedgerEntry` records from `events.jsonl` under a shared advisory lock
     /// (optionally skipping entries with `revision <= after_revision`).
     pub fn read_events_since(&self, after_revision: u64) -> Result<Vec<LedgerEntry>> {

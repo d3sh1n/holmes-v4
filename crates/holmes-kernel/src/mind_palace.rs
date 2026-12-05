@@ -467,4 +467,30 @@ impl MindPalaceStore {
         )?;
         Ok(entry.card.clone())
     }
+
+    /// Snapshot all stored [`MindPalaceEntry`] records (preserving `allowed_case_ids`,
+    /// `expires_at_ms`, and `revoked` metadata for cross-Case Estate Graph projection `#101`).
+    pub fn entries(&self) -> Result<Vec<MindPalaceEntry>> {
+        let lock = self.open_lock()?;
+        lock.lock_shared()?;
+        let doc = self.load_unlocked()?;
+        Ok(doc.entries.into_values().collect())
+    }
+
+    /// Upsert a raw [`MindPalaceEntry`] with explicit `published_at_ms` and `expires_at_ms`
+    /// (used by deterministic migration / retention tests and administrative imports).
+    pub fn upsert_entry(&self, entry: MindPalaceEntry) -> Result<MindPalaceHit> {
+        entry.card.validate()?;
+        let lock = self.open_lock()?;
+        lock.lock_exclusive()?;
+        let mut doc = self.load_unlocked()?;
+        ensure(
+            doc.entries.contains_key(&entry.id) || doc.entries.len() < MAX_ENTRIES,
+            "Mind Palace entry limit reached",
+        )?;
+        let hit = MindPalaceHit::from(&entry);
+        doc.entries.insert(entry.id.clone(), entry);
+        self.save_unlocked(&mut doc)?;
+        Ok(hit)
+    }
 }

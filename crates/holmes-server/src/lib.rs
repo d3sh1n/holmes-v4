@@ -18,8 +18,8 @@ use holmes_agent::{
     McpRegistry, McpServerConfig, MissionHandle, ProviderConfig, ProviderKind, WebIntelBackendKind,
 };
 use holmes_kernel::{
-    ActorRole, AssetProgram, AssetProgramStore, CaseState, CaseStore, MAX_TEXT_BYTES,
-    derive_program_seed_from_case,
+    ActorRole, AssetProgram, AssetProgramStore, CaseState, CaseStore, EmbeddedEstateGraph,
+    EstateGraphStore, MAX_TEXT_BYTES, MindPalaceStore, derive_program_seed_from_case,
 };
 use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent};
 use serde_json::{Map, Value, json};
@@ -63,9 +63,17 @@ pub struct AppState {
     pub providers: Arc<Mutex<Vec<ProviderConfig>>>,
     pub mcp_configs: Arc<Mutex<Vec<McpServerConfig>>>,
     pub mcp_registry: McpRegistry,
+    pub estate_graph: Arc<dyn EstateGraphStore>,
 }
 
 impl AppState {
+    pub fn load_from_root(
+        root_dir: impl Into<PathBuf>,
+        operator_token: impl Into<String>,
+    ) -> std::io::Result<Self> {
+        Self::new(root_dir, operator_token.into())
+    }
+
     pub fn new(root_dir: impl Into<PathBuf>, operator_token: String) -> std::io::Result<Self> {
         let root_dir = root_dir.into();
         fs::create_dir_all(&root_dir)?;
@@ -80,6 +88,10 @@ impl AppState {
 
         let providers = load_or_seed_providers(&root_dir);
         let mcp_configs = load_mcp_configs(&root_dir);
+        let estate_graph: Arc<dyn EstateGraphStore> = Arc::new(
+            EmbeddedEstateGraph::open(root_dir.join("platform/estate"))
+                .map_err(|e| std::io::Error::other(e.to_string()))?,
+        );
         let state = Self {
             root_dir,
             operator_token,
@@ -90,6 +102,7 @@ impl AppState {
             providers: Arc::new(Mutex::new(providers)),
             mcp_configs: Arc::new(Mutex::new(mcp_configs)),
             mcp_registry: McpRegistry::new(),
+            estate_graph,
         };
         let _ = state.evolution_store().ensure_seeded();
         state.sync_programs_and_migrate_orphans();
@@ -125,6 +138,14 @@ impl AppState {
 
     pub fn evolution_store(&self) -> holmes_kernel::PlatformEvolutionStore {
         holmes_kernel::PlatformEvolutionStore::new(self.evolution_dir())
+    }
+
+    pub fn estate_dir(&self) -> PathBuf {
+        self.root_dir.join("platform/estate")
+    }
+
+    pub fn estate_graph(&self) -> Arc<dyn EstateGraphStore> {
+        Arc::clone(&self.estate_graph)
     }
 
     /// Record the program's display name on one of its Cases when the Case does not have it
@@ -185,6 +206,7 @@ impl AppState {
                 }
             };
             let _ = pstore.sync_from_case(&pid, &st);
+            let _ = self.estate_graph.sync_case_state(&pid, &st);
             if let Ok(program) = pstore.load(&pid) {
                 Self::record_program_name(&dir, &st, &program);
             }
@@ -201,6 +223,17 @@ impl AppState {
                 {
                     let _ = pstore.write_shared_file(&pid, "auth_profiles.json", &merged);
                 }
+            }
+        }
+        let mp_store = MindPalaceStore::new(self.mind_palace_dir());
+        let now_ms = holmes_kernel::unix_millis();
+        if let Ok(programs) = pstore.list() {
+            for prog in &programs {
+                let _ = self.estate_graph.import_legacy_program_and_palace(
+                    prog,
+                    Some(&mp_store),
+                    now_ms,
+                );
             }
         }
     }
@@ -235,12 +268,16 @@ impl AppState {
         let dir = self.case_dir(case_id)?;
         let mut guard = self.live_cases.lock().await;
         if let Some(live) = guard.get(case_id) {
+            if live.broker.estate_graph().is_none() {
+                live.broker.set_estate_graph(Some(self.estate_graph()));
+            }
             return Some(live.broker.clone());
         }
         let store = CaseStore::new(dir);
         let (tx, _) = broadcast::channel::<RuntimeEvent>(256);
         let broker = RuntimeBroker::new(store, ApprovalHub::new(), tx).ok()?;
         broker.set_evolution_store(Some(self.evolution_store()));
+        broker.set_estate_graph(Some(self.estate_graph()));
         guard.insert(
             case_id.to_string(),
             LiveCase {

@@ -1,0 +1,593 @@
+//! Compact Case / Origin digests, Worker playbook mounting, sticky-branch affinity
+//! helpers, and Strategist cognitive signatures (`#101`).
+
+use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use holmes_kernel::{
+    CaseState, ChatRole, CrystallizedTool, DeadEnd, DiscoveredAsset, EndpointCoverageNode,
+    EndpointRoleOutcome, EvolutionSnapshot, Finding, FindingGranularity, FindingStatus,
+    HypothesisStatus, Intent, IntentStatus, Primitive, TargetSpec,
+};
+use serde_json::json;
+
+use crate::engine::AblationSwitches;
+use crate::trace::preview_chars;
+
+/// Bounded per-worker hot-branch state (`P4-STICKY-WORKER`) so a Worker that unlocks a
+/// `Primitive`, spawns a continuation, or advances a multi-step chain (`G3` bundle crypto ->
+/// login -> API, `G2 -> G7` config leak -> SSRF) preferentially claims the downstream intent
+/// with warm context and warm browser session slots.
+#[derive(Clone, Debug)]
+pub struct StickyBranchState {
+    pub intent_id: String,
+    pub intent_title: String,
+    pub target: Option<String>,
+    pub primitive_ids: BTreeSet<String>,
+    pub takeaway: String,
+    pub recent_calls: Vec<String>,
+}
+
+pub fn is_sticky_continuation(prev: &StickyBranchState, cand: &Intent) -> bool {
+    cand.id == prev.intent_id
+        || cand.parent_intent_id.as_deref() == Some(prev.intent_id.as_str())
+        || cand.depends_on_intent_ids.contains(&prev.intent_id)
+        || (!prev.primitive_ids.is_empty()
+            && cand
+                .source_primitive_ids
+                .iter()
+                .any(|p| prev.primitive_ids.contains(p)))
+}
+
+pub fn strategist_cognitive_signature(state: &CaseState) -> u64 {
+    let mut h = DefaultHasher::new();
+    for (id, intent) in &state.intents {
+        id.hash(&mut h);
+        // Ignore noisy Claimed <-> Open lease transitions when status hasn't produced an outcome;
+        // collapse Open and Claimed into the same pre-outcome bucket so merely claiming a seed intent
+        // doesn't wake Strategist before any discovery occurs.
+        let status_bucket: u8 = match intent.status {
+            IntentStatus::Open | IntentStatus::Claimed => 0,
+            IntentStatus::Parked => 1,
+            IntentStatus::Completed => 2,
+            IntentStatus::Merged => 3,
+            IntentStatus::Pruned => 4,
+            IntentStatus::Exhausted => 5,
+        };
+        status_bucket.hash(&mut h);
+        intent.priority.hash(&mut h);
+        intent.escalation_tier.hash(&mut h);
+        intent.depends_on_intent_ids.hash(&mut h);
+        intent.required_capabilities.hash(&mut h);
+        intent.outcome_summary.hash(&mut h);
+        intent.merged_into.hash(&mut h);
+    }
+    for (id, prim) in &state.primitives {
+        id.hash(&mut h);
+        prim.kind.hash(&mut h);
+        prim.target.hash(&mut h);
+        prim.verified.hash(&mut h);
+        prim.invalidated.hash(&mut h);
+    }
+    for (id, gap) in &state.gaps {
+        id.hash(&mut h);
+        std::mem::discriminant(&gap.status).hash(&mut h);
+        gap.required_capability.hash(&mut h);
+    }
+    for (id, finding) in &state.findings {
+        id.hash(&mut h);
+        std::mem::discriminant(&finding.status).hash(&mut h);
+    }
+    for (id, asset) in &state.discovered_assets {
+        id.hash(&mut h);
+        std::mem::discriminant(&asset.status).hash(&mut h);
+    }
+    for k in state.dead_ends.keys() {
+        k.hash(&mut h);
+    }
+    for (id, note) in &state.notes {
+        id.hash(&mut h);
+        std::mem::discriminant(&note.kind).hash(&mut h);
+    }
+    for (id, goal) in &state.goals {
+        id.hash(&mut h);
+        std::mem::discriminant(&goal.status).hash(&mut h);
+        goal.title.hash(&mut h);
+    }
+    let op_chat_count = state
+        .chat_messages
+        .iter()
+        .filter(|m| m.role == ChatRole::Operator)
+        .count();
+    op_chat_count.hash(&mut h);
+    state.product_models.len().hash(&mut h);
+    state.invariants.len().hash(&mut h);
+    state.hypotheses.len().hash(&mut h);
+    state.risk_coverage.len().hash(&mut h);
+    state.stale_references().len().hash(&mut h);
+    state.deferred_directions.len().hash(&mut h);
+    h.finish()
+}
+
+/// Compact per-Origin active findings index injected into each Worker's initial User message
+/// (`#84` Step 1): keeps the static Worker System Prompt 100% cache-stable, emits empty string
+/// when no active findings exist on the target Origin (byte-identical baseline), and caps at
+/// 16 lines (`id | status | granularity | root_cause_key | title`).
+pub fn build_worker_origin_findings_index(state: &CaseState, intent: &Intent) -> String {
+    if state.findings.is_empty() {
+        return String::new();
+    }
+    let mut target_origins = BTreeSet::new();
+    if let Some(ref tgt_key) = intent.target {
+        target_origins.extend(holmes_kernel::extract_target_web_origins(tgt_key));
+        if let Some(TargetSpec::WebOrigin { origin, .. }) = state.targets.get(tgt_key)
+            && let Some(norm) = holmes_kernel::normalize_web_origin_url(origin)
+        {
+            target_origins.insert(norm);
+        }
+    }
+    if target_origins.is_empty() {
+        return String::new();
+    }
+
+    let mut matching: Vec<&Finding> = state
+        .findings
+        .values()
+        .filter(|f| {
+            f.status != FindingStatus::Rejected
+                && holmes_kernel::extract_finding_origins(f)
+                    .iter()
+                    .any(|o| target_origins.contains(o))
+        })
+        .collect();
+    if matching.is_empty() {
+        return String::new();
+    }
+    matching.sort_by(|a, b| {
+        b.proposed_at_revision
+            .cmp(&a.proposed_at_revision)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let lines: Vec<String> = matching
+        .into_iter()
+        .take(16)
+        .map(|f| {
+            let status_s = match f.status {
+                FindingStatus::Signed => "signed",
+                FindingStatus::Verified => "verified",
+                FindingStatus::Candidate => "candidate",
+                FindingStatus::Rejected => "rejected",
+            };
+            let gran_s = match f.granularity {
+                FindingGranularity::OriginConfig => "origin_config",
+                FindingGranularity::NamespacePolicy => "namespace_policy",
+                FindingGranularity::SharedAsset => "shared_asset",
+                FindingGranularity::EndpointLogic => "endpoint_logic",
+            };
+            let rck = f.root_cause_key.as_deref().unwrap_or("-");
+            format!(
+                "- `{}` | {} | {} | {} | {}",
+                f.id,
+                status_s,
+                gran_s,
+                rck,
+                preview_chars(&f.title, 90)
+            )
+        })
+        .collect();
+    format!(
+        "\n\n[ACTIVE FINDINGS ON TARGET ORIGIN — Single-Fix Principle: do NOT file separate findings for the same origin/namespace root cause; pass the matching `granularity` + `root_cause_key` so new routes append as instances]\n{}",
+        lines.join("\n")
+    )
+}
+
+pub fn build_worker_switch_tools_note(switches: AblationSwitches) -> String {
+    let mut parts = Vec::new();
+    if switches.traffic_search {
+        parts.push(
+            "- `search_traffic`: query captured HTTP/HAR responses locally by path/method/status/header/param/body substring (`artifact:<hash>` refs) before resending network requests.",
+        );
+    }
+    if switches.risk_coverage_ledger {
+        parts.push(
+            "- `record_risk_coverage`: after empirically testing an endpoint for `idor_bac`, `sqli`, `xss`, `ssrf`, `mass_assignment`, or `business_logic`, record the outcome (`reported`, `ruled_out`, `no_issue_observed`, or `needs_follow_up`) with `artifact_hashes`.",
+        );
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("[2D RISK LEDGER & TRAFFIC INDEX]\n{}", parts.join("\n"))
+    }
+}
+
+pub fn build_worker_origin_baseline_artifacts_block(state: &CaseState, intent: &Intent) -> String {
+    if state.endpoints.is_empty() && state.origin_fault_baselines.is_empty() {
+        return String::new();
+    }
+    let mut target_origins = BTreeSet::new();
+    if let Some(ref tgt_key) = intent.target
+        && tgt_key.trim() != "*"
+    {
+        target_origins.extend(holmes_kernel::extract_target_web_origins(tgt_key));
+        if let Some(spec) = state.targets.get(tgt_key)
+            && let Some(orig) = holmes_kernel::canonical_origin_dedup_key(spec)
+        {
+            target_origins.insert(orig);
+        }
+    }
+    if target_origins.is_empty() {
+        let case_origins: Vec<String> = state
+            .targets
+            .values()
+            .filter_map(holmes_kernel::canonical_origin_dedup_key)
+            .collect();
+        if case_origins.len() == 1 {
+            target_origins.extend(case_origins);
+        }
+    }
+    if target_origins.is_empty() {
+        return String::new();
+    }
+
+    let mut measured: Vec<(u64, String)> = Vec::new();
+    for node in state.endpoints.values() {
+        let matches_origin = target_origins.contains(&node.origin)
+            || node.origins.iter().any(|o| target_origins.contains(o));
+        if !matches_origin {
+            continue;
+        }
+        for (method, mcov) in &node.methods {
+            if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                continue;
+            }
+            let mut best: Option<&EndpointRoleOutcome> = None;
+            for vcov in mcov.vectors.values() {
+                for ro in vcov.roles.values() {
+                    if ro.on_wire
+                        && ro.status.is_some()
+                        && ro.artifact_hash.as_deref().is_some_and(|h| h.len() >= 12)
+                        && best.is_none_or(|b| ro.last_seen_revision > b.last_seen_revision)
+                    {
+                        best = Some(ro);
+                    }
+                }
+            }
+            if let Some(ro) = best
+                && let (Some(status), Some(hash)) = (ro.status, ro.artifact_hash.as_deref())
+            {
+                let h12 = &hash[..12.min(hash.len())];
+                measured.push((
+                    ro.last_seen_revision,
+                    format!(
+                        "- {method} {} -> {status} ({} B) artifact:{h12}",
+                        node.path_template, ro.last_body_len
+                    ),
+                ));
+            }
+        }
+    }
+    measured.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let route_lines: Vec<String> = measured.into_iter().take(10).map(|(_, l)| l).collect();
+
+    let mut fault_lines: Vec<String> = Vec::new();
+    for orig in &target_origins {
+        if let Some(sigs) = state.origin_fault_baselines.get(orig) {
+            for sig in sigs.iter().take(4) {
+                fault_lines.push(format!(
+                    "- [OriginFaultSignature] {} status={} len={}B{} — uniform error shell; do NOT re-probe or report as vulnerability!",
+                    sig.origin,
+                    sig.status,
+                    sig.body_len,
+                    sig.note
+                        .as_deref()
+                        .map(|n| format!(" ({})", preview_chars(n, 60)))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+
+    if route_lines.is_empty() && fault_lines.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::from(
+        "[MEASURED ORIGIN BASELINE ARTIFACTS — inspect locally via fs_read(path=\"artifact:<12-hex>\", start_line=1, end_line=200) instead of re-probing]",
+    );
+    for line in route_lines.iter().chain(fault_lines.iter()) {
+        let next_len = out.len() + 1 + line.len();
+        if next_len > 1_200 {
+            break;
+        }
+        out.push('\n');
+        out.push_str(line);
+    }
+    out
+}
+
+pub fn build_worker_tactical_playbook_and_context(state: &CaseState, intent: &Intent) -> String {
+    let default_evo = EvolutionSnapshot::default_seeded();
+    build_worker_tactical_playbook_and_context_with_evolution(
+        state,
+        intent,
+        &default_evo,
+        holmes_kernel::DEFAULT_MAX_MOUNTED_PLAYBOOKS,
+    )
+}
+
+pub fn build_worker_tactical_playbook_and_context_with_evolution(
+    state: &CaseState,
+    intent: &Intent,
+    evo: &EvolutionSnapshot,
+    max_mounted_playbooks: usize,
+) -> String {
+    let mut blocks = Vec::new();
+    let (op_directives, op_bans) = crate::tools::extract_operator_directives_and_bans(state);
+    if !op_directives.is_empty() || !op_bans.is_empty() {
+        let ban_labels: Vec<&str> = op_bans.iter().map(|(l, _)| *l).collect();
+        blocks.push(format!(
+            "[PINNED OPERATOR DIRECTIVES & BANS]\n- Recent Operator Directives: {:?}\n- Hard Banned Scopes (DO NOT PROBE): {:?}",
+            op_directives, ban_labels
+        ));
+    }
+
+    if !state.crystallized_tools.is_empty() {
+        let tool_lines: Vec<String> = state
+            .crystallized_tools
+            .values()
+            .take(16)
+            .map(|t| {
+                format!(
+                    "- `{}` (`tools/{}`): {}",
+                    t.id,
+                    t.entrypoint,
+                    preview_chars(&t.description, 110)
+                )
+            })
+            .collect();
+        blocks.push(format!(
+            "[REGISTERED CRYSTALLIZED TOOLS — REUSE DIRECTLY INSTEAD OF `ls`/`grep` ARCHAEOLOGY]\n{}",
+            tool_lines.join("\n")
+        ));
+    }
+
+    let global_ops_block = holmes_kernel::format_enabled_global_operators_block(&evo.operators);
+    if !global_ops_block.is_empty() {
+        blocks.push(global_ops_block);
+    }
+
+    let hay = format!(
+        "{} {} {} {}",
+        intent.id,
+        intent.title,
+        intent.description,
+        intent.target.as_deref().unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+
+    for card_content in
+        holmes_kernel::select_playbooks_for_haystack(&evo.playbooks, &hay, max_mounted_playbooks)
+    {
+        blocks.push(card_content);
+    }
+
+    let baseline_artifacts = build_worker_origin_baseline_artifacts_block(state, intent);
+    if !baseline_artifacts.is_empty() {
+        blocks.push(baseline_artifacts);
+    }
+    blocks.join("\n\n")
+}
+
+pub fn build_strategist_compact_digest(
+    state: &CaseState,
+    endpoint_ledger: bool,
+    stall_guard: bool,
+) -> String {
+    let (operator_directives, raw_bans) = crate::tools::extract_operator_directives_and_bans(state);
+    let operator_bans: Vec<&str> = raw_bans.iter().map(|(l, _)| *l).collect();
+    let goals: Vec<serde_json::Value> = state
+        .goals
+        .values()
+        .rev()
+        .take(24)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|g| {
+            json!({
+                "id": g.id,
+                "status": g.status,
+                "priority": g.priority,
+                "title": preview_chars(&g.title, 140),
+            })
+        })
+        .collect();
+    let mut active_prims: Vec<&Primitive> = state
+        .primitives
+        .values()
+        .filter(|p| !p.invalidated)
+        .collect();
+    active_prims.sort_by(|a, b| {
+        b.verified
+            .cmp(&a.verified)
+            .then_with(|| b.recorded_at_revision.cmp(&a.recorded_at_revision))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let prims: Vec<serde_json::Value> = active_prims
+        .into_iter()
+        .take(32)
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "kind": p.kind,
+                "target": p.target,
+                "verified": p.verified,
+                "summary": preview_chars(&p.summary, 140),
+            })
+        })
+        .collect();
+    let mut sorted_tools: Vec<&CrystallizedTool> = state.crystallized_tools.values().collect();
+    sorted_tools.sort_by(|a, b| {
+        b.usage_count
+            .cmp(&a.usage_count)
+            .then_with(|| b.verified.cmp(&a.verified))
+            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let tools: Vec<String> = sorted_tools
+        .into_iter()
+        .take(24)
+        .map(|t| {
+            if t.usage_count > 0 {
+                format!("{} ({}, reused={}x)", t.id, t.entrypoint, t.usage_count)
+            } else {
+                format!("{} ({})", t.id, t.entrypoint)
+            }
+        })
+        .collect();
+    let mut sorted_dead_ends: Vec<&DeadEnd> = state.dead_ends.values().collect();
+    sorted_dead_ends.sort_by(|a, b| {
+        b.recorded_at_revision
+            .cmp(&a.recorded_at_revision)
+            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+    let dead_ends: Vec<String> = sorted_dead_ends
+        .into_iter()
+        .take(16)
+        .map(|d| format!("{}: {}", d.fingerprint, preview_chars(&d.reason, 90)))
+        .collect();
+    let mut sorted_assets: Vec<&DiscoveredAsset> = state.discovered_assets.values().collect();
+    sorted_assets.sort_by(|a, b| {
+        b.discovered_at_revision
+            .cmp(&a.discovered_at_revision)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let assets: Vec<String> = sorted_assets
+        .into_iter()
+        .take(16)
+        .map(|a| format!("{} [{:?}]", a.id, a.status))
+        .collect();
+    let mut digest = json!({
+        "operator_directives": operator_directives,
+        "operator_bans": operator_bans,
+        "goals": goals,
+        "primitives": prims,
+        "crystallized_tools": tools,
+        "discovered_assets": assets,
+        "dead_ends": dead_ends,
+        "stale_references_count": state.stale_references().len(),
+    });
+    // Ablation baseline: the key is absent, not empty, when the switch is off.
+    if endpoint_ledger {
+        let brief = state.endpoint_coverage_brief(None);
+        if !brief.is_empty() {
+            digest["endpoint_coverage"] = json!(brief);
+        }
+        let auth_roles_count = state
+            .primitives
+            .values()
+            .filter(|p| !p.invalidated && p.kind.eq_ignore_ascii_case("auth_session"))
+            .count();
+        digest["cognition_models"] = json!({
+            "product_models": state.product_models.len(),
+            "invariants": state.invariants.len(),
+            "open_hypotheses": state.hypotheses.values().filter(|h| matches!(h.status, HypothesisStatus::Open | HypothesisStatus::Active)).count(),
+            "auth_roles_count": auth_roles_count,
+        });
+    }
+    // Ablation baseline: the key is absent when the switch is off.
+    if stall_guard {
+        digest["stall_guard"] =
+            json!({ "tripped": state.intents.values().any(crate::stall_guard::is_guard_parked) });
+    }
+    digest.to_string()
+}
+
+pub fn build_strategist_risk_briefing(state: &CaseState) -> String {
+    let summary = crate::tools::build_risk_coverage_summary_json(state, None);
+    let follow_ups = summary
+        .get("needs_follow_up")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let unexamined = summary
+        .get("high_value_unexamined")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if state.risk_coverage.is_empty() && follow_ups.is_empty() && unexamined.is_empty() {
+        return String::new();
+    }
+    let total = summary
+        .get("total_recorded")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut lines = vec![format!(
+        "[OPEN FOLLOW-UPS & UNEXAMINED HIGH-VALUE SURFACES]\nRecorded 2D risk cells: {total}"
+    )];
+    if !follow_ups.is_empty() {
+        lines.push("Needs Follow-Up:".into());
+        for item in follow_ups.iter().take(8) {
+            let sk = item
+                .get("surface_key")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let area = item
+                .get("risk_area")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let reason = item
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            lines.push(format!("- `{sk}#{area}`: {}", preview_chars(reason, 96)));
+        }
+    }
+    if !unexamined.is_empty() {
+        lines.push("Unexamined High-Value Surfaces:".into());
+        for item in unexamined.iter().take(10) {
+            let sk = item
+                .get("surface_key")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let methods: Vec<&str> = item
+                .get("methods")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            let areas: Vec<&str> = item
+                .get("unexamined_risk_areas")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [{}] `{sk}` -> missing: {}",
+                methods.join(","),
+                areas.join(", ")
+            ));
+        }
+    }
+    let mut out = String::new();
+    for line in lines {
+        let sep = if out.is_empty() { "" } else { "\n" };
+        if out.len() + sep.len() + line.len() > 1_500 {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&line);
+    }
+    out
+}
+
+pub fn active_primitive_count(state: &CaseState) -> usize {
+    state.primitives.values().filter(|p| !p.invalidated).count()
+}
+
+pub fn operator_chat_cursor(state: &CaseState) -> usize {
+    state
+        .chat_messages
+        .iter()
+        .filter(|m| m.role == ChatRole::Operator)
+        .count()
+}
