@@ -146,6 +146,12 @@ pub struct GraphReactor {
     strategist_error_backoff_until: Option<tokio::time::Instant>,
     pivot_pre_open_intents: Option<BTreeSet<String>>,
     last_estate_dispatched_rev: u64,
+    cached_recon_len: Option<(u64, usize)>,
+    cursors_dirty: bool,
+    curator_watermark_dirty: bool,
+    cursors_flush_deadline: Option<tokio::time::Instant>,
+    cursor_flush_seq: u64,
+    cursor_flush_gate: Arc<Mutex<u64>>,
     #[cfg(test)]
     watchdog_override: Option<(u64, u64)>,
 }
@@ -310,11 +316,8 @@ impl GraphReactor {
         let rev_rx = init.broker.subscribe_revision();
         let logs_dir = init.broker.store().logs_dir();
         let init_state = init.broker.store().read_arc().unwrap_or_default();
-        let recon_len = init
-            .broker
-            .fs_read("RECON_STATE.md", None, None)
-            .map(|s| s.len())
-            .unwrap_or(0);
+        let recon_len = Self::stat_recon_len(&init.broker);
+        let init_rev = init_state.revision;
         let cursors = load_or_init_graph_cursors(&logs_dir, &init_state, recon_len);
         if let Ok(mut g) = init.auto_repair_counts.lock() {
             *g = cursors.auto_repair_counts.clone();
@@ -368,9 +371,61 @@ impl GraphReactor {
             strategist_error_backoff_until: None,
             pivot_pre_open_intents: None,
             last_estate_dispatched_rev: 0,
+            cached_recon_len: Some((init_rev, recon_len)),
+            cursors_dirty: false,
+            curator_watermark_dirty: false,
+            cursors_flush_deadline: None,
+            cursor_flush_seq: 0,
+            cursor_flush_gate: Arc::new(Mutex::new(0)),
             #[cfg(test)]
             watchdog_override: init.watchdog_override,
         }
+    }
+
+    fn stat_recon_len(broker: &RuntimeBroker) -> usize {
+        std::fs::metadata(broker.store().workspace_dir().join("RECON_STATE.md"))
+            .map(|m| m.len() as usize)
+            .unwrap_or(0)
+    }
+
+    fn current_recon_len(&mut self, current_rev: u64) -> usize {
+        if let Some((cached_rev, cached_len)) = self.cached_recon_len
+            && cached_rev == current_rev
+        {
+            return cached_len;
+        }
+        let len = Self::stat_recon_len(&self.broker);
+        self.cached_recon_len = Some((current_rev, len));
+        len
+    }
+
+    fn mark_cursors_dirty(&mut self) {
+        self.cursors_dirty = true;
+        self.cursors_flush_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(500));
+    }
+
+    fn flush_cursors_async(&mut self) {
+        self.cursors_dirty = false;
+        let sync_watermark = std::mem::replace(&mut self.curator_watermark_dirty, false);
+        self.cursors_flush_deadline = None;
+        self.cursor_flush_seq = self.cursor_flush_seq.saturating_add(1);
+        let seq = self.cursor_flush_seq;
+        let logs_dir = self.logs_dir.clone();
+        let cursors = self.cursors.clone();
+        let gate = Arc::clone(&self.cursor_flush_gate);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+            if seq <= *guard {
+                return;
+            }
+            *guard = seq;
+            if sync_watermark {
+                save_curator_progress(&logs_dir, &cursors);
+            } else {
+                save_graph_cursors(&logs_dir, &cursors);
+            }
+        });
     }
 
     fn spawn_node<F>(&mut self, session_suffix: &str, fut: F)
@@ -539,7 +594,21 @@ impl GraphReactor {
         if had_curator_inflight || had_queued_claimed_curator {
             abort_claimed_curator_job(&self.mission_case_id, "任务停止，已取消编审");
         }
-        save_graph_cursors(&self.logs_dir, &self.cursors);
+        self.cursors_dirty = false;
+        let sync_watermark = std::mem::replace(&mut self.curator_watermark_dirty, false);
+        self.cursors_flush_deadline = None;
+        self.cursor_flush_seq = self.cursor_flush_seq.saturating_add(1);
+        let seq = self.cursor_flush_seq;
+        let mut guard = self
+            .cursor_flush_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = seq;
+        if sync_watermark {
+            save_curator_progress(&self.logs_dir, &self.cursors);
+        } else {
+            save_graph_cursors(&self.logs_dir, &self.cursors);
+        }
     }
 
     fn dispatch_lead(&mut self, incoming: String, is_auto_checkpoint: bool, edge: &str, rev: u64) {
@@ -665,7 +734,7 @@ impl GraphReactor {
             self.cursors.metacognitive_pivot_used_in_cycle = false;
             self.cursors.pivot_triggered_by_stall_streak = false;
             self.cursors.pivot_spawned_intent_ids.clear();
-            save_graph_cursors(&self.logs_dir, &self.cursors);
+            self.flush_cursors_async();
         }
     }
 
@@ -684,7 +753,7 @@ impl GraphReactor {
             self.cursors.pivot_triggered_by_stall_streak = streak > 0;
             self.cursors.last_metacognitive_pivot_rev = state.revision;
             self.cursors.pivot_spawned_intent_ids.clear();
-            save_graph_cursors(&self.logs_dir, &self.cursors);
+            self.flush_cursors_async();
             let pre_open = state
                 .intents
                 .values()
@@ -810,7 +879,7 @@ impl GraphReactor {
                         self.cursors.lead_breakthrough_sig = br;
                     }
                 }
-                save_graph_cursors(&self.logs_dir, &self.cursors);
+                self.flush_cursors_async();
 
                 // Immediately drain any unconsumed chat/steer queued right as Lead finished!
                 let next_queued = if let Ok(chat) = out.session.chat_rx.try_recv() {
@@ -850,6 +919,7 @@ impl GraphReactor {
             }
             GraphTaskOutcome::Strategist(out) => {
                 self.inflight.strategist_busy = false;
+                let mut flush_needed = self.cursors_dirty;
                 if let Some(pre_open) = self.pivot_pre_open_intents.take()
                     && let Ok(st) = self.broker.store().read_arc()
                 {
@@ -871,11 +941,12 @@ impl GraphReactor {
                         .map(|i| i.id.clone())
                         .collect();
                     self.cursors.pivot_spawned_intent_ids = spawned;
-                    save_graph_cursors(&self.logs_dir, &self.cursors);
+                    flush_needed = true;
                 }
                 if out.call_succeeded {
                     self.consecutive_strat_errors = 0;
                     self.strategist_error_backoff_until = None;
+                    self.cached_recon_len = Some((out.post_rev, out.post_recon_len));
                     self.cursors.strategist_last_rev = out.post_rev;
                     self.cursors.strategist_last_goal_rev = out.post_rev;
                     self.cursors.strategist_last_prim_count = out.post_prim_count;
@@ -883,7 +954,7 @@ impl GraphReactor {
                     self.cursors.strategist_cog_sig = out.post_cog_sig;
                     self.cursors.strategist_recon_len = out.post_recon_len;
                     self.last_strategist_run_at = Instant::now();
-                    save_graph_cursors(&self.logs_dir, &self.cursors);
+                    flush_needed = true;
                 } else if !*self.cancel_rx.borrow() {
                     self.consecutive_strat_errors = self.consecutive_strat_errors.saturating_add(1);
                     if self.consecutive_strat_errors == 2
@@ -899,6 +970,9 @@ impl GraphReactor {
                     let backoff_secs = (4u64 << self.consecutive_strat_errors.min(4)).min(60);
                     self.strategist_error_backoff_until =
                         Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                }
+                if flush_needed {
+                    self.flush_cursors_async();
                 }
             }
             GraphTaskOutcome::Verifier { key } => {
@@ -923,17 +997,16 @@ impl GraphReactor {
                         .last_curated_finding_rev
                         .max(trigger_rev)
                         .max(post_max_rev);
-                    save_curator_progress(&self.logs_dir, &self.cursors);
-                } else {
-                    save_graph_cursors(&self.logs_dir, &self.cursors);
+                    self.curator_watermark_dirty = true;
                 }
+                self.flush_cursors_async();
             }
             NodeCompletion::EstateProjected { projected_rev } => {
                 self.inflight.estate_busy = false;
                 if let Some(rev) = projected_rev {
                     self.cursors.last_estate_projected_rev =
                         self.cursors.last_estate_projected_rev.max(rev);
-                    save_graph_cursors(&self.logs_dir, &self.cursors);
+                    self.flush_cursors_async();
                 }
             }
         }
@@ -986,8 +1059,17 @@ impl GraphReactor {
             }
         }
 
-        // E2: Idle Swarm Worker intent claims
+        // E2: Idle Swarm Worker intent claims (plus decoupled pre-trip E5-Meta stall-streak pivot)
         if self.config.enable_swarm && state.operational_state == CaseOperationalState::Active {
+            if self.config.ablation.stall_guard
+                && self.config.enable_strategist
+                && !self.cursors.metacognitive_pivot_used_in_cycle
+                && !self.inflight.strategist_busy
+                && !self.inflight.lead_busy
+                && let Some(streak) = crate::stall_guard::pre_trip_stall_streak(&self.broker)
+            {
+                self.spawn_strategist_node(&state, "E5:metacognitive_pivot", Some(streak));
+            }
             let now_inst = tokio::time::Instant::now();
             self.worker_backoff_until
                 .retain(|_, &mut until| until > now_inst);
@@ -1035,11 +1117,14 @@ impl GraphReactor {
                     continue;
                 };
                 if self.config.ablation.stall_guard {
+                    if self.inflight.strategist_busy && self.pivot_pre_open_intents.is_some() {
+                        break;
+                    }
                     if let Some(streak) = crate::stall_guard::pre_trip_stall_streak(&self.broker) {
                         if self.config.enable_strategist
                             && !self.cursors.metacognitive_pivot_used_in_cycle
                         {
-                            if !self.inflight.strategist_busy {
+                            if !self.inflight.strategist_busy && !self.inflight.lead_busy {
                                 self.spawn_strategist_node(
                                     &cur_st,
                                     "E5:metacognitive_pivot",
@@ -1163,7 +1248,7 @@ impl GraphReactor {
             for vt in ver_targets {
                 self.spawn_verifier_for_key(vt.key, Some(vt.spec_hash), "E3", state.revision);
             }
-            save_graph_cursors(&self.logs_dir, &self.cursors);
+            self.flush_cursors_async();
         }
 
         // E4: Urgent Micro-Curator (fires immediately even while workers are busy)
@@ -1205,7 +1290,7 @@ impl GraphReactor {
                 for (orig, ids) in plan.triggered_origins {
                     self.cursors.last_urgent_origin_sets.insert(orig, ids);
                 }
-                save_graph_cursors(&self.logs_dir, &self.cursors);
+                self.flush_cursors_async();
                 let focus_msg = "事件驱动增量 Micro-Curator：优先依据 `last_verification_repair_hint` 修补 `needs_repair` 候选漏洞的 `verification` 复现规约，并依据「一处修复准则」归并同 Origin 下 >= 3 条同根因候选漏洞。";
                 self.spawn_curator_node(
                     Some(focus_msg.into()),
@@ -1256,7 +1341,7 @@ impl GraphReactor {
                     self.cursors.lead_blocked_sig = next_blocked_sig;
                     self.cursors.lead_breakthrough_sig = next_breakthrough_sig;
                     self.cursors.lead_auto_wakeups_this_cycle += 1;
-                    save_graph_cursors(&self.logs_dir, &self.cursors);
+                    self.flush_cursors_async();
                     self.lead_inflight.fetch_add(1, Ordering::SeqCst);
                     self.dispatch_lead(prompt, true, "E1", state.revision);
                 }
@@ -1266,49 +1351,55 @@ impl GraphReactor {
             }
         }
 
-        // E5: Slow-frequency Async Strategist schedule
+        // E5: Slow-frequency Async Strategist schedule (defers while Lead is busy)
         if self.config.enable_strategist && !self.inflight.strategist_busy {
-            let now_inst = tokio::time::Instant::now();
-            if self
-                .strategist_error_backoff_until
-                .is_none_or(|until| until <= now_inst)
-            {
-                self.strategist_error_backoff_until = None;
-                let cur_recon_len = self
-                    .broker
-                    .fs_read("RECON_STATE.md", None, None)
-                    .map(|s| s.len())
-                    .unwrap_or(0);
-                match evaluate_e5_strategist_schedule(
-                    &state,
-                    self.config.enable_strategist,
-                    self.config.ablation.stall_guard,
-                    self.config.strategist_cadence_revisions,
-                    &self.inflight,
-                    &self.cursors,
-                    cur_recon_len,
-                    self.last_strategist_run_at.elapsed(),
-                    now_ms(),
-                ) {
-                    Some(StrategistDecision::IdleAdvanceRev(rev)) => {
-                        self.strategist_cooldown_timer = None;
-                        self.cursors.strategist_last_rev = rev;
-                        self.cursors.strategist_cog_sig = strategist_cognitive_signature(&state);
-                        self.cursors.strategist_recon_len = cur_recon_len;
-                        save_graph_cursors(&self.logs_dir, &self.cursors);
-                    }
-                    Some(StrategistDecision::WaitCooldown(rem)) => {
-                        self.strategist_cooldown_timer = Some(tokio::time::Instant::now() + rem);
-                    }
-                    Some(StrategistDecision::FireNow) => {
-                        if is_information_scarcity_pivot_ready(&state, &self.cursors) {
-                            self.spawn_strategist_node(&state, "E5:metacognitive_pivot", Some(0));
-                        } else {
-                            self.spawn_strategist_node(&state, "E5", None);
+            if self.inflight.lead_busy {
+                self.strategist_cooldown_timer = None;
+            } else {
+                let now_inst = tokio::time::Instant::now();
+                if self
+                    .strategist_error_backoff_until
+                    .is_none_or(|until| until <= now_inst)
+                {
+                    self.strategist_error_backoff_until = None;
+                    let cur_recon_len = self.current_recon_len(state.revision);
+                    match evaluate_e5_strategist_schedule(
+                        &state,
+                        self.config.enable_strategist,
+                        self.config.ablation.stall_guard,
+                        self.config.strategist_cadence_revisions,
+                        &self.inflight,
+                        &self.cursors,
+                        cur_recon_len,
+                        self.last_strategist_run_at.elapsed(),
+                        now_ms(),
+                    ) {
+                        Some(StrategistDecision::IdleAdvanceRev(rev)) => {
+                            self.strategist_cooldown_timer = None;
+                            self.cursors.strategist_last_rev = rev;
+                            self.cursors.strategist_cog_sig =
+                                strategist_cognitive_signature(&state);
+                            self.cursors.strategist_recon_len = cur_recon_len;
+                            self.mark_cursors_dirty();
                         }
-                    }
-                    None => {
-                        self.strategist_cooldown_timer = None;
+                        Some(StrategistDecision::WaitCooldown(rem)) => {
+                            self.strategist_cooldown_timer =
+                                Some(tokio::time::Instant::now() + rem);
+                        }
+                        Some(StrategistDecision::FireNow) => {
+                            if is_information_scarcity_pivot_ready(&state, &self.cursors) {
+                                self.spawn_strategist_node(
+                                    &state,
+                                    "E5:metacognitive_pivot",
+                                    Some(0),
+                                );
+                            } else {
+                                self.spawn_strategist_node(&state, "E5", None);
+                            }
+                        }
+                        None => {
+                            self.strategist_cooldown_timer = None;
+                        }
                     }
                 }
             }
@@ -1379,6 +1470,14 @@ impl GraphReactor {
                 );
             }
         }
+
+        if self.cursors_dirty
+            && self
+                .cursors_flush_deadline
+                .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+        {
+            self.flush_cursors_async();
+        }
     }
 
     fn compute_next_timer(&self) -> Option<tokio::time::Instant> {
@@ -1387,6 +1486,9 @@ impl GraphReactor {
             earliest = Some(earliest.map_or(cand, |cur| cur.min(cand)));
         };
 
+        if let Some(t) = self.cursors_flush_deadline {
+            consider(t);
+        }
         if let Some(t) = self.lead_checkpoint_timer {
             consider(t);
         }

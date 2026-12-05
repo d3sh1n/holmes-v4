@@ -4,13 +4,16 @@
 //! and `StickyBranchState` update) and returns `WorkerAttemptOutcome` to `GraphReactor`.
 //! Reactive verification of proposed findings is handled declaratively by `GraphReactor` `E3`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use holmes_kernel::{ActorRole, Event, Intent, IntentKind, IntentStatus};
+use holmes_kernel::{
+    ActorRole, CaseState, Event, FindingGranularity, FindingStatus, Intent, IntentKind,
+    IntentStatus, Primitive, TargetSpec,
+};
 use holmes_runtime::RuntimeBroker;
 use tokio::sync::watch;
 
@@ -39,6 +42,39 @@ pub struct WorkerAttemptOutcome {
     pub backoff: Option<Duration>,
 }
 
+fn is_active_auth_session_primitive(prim: &Primitive) -> bool {
+    !prim.invalidated && prim.kind.eq_ignore_ascii_case("auth_session")
+}
+
+fn extract_intent_target_origins(state: &CaseState, intent: &Intent) -> BTreeSet<String> {
+    let mut target_origins = BTreeSet::new();
+    if let Some(ref tgt_key) = intent.target
+        && tgt_key.trim() != "*"
+    {
+        target_origins.extend(holmes_kernel::extract_target_web_origins(tgt_key));
+        if let Some(TargetSpec::WebOrigin { origin, .. }) = state.targets.get(tgt_key)
+            && let Some(norm) = holmes_kernel::normalize_web_origin_url(origin)
+        {
+            target_origins.insert(norm);
+        }
+        if let Some(spec) = state.targets.get(tgt_key)
+            && let Some(orig) = holmes_kernel::canonical_origin_dedup_key(spec)
+        {
+            target_origins.insert(orig);
+        }
+    }
+    target_origins
+}
+
+fn finding_granularity_label(granularity: FindingGranularity) -> &'static str {
+    match granularity {
+        FindingGranularity::OriginConfig => "origin_config",
+        FindingGranularity::NamespacePolicy => "namespace_policy",
+        FindingGranularity::SharedAsset => "shared_asset",
+        FindingGranularity::EndpointLogic => "endpoint_logic",
+    }
+}
+
 struct WorkerTurnHooks<'a> {
     broker: &'a RuntimeBroker,
     executor: &'a ToolExecutor,
@@ -54,7 +90,12 @@ struct WorkerTurnHooks<'a> {
     final_worker_text: String,
     settlement_summary: Option<String>,
     worker_finished_cleanly: bool,
+    escalated_early: bool,
     aborted_by_ban: Option<String>,
+    seen_auth_prims: BTreeSet<String>,
+    target_origins: BTreeSet<String>,
+    seen_origin_findings: BTreeSet<String>,
+    self_recorded_prims: BTreeSet<String>,
     attempt_trace: crate::lineage::AttemptTrace,
     attempt_stall: crate::stall_guard::AttemptStall,
     stall_break: Option<String>,
@@ -70,14 +111,88 @@ impl TurnHooks for WorkerTurnHooks<'_> {
     async fn before_turn(
         &mut self,
         bt: &mut BeforeTurnContext,
-        _messages: &mut Vec<LlmMessage>,
+        messages: &mut Vec<LlmMessage>,
     ) -> BeforeTurnFlow {
         if bt.phase == LoopPhase::Active
             && let Ok(st_now) = self.broker.store().read_arc()
-            && let Some(reason) = crate::tools::operator_ban_reason_for_intent(&st_now, self.intent)
         {
-            self.aborted_by_ban = Some(reason);
-            return BeforeTurnFlow::AbortPhase;
+            if let Some(reason) = crate::tools::operator_ban_reason_for_intent(&st_now, self.intent)
+            {
+                self.aborted_by_ban = Some(reason);
+                return BeforeTurnFlow::AbortPhase;
+            }
+            if bt.turn_index > 0 {
+                let mut new_auth_items: Vec<String> = Vec::new();
+                for (pid, prim) in &st_now.primitives {
+                    if is_active_auth_session_primitive(prim)
+                        && self.seen_auth_prims.insert(pid.clone())
+                    {
+                        if let Some(role) = pid.strip_prefix("prim-auth-") {
+                            new_auth_items.push(format!(
+                                "`{role}` (`{pid}` on `{}`, verified={})",
+                                prim.target, prim.verified
+                            ));
+                        } else {
+                            new_auth_items.push(format!(
+                                "`{pid}` (`{}`, verified={}: {})",
+                                prim.target,
+                                prim.verified,
+                                preview_chars(&prim.summary, 64)
+                            ));
+                        }
+                    }
+                }
+                let mut new_finding_items: Vec<String> = Vec::new();
+                if !self.target_origins.is_empty() {
+                    for (fid, f) in &st_now.findings {
+                        if f.status != FindingStatus::Rejected
+                            && !self.seen_origin_findings.contains(fid)
+                            && holmes_kernel::extract_finding_origins(f)
+                                .iter()
+                                .any(|o| self.target_origins.contains(o))
+                        {
+                            self.seen_origin_findings.insert(fid.clone());
+                            let gran = finding_granularity_label(f.granularity);
+                            let rck = f.root_cause_key.as_deref().unwrap_or("-");
+                            new_finding_items.push(format!(
+                                "`{}` | {} | {} | {}",
+                                f.id,
+                                gran,
+                                rck,
+                                preview_chars(&f.title, 72)
+                            ));
+                        }
+                    }
+                }
+                if !new_auth_items.is_empty() || !new_finding_items.is_empty() {
+                    let mut lines = vec![format!(
+                        "[HOLMES-CTRL:{}] [LIVE SIBLING UPDATE]",
+                        self.control_nonce
+                    )];
+                    if !new_auth_items.is_empty() {
+                        let shown: Vec<&str> =
+                            new_auth_items.iter().take(4).map(String::as_str).collect();
+                        lines.push(format!(
+                            "- Unlocked `auth_profiles.json` role(s): {} — pass `auth_role` on HTTP tools or inspect `fs_read(\"auth_profiles.json\")`.",
+                            shown.join(", ")
+                        ));
+                    }
+                    if !new_finding_items.is_empty() {
+                        let shown: Vec<&str> = new_finding_items
+                            .iter()
+                            .take(3)
+                            .map(String::as_str)
+                            .collect();
+                        lines.push(format!(
+                            "- Newly registered same-origin finding(s): {} (consolidate matching `granularity` + `root_cause_key`; skip duplicate root causes).",
+                            shown.join("; ")
+                        ));
+                    }
+                    messages.push(LlmMessage::User {
+                        content: lines.join("\n"),
+                    });
+                }
+            }
         }
         BeforeTurnFlow::Continue
     }
@@ -232,6 +347,56 @@ impl TurnHooks for WorkerTurnHooks<'_> {
             out.is_error,
             duration_ms,
         );
+        if !out.is_error {
+            if tc.name == "complete_intent"
+                && tc.arguments.get("outcome").and_then(|v| v.as_str()) == Some("escalate")
+            {
+                self.escalated_early = true;
+                self.worker_finished_cleanly = true;
+            }
+            if tc.name == "propose_finding" {
+                if let Some(ref fid) = out.proposed_finding_id {
+                    self.seen_origin_findings.insert(fid.clone());
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&out.content)
+                    && let Some(fid) = val.get("finding_id").and_then(|v| v.as_str())
+                {
+                    self.seen_origin_findings.insert(fid.to_string());
+                }
+            } else if tc.name == "save_auth_profile" {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&out.content)
+                    && let Some(role) = val.get("saved_role").and_then(|v| v.as_str())
+                {
+                    let pid = format!("prim-auth-{role}");
+                    self.seen_auth_prims.insert(pid.clone());
+                    self.self_recorded_prims.insert(pid);
+                }
+            } else if tc.name == "record_primitive" {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&out.content)
+                    && let Some(rev) = val.get("revision").and_then(|v| v.as_u64())
+                    && let Ok(st_cur) = self.broker.store().read_arc()
+                {
+                    for (pid, prim) in &st_cur.primitives {
+                        if prim.recorded_at_revision == rev {
+                            self.self_recorded_prims.insert(pid.clone());
+                            if is_active_auth_session_primitive(prim) {
+                                self.seen_auth_prims.insert(pid.clone());
+                            }
+                        }
+                    }
+                }
+            } else if (tc.name.starts_with("browser_") || tc.name.starts_with("mcp__chrome-hook__"))
+                && let Ok(st_cur) = self.broker.store().read_arc()
+            {
+                for (pid, prim) in &st_cur.primitives {
+                    if is_active_auth_session_primitive(prim)
+                        && pid.contains(self.ctx.actor_id.as_str())
+                    {
+                        self.seen_auth_prims.insert(pid.clone());
+                    }
+                }
+            }
+        }
         if phase == LoopPhase::Settlement {
             if tc.name == "complete_intent" && !out.is_error {
                 self.worker_finished_cleanly = true;
@@ -260,6 +425,9 @@ impl TurnHooks for WorkerTurnHooks<'_> {
     }
 
     fn after_tool_batch(&mut self, phase: LoopPhase, _turn_index: usize) -> AfterBatchAction {
+        if self.escalated_early {
+            return AfterBatchAction::FinishPhase;
+        }
         if phase == LoopPhase::Settlement {
             let transitioned = self
                 .broker
@@ -388,6 +556,29 @@ pub async fn execute_worker_attempt(
     let frozen_evo = executor.effective_evolution_snapshot();
     let worker_tuning = frozen_evo.tuning.resolve_for_model(&model);
     let state_r = broker.store().read_arc().unwrap_or_default();
+    let attempt_start_rev = state_r.revision;
+    let seen_auth_prims: BTreeSet<String> = state_r
+        .primitives
+        .iter()
+        .filter(|(_, prim)| is_active_auth_session_primitive(prim))
+        .map(|(pid, _)| pid.clone())
+        .collect();
+    let target_origins = extract_intent_target_origins(&state_r, &intent);
+    let seen_origin_findings: BTreeSet<String> = if target_origins.is_empty() {
+        BTreeSet::new()
+    } else {
+        state_r
+            .findings
+            .iter()
+            .filter(|(_, f)| {
+                f.status != FindingStatus::Rejected
+                    && holmes_kernel::extract_finding_origins(f)
+                        .iter()
+                        .any(|o| target_origins.contains(o))
+            })
+            .map(|(fid, _)| fid.clone())
+            .collect()
+    };
     let CompiledWorkerContext {
         system,
         initial_messages: mut messages,
@@ -425,7 +616,12 @@ pub async fn execute_worker_attempt(
         final_worker_text: String::new(),
         settlement_summary: None,
         worker_finished_cleanly: false,
+        escalated_early: false,
         aborted_by_ban: None,
+        seen_auth_prims,
+        target_origins,
+        seen_origin_findings,
+        self_recorded_prims: BTreeSet::new(),
         attempt_trace: crate::lineage::AttemptTrace::start(now_ms()),
         attempt_stall: crate::stall_guard::AttemptStall::default(),
         stall_break: None,
@@ -483,7 +679,9 @@ pub async fn execute_worker_attempt(
     let final_worker_text = hooks.final_worker_text;
     let settlement_summary = hooks.settlement_summary;
     let worker_finished_cleanly = hooks.worker_finished_cleanly;
+    let escalated_early = hooks.escalated_early;
     let aborted_by_ban = hooks.aborted_by_ban;
+    let self_recorded_prims = hooks.self_recorded_prims;
     let attempt_trace = hooks.attempt_trace;
 
     let attach_capsule = |target: &mut Intent, status: IntentStatus, summary: Option<&str>| {
@@ -697,19 +895,23 @@ pub async fn execute_worker_attempt(
     }
 
     if config.ablation.lineage_capsule && !attempt_trace.is_empty() {
-        let closed = broker.store().read_arc().ok().and_then(|cur_st| {
+        let capsule_target = broker.store().read_arc().ok().and_then(|cur_st| {
             let cur_int = cur_st.intents.get(&intent.id)?;
             let untouched = cur_int.lineage_capsule_hash == intent.lineage_capsule_hash;
-            (untouched && !matches!(cur_int.status, IntentStatus::Open | IntentStatus::Claimed))
-                .then(|| cur_int.clone())
+            let is_closed = !matches!(cur_int.status, IntentStatus::Open | IntentStatus::Claimed);
+            let is_escalated_open = escalated_early
+                && cur_int.status == IntentStatus::Open
+                && cur_int.escalation_tier >= 2
+                && cur_int.claimed_by.is_none();
+            (untouched && (is_closed || is_escalated_open)).then(|| cur_int.clone())
         });
-        if let Some(closed) = closed
+        if let Some(capsule_target) = capsule_target
             && let Some(hash) = crate::lineage::persist_capsule(
                 &broker,
                 &worker_id,
-                &closed,
+                &capsule_target,
                 &attempt_trace,
-                closed.status,
+                capsule_target.status,
                 &final_worker_text,
                 settlement_summary.as_deref(),
                 now_ms(),
@@ -722,8 +924,14 @@ pub async fn execute_worker_attempt(
                 let Some(cur_int) = cur_st.intents.get(&intent.id) else {
                     break;
                 };
+                let is_closed =
+                    !matches!(cur_int.status, IntentStatus::Open | IntentStatus::Claimed);
+                let is_escalated_open = escalated_early
+                    && cur_int.status == IntentStatus::Open
+                    && cur_int.escalation_tier >= 2
+                    && cur_int.claimed_by.is_none();
                 if cur_int.lineage_capsule_hash != intent.lineage_capsule_hash
-                    || matches!(cur_int.status, IntentStatus::Open | IntentStatus::Claimed)
+                    || !(is_closed || is_escalated_open)
                 {
                     break;
                 }
@@ -744,16 +952,33 @@ pub async fn execute_worker_attempt(
     }
 
     if let Ok(st_after) = broker.store().read_arc() {
+        let made_prim_call = attempt_trace
+            .calls()
+            .iter()
+            .any(|c| c.ok && matches!(c.tool.as_str(), "record_primitive" | "save_auth_profile"));
         let unlocked_prims = st_after
             .primitives
-            .keys()
-            .filter(|pid| {
-                attempt_trace.calls().iter().any(|c| {
-                    c.tool == "record_primitive"
-                        && (c.args.contains(pid.as_str()) || c.gist.contains(pid.as_str()))
-                })
+            .iter()
+            .filter(|(pid, prim)| {
+                !prim.invalidated
+                    && (self_recorded_prims.contains(pid.as_str())
+                        || (made_prim_call
+                            && prim.recorded_at_revision > attempt_start_rev
+                            && intent.target.as_deref().is_none_or(|it| {
+                                prim.target == it
+                                    || it == "*"
+                                    || prim.target == "*"
+                                    || prim
+                                        .target
+                                        .trim_end_matches('/')
+                                        .eq_ignore_ascii_case(it.trim_end_matches('/'))
+                            }))
+                        || attempt_trace.calls().iter().any(|c| {
+                            c.tool == "record_primitive"
+                                && (c.args.contains(pid.as_str()) || c.gist.contains(pid.as_str()))
+                        }))
             })
-            .cloned()
+            .map(|(pid, _)| pid.clone())
             .collect();
         let recent_calls = attempt_trace
             .calls()

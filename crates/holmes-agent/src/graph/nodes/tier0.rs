@@ -146,15 +146,24 @@ pub(crate) fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
             (
                 format!("Probe multi-service host {host} (ports: {port_list})"),
                 format!(
-                    "Enumerate and correlate all exposed services on host {host} across ports [{port_list}]; combine findings across protocols (e.g. SMB/LDAP/Kerberos/HTTP) before deep exploitation."
+                    "[Known Facts] Declared host `{host}` exposes ports [{port_list}]. | \
+                     [Single Mandate] Enumerate and correlate exposed services across ports [{port_list}] (e.g. SMB/LDAP/Kerberos/HTTP) before deep exploitation. | \
+                     [Scope] Host `{host}` ports [{port_list}]. | \
+                     [Deliverable] Record verified capabilities via `record_primitive`, reproducible issues via `propose_finding`, and service notes in `RECON_STATE.md`."
                 ),
             )
         } else {
+            let endpoint_label = ports
+                .first()
+                .map(|p| format!("{host}:{p}"))
+                .unwrap_or_else(|| host.clone());
             (
                 format!("Probe service on {primary_key}"),
                 format!(
-                    "Identify service protocol, banners, and attack surface on {host}:{:?}.",
-                    ports.first().copied()
+                    "[Known Facts] Declared service endpoint `{endpoint_label}` (`{primary_key}`). | \
+                     [Single Mandate] Identify service protocol, banners, authentication boundary, and attack surface on `{endpoint_label}`. | \
+                     [Scope] `{primary_key}`. | \
+                     [Deliverable] Persist verified primitives, findings, or dead ends and summarize observations in `RECON_STATE.md`."
                 ),
             )
         };
@@ -201,7 +210,10 @@ pub(crate) fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
                 (
                     format!("OSINT asset discovery & attribution for {name}"),
                     format!(
-                        "Perform passive OSINT reconnaissance for organization '{name}'{alias_hint}{icp_hint}{extra}. Query approved OSINT sources (DNS/DoH, RDAP, HackerTarget, crt.sh, public filings/certs, MCP intel tools) with strict fast timeouts (`--connect-timeout 5 --max-time 12`, zero `sleep` retry loops if crt.sh times out or 502s) to discover root domains, subdomains, IPs, and web portals owned by the organization. Call `discover_asset` with concrete attribution evidence so high-confidence assets auto-promote into live Case Scope."
+                        "[Known Facts] Declared organization `{name}`{alias_hint}{icp_hint}{extra}. | \
+                         [Single Mandate] Query approved passive OSINT sources (DNS/DoH, RDAP, HackerTarget, crt.sh, public filings/certs, MCP intel tools) with bounded timeouts (`--connect-timeout 5 --max-time 12`, pivoting to alternate sources instead of `sleep` retry loops on slow endpoints) to discover owned root domains, subdomains, IPs, and web portals. | \
+                         [Scope] Passive OSINT attribution for `{name}`{alias_hint}. | \
+                         [Deliverable] Call `discover_asset` with concrete attribution evidence so high-confidence assets promote into Case Scope."
                     ),
                 )
             }
@@ -213,24 +225,43 @@ pub(crate) fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
                 let excl = if exclude_hosts.is_empty() {
                     String::new()
                 } else {
-                    format!(" (STRICTLY EXCLUDE: {})", exclude_hosts.join(", "))
+                    format!(" (excluded hosts: {})", exclude_hosts.join(", "))
                 };
                 (
                     format!("Subdomain discovery & surface mapping for {pattern}"),
                     format!(
-                        "Enumerate active subdomains and exposed web/API services matching authorized wildcard scope {pattern}{excl} via fast passive OSINT (`--connect-timeout 5 --max-time 12`, no `sleep` retry loops on slow crt.sh — pivot immediately to DNS/DoH, HackerTarget, or URLScan) and record concrete assets via `discover_asset` before deep vulnerability testing."
+                        "[Known Facts] Authorized wildcard scope `{pattern}`{excl}. | \
+                         [Single Mandate] Enumerate active subdomains and exposed web/API services via passive OSINT (`--connect-timeout 5 --max-time 12`, pivoting to DNS/DoH, HackerTarget, or URLScan without `sleep` retry loops if crt.sh stalls). | \
+                         [Scope] Wildcard `{pattern}`{excl}. | \
+                         [Deliverable] Record concrete in-scope assets via `discover_asset` with attribution evidence before deep endpoint testing."
                     ),
                 )
             }
-            TargetSpec::WebOrigin { origin, .. } => (
-                format!("Full-spectrum Web & API surface audit for {origin}"),
-                format!(
-                    "Run `web_surface_probe` on {origin} first to establish Soft-404 baseline, fingerprint WAF/stack, check `.js.map` SourceMap exposure, and extract frontend JS API routes & hardcoded keys/crypto. Audit ALL vulnerability classes & severities (unauthenticated config/info leaks, hardcoded JS secrets/ciphers, no-CAPTCHA login & username/tenant enumeration, session-in-URL, CORS/open-redirect, injection/XSS/SSRF, and `auth_profiles.json` access control). For origin-wide config/middleware/build defects (e.g. credentialed CORS reflection or dev-mode bundle/manifest leaks), set `granularity=\"origin_config\"` and `root_cause_key=\"origin://{origin}#<slug>\"` so sibling routes consolidate cleanly. IMMEDIATELY call `propose_finding` for every reproducible High/Medium/Low/Info security defect discovered — do NOT hold back pre-auth or medium/low findings if authenticated routes require credentials (`outcome=\"parked\"` only after logging all confirmed pre-auth findings!)."
-                ),
-            ),
+            TargetSpec::WebOrigin { origin, notes } => {
+                let note_hint = notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|v| format!(" (notes: {})", v.chars().take(180).collect::<String>()))
+                    .unwrap_or_default();
+                (
+                    format!("Full-spectrum Web & API surface audit for {origin}"),
+                    format!(
+                        "[Known Facts] Authorized web origin `{origin}`{note_hint}. | \
+                         [Single Mandate] Run `web_surface_probe` on `{origin}` first to establish Soft-404 baseline, fingerprint WAF/stack, check `.js.map` SourceMap exposure, and extract frontend JS API routes and client secrets/crypto; then test pre-auth and `auth_profiles.json` surfaces across config leaks, auth/session flaws, CORS/open-redirect, access control, and injection/XSS/SSRF. | \
+                         [Scope] Origin `{origin}` (for origin-wide config/middleware/build issues, consolidate with `granularity=\"origin_config\"` and `root_cause_key=\"origin://{origin}#<slug>\"`). | \
+                         [Deliverable] Call `propose_finding` for each reproducible High/Medium/Low/Info security defect confirmed (persisting confirmed pre-auth findings before parking on missing credentials) and update `RECON_STATE.md`."
+                    ),
+                )
+            }
             TargetSpec::Cidr { cidr, .. } => (
                 format!("Discover active services in {cidr}"),
-                format!("Enumerate live hosts and exposed services within authorized CIDR {cidr}."),
+                format!(
+                    "[Known Facts] Authorized CIDR range `{cidr}`. | \
+                     [Single Mandate] Enumerate live hosts and exposed network/web services within `{cidr}`. | \
+                     [Scope] CIDR `{cidr}`. | \
+                     [Deliverable] Register discovered assets via `discover_asset` and summarize active services in `RECON_STATE.md`."
+                ),
             ),
             TargetSpec::RepoPath { id, path, .. } => {
                 let preview = broker
@@ -240,24 +271,35 @@ pub(crate) fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
                 (
                     format!("Audit architecture & security invariants of repo:{id}"),
                     format!(
-                        "Inspect source repository at {path} (top files: {preview}); identify trust boundaries, auth/state invariants, and dangerous sinks."
+                        "[Known Facts] Source repository `repo:{id}` at `{path}` (top files: {preview}). | \
+                         [Single Mandate] Map trust boundaries, authentication/state invariants, and untrusted input sinks. | \
+                         [Scope] `repo:{id}` (`{path}`). | \
+                         [Deliverable] Record verified models, primitives, or reproducible `propose_finding` entries and summarize architecture in `RECON_STATE.md`."
                     ),
                 )
             }
             TargetSpec::BinaryFile {
                 id, path, format, ..
-            } => (
-                format!(
-                    "Analyze binary:{id} ({})",
-                    format.as_deref().unwrap_or("binary")
-                ),
-                format!(
-                    "Inspect binary at {path} (checksec, imports, strings, parser entry points); identify memory/crypto/logic primitives."
-                ),
-            ),
+            } => {
+                let fmt_label = format.as_deref().unwrap_or("binary");
+                (
+                    format!("Analyze binary:{id} ({fmt_label})"),
+                    format!(
+                        "[Known Facts] Target `binary:{id}` ({fmt_label}) at `{path}`. | \
+                         [Single Mandate] Inspect mitigations (`checksec`), imports, strings, and parser/crypto/memory entry points. | \
+                         [Scope] `binary:{id}` (`{path}`). | \
+                         [Deliverable] Record verified memory/crypto/logic primitives or findings and append analysis notes to `RECON_STATE.md`."
+                    ),
+                )
+            }
             TargetSpec::ContainerLab { id, image, .. } => (
                 format!("Investigate lab container:{id} ({image})"),
-                format!("Assess target container lab {id} ({image}) against Case objective."),
+                format!(
+                    "[Known Facts] Target container lab `{id}` (`{image}`). | \
+                     [Single Mandate] Assess exposed container surfaces, configurations, and application logic against the Case objective. | \
+                     [Scope] `lab:{id}` (`{image}`). | \
+                     [Deliverable] Persist verified primitives and `propose_finding` entries and update `RECON_STATE.md`."
+                ),
             ),
             TargetSpec::HostPort { .. } => continue,
         };
@@ -360,7 +402,10 @@ pub fn ensure_origin_baseline_intents(broker: &RuntimeBroker) -> usize {
                     id: intent_id,
                     title: format!("Origin baseline & environment characterization for {norm_orig}"),
                     description: format!(
-                        "Run `web_surface_probe(origin=\"{norm_orig}\", check_cors=true)` first to establish Soft-404 baseline, CORS credentialed-reflection policy, and bundle/SourceMap inventory before deep endpoint testing. Register any origin-wide configuration or development-mode exposure once with `granularity=\"origin_config\"` and `root_cause_key=\"origin://{norm_orig}#<slug>\"`."
+                        "[Known Facts] Newly scoped web origin `{norm_orig}` lacks baseline characterization. | \
+                         [Single Mandate] Run `web_surface_probe(origin=\"{norm_orig}\", check_cors=true)` first to establish Soft-404 baseline, CORS credentialed-reflection policy, and bundle/SourceMap inventory before deep endpoint testing. | \
+                         [Scope] Origin `{norm_orig}` (consolidate origin-wide configuration or development-mode exposure under `granularity=\"origin_config\"` and `root_cause_key=\"origin://{norm_orig}#<slug>\"`). | \
+                         [Deliverable] Calibrate baseline signals, propose any reproducible origin-level finding once, and append environment notes to `RECON_STATE.md`."
                     ),
                     kind: IntentKind::Explore,
                     affinity: IntentAffinity::Stateless,

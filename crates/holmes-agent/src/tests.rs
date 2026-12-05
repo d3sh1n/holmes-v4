@@ -19451,9 +19451,7 @@ async fn issue_102_slice2_3_4_static_prefix_clean_room_intel_boundary_shift_and_
                 artifact_hashes: [seed_art.hash].into(),
                 reusable_tool_id: None,
                 verified: true,
-                invalidated: false,
-                invalidated_reason: None,
-                recorded_at_revision: 0,
+                ..Primitive::default()
             },
         )
         .unwrap();
@@ -20475,4 +20473,653 @@ async fn issue_103_adk_context_pipeline_protocol_folding_spotlighting_and_declut
     assert!(!escaped_body.contains("[SUPERVISOR MANDATORY SETTLEMENT"));
     assert!(escaped_body.contains("[ESCAPED-CTRL:"));
     assert!(escaped_body.contains("[ESCAPED-DATA: SYSTEM WRAP-UP NOTICE"));
+}
+
+#[tokio::test]
+async fn issue_104_cognition_loop_split_brain_verifier_cap_worker_escalate_and_sibling_delta() {
+    use crate::context::{build_strategist_compact_digest, strategist_cognitive_signature};
+    use crate::engine::TieredModels;
+    use crate::graph::{
+        GraphCursors, MAX_CONCURRENT_VERIFIERS, TopologyInflight, evaluate_e3_pending_verification,
+        evaluate_e5_strategist_schedule, has_actionable_breakthrough,
+        is_information_scarcity_pivot_ready, run_tier0_seed,
+    };
+    use crate::tools::{ToolContext, ToolExecutor};
+    use holmes_kernel::{
+        ActorRole, BoundaryPolicy, CaseState, DeadEnd, Finding, FindingClass, FindingStatus, Gap,
+        GapStatus, Intent, IntentKind, IntentStatus, Primitive, SeverityCandidate, TargetSpec,
+        VerificationSpec,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (port, _hits, tgt_srv) = spawn_counting_target().await;
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let case_dir = temp.path().join("case-104");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-104",
+            "Verify Issue #104 cognition loop, split-brain prevention, verifier cap & early escalate",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _rx) = broadcast::channel(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    // =========================================================================
+    // 1. Tier0 Clean 4-Part Handoff Seed & Cognition Graph -> Strategist Loop
+    // =========================================================================
+    run_tier0_seed(&broker).unwrap();
+    let seed_desc = store.read_arc().unwrap().intents["int-seed-1"]
+        .description
+        .clone();
+    assert!(seed_desc.contains("[Known Facts]"), "{seed_desc}");
+    assert!(seed_desc.contains("[Single Mandate]"), "{seed_desc}");
+    assert!(!seed_desc.contains("IMMEDIATELY call"), "{seed_desc}");
+
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+    };
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-seed-1".into()),
+    };
+
+    let art_1 = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/json",
+            "probe1.json",
+            br#"{"status":422,"detail":"inner router reached"}"#,
+        )
+        .unwrap()
+        .hash;
+
+    let hyp_create = exec
+        .execute(
+            &worker_ctx,
+            "upsert_hypothesis",
+            json!({
+                "id": "hyp-104-seam",
+                "target": origin.clone(),
+                "title": "Matrix parameter bypasses edge guard",
+                "mechanism": "Edge checks /admin prefix before stripping ;v=1",
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(!hyp_create.is_error, "{}", hyp_create.content);
+    let sig_hyp_open = strategist_cognitive_signature(&store.read_arc().unwrap());
+
+    // Mutate existing hypothesis (`len()` stays 1!) -> signature MUST change!
+    let hyp_support = exec
+        .execute(
+            &worker_ctx,
+            "upsert_hypothesis",
+            json!({
+                "id": "hyp-104-seam",
+                "target": origin.clone(),
+                "title": "Matrix parameter bypasses edge guard",
+                "mechanism": "Edge checks /admin prefix before stripping ;v=1",
+                "status": "supported",
+                "supporting_artifacts": [art_1.clone()]
+            }),
+        )
+        .await;
+    assert!(!hyp_support.is_error, "{}", hyp_support.content);
+    let sig_hyp_supported = strategist_cognitive_signature(&store.read_arc().unwrap());
+    assert_ne!(
+        sig_hyp_open, sig_hyp_supported,
+        "Hypothesis Open -> Supported transition must update strategist_cognitive_signature even when len() == 1!"
+    );
+
+    // Record cognition note, product model, and invariant -> verify full projection in Strategist Digest!
+    let _ = exec
+        .execute(
+            &worker_ctx,
+            "record_cognition_note",
+            json!({
+                "id": "note-104-1",
+                "kind": "modeling",
+                "target": origin.clone(),
+                "content": "Upstream Tomcat normalizes ;jsessionid while CDN forwards raw URI"
+            }),
+        )
+        .await;
+    let _ = exec
+        .execute(
+            &strat_ctx,
+            "upsert_product_model",
+            json!({
+                "id": "pm-104",
+                "target": origin.clone(),
+                "entries": [{
+                    "id": "e1",
+                    "kind": "trust_boundary",
+                    "statement": "CDN -> Tomcat path parser boundary",
+                    "basis": "observed"
+                }]
+            }),
+        )
+        .await;
+    let sig_pm_v1 = strategist_cognitive_signature(&store.read_arc().unwrap());
+    let _ = exec
+        .execute(
+            &strat_ctx,
+            "upsert_product_model",
+            json!({
+                "id": "pm-104",
+                "target": origin.clone(),
+                "entries": [
+                    {
+                        "id": "e1",
+                        "kind": "trust_boundary",
+                        "statement": "CDN -> Tomcat path parser boundary",
+                        "basis": "observed"
+                    },
+                    {
+                        "id": "e2",
+                        "kind": "authority_source",
+                        "statement": "X-Tenant-Id header trusted after gateway",
+                        "basis": "observed"
+                    }
+                ]
+            }),
+        )
+        .await;
+    let sig_pm_v2 = strategist_cognitive_signature(&store.read_arc().unwrap());
+    assert_ne!(
+        sig_pm_v1, sig_pm_v2,
+        "ProductModel version bump must update strategist_cognitive_signature!"
+    );
+
+    let _ = exec
+        .execute(
+            &strat_ctx,
+            "upsert_invariant",
+            json!({
+                "id": "inv-104-tenant",
+                "target": origin.clone(),
+                "product_model_id": "pm-104",
+                "statement": "Tenant A must not export Tenant B invoices"
+            }),
+        )
+        .await;
+
+    let digest_json: Value = serde_json::from_str(&build_strategist_compact_digest(
+        &store.read_arc().unwrap(),
+        true,
+        true,
+    ))
+    .unwrap();
+    assert!(
+        digest_json["active_hypotheses"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|h| h["id"] == "hyp-104-seam"
+                && h["mechanism"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("stripping ;v=1")))),
+        "Strategist digest must project active_hypotheses details: {digest_json}"
+    );
+    assert!(
+        digest_json["recent_cognition_notes"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|n| n["id"] == "note-104-1"
+                && n["content"].as_str().is_some_and(|c| c.contains("Tomcat")))),
+        "Strategist digest must project recent_cognition_notes: {digest_json}"
+    );
+    assert!(
+        digest_json["invariants"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|inv| inv["id"] == "inv-104-tenant")),
+        "Strategist digest must project invariants: {digest_json}"
+    );
+
+    // =========================================================================
+    // 2. Kernel `int-autochain-*` 4-Part Handoff & Precision `DeadEnd` Scoring
+    // =========================================================================
+    store
+        .upsert_gap(
+            ActorRole::Strategist,
+            "strategist-1",
+            Gap {
+                id: "gap-104-signer".into(),
+                target: origin.clone(),
+                target_invariant_id: Some("inv-104-tenant".into()),
+                description: "Requires HMAC request signer to reach /v2/export".into(),
+                required_capability: "request_signer".into(),
+                status: GapStatus::Open,
+                bridged_by_primitive_ids: BTreeSet::new(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            Primitive {
+                id: "prim-104-signer".into(),
+                kind: "request_signer".into(),
+                target: origin.clone(),
+                summary: "Extracted HMAC-SHA256 key from app.bundle.js".into(),
+                artifact_hashes: [art_1.clone()].into(),
+                reusable_tool_id: Some("hmac-signer-py".into()),
+                verified: true,
+                ..Primitive::default()
+            },
+        )
+        .unwrap();
+    let st_after_chain = store.read_arc().unwrap();
+    let autochain = st_after_chain
+        .intents
+        .values()
+        .find(|i| i.id.starts_with("int-autochain-gap-104-signer"))
+        .expect("expected synthesized int-autochain-*");
+    assert!(
+        autochain
+            .description
+            .contains("[Known Facts & Tool/Session]")
+            && autochain.description.contains("hmac-signer-py")
+            && autochain.description.contains("[Single Mandate]"),
+        "int-autochain-* must carry 4-part Handoff Packet: {}",
+        autochain.description
+    );
+
+    let users_bola_intent = Intent {
+        id: "int-users-bola".into(),
+        title: "Test /api/v1/users/permissions BOLA".into(),
+        description: "Verify cross-tenant users role read".into(),
+        kind: IntentKind::DeepDive,
+        target: Some(origin.clone()),
+        priority: 100,
+        ..Intent::default()
+    };
+    let avatar_intent = Intent {
+        id: "int-users-avatar".into(),
+        title: "Test /api/v1/users/avatar static asset".into(),
+        description: "Check avatar CDN".into(),
+        kind: IntentKind::Explore,
+        target: Some(origin.clone()),
+        priority: 100,
+        ..Intent::default()
+    };
+    let base_bola_score = store
+        .read_arc()
+        .unwrap()
+        .intent_search_score(&users_bola_intent);
+    let base_avatar_score = store
+        .read_arc()
+        .unwrap()
+        .intent_search_score(&avatar_intent);
+    store
+        .record_dead_end(
+            ActorRole::Worker,
+            "worker-1",
+            DeadEnd {
+                fingerprint: "api:users:avatar:404".into(),
+                target: origin.clone(),
+                reason: "Static 404 on /api/v1/users/avatar".into(),
+                artifact_hashes: BTreeSet::new(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let post_de_state = store.read_arc().unwrap();
+    assert_eq!(
+        post_de_state.intent_search_score(&users_bola_intent),
+        base_bola_score,
+        "Generic stop-word `users` in DeadEnd `api:users:avatar:404` must NOT penalize unrelated users BOLA intent!"
+    );
+    assert_eq!(
+        post_de_state.intent_search_score(&avatar_intent),
+        base_avatar_score - 28,
+        "Specific token `avatar` in DeadEnd `api:users:avatar:404` must penalize matching avatar intent!"
+    );
+
+    // =========================================================================
+    // 3. E1/E5 Split-Brain Gate, Broadened E5-Meta Scarcity & E3 Verifier Cap
+    // =========================================================================
+    let inflight_lead_busy = TopologyInflight {
+        lead_busy: true,
+        ..TopologyInflight::default()
+    };
+    assert_eq!(
+        evaluate_e5_strategist_schedule(
+            &post_de_state,
+            true,
+            true,
+            10,
+            &inflight_lead_busy,
+            &GraphCursors::default(),
+            0,
+            Duration::from_secs(60),
+            10_000,
+        ),
+        None,
+        "E5 Strategist must defer while Lead is busy (`inflight.lead_busy == true`)!"
+    );
+
+    // Broadened `is_information_scarcity_pivot_ready`: `Info` finding + unverified primitive STILL allows E5-Meta!
+    let mut st_scarcity = CaseState::default();
+    st_scarcity.intents.insert(
+        "int-done".into(),
+        Intent {
+            id: "int-done".into(),
+            status: IntentStatus::Completed,
+            ..Intent::default()
+        },
+    );
+    let mk_finding = |id: &str, sev: SeverityCandidate, rev: u64| Finding {
+        id: id.into(),
+        title: format!("Finding {id}"),
+        class: FindingClass::WebApi,
+        severity_candidate: sev,
+        cwe: None,
+        target: origin.clone(),
+        summary: "obs".into(),
+        impact: "impact".into(),
+        remediation: None,
+        hypothesis_id: None,
+        granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: [art_1.clone()].into(),
+        verification: VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}/h/{id}"),
+            headers: Default::default(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some(format!("NEEDLE_{id}")),
+            expect_header_contains: None,
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: Default::default(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+        status: FindingStatus::Candidate,
+        proposed_by: "worker-1".into(),
+        proposed_at_revision: rev,
+        verifications: Vec::new(),
+        instances: Vec::new(),
+        signoff: None,
+        base_severity_candidate: None,
+    };
+    st_scarcity.findings.insert(
+        "f-info-1".into(),
+        mk_finding("f-info-1", SeverityCandidate::Info, 2),
+    );
+    st_scarcity.primitives.insert(
+        "auto-prim-anon".into(),
+        Primitive {
+            id: "auto-prim-anon".into(),
+            kind: "auth_session".into(),
+            target: origin.clone(),
+            summary: "unverified passive cookie".into(),
+            verified: false,
+            invalidated: false,
+            ..Primitive::default()
+        },
+    );
+    assert!(!has_actionable_breakthrough(&st_scarcity));
+    assert!(
+        is_information_scarcity_pivot_ready(&st_scarcity, &GraphCursors::default()),
+        "Info-only finding + unverified cookie must NOT block E5-Meta scarcity pivot!"
+    );
+    st_scarcity.findings.insert(
+        "f-high-1".into(),
+        mk_finding("f-high-1", SeverityCandidate::High, 3),
+    );
+    assert!(has_actionable_breakthrough(&st_scarcity));
+    assert!(!is_information_scarcity_pivot_ready(
+        &st_scarcity,
+        &GraphCursors::default()
+    ));
+
+    // E3 concurrency cap (`MAX_CONCURRENT_VERIFIERS == 4`):
+    let mut st_ver_cap = CaseState {
+        revision: 20,
+        ..CaseState::default()
+    };
+    for idx in 1..=7 {
+        let fid = format!("f-cap-{idx}");
+        st_ver_cap.findings.insert(
+            fid.clone(),
+            mk_finding(&fid, SeverityCandidate::Medium, 10 + idx),
+        );
+    }
+    let cur_ver = GraphCursors {
+        mission_started_rev: 5,
+        ..GraphCursors::default()
+    };
+    let batch_1 =
+        evaluate_e3_pending_verification(&st_ver_cap, true, &TopologyInflight::default(), &cur_ver);
+    assert_eq!(batch_1.len(), MAX_CONCURRENT_VERIFIERS);
+    let mut inflight_3 = TopologyInflight::default();
+    for k in ["f-cap-1", "f-cap-2", "f-cap-3"] {
+        inflight_3.active_verifiers.insert(k.into());
+    }
+    let batch_rem = evaluate_e3_pending_verification(&st_ver_cap, true, &inflight_3, &cur_ver);
+    assert_eq!(batch_rem.len(), 1);
+
+    // =========================================================================
+    // 4. End-to-End `complete_intent(outcome="escalate")` + `[LIVE SIBLING UPDATE]`
+    // =========================================================================
+    let esc_case_dir = temp.path().join("case-104-escalate");
+    let esc_store = CaseStore::new(&esc_case_dir);
+    esc_store
+        .open_case(
+            "case-104-escalate",
+            "Verify early Tier-1 -> Tier-2 escalation with LineageCapsule and live sibling auth delta",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (esc_tx, _) = broadcast::channel(128);
+    let esc_broker = RuntimeBroker::new(esc_store.clone(), ApprovalHub::new(), esc_tx).unwrap();
+
+    struct EscalateAndSiblingProvider {
+        origin: String,
+        broker: RuntimeBroker,
+        fast_turns: AtomicUsize,
+        strong_turns: AtomicUsize,
+        strong_saw_capsule: AtomicBool,
+        strong_saw_sibling_update: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for EscalateAndSiblingProvider {
+        fn provider_name(&self) -> &str {
+            "mock-104-tiered"
+        }
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            if !req.system.contains("Veteran Specialist") {
+                return Ok(LlmResponse {
+                    text: "ok".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if req.model == "mock-fast-tier1" {
+                let step = self.fast_turns.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "t1-probe".into(),
+                            name: "http_request".into(),
+                            arguments: json!({
+                                "method": "GET",
+                                "url": format!("{}/tier1-probe", self.origin)
+                            }),
+                        }],
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "t1-esc".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "outcome": "escalate",
+                            "summary": "Custom JWS request signature required on /v2/settle; escalating to Tier-2"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+
+            // Tier-2 `mock-strong-tier2` receives the escalated intent + Tier-1 LineageCapsule!
+            let step = self.strong_turns.fetch_add(1, Ordering::SeqCst);
+            if let Some(LlmMessage::User { content }) = req.messages.first()
+                && content.contains("[LINEAGE CAPSULE")
+                && content.contains("/tier1-probe")
+            {
+                self.strong_saw_capsule.store(true, Ordering::SeqCst);
+            }
+            if req.messages.iter().any(|m| {
+                matches!(
+                    m,
+                    LlmMessage::User { content }
+                        if content.contains("[LIVE SIBLING UPDATE]")
+                            && content.contains("sibling_admin")
+                )
+            }) {
+                self.strong_saw_sibling_update.store(true, Ordering::SeqCst);
+            }
+
+            if step == 0 {
+                // Simulate a sibling Worker (`worker-sibling-99`) unlocking an `auth_session` primitive mid-run!
+                let sib_exec = ToolExecutor::new(self.broker.clone(), McpRegistry::new());
+                let _ = sib_exec
+                    .execute(
+                        &ToolContext {
+                            actor: ActorRole::Worker,
+                            actor_id: "worker-sibling-99".into(),
+                            active_intent_id: None,
+                        },
+                        "save_auth_profile",
+                        json!({
+                            "role": "sibling_admin",
+                            "header_name": "Authorization",
+                            "header_value": "Bearer sib_tok_104",
+                            "origin": self.origin
+                        }),
+                    )
+                    .await;
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "t2-probe".into(),
+                        name: "http_request".into(),
+                        arguments: json!({
+                            "method": "GET",
+                            "url": format!("{}/tier2-verify", self.origin)
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if step == 1 {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "t2-done".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "outcome": "completed",
+                            "summary": "Verified signed /tier2-verify with sibling_admin session"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            Ok(LlmResponse {
+                text: "Completed Tier-2 verification.".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let tiered_prov = Arc::new(EscalateAndSiblingProvider {
+        origin: origin.clone(),
+        broker: esc_broker.clone(),
+        fast_turns: AtomicUsize::new(0),
+        strong_turns: AtomicUsize::new(0),
+        strong_saw_capsule: AtomicBool::new(false),
+        strong_saw_sibling_update: AtomicBool::new(false),
+    });
+    let mut cfg = MissionConfig::with_single_provider(
+        Arc::clone(&tiered_prov) as Arc<dyn LlmProvider>,
+        "mock-strong-tier2",
+    );
+    cfg.models = TieredModels {
+        strong_provider: Arc::clone(&tiered_prov) as Arc<dyn LlmProvider>,
+        strong_model: "mock-strong-tier2".into(),
+        fast_provider: Arc::clone(&tiered_prov) as Arc<dyn LlmProvider>,
+        fast_model: "mock-fast-tier1".into(),
+        verifier_model_label: Some("mock-strong-tier2".into()),
+    };
+    cfg.enable_swarm = true;
+    cfg.enable_strategist = false;
+    cfg.max_worker_turns_per_intent = 12;
+
+    let handle = MissionEngine::start(esc_broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+    let done = wait_until(Duration::from_secs(15), || {
+        esc_store
+            .read_arc()
+            .is_ok_and(|s| s.intents["int-seed-1"].status == IntentStatus::Completed)
+    })
+    .await;
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+    tgt_srv.abort();
+
+    assert!(done, "Escalated intent did not reach Completed!");
+    assert_eq!(
+        tiered_prov.fast_turns.load(Ordering::SeqCst),
+        2,
+        "Tier-1 fast_model must exit immediately after complete_intent(outcome='escalate') on Turn 2 instead of burning 12 turns!"
+    );
+    assert!(
+        tiered_prov.strong_saw_capsule.load(Ordering::SeqCst),
+        "Tier-2 strong_model must inherit Tier-1 LineageCapsule upon early escalation!"
+    );
+    assert!(
+        tiered_prov.strong_saw_sibling_update.load(Ordering::SeqCst),
+        "Active Worker must receive [LIVE SIBLING UPDATE] when a sibling unlocks a new auth_session!"
+    );
+    assert_eq!(
+        esc_store.read_arc().unwrap().intents["int-seed-1"].escalation_tier,
+        2
+    );
 }

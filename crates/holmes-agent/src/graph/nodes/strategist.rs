@@ -210,10 +210,30 @@ pub async fn execute_strategist_invocation(
         InFlightGuard::acquire(&strategist_inflight)
     };
     let broker = executor.broker().clone();
+    let recon_path = broker.store().directory().join("workspace/RECON_STATE.md");
+    if !*cancel_rx.borrow() {
+        let _ = executor.mcp().all_tools().await;
+    }
+    crate::loop_engine::yield_to_active_lead(&lead_inflight, &mut cancel_rx).await;
+    if *cancel_rx.borrow() {
+        let st = broker.store().read_arc().unwrap_or_default();
+        let recon_len = std::fs::metadata(&recon_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        return StrategistRunOutcome {
+            call_succeeded: false,
+            last_err: None,
+            post_rev: st.revision,
+            post_prim_count: active_primitive_count(&st),
+            post_op_msgs: operator_chat_cursor(&st),
+            post_cog_sig: strategist_cognitive_signature(&st),
+            post_recon_len: recon_len,
+        };
+    }
+
     let state = broker.store().read_arc().unwrap_or_default();
-    let cur_recon_len = broker
-        .fs_read("RECON_STATE.md", None, None)
-        .map(|s| s.len())
+    let cur_recon_len = std::fs::metadata(&recon_path)
+        .map(|m| m.len() as usize)
         .unwrap_or(0);
 
     let ctx = ToolContext {
@@ -223,7 +243,6 @@ pub async fn execute_strategist_invocation(
     };
     let strat_trace = TraceRecorder::new(broker.clone(), "strategist", ctx.actor_id.clone());
 
-    let _ = executor.mcp().all_tools().await;
     let phase_label = if metacognitive_pivot_streak.is_some() {
         format!("strategist_metacognitive_pivot_r{}", state.revision)
     } else {
@@ -312,9 +331,8 @@ pub async fn execute_strategist_invocation(
 
     let _ = TurnRunner::run(runner_cfg, &mut strat_messages, &mut cancel_rx, &mut hooks).await;
     let post_state = broker.store().read_arc().unwrap_or(state);
-    let post_recon_len = broker
-        .fs_read("RECON_STATE.md", None, None)
-        .map(|s| s.len())
+    let post_recon_len = std::fs::metadata(&recon_path)
+        .map(|m| m.len() as usize)
         .unwrap_or(cur_recon_len);
 
     StrategistRunOutcome {

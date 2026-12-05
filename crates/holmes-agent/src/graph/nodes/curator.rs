@@ -14,7 +14,6 @@ use super::lead::record_system_reply;
 use super::tier0::now_ms;
 use super::verifier::spawn_standalone_verifier;
 use crate::Result;
-use crate::context::clip_head_tail;
 use crate::engine::AblationSwitches;
 use crate::loop_engine::{
     AfterBatchAction, AfterToolAction, CURATOR_FAST_FALLBACK_MAX_WALL_SECS, LoopPhase, ModelRoute,
@@ -507,10 +506,13 @@ pub(crate) async fn run_curator_pass_scoped(
         );
     });
 
-    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new())
+    let base_exec = ToolExecutor::new(broker.clone(), McpRegistry::new())
         .with_ablation(ablation)
         .with_deferred_curator_reverify(true)
         .with_reactor_managed_verifiers(managed_by_reactor);
+    let frozen_evo = Arc::new(base_exec.effective_evolution_snapshot());
+    let curator_max_out = frozen_evo.tuning.max_tool_output_chars;
+    let executor = base_exec.with_evolution_snapshot(Some(frozen_evo));
     let _ = executor.mcp().all_tools().await;
     let ctx = ToolContext {
         actor: ActorRole::Curator,
@@ -521,7 +523,9 @@ pub(crate) async fn run_curator_pass_scoped(
     let recon_excerpt = broker
         .fs_read("RECON_STATE.md", None, None)
         .ok()
-        .map(|r| clip_head_tail(r.trim(), 3_500))
+        .map(|r| {
+            crate::context::compile_scoped_recon_excerpt(r.trim(), &state0.focus_targets, 3_500)
+        })
         .unwrap_or_default();
     let curator_system = build_curator_system_prompt();
     let focus_block = focus_instructions
@@ -619,7 +623,6 @@ pub(crate) async fn run_curator_pass_scoped(
                 model: model.clone(),
             },
         };
-        let curator_max_out = executor.effective_tuning().max_tool_output_chars;
         let mut batch_cancel_rx = cancel_rx.clone().unwrap_or_else(|| inert_rx.clone());
         let mut hooks = CuratorBatchHooks {
             broker: &broker,

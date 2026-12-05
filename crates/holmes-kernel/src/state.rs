@@ -1221,6 +1221,13 @@ impl CaseState {
                 let prim_kind = primitive.kind.clone();
                 let prim_summary = primitive.summary.clone();
                 let prim_target = primitive.target.clone();
+                let prim_tool = primitive.reusable_tool_id.clone();
+                let prim_short_arts: Vec<String> = primitive
+                    .artifact_hashes
+                    .iter()
+                    .take(3)
+                    .map(|h| h.chars().take(12).collect())
+                    .collect();
                 let mut stored = primitive.clone();
                 stored.recorded_at_revision = entry.revision;
                 if stored.invalidated {
@@ -1326,6 +1333,30 @@ impl CaseState {
                             .collect();
                         let chain_id = format!("int-autochain-{slug}-r{}", entry.revision);
                         if valid_id(&chain_id) && !self.intents.contains_key(&chain_id) {
+                            let tool_note = prim_tool
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .map(|t| format!(", tool='{t}'"))
+                                .unwrap_or_default();
+                            let art_note = if prim_short_arts.is_empty() {
+                                String::new()
+                            } else {
+                                let refs: Vec<String> = prim_short_arts
+                                    .iter()
+                                    .map(|h| format!("artifact:{h}"))
+                                    .collect();
+                                format!(", evidence=[{}]", refs.join(", "))
+                            };
+                            let prim_summary_clipped = clip_utf8_state(&prim_summary, 280);
+                            let gap_desc_clipped = clip_utf8_state(&gap.description, 320);
+                            let handoff_desc = clip_utf8_state(
+                                &format!(
+                                    "[Known Facts & Tool/Session] primitive='{prim_id}' ({prim_kind}{tool_note}{art_note}): {prim_summary_clipped} | [Single Mandate] Bridge gap '{}' ({}: {gap_desc_clipped}) via non-destructive validation | [Scope] {} | [Deliverable] Measured target artifact + propose_finding or falsified hypothesis",
+                                    gap.id, gap.required_capability, gap.target
+                                ),
+                                MAX_TEXT_BYTES,
+                            );
                             self.intents.insert(
                                 chain_id.clone(),
                                 Intent {
@@ -1334,15 +1365,7 @@ impl CaseState {
                                         "Chain '{}' -> bridge gap '{}' on {}",
                                         prim_id, gap.id, gap.target
                                     ),
-                                    description: format!(
-                                        "Reactive Graph Search unlocked gap '{}' ({}) via newly acquired primitive '{}' [{}]: {}. Re-probe and exploit `{}` with this capability and verify whether the target security invariant can be violated.",
-                                        gap.id,
-                                        gap.required_capability,
-                                        prim_id,
-                                        prim_kind,
-                                        prim_summary,
-                                        gap.target
-                                    ),
+                                    description: handoff_desc,
                                     kind: IntentKind::Chain,
                                     affinity: IntentAffinity::Stateless,
                                     target: Some(gap.target.clone()),
@@ -3726,20 +3749,8 @@ impl CaseState {
                 .target
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case(&de.target));
-            if same_target {
-                let fp_tokens: Vec<&str> = de
-                    .fingerprint
-                    .split([':', '/', '-', '_'])
-                    .filter(|tok| tok.len() >= 4)
-                    .collect();
-                if !fp_tokens.is_empty()
-                    && fp_tokens.iter().any(|tok| {
-                        let t_lc = tok.to_ascii_lowercase();
-                        title_lc.contains(&t_lc) || desc_lc.contains(&t_lc)
-                    })
-                {
-                    score -= 28;
-                }
+            if same_target && dead_end_matches_intent(&de.fingerprint, &title_lc, &desc_lc) {
+                score -= 28;
             }
         }
 
@@ -3879,6 +3890,91 @@ fn parse_focus_network_endpoint(raw: &str) -> Option<(String, Option<u16>, Optio
         ));
     }
     None
+}
+
+pub fn dead_end_matches_intent(fingerprint: &str, title_lc: &str, desc_lc: &str) -> bool {
+    let fp_lc = fingerprint.trim().to_ascii_lowercase();
+    if fp_lc.is_empty() {
+        return false;
+    }
+    if title_lc.contains(&fp_lc) || desc_lc.contains(&fp_lc) {
+        return true;
+    }
+
+    for raw_part in fp_lc.split([' ', '|', ';', ',', '?', '#', '(', ')', '[', ']', '\'', '"']) {
+        let without_origin = if let Some(rest) = raw_part
+            .strip_prefix("https://")
+            .or_else(|| raw_part.strip_prefix("http://"))
+        {
+            match rest.find('/') {
+                Some(idx) => &rest[idx..],
+                None => continue,
+            }
+        } else {
+            raw_part
+        };
+        for chunk in without_origin.split(':') {
+            let trimmed_path = chunk.trim_matches('/');
+            if trimmed_path.len() >= 7
+                && trimmed_path.contains('/')
+                && trimmed_path.split('/').all(|seg| !seg.is_empty())
+                && (title_lc.contains(trimmed_path) || desc_lc.contains(trimmed_path))
+            {
+                return true;
+            }
+        }
+    }
+
+    for tok in fp_lc.split([':', '/', '-', '_', '.', ' ']) {
+        if tok.len() < 6 {
+            continue;
+        }
+        if tok.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if matches!(
+            tok,
+            "users"
+                | "orders"
+                | "admin"
+                | "login"
+                | "logout"
+                | "signin"
+                | "signup"
+                | "account"
+                | "accounts"
+                | "profile"
+                | "profiles"
+                | "config"
+                | "status"
+                | "health"
+                | "public"
+                | "common"
+                | "search"
+                | "export"
+                | "import"
+                | "upload"
+                | "probed"
+                | "filtered"
+                | "timeout"
+                | "intent"
+                | "graphql"
+                | "tenant"
+                | "tenants"
+                | "member"
+                | "members"
+                | "system"
+                | "portal"
+                | "service"
+                | "gateway"
+        ) {
+            continue;
+        }
+        if title_lc.contains(tok) || desc_lc.contains(tok) {
+            return true;
+        }
+    }
+    false
 }
 
 fn clip_utf8_state(s: &str, max_bytes: usize) -> String {

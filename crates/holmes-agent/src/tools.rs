@@ -796,13 +796,13 @@ impl ToolExecutor {
             if matches!(role, ActorRole::Lead | ActorRole::Worker) {
                 defs.push(ToolDefinition {
                     name: "complete_intent".into(),
-                    description: "Finish or park an Intent with a 1-sentence `summary` and optional `artifact_hashes` (`outcome=\"parked\"` + `blocker_capability` wakes automatically once the prerequisite Primitive is recorded).".into(),
+                    description: "Finish, park, or escalate an Intent with a 1-sentence `summary` and optional `artifact_hashes` (`outcome=\"parked\"` + `blocker_capability` wakes automatically once the prerequisite Primitive is recorded; `outcome=\"escalate\"` hands an intricate target boundary such as custom signing, multi-layer parser differential, or complex state machine over to a Tier-2 `strong_model` specialist with a checkpoint summary).".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "intent_id": { "type": "string", "description": "Defaults to your active Intent ID if omitted" },
-                            "outcome": { "type": "string", "enum": ["completed", "parked", "dead_end"] },
-                            "summary": { "type": "string", "description": "1-sentence takeaway of discovered routes, behavior, or blocker" },
+                            "outcome": { "type": "string", "enum": ["completed", "parked", "dead_end", "escalate"] },
+                            "summary": { "type": "string", "description": "1-sentence takeaway of discovered routes, behavior, blocker, or Tier-2 handoff checkpoint" },
                             "blocker_capability": { "type": "string", "description": "Missing capability tag when outcome='parked' (e.g. 'auth_session', 'ssrf_pivot', 'request_signer')" },
                             "artifact_hashes": { "type": "array", "items": { "type": "string" } }
                         },
@@ -5059,6 +5059,23 @@ impl ToolExecutor {
                                         .to_ascii_lowercase()
                                 );
                                 cur_intent.fills_gap_ids.insert(gap_id);
+                            }
+                        }
+                        "escalate" => {
+                            let cp: String = summary.chars().take(420).collect();
+                            if cur_intent.escalation_tier < 2 {
+                                cur_intent.status = IntentStatus::Open;
+                                cur_intent.escalation_tier = 2;
+                                cur_intent.attempt_count =
+                                    cur_intent.attempt_count.saturating_add(1);
+                                cur_intent.outcome_summary =
+                                    Some(format!("[ESCALATED TO TIER-2] {cp}"));
+                            } else {
+                                cur_intent.status = IntentStatus::Exhausted;
+                                cur_intent.attempt_count =
+                                    cur_intent.attempt_count.saturating_add(1);
+                                cur_intent.outcome_summary =
+                                    Some(format!("[TIER-2 CHECKPOINT] {cp}"));
                             }
                         }
                         _ => {

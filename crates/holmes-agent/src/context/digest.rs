@@ -6,9 +6,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use holmes_kernel::{
-    CaseState, ChatRole, CrystallizedTool, DeadEnd, DiscoveredAsset, EndpointCoverageNode,
-    EndpointRoleOutcome, EvolutionSnapshot, Finding, FindingGranularity, FindingStatus,
-    HypothesisStatus, Intent, IntentStatus, Primitive, TargetSpec,
+    CaseState, ChatRole, CognitionNote, CrystallizedTool, DeadEnd, DiscoveredAsset,
+    EndpointCoverageNode, EndpointRoleOutcome, EvolutionSnapshot, Finding, FindingGranularity,
+    FindingStatus, Hypothesis, HypothesisStatus, Intent, IntentStatus, Primitive, TargetSpec,
 };
 use serde_json::json;
 
@@ -89,6 +89,8 @@ pub fn strategist_cognitive_signature(state: &CaseState) -> u64 {
     for (id, note) in &state.notes {
         id.hash(&mut h);
         std::mem::discriminant(&note.kind).hash(&mut h);
+        note.target.hash(&mut h);
+        note.content.hash(&mut h);
     }
     for (id, goal) in &state.goals {
         id.hash(&mut h);
@@ -101,10 +103,36 @@ pub fn strategist_cognitive_signature(state: &CaseState) -> u64 {
         .filter(|m| m.role == ChatRole::Operator)
         .count();
     op_chat_count.hash(&mut h);
-    state.product_models.len().hash(&mut h);
-    state.invariants.len().hash(&mut h);
-    state.hypotheses.len().hash(&mut h);
-    state.risk_coverage.len().hash(&mut h);
+    for (id, pm) in &state.product_models {
+        id.hash(&mut h);
+        if let Some(cur) = pm.current() {
+            cur.version.hash(&mut h);
+            cur.entries.len().hash(&mut h);
+        } else {
+            pm.current_version.hash(&mut h);
+        }
+    }
+    for (id, inv) in &state.invariants {
+        id.hash(&mut h);
+        if let Some(cur) = inv.current() {
+            cur.version.hash(&mut h);
+            cur.statement.hash(&mut h);
+        } else {
+            inv.current_version.hash(&mut h);
+        }
+    }
+    for (id, hyp) in &state.hypotheses {
+        id.hash(&mut h);
+        std::mem::discriminant(&hyp.status).hash(&mut h);
+        hyp.supporting_artifacts.len().hash(&mut h);
+        hyp.contrary_artifacts.len().hash(&mut h);
+        hyp.mechanism.hash(&mut h);
+    }
+    for (key, rc) in &state.risk_coverage {
+        key.hash(&mut h);
+        std::mem::discriminant(&rc.outcome).hash(&mut h);
+        rc.artifact_hashes.len().hash(&mut h);
+    }
     state.stale_references().len().hash(&mut h);
     state.deferred_directions.len().hash(&mut h);
     h.finish()
@@ -495,6 +523,84 @@ pub fn build_strategist_compact_digest(
             "open_hypotheses": state.hypotheses.values().filter(|h| matches!(h.status, HypothesisStatus::Open | HypothesisStatus::Active)).count(),
             "auth_roles_count": auth_roles_count,
         });
+
+        let mut active_hyps: Vec<&Hypothesis> = state
+            .hypotheses
+            .values()
+            .filter(|h| h.status != HypothesisStatus::DeadEnd)
+            .collect();
+        let hyp_status_rank = |s: HypothesisStatus| -> u8 {
+            match s {
+                HypothesisStatus::Supported => 0,
+                HypothesisStatus::Active => 1,
+                HypothesisStatus::Open => 2,
+                HypothesisStatus::Parked => 3,
+                HypothesisStatus::Refuted => 4,
+                HypothesisStatus::DeadEnd => 5,
+            }
+        };
+        active_hyps.sort_by(|a, b| {
+            hyp_status_rank(a.status)
+                .cmp(&hyp_status_rank(b.status))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let active_hypotheses: Vec<serde_json::Value> = active_hyps
+            .into_iter()
+            .take(12)
+            .map(|h| {
+                json!({
+                    "id": h.id,
+                    "target": h.target,
+                    "status": h.status,
+                    "title": preview_chars(&h.title, 96),
+                    "mechanism": preview_chars(&h.mechanism, 160),
+                    "supporting": h.supporting_artifacts.len(),
+                    "contrary": h.contrary_artifacts.len(),
+                })
+            })
+            .collect();
+        if !active_hypotheses.is_empty() {
+            digest["active_hypotheses"] = json!(active_hypotheses);
+        }
+
+        let mut sorted_notes: Vec<&CognitionNote> = state.notes.values().collect();
+        sorted_notes.sort_by(|a, b| {
+            b.recorded_at_revision
+                .cmp(&a.recorded_at_revision)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let recent_cognition_notes: Vec<serde_json::Value> = sorted_notes
+            .into_iter()
+            .take(10)
+            .map(|n| {
+                json!({
+                    "id": n.id,
+                    "kind": n.kind,
+                    "target": n.target,
+                    "content": preview_chars(&n.content, 160),
+                })
+            })
+            .collect();
+        if !recent_cognition_notes.is_empty() {
+            digest["recent_cognition_notes"] = json!(recent_cognition_notes);
+        }
+
+        let invariants: Vec<serde_json::Value> = state
+            .invariants
+            .values()
+            .filter_map(|v| v.current())
+            .take(8)
+            .map(|inv| {
+                json!({
+                    "id": inv.id,
+                    "target": inv.target,
+                    "statement": preview_chars(&inv.statement, 140),
+                })
+            })
+            .collect();
+        if !invariants.is_empty() {
+            digest["invariants"] = json!(invariants);
+        }
     }
     // Ablation baseline: the key is absent when the switch is off.
     if stall_guard {

@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use holmes_kernel::{
     CaseOperationalState, CaseState, Finding, FindingStatus, GapStatus, GoalStatus,
-    InstanceVerificationStatus, Intent, IntentKind, IntentStatus, TargetSpec, VerificationOutcome,
+    InstanceVerificationStatus, Intent, IntentKind, IntentStatus, SeverityCandidate,
+    VerificationOutcome,
 };
 
 use super::cursors::{GraphCursors, compute_lead_signatures};
@@ -19,6 +20,7 @@ use crate::context::{
 
 pub const MAX_AUTO_CURATOR_RUNS_PER_MISSION: usize = 6;
 pub const MAX_AUTO_REPAIRS_PER_FINDING: u8 = 2;
+pub const MAX_CONCURRENT_VERIFIERS: usize = 4;
 pub const LEAD_AUTO_WAKEUP_COOLDOWN: Duration = Duration::from_millis(1600);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -294,8 +296,8 @@ pub fn check_autonomous_lead_wakeup(
             "[AUTONOMOUS CHECKPOINT — NEW CAPABILITY OR FINDING]\n\
              Swarm workers finished the current wave and recorded new Primitives or Candidate Findings. \
              Review the `[LIVE ATTACK GRAPH WAR-BOARD]`, `RECON_STATE.md`, and `auth_profiles.json`: \
-             if multi-role credentials (`user_a`, `user_b`) are available, dispatch or run `auth_diff_probe` \
-             across discovered object/business APIs; otherwise synthesize follow-up `chain` intents or report verified results to the Operator."
+             if multi-role credentials (`user_a`, `user_b`) are available, dispatch high-priority `auth_diff_probe` or `chain` intents \
+             across discovered object and business APIs; otherwise synthesize follow-up `chain` intents or report verified results to the Operator."
                 .into(),
         );
     }
@@ -319,6 +321,71 @@ pub fn check_autonomous_lead_wakeup(
     None
 }
 
+fn insert_intent_covered_origins(raw_target: &str, out: &mut BTreeSet<String>) {
+    out.insert(raw_target.to_string());
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed != raw_target {
+        out.insert(trimmed.to_string());
+    }
+    if let Some(norm) = holmes_kernel::normalize_web_origin_url(trimmed) {
+        out.insert(norm);
+    }
+    out.extend(holmes_kernel::extract_target_web_origins(trimmed));
+
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let authority_end = trimmed
+            .find("://")
+            .map(|idx| idx + 3)
+            .and_then(|start| {
+                trimmed[start..]
+                    .find(['/', '?', '#'])
+                    .map(|rel| start + rel)
+            })
+            .unwrap_or(trimmed.len());
+        if let Some(norm) = holmes_kernel::normalize_web_origin_url(&trimmed[..authority_end]) {
+            out.insert(norm);
+        }
+    } else if !trimmed.contains(char::is_whitespace)
+        && !trimmed.contains('/')
+        && !trimmed.contains("://")
+    {
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some((ipv6_host, after)) = rest.split_once(']')
+                && let Some(port_s) = after.strip_prefix(':')
+            {
+                let scheme = match port_s {
+                    "443" => Some("https"),
+                    "80" => Some("http"),
+                    _ => None,
+                };
+                if let Some(sc) = scheme
+                    && let Some(norm) =
+                        holmes_kernel::normalize_web_origin_url(&format!("{sc}://[{ipv6_host}]"))
+                {
+                    out.insert(norm);
+                }
+            }
+        } else if let Some((h, port_s)) = trimmed.rsplit_once(':')
+            && !h.contains(':')
+            && !h.is_empty()
+        {
+            let scheme = match port_s {
+                "443" => Some("https"),
+                "80" => Some("http"),
+                _ => None,
+            };
+            if let Some(sc) = scheme
+                && let Some(norm) = holmes_kernel::normalize_web_origin_url(&format!("{sc}://{h}"))
+            {
+                out.insert(norm);
+            }
+        }
+    }
+}
+
 /// `E0 (OriginBaselineSeed)`: detects uncovered in-scope `WebOrigin`s or open queue ban/goal hygiene work.
 pub fn evaluate_e0_origin_baseline_seed(state: &CaseState) -> bool {
     if state.operational_state == CaseOperationalState::Stopped {
@@ -327,6 +394,7 @@ pub fn evaluate_e0_origin_baseline_seed(state: &CaseState) -> bool {
     let focus_set: BTreeSet<&str> = state.focus_targets.iter().map(String::as_str).collect();
     let has_focus_filter =
         !focus_set.is_empty() && state.targets.keys().any(|k| focus_set.contains(k.as_str()));
+    let mut candidate_origins: Vec<(&str, String)> = Vec::new();
     let mut seen_origins: BTreeSet<String> = BTreeSet::new();
     for (key, target) in &state.targets {
         if has_focus_filter && !focus_set.contains(key.as_str()) {
@@ -335,30 +403,23 @@ pub fn evaluate_e0_origin_baseline_seed(state: &CaseState) -> bool {
         let Some(norm_orig) = holmes_kernel::canonical_origin_dedup_key(target) else {
             continue;
         };
-        if !seen_origins.insert(norm_orig.clone()) {
-            continue;
+        if seen_origins.insert(norm_orig.clone()) {
+            candidate_origins.push((key.as_str(), norm_orig));
         }
-        let covered = state.intents.values().any(|i| {
-            i.target.as_deref() == Some(key.as_str())
-                || i.target.as_deref() == Some(norm_orig.as_str())
-                || i.target.as_deref().is_some_and(|t| {
-                    holmes_kernel::extract_target_web_origins(t).contains(&norm_orig)
-                        || holmes_kernel::canonical_origin_dedup_key(
-                            &TargetSpec::Organization {
-                                id: "probe".into(),
-                                name: t.trim().to_string(),
-                                aliases: Vec::new(),
-                                icp_or_asn: None,
-                                notes: None,
-                            }
-                            .normalize_user_input(),
-                        )
-                        .as_deref()
-                            == Some(norm_orig.as_str())
-                })
-        });
-        if !covered {
-            return true;
+    }
+    if !candidate_origins.is_empty() {
+        let mut covered_keys_and_origins: BTreeSet<String> = BTreeSet::new();
+        for i in state.intents.values() {
+            if let Some(t) = i.target.as_deref() {
+                insert_intent_covered_origins(t, &mut covered_keys_and_origins);
+            }
+        }
+        for (key, norm_orig) in &candidate_origins {
+            if !covered_keys_and_origins.contains(*key)
+                && !covered_keys_and_origins.contains(norm_orig.as_str())
+            {
+                return true;
+            }
         }
     }
     state.intents.values().any(|i| {
@@ -452,7 +513,8 @@ pub fn evaluate_e2_worker_intent_claim(
     chosen.map(|i| (i.clone(), state.revision))
 }
 
-/// `E3 (PendingVerification)`: detects findings and child instances needing clean-context replay.
+/// `E3 (PendingVerification)`: detects findings and child instances needing clean-context replay,
+/// bounded by `MAX_CONCURRENT_VERIFIERS` concurrent active verifier slots (`#104`).
 pub fn evaluate_e3_pending_verification(
     state: &CaseState,
     auto_verify_findings: bool,
@@ -462,7 +524,11 @@ pub fn evaluate_e3_pending_verification(
     if !auto_verify_findings || state.operational_state != CaseOperationalState::Active {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let available_slots = MAX_CONCURRENT_VERIFIERS.saturating_sub(inflight.active_verifiers.len());
+    if available_slots == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(available_slots);
     for f in state.findings.values() {
         let finding_eligible = f.proposed_at_revision > cursors.mission_started_rev
             || cursors.dispatched_verifier_specs.contains_key(&f.id)
@@ -476,6 +542,9 @@ pub fn evaluate_e3_pending_verification(
                 key: f.id.clone(),
                 spec_hash,
             });
+            if out.len() >= available_slots {
+                return out;
+            }
         }
         for (iid, spec_hash) in f.instances_needing_verification() {
             let key = format!("{}#{}", f.id, iid);
@@ -491,6 +560,9 @@ pub fn evaluate_e3_pending_verification(
                 && cursors.dispatched_verifier_specs.get(&key) != Some(&spec_hash)
             {
                 out.push(VerifierTarget { key, spec_hash });
+                if out.len() >= available_slots {
+                    return out;
+                }
             }
         }
     }
@@ -520,14 +592,29 @@ pub fn evaluate_e4_urgent_micro_curator(
     })
 }
 
+/// True when at least one non-rejected `Medium`/`High`/`Critical` Finding or at least one
+/// active verified `Primitive` exists on the Case blackboard (`#104`).
+pub fn has_actionable_breakthrough(state: &CaseState) -> bool {
+    state.findings.values().any(|f| {
+        f.status != FindingStatus::Rejected
+            && matches!(
+                f.severity_candidate,
+                SeverityCandidate::Critical | SeverityCandidate::High | SeverityCandidate::Medium
+            )
+    }) || state
+        .primitives
+        .values()
+        .any(|p| !p.invalidated && p.verified)
+}
+
 /// True when all active exploration/seed intents have finished (`active_or_claimed == 0`),
-/// zero Findings and zero active Primitives exist, no intents are guard-parked, and the
-/// Case has not yet used its once-per-cycle `E5-Meta` Metacognitive Breakthrough Pivot (`#102`).
+/// no actionable breakthrough (`Medium+` Finding or verified `Primitive`) exists yet, no intents
+/// are guard-parked, and the Case has not yet used its once-per-cycle `E5-Meta` Metacognitive
+/// Breakthrough Pivot (`#102`, `#104`).
 pub fn is_information_scarcity_pivot_ready(state: &CaseState, cursors: &GraphCursors) -> bool {
     if state.operational_state != CaseOperationalState::Active
         || cursors.metacognitive_pivot_used_in_cycle
-        || !state.findings.is_empty()
-        || active_primitive_count(state) > 0
+        || has_actionable_breakthrough(state)
         || state.intents.is_empty()
         || state
             .intents
@@ -563,6 +650,7 @@ pub fn evaluate_e5_strategist_schedule(
 ) -> Option<StrategistDecision> {
     if !enable_strategist
         || inflight.strategist_busy
+        || inflight.lead_busy
         || state.operational_state != CaseOperationalState::Active
     {
         return None;
