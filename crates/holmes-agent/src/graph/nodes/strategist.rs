@@ -14,9 +14,10 @@ use crate::context::{
 };
 use crate::engine::{AblationSwitches, MissionConfig};
 use crate::loop_engine::{
-    InFlightGuard, LoopPhase, ModelRoute, NoToolCallsDecision, OperationalGate, PhaseSpec,
-    PriorityLane, TokenEscalationPolicy, TurnHooks, TurnRunner, TurnRunnerConfig, TurnToolContext,
-    effective_strategist_max_wall, effective_stream_idle_timeout,
+    BeforeTurnContext, BeforeTurnFlow, InFlightGuard, LoopPhase, ModelRoute, NoToolCallsDecision,
+    OperationalGate, PhaseSpec, PriorityLane, TokenEscalationPolicy, TurnHooks, TurnRunner,
+    TurnRunnerConfig, TurnToolContext, effective_strategist_max_wall,
+    effective_stream_idle_timeout,
 };
 use crate::provider::{LlmMessage, LlmResponse, ToolCall, ToolChoicePolicy, ToolDefinition};
 use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor};
@@ -39,17 +40,44 @@ struct StrategistTurnHooks {
     ablation: AblationSwitches,
     fallback_state: Arc<CaseState>,
     turn_budget: usize,
-    is_metacognitive_pivot: bool,
+    metacognitive_pivot_streak: Option<usize>,
+    pivot_directive_pushed: bool,
     current_turn_index: usize,
     emitted_graph_mutation: bool,
     emitted_intent_commit: bool,
     commit_prompt_pushed: bool,
     call_succeeded: bool,
     last_err: Option<String>,
+    control_nonce: String,
 }
 
 #[async_trait]
 impl TurnHooks for StrategistTurnHooks {
+    fn on_control_nonce(&mut self, nonce: &str) {
+        self.control_nonce = nonce.to_string();
+    }
+
+    async fn before_turn(
+        &mut self,
+        bt: &mut BeforeTurnContext,
+        messages: &mut Vec<LlmMessage>,
+    ) -> BeforeTurnFlow {
+        if bt.phase == LoopPhase::Active
+            && bt.turn_index == 0
+            && !self.pivot_directive_pushed
+            && let Some(streak) = self.metacognitive_pivot_streak
+        {
+            self.pivot_directive_pushed = true;
+            if let Some(LlmMessage::User { content }) = messages.first_mut() {
+                content.push_str(&build_metacognitive_pivot_directive(
+                    &self.control_nonce,
+                    streak,
+                ));
+            }
+        }
+        BeforeTurnFlow::Continue
+    }
+
     async fn initial_tools(&mut self) -> Vec<ToolDefinition> {
         let cur_tools_state = self
             .broker
@@ -67,17 +95,24 @@ impl TurnHooks for StrategistTurnHooks {
     ) -> ToolChoicePolicy {
         self.current_turn_index = tctx.turn_index;
         let on_final_commit_turn = tctx.turn_index + 1 >= self.turn_budget;
-        let needs_commit_nudge = if self.is_metacognitive_pivot {
+        let is_pivot = self.metacognitive_pivot_streak.is_some();
+        let needs_commit_nudge = if is_pivot {
             !self.emitted_intent_commit
         } else {
             !self.emitted_graph_mutation
         };
         if on_final_commit_turn && needs_commit_nudge && !self.commit_prompt_pushed {
             self.commit_prompt_pushed = true;
-            let content = if self.is_metacognitive_pivot {
-                "[PLANNING COMMIT TURN — ZERO PROSE, READ TOOLS DISABLED] Immediately emit 1..=2 `escalation_tier=2` (`priority >= 360`) `deep_dive` or `chain` `upsert_intent` calls testing your unorthodox hypotheses, or output a 1-sentence status with 0 intents if genuinely every angle is exhausted.".into()
+            let content = if is_pivot {
+                format!(
+                    "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..=2 `escalation_tier=2` (`priority >= 360`) `deep_dive` or `chain` `upsert_intent` calls testing your lateral hypotheses, or return a 1-sentence status with 0 intents if all plausible angles are exhausted.",
+                    self.control_nonce
+                )
             } else {
-                "[PLANNING COMMIT TURN — ZERO PROSE, READ TOOLS DISABLED] Immediately emit 1..=3 concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or output a 1-sentence status if zero changes are needed.".into()
+                format!(
+                    "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..=3 concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or return a 1-sentence status if no changes are needed.",
+                    self.control_nonce
+                )
             };
             messages.push(LlmMessage::User { content });
         }
@@ -137,22 +172,22 @@ impl TurnHooks for StrategistTurnHooks {
     }
 }
 
-fn build_metacognitive_pivot_directive(streak: usize) -> String {
+fn build_metacognitive_pivot_directive(nonce: &str, streak: usize) -> String {
     let trigger_summary = if streak > 0 {
         format!(
-            "Trigger: The last {streak} settled Swarm Worker attempts made real HTTP probes yet yielded ZERO new endpoints, primitives, or findings (`StallGuard` pre-trip intervention)."
+            "Trigger: The last {streak} settled Swarm Worker attempts made real HTTP probes yet yielded 0 new endpoints, primitives, or findings (`StallGuard` pre-trip intervention)."
         )
     } else {
-        "Trigger: All active seed/exploration Intents have finished (`active_or_claimed == 0`) with ZERO Findings and ZERO active Primitives (Information-Scarcity breakthrough intervention).".to_string()
+        "Trigger: All active seed/exploration Intents have finished (`active_or_claimed == 0`) with 0 Findings and 0 active Primitives (Information-Scarcity breakthrough intervention).".to_string()
     };
     format!(
-        "\n\n[METACOGNITIVE BREAKTHROUGH PIVOT — MANDATORY ASSUMPTION AUDIT & UNORTHODOX HYPOTHESIS GENERATION]\n\
+        "\n\n[HOLMES-CTRL:{nonce}] [METACOGNITIVE BREAKTHROUGH PIVOT — assumption audit & lateral hypothesis synthesis]\n\
          {trigger_summary}\n\
          Routine surface repetition has hit diminishing returns. Before `StallGuard` parks the queue, execute a disciplined 4-step lateral pivot across up to 3 turns:\n\
-         1. **Mandatory Assumption Audit (`record_cognition_note`)**: Call `record_cognition_note(kind=\"strategy\", ...)` naming the exact implicit assumptions prior attempts made about protocol framing, reverse-proxy/gateway path normalization, Content-Type/serializer binding, auth/session boundary, or unexplored secondary assets.\n\
-         2. **Clean-Room Public Mechanics Lookup (`web_search`, optional)**: If fingerprinted frameworks, gateways, proxies, or error signatures exist, optionally query public parser/routing quirks or advisories via `web_search` / `web_fetch` (STRICT RED LINE: public product/framework terms ONLY — zero Case target domains, IPs, org/program names, or credentials).\n\
-         3. **Unorthodox Lateral Hypotheses (`upsert_hypothesis`)**: Formulate `1..=2` non-obvious `upsert_hypothesis` entries with concrete falsification criteria — e.g. gateway-vs-backend parser differentials (`;`, `%2f`, hop-by-hop headers, Content-Type switching), async/webhook/export secondary execution contexts, state-machine step inversions, client-side path traversal (CSPT) / cache-key seams, or vertical primitive chains.\n\
-         4. **High-Tier Breakthrough Dispatch (`upsert_intent`)**: Dispatch `1..=2` surgical `deep_dive` or `chain` intents with `escalation_tier = 2` (`strong_model`) and `priority >= 360` carrying a crisp 4-part Handoff Packet (`[Known Facts] | [Single Mandate & Do-Not-Repeat] | [Scope] | [Deliverable]`) — OR emit `0` new intents if genuinely every plausible technical angle on the authorized scope is exhausted."
+         1. **Assumption Audit (`record_cognition_note`)**: Call `record_cognition_note(kind=\"strategy\", ...)` naming the implicit assumptions prior attempts made about protocol framing, reverse-proxy/gateway path normalization, Content-Type/serializer binding, auth/session boundary, or unexplored secondary assets.\n\
+         2. **Clean-Room Public Mechanics Lookup (`web_search`, optional)**: If fingerprinted frameworks, gateways, proxies, or error signatures exist, optionally query public parser/routing quirks or advisories via `web_search` / `web_fetch` (RED LINE: public product/framework terms only — never include Case target domains, IPs, org/program names, or credentials).\n\
+         3. **Lateral Hypotheses (`upsert_hypothesis`)**: Formulate `1..=2` non-obvious `upsert_hypothesis` entries with concrete falsification criteria — e.g. gateway-vs-backend parser differentials (`;`, `%2f`, hop-by-hop headers, Content-Type switching), async/webhook/export secondary execution contexts, state-machine step inversions, client-side path traversal (CSPT) / cache-key seams, or vertical primitive chains.\n\
+         4. **High-Tier Breakthrough Dispatch (`upsert_intent`)**: Dispatch `1..=2` surgical `deep_dive` or `chain` intents with `escalation_tier = 2` (`strong_model`) and `priority >= 360` carrying a crisp 4-part Handoff Packet (`[Known Facts] | [Single Mandate & Do-Not-Repeat] | [Scope] | [Deliverable]`) — or emit `0` new intents if all plausible technical angles on the authorized scope are exhausted."
     )
 }
 
@@ -218,11 +253,6 @@ pub async fn execute_strategist_invocation(
         config.ablation,
         config.system_prompt_appendix.as_deref(),
     );
-    if let Some(streak) = metacognitive_pivot_streak
-        && let Some(LlmMessage::User { content }) = strat_messages.first_mut()
-    {
-        content.push_str(&build_metacognitive_pivot_directive(streak));
-    }
     let turn_budget = if metacognitive_pivot_streak.is_some() {
         3
     } else {
@@ -240,13 +270,15 @@ pub async fn execute_strategist_invocation(
         ablation: config.ablation,
         fallback_state: Arc::clone(&state),
         turn_budget,
-        is_metacognitive_pivot: metacognitive_pivot_streak.is_some(),
+        metacognitive_pivot_streak,
+        pivot_directive_pushed: false,
         current_turn_index: 0,
         emitted_graph_mutation: false,
         emitted_intent_commit: false,
         commit_prompt_pushed: false,
         call_succeeded: false,
         last_err: None,
+        control_nonce: String::new(),
     };
     let runner_cfg = TurnRunnerConfig {
         broker: broker.clone(),

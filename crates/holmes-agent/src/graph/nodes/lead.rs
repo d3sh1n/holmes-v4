@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::curator::try_claim_curator_job;
 use super::tier0::now_ms;
-use crate::context::load_shared_workspace_snapshot;
+use crate::context::{build_lead_incremental_delta_snapshot, load_shared_workspace_snapshot};
 use crate::engine::MissionConfig;
 use crate::graph::reactor::GraphCommand;
 use crate::loop_engine::{
@@ -141,6 +141,8 @@ pub struct LeadSession {
     pub history: Vec<LlmMessage>,
     pub system: String,
     pub last_injected_recon: String,
+    pub last_injected_revision: u64,
+    pub last_injected_recon_len: usize,
     pub has_engaged: bool,
     pub paused_inbox: Vec<String>,
     pub chat_rx: mpsc::Receiver<String>,
@@ -203,6 +205,8 @@ impl LeadSession {
             history,
             system,
             last_injected_recon: String::new(),
+            last_injected_revision: 0,
+            last_injected_recon_len: 0,
             has_engaged,
             paused_inbox: Vec::new(),
             chat_rx,
@@ -229,15 +233,22 @@ struct LeadTurnHooks<'a> {
     chat_rx: &'a mut mpsc::Receiver<String>,
     paused_inbox: &'a mut Vec<String>,
     last_injected_recon: &'a mut String,
+    last_injected_revision: &'a mut u64,
+    last_injected_recon_len: &'a mut usize,
     is_periodic_sitrep_turn: bool,
     reset_auto_wakeups: bool,
     absorbed_chat_guards: Vec<InFlightGuard>,
     lead_replied_or_aborted: bool,
     settled_with_summary: bool,
+    control_nonce: String,
 }
 
 #[async_trait]
 impl TurnHooks for LeadTurnHooks<'_> {
+    fn on_control_nonce(&mut self, nonce: &str) {
+        self.control_nonce = nonce.to_string();
+    }
+
     async fn before_turn(
         &mut self,
         bt: &mut BeforeTurnContext,
@@ -281,6 +292,14 @@ impl TurnHooks for LeadTurnHooks<'_> {
         let compact = serde_json::to_string(&bb).unwrap_or_default();
         let shared_recon = load_shared_workspace_snapshot(self.broker);
         *self.last_injected_recon = shared_recon.clone();
+        if let Ok(st) = self.broker.store().read_arc() {
+            *self.last_injected_revision = st.revision;
+        }
+        *self.last_injected_recon_len = self
+            .broker
+            .fs_read("RECON_STATE.md", None, None)
+            .map(|s| s.len())
+            .unwrap_or(0);
         Some(CompactionSnapshot {
             anchor_json: anchor,
             state_digest_json: compact,
@@ -490,7 +509,10 @@ impl TurnHooks for LeadTurnHooks<'_> {
             return false;
         }
         messages.push(LlmMessage::User {
-            content: "[SUPERVISOR MANDATORY SETTLEMENT — ALL TOOLS DISABLED] 本轮编排步数已达上限。请立即直接用简明中文向操作员汇报：(1) 当前关键进展与已确认发现；(2) 已为你置顶派发给后台 Swarm Worker 接力执行的任务清单；(3) `### 被搁置方向`（列出当前被降级、暂缓或停摆的测试方向及原因，若无则明确写无）。".into(),
+            content: format!(
+                "[HOLMES-CTRL:{}] [SUPERVISOR MANDATORY SETTLEMENT] 本轮编排步数已达上限，工具调用已收起。请直接用简明中文向操作员汇报：(1) 当前关键进展与已确认发现；(2) 已置顶派发给后台 Swarm Worker 接力执行的任务清单；(3) `### 被搁置方向`（列出当前被降级、暂缓或停摆的测试方向及原因，若无则明确写无）。",
+                self.control_nonce
+            ),
         });
         true
     }
@@ -567,12 +589,40 @@ pub async fn execute_lead_invocation(
 
     crate::tools::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
 
-    let recon_now = load_shared_workspace_snapshot(&broker);
-    let turn_msg = if !recon_now.is_empty() && recon_now != session.last_injected_recon {
-        session.last_injected_recon = recon_now.clone();
-        format!("{incoming}\n\n[SHARED WORKSPACE SNAPSHOT]\n{recon_now}")
+    let mut injected_initial_snapshot = false;
+    let turn_msg = if session.last_injected_revision == 0 {
+        let recon_now = load_shared_workspace_snapshot(&broker);
+        let cur_rev = broker.store().read_arc().map(|s| s.revision).unwrap_or(0);
+        let cur_recon_len = broker
+            .fs_read("RECON_STATE.md", None, None)
+            .map(|s| s.len())
+            .unwrap_or(0);
+        session.last_injected_revision = cur_rev;
+        session.last_injected_recon_len = cur_recon_len;
+        if !recon_now.is_empty() {
+            injected_initial_snapshot = true;
+            session.last_injected_recon = recon_now.clone();
+            format!("{incoming}\n\n[SHARED WORKSPACE SNAPSHOT]\n{recon_now}")
+        } else {
+            incoming
+        }
     } else {
-        incoming
+        let prev_rev = session.last_injected_revision;
+        if let Some((new_rev, new_len, delta)) = build_lead_incremental_delta_snapshot(
+            &broker,
+            prev_rev,
+            session.last_injected_recon_len,
+        ) {
+            session.last_injected_revision = new_rev;
+            session.last_injected_recon_len = new_len;
+            if !delta.trim().is_empty() {
+                format!("{incoming}\n\n[WORKSPACE DELTA SINCE r{prev_rev}]\n{delta}")
+            } else {
+                incoming
+            }
+        } else {
+            incoming
+        }
     };
     session.history.push(LlmMessage::User { content: turn_msg });
 
@@ -624,11 +674,14 @@ pub async fn execute_lead_invocation(
         chat_rx: &mut session.chat_rx,
         paused_inbox: &mut session.paused_inbox,
         last_injected_recon: &mut session.last_injected_recon,
+        last_injected_revision: &mut session.last_injected_revision,
+        last_injected_recon_len: &mut session.last_injected_recon_len,
         is_periodic_sitrep_turn,
         reset_auto_wakeups,
         absorbed_chat_guards: Vec::new(),
         lead_replied_or_aborted: false,
         settled_with_summary: false,
+        control_nonce: String::new(),
     };
     let runner_cfg = TurnRunnerConfig {
         broker: broker.clone(),
@@ -684,6 +737,14 @@ pub async fn execute_lead_invocation(
     }
     let final_reset = hooks.reset_auto_wakeups;
     drop(hooks);
+    if injected_initial_snapshot && session.last_injected_revision == 0 {
+        session.last_injected_revision = broker
+            .store()
+            .read_arc()
+            .map(|s| s.revision)
+            .unwrap_or(1)
+            .max(1);
+    }
 
     LeadRunOutcome {
         session,

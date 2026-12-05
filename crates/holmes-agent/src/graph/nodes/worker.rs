@@ -58,10 +58,15 @@ struct WorkerTurnHooks<'a> {
     attempt_trace: crate::lineage::AttemptTrace,
     attempt_stall: crate::stall_guard::AttemptStall,
     stall_break: Option<String>,
+    control_nonce: String,
 }
 
 #[async_trait]
 impl TurnHooks for WorkerTurnHooks<'_> {
+    fn on_control_nonce(&mut self, nonce: &str) {
+        self.control_nonce = nonce.to_string();
+    }
+
     async fn before_turn(
         &mut self,
         bt: &mut BeforeTurnContext,
@@ -118,7 +123,10 @@ impl TurnHooks for WorkerTurnHooks<'_> {
             && tctx.turn_index + 2 == tctx.turn_budget
         {
             messages.push(LlmMessage::User {
-                content: "[SYSTEM WRAP-UP NOTICE: 2 turns remaining in this intent budget] Stop starting new broad scans. Immediately call `propose_finding` for EVERY reproducible security defect discovered so far (including Medium/Low config or info leaks, hardcoded JS keys, auth/enumeration/session flaws, CORS/redirect, or logic bugs), append concise takeaway bullets to `RECON_STATE.md`, and close with `complete_intent`.".into(),
+                content: format!(
+                    "[HOLMES-CTRL:{}] [SYSTEM WRAP-UP NOTICE: 2 turns remaining in this intent budget] Consolidate current findings via `propose_finding` (including reproducible Critical/High/Medium/Low/Info issues), append concise takeaways to `RECON_STATE.md`, and close with `complete_intent`.",
+                    self.control_nonce
+                ),
             });
         }
         ToolChoicePolicy::Auto
@@ -298,19 +306,20 @@ impl TurnHooks for WorkerTurnHooks<'_> {
         {
             return false;
         }
+        let stall_prefix = self
+            .stall_break
+            .as_deref()
+            .map(|reason| format!("[STALLGUARD] Probing was stopped early: {reason}\n"))
+            .unwrap_or_default();
         messages.push(LlmMessage::User {
             content: format!(
-                "{}[MANDATORY SETTLEMENT PHASE — PROBE BUDGET REACHED, ALL EXECUTION & NETWORK TOOLS PHYSICALLY DISABLED]\n\
-                      Stop probing immediately. Only settlement write-back tools are permitted (`propose_finding`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `record_risk_coverage`, `fs_write`, `fs_read`, `complete_intent`); all execution and network tools will be rejected.\n\
-                      Persist all results already identified in this run:\n\
-                      1. Call `propose_finding` for EVERY confirmed reproducible vulnerability (Critical/High/Medium/Low/Info) not yet logged.\n\
-                      2. Call `discover_asset` / `record_primitive` for newly verified assets or capabilities.\n\
-                      3. Append concise `[OBSERVED]` / `[INFERRED]` / `[LEAD-FOR-PLANNER]` takeaways to `RECON_STATE.md` (`mode=\"append\"`).\n\
-                      4. Only call `complete_intent` if this intent's verification is genuinely 100% finished; otherwise output a 1-sentence checkpoint summary of what was covered and what remains.",
-                self.stall_break
-                    .as_deref()
-                    .map(|reason| format!("[STALLGUARD] Probing was stopped early: {reason}\n"))
-                    .unwrap_or_default()
+                "[HOLMES-CTRL:{}] {}[MANDATORY SETTLEMENT PHASE — execution and network tools disabled]\n\
+                 Active probing has ended for this attempt. Use the settlement write-back tools (`propose_finding`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `record_risk_coverage`, `fs_write`, `fs_read`, `complete_intent`) to persist verified results:\n\
+                 1. Call `propose_finding` for each reproducible security defect confirmed so far that is not yet logged.\n\
+                 2. Call `discover_asset` or `record_primitive` for newly verified assets or capabilities.\n\
+                 3. Append concise `[OBSERVED]`, `[INFERRED]`, or `[LEAD-FOR-PLANNER]` takeaways to `RECON_STATE.md` (`mode=\"append\"`).\n\
+                 4. Call `complete_intent` if verification for this intent is finished; otherwise return a 1-sentence checkpoint summary of coverage and remaining work.",
+                self.control_nonce, stall_prefix
             ),
         });
         true
@@ -420,6 +429,7 @@ pub async fn execute_worker_attempt(
         attempt_trace: crate::lineage::AttemptTrace::start(now_ms()),
         attempt_stall: crate::stall_guard::AttemptStall::default(),
         stall_break: None,
+        control_nonce: String::new(),
     };
     let runner_cfg = TurnRunnerConfig {
         broker: broker.clone(),

@@ -1,8 +1,11 @@
 //! Sliding-window conversation compaction, tool output folding, and shared
 //! workspace / `AssetProgram` snapshot loaders (`#101`).
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use holmes_kernel::{
-    ActorRole, AssetProgramStore, CaseState, EstateNodeKind, EstateScopeFilter, TargetSpec,
+    ActorRole, AssetProgramStore, CaseState, EstateNodeKind, EstateScopeFilter, Finding, TargetSpec,
 };
 use holmes_runtime::RuntimeBroker;
 
@@ -35,22 +38,183 @@ pub fn estimate_history_chars(messages: &[LlmMessage]) -> usize {
         .sum()
 }
 
+fn char_slice(s: &str, start_char: usize, end_char: usize) -> &str {
+    if start_char >= end_char {
+        return "";
+    }
+    let mut start_byte = s.len();
+    let mut end_byte = s.len();
+    for (ch_idx, (byte_idx, _)) in s.char_indices().enumerate() {
+        if ch_idx == start_char {
+            start_byte = byte_idx;
+        }
+        if ch_idx == end_char {
+            end_byte = byte_idx;
+            break;
+        }
+    }
+    if start_byte > end_byte {
+        return "";
+    }
+    &s[start_byte..end_byte]
+}
+
+const MIDDLE_PROTOCOL_ANCHORS: &[&str] = &[
+    "set-cookie:",
+    "location:",
+    "www-authenticate:",
+    "access-control-allow-",
+    "x-powered-by:",
+    "<form",
+    "<input",
+    "<script src=",
+    "/api/",
+    "/v1/",
+    "/v2/",
+    "/graphql",
+    "/admin",
+    "/internal",
+    "exception",
+    "traceback",
+    "syntax error",
+    "sqlstate",
+    "\"errors\":[",
+    "\"stack\":",
+];
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_repetitive_filler_run(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 24 {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let total = 1 + chars.clone().count();
+    let same = 1 + chars.filter(|c| *c == first).count();
+    same * 10 >= total * 9
+}
+
+fn extract_middle_protocol_signals(middle: &str, max_signal_chars: usize) -> Option<String> {
+    if max_signal_chars < 48 || middle.is_empty() {
+        return None;
+    }
+    let middle_lower = middle.to_ascii_lowercase();
+    if !MIDDLE_PROTOCOL_ANCHORS
+        .iter()
+        .any(|anchor| middle_lower.contains(anchor))
+    {
+        return None;
+    }
+
+    let header = "\n[EXTRACTED MIDDLE SIGNALS]";
+    let mut out = String::from(header);
+    let mut used_chars = out.chars().count();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut bullets = 0usize;
+
+    for raw_line in middle.split(['\n', '\r']) {
+        for seg in raw_line.split("\\n") {
+            if bullets >= 8 || used_chars + 8 >= max_signal_chars {
+                break;
+            }
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let seg_lower = trimmed.to_ascii_lowercase();
+            let seg_chars = trimmed.chars().count();
+            if seg_chars <= 160 {
+                let matched = MIDDLE_PROTOCOL_ANCHORS
+                    .iter()
+                    .any(|anchor| seg_lower.contains(anchor));
+                if !matched || is_repetitive_filler_run(trimmed) {
+                    continue;
+                }
+                let clean = collapse_ws(trimmed);
+                if clean.is_empty() {
+                    continue;
+                }
+                let dedup_key = clean.to_ascii_lowercase();
+                if !seen.insert(dedup_key) {
+                    continue;
+                }
+                let bullet = format!("\n- {clean}");
+                let b_chars = bullet.chars().count();
+                if used_chars + b_chars <= max_signal_chars {
+                    out.push_str(&bullet);
+                    used_chars += b_chars;
+                    bullets += 1;
+                }
+            } else {
+                // Scan long single-line JSON/HTML segments for distinct anchor windows.
+                let mut byte_cursor = 0usize;
+                while byte_cursor < seg_lower.len()
+                    && bullets < 8
+                    && used_chars + 8 < max_signal_chars
+                {
+                    let sub_lower = &seg_lower[byte_cursor..];
+                    let earliest = MIDDLE_PROTOCOL_ANCHORS
+                        .iter()
+                        .filter_map(|a| sub_lower.find(a).map(|pos| (pos, a.len())))
+                        .min_by_key(|(pos, _)| *pos);
+                    let Some((rel_pos, anchor_len)) = earliest else {
+                        break;
+                    };
+                    let hit_byte = byte_cursor + rel_pos;
+                    let hit_char_idx = trimmed
+                        .char_indices()
+                        .position(|(b, _)| b >= hit_byte)
+                        .unwrap_or(0);
+                    let win_start = hit_char_idx.saturating_sub(20);
+                    let win_end = (hit_char_idx + 110).min(seg_chars);
+                    let snippet_raw = char_slice(trimmed, win_start, win_end).trim();
+                    let clean = collapse_ws(snippet_raw);
+                    if !clean.is_empty() && !is_repetitive_filler_run(&clean) {
+                        let dedup_key = clean.to_ascii_lowercase();
+                        if seen.insert(dedup_key) {
+                            let max_item_chars = max_signal_chars.saturating_sub(used_chars + 4);
+                            let clipped_item: String = clean.chars().take(max_item_chars).collect();
+                            if clipped_item.chars().count() >= 6 {
+                                let bullet = format!("\n- {clipped_item}");
+                                let b_chars = bullet.chars().count();
+                                if used_chars + b_chars <= max_signal_chars {
+                                    out.push_str(&bullet);
+                                    used_chars += b_chars;
+                                    bullets += 1;
+                                }
+                            }
+                        }
+                    }
+                    let next_char = (hit_char_idx + anchor_len.max(48)).min(seg_chars);
+                    let next_byte = trimmed
+                        .char_indices()
+                        .nth(next_char)
+                        .map_or(seg_lower.len(), |(b, _)| b);
+                    byte_cursor = next_byte.max(hit_byte + anchor_len);
+                }
+            }
+        }
+    }
+
+    (bullets > 0).then_some(out)
+}
+
 /// Fold oversized tool outputs before appending them to LLM context, preserving
-/// head + tail excerpts and any captured `artifact_hash` so agents can inspect
-/// full outputs on demand without blowing the context window.
+/// head + tail excerpts, middle protocol/security signals, and any captured `artifact_hash`
+/// so agents can inspect full outputs on demand without blowing the context window.
 pub fn fold_tool_output(content: &str, max_chars: usize) -> String {
     let total_chars = content.chars().count();
     if total_chars <= max_chars || max_chars < 256 {
         return content.to_string();
     }
-    let head_len = ((max_chars * 7) / 12).max(64);
+    let base_head_len = ((max_chars * 7) / 12).max(64);
     let tail_len = ((max_chars * 3) / 12).max(32);
-    let head: String = content.chars().take(head_len).collect();
-    let tail: String = content
-        .chars()
-        .skip(total_chars.saturating_sub(tail_len))
-        .collect();
-    let omitted = total_chars.saturating_sub(head_len + tail_len);
     let artifact_hint = extract_artifact_hash(content)
         .map(|h| {
             format!(
@@ -58,9 +222,35 @@ pub fn fold_tool_output(content: &str, max_chars: usize) -> String {
             )
         })
         .unwrap_or_default();
-    format!(
-        "{head}\n\n... [TRUNCATED {omitted} chars of tool output to stay within context budget{artifact_hint}] ...\n\n{tail}"
-    )
+
+    let middle_end = total_chars.saturating_sub(tail_len);
+    let middle = char_slice(content, base_head_len, middle_end);
+    let max_signal_chars = if max_chars >= 1_200 {
+        (max_chars / 6).min(600)
+    } else {
+        0
+    };
+    let tail = char_slice(content, middle_end, total_chars);
+
+    if let Some(signal_section) = extract_middle_protocol_signals(middle, max_signal_chars) {
+        let sig_chars = signal_section.chars().count();
+        let mut head_len = base_head_len.saturating_sub(sig_chars).max(64);
+        let non_head_budget = tail_len + artifact_hint.chars().count() + sig_chars + 98;
+        if head_len + non_head_budget >= max_chars {
+            head_len = max_chars.saturating_sub(non_head_budget + 1).max(64);
+        }
+        let head = char_slice(content, 0, head_len);
+        let omitted = total_chars.saturating_sub(head_len + tail_len);
+        format!(
+            "{head}\n\n... [TRUNCATED {omitted} chars of tool output to stay within context budget{artifact_hint}{signal_section}] ...\n\n{tail}"
+        )
+    } else {
+        let head = char_slice(content, 0, base_head_len);
+        let omitted = total_chars.saturating_sub(base_head_len + tail_len);
+        format!(
+            "{head}\n\n... [TRUNCATED {omitted} chars of tool output to stay within context budget{artifact_hint}] ...\n\n{tail}"
+        )
+    }
 }
 
 /// Sliding-window context compaction that preserves the recent message tail cleanly
@@ -121,6 +311,296 @@ pub fn clip_head_tail(text: &str, max_chars: usize) -> String {
     let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
     let omitted = total.saturating_sub(head_len + tail_len);
     format!("{head}\n... [+{omitted} chars omitted] ...\n{tail}")
+}
+
+fn extract_focus_host_needles(focus_seeds: &[String]) -> Vec<String> {
+    let mut needles: Vec<String> = Vec::new();
+    let mut push_needle = |cand: &str| {
+        let c = cand
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_start_matches("*.")
+            .trim_end_matches(['/', '.'])
+            .to_ascii_lowercase();
+        if c.len() >= 2 && c != "*" && !needles.iter().any(|existing| existing == &c) {
+            needles.push(c);
+        }
+    };
+
+    for raw in focus_seeds {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower == "*" {
+            continue;
+        }
+        let stripped = lower
+            .strip_prefix("web_origin:")
+            .or_else(|| lower.strip_prefix("domain:"))
+            .or_else(|| lower.strip_prefix("host_port:"))
+            .unwrap_or(lower.as_str())
+            .trim()
+            .trim_start_matches("*.");
+        if stripped.is_empty() || stripped == "*" {
+            continue;
+        }
+        if stripped.starts_with("http://") || stripped.starts_with("https://") {
+            if let Ok(u) = url::Url::parse(stripped) {
+                if let Some(h) = u.host_str() {
+                    push_needle(h);
+                    if let Some(port) = u.port() {
+                        let clean_h = h.trim_matches(['[', ']']);
+                        push_needle(&format!("{clean_h}:{port}"));
+                    }
+                }
+            } else if let Some(after_scheme) = stripped.split("://").nth(1) {
+                let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+                push_needle(authority);
+                if let Some((h, _)) = authority.split_once(':') {
+                    push_needle(h);
+                }
+            }
+        } else {
+            let authority = stripped.split('/').next().unwrap_or(stripped);
+            push_needle(authority);
+            if authority.matches(':').count() == 1
+                && let Some((h, _)) = authority.split_once(':')
+            {
+                push_needle(h);
+            }
+        }
+    }
+    needles
+}
+
+/// Section- and Origin-aware recon excerpt compiler (`#103`).
+///
+/// Preserves Markdown section headings, `[LEAD-FOR-PLANNER]` / `[VULN]` / `[LEAK]` /
+/// `[OBSERVED]` markers, credential/auth lines anywhere in `raw` (including the middle),
+/// target-scoped lines matching `focus_seeds` (`±1` line of context), and recent tail +
+/// initial header lines within `max_chars`.
+pub fn compile_scoped_recon_excerpt(raw: &str, focus_seeds: &[String], max_chars: usize) -> String {
+    let total_chars = raw.chars().count();
+    if total_chars <= max_chars || max_chars < 256 {
+        return raw.to_string();
+    }
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let n = raw_lines.len();
+    if n <= 1 {
+        return clip_head_tail(raw, max_chars);
+    }
+
+    let needles = extract_focus_host_needles(focus_seeds);
+    let per_line_cap = (max_chars / 2).max(160);
+    let lines: Vec<Cow<'_, str>> = raw_lines
+        .iter()
+        .map(|l| {
+            if l.chars().count() > per_line_cap {
+                Cow::Owned(clip_head_tail(l, per_line_cap))
+            } else {
+                Cow::Borrowed(*l)
+            }
+        })
+        .collect();
+    let line_lens: Vec<usize> = lines.iter().map(|l| l.chars().count()).collect();
+
+    const AUTH_KEYWORDS: &[&str] = &[
+        "cookie",
+        "token",
+        "bearer",
+        "password",
+        "secret",
+        "api_key",
+        "session",
+        "authorization",
+    ];
+    const SIGNAL_TAGS: &[&str] = &["[lead-for-planner]", "[vuln]", "[leak]", "[observed]"];
+
+    let mut is_p1 = vec![false; n];
+    let mut direct_p2 = vec![false; n];
+    for (i, line) in raw_lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let lower = line.to_ascii_lowercase();
+        if trimmed.starts_with('#')
+            || SIGNAL_TAGS.iter().any(|t| lower.contains(t))
+            || AUTH_KEYWORDS.iter().any(|kw| lower.contains(kw))
+        {
+            is_p1[i] = true;
+        }
+        if !needles.is_empty() && needles.iter().any(|nd| lower.contains(nd.as_str())) {
+            direct_p2[i] = true;
+        }
+    }
+    let mut is_p2 = vec![false; n];
+    for i in 0..n {
+        if !is_p1[i]
+            && (direct_p2[i] || (i > 0 && direct_p2[i - 1]) || (i + 1 < n && direct_p2[i + 1]))
+        {
+            is_p2[i] = true;
+        }
+    }
+
+    let marker_max_len = format!("... [+{n} lower-priority/off-target lines omitted] ...")
+        .chars()
+        .count();
+    let mut selected = vec![false; n];
+    let mut selected_count = 0usize;
+    let mut selected_chars = 0usize;
+    let mut gap_count = 1usize;
+
+    let current_upper_bound = |sel_chars: usize, sel_count: usize, gaps: usize| -> usize {
+        let items = sel_count + gaps;
+        sel_chars + gaps * marker_max_len + items.saturating_sub(1)
+    };
+
+    let try_select = |idx: usize,
+                      selected: &mut [bool],
+                      selected_count: &mut usize,
+                      selected_chars: &mut usize,
+                      gap_count: &mut usize|
+     -> Option<usize> {
+        if selected[idx] {
+            return Some(0);
+        }
+        let was_idx_start = idx == 0 || selected[idx - 1];
+        let will_next_start = idx + 1 < n && !selected[idx + 1];
+        let new_gaps = *gap_count - usize::from(was_idx_start) + usize::from(will_next_start);
+        let new_sel_chars = *selected_chars + line_lens[idx];
+        let new_sel_count = *selected_count + 1;
+        if current_upper_bound(new_sel_chars, new_sel_count, new_gaps) <= max_chars {
+            selected[idx] = true;
+            *selected_chars = new_sel_chars;
+            *selected_count = new_sel_count;
+            *gap_count = new_gaps;
+            Some(line_lens[idx])
+        } else {
+            None
+        }
+    };
+
+    // Priority 1: top heading (if P1) + all high-signal anchors (newest-first if tight).
+    if is_p1[0] {
+        let _ = try_select(
+            0,
+            &mut selected,
+            &mut selected_count,
+            &mut selected_chars,
+            &mut gap_count,
+        );
+    }
+    for i in (1..n).rev() {
+        if is_p1[i] {
+            let _ = try_select(
+                i,
+                &mut selected,
+                &mut selected_count,
+                &mut selected_chars,
+                &mut gap_count,
+            );
+        }
+    }
+
+    // Priority 2: target-scoped direct hits first, then +-1 adjacent context lines.
+    for i in (0..n).rev() {
+        if direct_p2[i] && !selected[i] {
+            let _ = try_select(
+                i,
+                &mut selected,
+                &mut selected_count,
+                &mut selected_chars,
+                &mut gap_count,
+            );
+        }
+    }
+    for i in (0..n).rev() {
+        if is_p2[i] && !selected[i] {
+            let _ = try_select(
+                i,
+                &mut selected,
+                &mut selected_count,
+                &mut selected_chars,
+                &mut gap_count,
+            );
+        }
+    }
+
+    // Priority 3: newest tail lines first, then initial header lines, then any remaining slack.
+    let used_before_p3 = current_upper_bound(selected_chars, selected_count, gap_count);
+    let rem_p3 = max_chars.saturating_sub(used_before_p3);
+    let tail_cap = if rem_p3 < 320 {
+        rem_p3
+    } else {
+        (rem_p3 * 7) / 10
+    };
+    let mut tail_added = 0usize;
+    for i in (0..n).rev() {
+        if tail_added >= tail_cap {
+            break;
+        }
+        if !selected[i]
+            && let Some(added) = try_select(
+                i,
+                &mut selected,
+                &mut selected_count,
+                &mut selected_chars,
+                &mut gap_count,
+            )
+        {
+            tail_added += added + 1;
+        }
+    }
+    for i in 0..n {
+        if !selected[i] {
+            let _ = try_select(
+                i,
+                &mut selected,
+                &mut selected_count,
+                &mut selected_chars,
+                &mut gap_count,
+            );
+        }
+    }
+    for i in (0..n).rev() {
+        if !selected[i] {
+            let _ = try_select(
+                i,
+                &mut selected,
+                &mut selected_count,
+                &mut selected_chars,
+                &mut gap_count,
+            );
+        }
+    }
+
+    if selected_count == 0 {
+        return clip_head_tail(raw, max_chars);
+    }
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(selected_count + gap_count);
+    let mut skipped = 0usize;
+    for i in 0..n {
+        if selected[i] {
+            if skipped > 0 {
+                out_lines.push(format!(
+                    "... [+{skipped} lower-priority/off-target lines omitted] ..."
+                ));
+                skipped = 0;
+            }
+            out_lines.push(lines[i].as_ref().to_string());
+        } else {
+            skipped += 1;
+        }
+    }
+    if skipped > 0 {
+        out_lines.push(format!(
+            "... [+{skipped} lower-priority/off-target lines omitted] ..."
+        ));
+    }
+
+    let rendered = out_lines.join("\n");
+    if rendered.chars().count() <= max_chars {
+        rendered
+    } else {
+        clip_head_tail(&rendered, max_chars)
+    }
 }
 
 /// Build a compact snapshot of shared files in `workspace/` plus `RECON_STATE.md` /
@@ -199,14 +679,18 @@ pub fn load_shared_workspace_snapshot(broker: &RuntimeBroker) -> String {
     sections.join("\n")
 }
 
-/// Pure read-only workspace + `AssetProgram` cognition snapshot for Swarm Workers (`#102`):
-/// - Lists workspace files (`<= 40`) and clips `RECON_STATE.md` / `recon_state.json` /
-///   `auth_profiles.json` within `MAX_SHARED_RECON_CHARS`;
-/// - Reads shared `AssetProgram` cognition overlay strictly read-only (`AssetProgramStore::load`
-///   + `format_shared_cognition_prompt`) WITHOUT writing files to disk or mutating Case scope;
-/// - Omits `compile_estate_neighborhood_prior` (compiled once in `compile_worker_turn` with
-///   `worker_seeds`), duplicate `[OPERATOR HARD BANS]`, and global `war_board_summary()`.
-pub fn load_worker_workspace_snapshot(state_r: &CaseState, broker: &RuntimeBroker) -> String {
+/// Scoped, deduplicated read-only workspace + `AssetProgram` cognition loader for Swarm Workers (`#103`):
+/// - Uses `compile_scoped_recon_excerpt` for `RECON_STATE.md` / `recon_*.md` within `recon_budget_chars`;
+/// - When `skip_structured_program_entities == true` (because `EstateGraphStore` already produced
+///   an `estate_prior`), omits duplicate structured `AssetProgram` entities (`format_shared_cognition_prompt`)
+///   and only emits fallback `shared_recon` / `redacted_auth_for_prompt` if local files are absent.
+pub fn load_worker_workspace_snapshot_scoped(
+    state_r: &CaseState,
+    broker: &RuntimeBroker,
+    focus_seeds: &[String],
+    skip_structured_program_entities: bool,
+    recon_budget_chars: usize,
+) -> String {
     let files = broker.fs_list(None).unwrap_or_default();
     let mut sections = Vec::new();
     if !files.is_empty() {
@@ -220,7 +704,7 @@ pub fn load_worker_workspace_snapshot(state_r: &CaseState, broker: &RuntimeBroke
         sections.push(format!("Workspace files: {}{}", listed.join(", "), suffix));
     }
 
-    let mut remaining_budget = MAX_SHARED_RECON_CHARS;
+    let mut remaining_budget = recon_budget_chars;
     let mut recon_files: Vec<String> = Vec::new();
     for primary in ["RECON_STATE.md", "recon_state.json", "auth_profiles.json"] {
         if files.iter().any(|f| f == primary) {
@@ -242,7 +726,11 @@ pub fn load_worker_workspace_snapshot(state_r: &CaseState, broker: &RuntimeBroke
         if let Ok(raw) = broker.fs_read(&candidate, None, None)
             && !raw.trim().is_empty()
         {
-            let clipped = clip_head_tail(raw.trim(), remaining_budget);
+            let clipped = if candidate.ends_with(".md") {
+                compile_scoped_recon_excerpt(raw.trim(), focus_seeds, remaining_budget)
+            } else {
+                clip_head_tail(raw.trim(), remaining_budget)
+            };
             remaining_budget = remaining_budget.saturating_sub(clipped.chars().count());
             sections.push(format!("--- {candidate} ---\n{clipped}"));
         }
@@ -258,29 +746,57 @@ pub fn load_worker_workspace_snapshot(state_r: &CaseState, broker: &RuntimeBroke
         && let Some(root_dir) = broker.store().directory().parent()
     {
         let prog_store = AssetProgramStore::new(root_dir.join("platform/programs"));
-        if let Ok(prog) = prog_store.load(program_id) {
-            let shared_recon = (!has_local_recon)
-                .then(|| prog_store.read_shared_file(program_id, "RECON_STATE.md"))
-                .flatten();
-            let redacted_auth_for_prompt = if !has_local_auth {
-                prog_store
-                    .read_shared_file(program_id, "auth_profiles.json")
-                    .as_deref()
-                    .and_then(|sa| serde_json::from_str::<serde_json::Value>(sa).ok())
-                    .and_then(|v| holmes_runtime::normalize_vault_profiles_json(&v).ok())
-                    .and_then(|entries| {
-                        serde_json::to_string_pretty(
-                            &holmes_runtime::build_redacted_projection_array(&entries),
-                        )
-                        .ok()
-                    })
-            } else {
-                None
-            };
+        let shared_recon = (!has_local_recon)
+            .then(|| prog_store.read_shared_file(program_id, "RECON_STATE.md"))
+            .flatten();
+        let redacted_auth_for_prompt = if !has_local_auth {
+            prog_store
+                .read_shared_file(program_id, "auth_profiles.json")
+                .as_deref()
+                .and_then(|sa| serde_json::from_str::<serde_json::Value>(sa).ok())
+                .and_then(|v| holmes_runtime::normalize_vault_profiles_json(&v).ok())
+                .and_then(|entries| {
+                    serde_json::to_string_pretty(&holmes_runtime::build_redacted_projection_array(
+                        &entries,
+                    ))
+                    .ok()
+                })
+        } else {
+            None
+        };
+
+        if skip_structured_program_entities {
+            if let Some(auth) = redacted_auth_for_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "[]")
+            {
+                let clipped: String = auth.chars().take(2_400).collect();
+                sections.push(format!(
+                    "--- Program Shared Auth Profiles (auth_profiles.json) ---\n{clipped}"
+                ));
+            }
+            if let Some(recon) = shared_recon
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let fallback_budget = remaining_budget.clamp(512, 3_200);
+                let clipped = compile_scoped_recon_excerpt(recon, focus_seeds, fallback_budget);
+                sections.push(format!(
+                    "--- Program Shared Recon Board (RECON_STATE.md) ---\n{clipped}"
+                ));
+            }
+        } else if let Ok(prog) = prog_store.load(program_id) {
+            let scoped_shared_recon = shared_recon
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| compile_scoped_recon_excerpt(r, focus_seeds, 3_200));
             let prog_ctx = prog.format_shared_cognition_prompt(
                 Some(&state_r.case_id),
                 &state_r.focus_targets,
-                shared_recon.as_deref(),
+                scoped_shared_recon.as_deref(),
                 redacted_auth_for_prompt.as_deref(),
             );
             if !prog_ctx.trim().is_empty() {
@@ -290,6 +806,109 @@ pub fn load_worker_workspace_snapshot(state_r: &CaseState, broker: &RuntimeBroke
     }
 
     sections.join("\n")
+}
+
+/// Pure read-only workspace + `AssetProgram` cognition snapshot for Swarm Workers (`#102`).
+pub fn load_worker_workspace_snapshot(state_r: &CaseState, broker: &RuntimeBroker) -> String {
+    load_worker_workspace_snapshot_scoped(
+        state_r,
+        broker,
+        &state_r.focus_targets,
+        false,
+        MAX_SHARED_RECON_CHARS,
+    )
+}
+
+/// Incremental `<= 2_200` char workspace & war-board delta for `LeadSession` turns (`#103`).
+///
+/// Returns `None` when neither `CaseState.revision` nor `RECON_STATE.md` byte length changed
+/// since the previous Lead snapshot.
+pub fn build_lead_incremental_delta_snapshot(
+    broker: &RuntimeBroker,
+    prev_rev: u64,
+    prev_recon_len: usize,
+) -> Option<(u64, usize, String)> {
+    let state = broker.store().read_arc().ok()?;
+    let cur_rev = state.revision;
+    let recon_raw = broker.fs_read("RECON_STATE.md", None, None).ok();
+    let cur_recon_len = recon_raw.as_ref().map_or(0, String::len);
+    if cur_rev == prev_rev && cur_recon_len == prev_recon_len {
+        return None;
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(ref raw) = recon_raw {
+        if cur_recon_len > prev_recon_len {
+            let mut start_byte = prev_recon_len.min(raw.len());
+            while start_byte < raw.len() && !raw.is_char_boundary(start_byte) {
+                start_byte += 1;
+            }
+            let appended = raw[start_byte..].trim();
+            if !appended.is_empty() {
+                let excerpt = compile_scoped_recon_excerpt(appended, &state.focus_targets, 1_200);
+                sections.push(format!(
+                    "--- RECON_STATE.md (+{}B appended) ---\n{excerpt}",
+                    cur_recon_len - prev_recon_len
+                ));
+            }
+        } else if cur_recon_len < prev_recon_len && cur_recon_len > 0 && !raw.trim().is_empty() {
+            let excerpt = compile_scoped_recon_excerpt(raw.trim(), &state.focus_targets, 1_200);
+            sections.push(format!(
+                "--- RECON_STATE.md (updated, {cur_recon_len}B) ---\n{excerpt}"
+            ));
+        }
+    }
+
+    let bans: Vec<&str> = state
+        .policy
+        .deny_rules
+        .iter()
+        .filter(|rule| rule.active)
+        .map(|rule| rule.label.as_str())
+        .collect();
+    if !bans.is_empty() {
+        sections.push(format!("[Operator Scope Exclusions] {}", bans.join(", ")));
+    }
+
+    let wb = state.war_board_summary();
+    if !wb.trim().is_empty() {
+        sections.push(wb);
+    }
+
+    let mut new_findings: Vec<&Finding> = state
+        .findings
+        .values()
+        .filter(|f| f.proposed_at_revision > prev_rev)
+        .collect();
+    if !new_findings.is_empty() {
+        new_findings.sort_by(|a, b| {
+            b.proposed_at_revision
+                .cmp(&a.proposed_at_revision)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let finding_lines: Vec<String> = new_findings
+            .into_iter()
+            .take(6)
+            .map(|f| {
+                format!(
+                    "- `{}` [{:?}]: {}",
+                    f.id,
+                    f.status,
+                    crate::trace::preview_chars(&f.title, 88)
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "New/Updated Findings:\n{}",
+            finding_lines.join("\n")
+        ));
+    }
+
+    let mut delta_text = sections.join("\n");
+    if delta_text.chars().count() > 2_200 {
+        delta_text = clip_head_tail(&delta_text, 2_200);
+    }
+    Some((cur_rev, cur_recon_len, delta_text))
 }
 
 /// Bidirectionally syncs a Case's discovered assets, Scope targets, ProductModels, Invariants,

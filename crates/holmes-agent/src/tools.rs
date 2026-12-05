@@ -281,7 +281,7 @@ impl ToolExecutor {
             .collect::<Vec<_>>();
         for d in &mut defs {
             if d.name == "fs_read" {
-                d.description = "Read `RECON_STATE.md`, `auth_profiles.json`, or a specific `artifact:<blake3_hash>` ONLY for quick status framing. NEVER read `.js`/`.map` bundles or large workspace JSON dumps — delegate deep analysis to Swarm Workers via `upsert_intent`!".into();
+                d.description = "Read `RECON_STATE.md`, `auth_profiles.json`, or `artifact:<blake3_hash>` for concise supervisor status framing; delegate bundle or JSON dump analysis to Workers via `upsert_intent`.".into();
             }
         }
         defs
@@ -501,39 +501,39 @@ impl ToolExecutor {
             defs.extend([
                 ToolDefinition {
                     name: "web_surface_probe".into(),
-                    description: "Veteran 1-call Web/SPA Triage: probes `/` plus random canary paths to establish a deterministic Soft-404 / SPA catch-all baseline, fingerprints WAF/CDN/SSO, checks `.js.map` & inline base64 SourceMap exposure, performs 2-hop dynamic chunk discovery (Next.js `_devPagesManifest.json`/`_buildManifest.js`, Webpack chunk maps, Vite ESM imports), and extracts concrete HTTP methods, API base prefixes, payload keys/enums, backend hosts, auth/signing headers, and leaked secrets.".into(),
+                    description: "1-call Web/SPA surface triage: establishes a Soft-404 baseline, fingerprints WAF/CDN/SSO, checks SourceMaps, resolves 2-hop dynamic JS chunks, and extracts HTTP methods, API prefixes, payload keys, hosts, auth headers, and leaked secrets.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "origin": { "type": "string", "description": "Target web origin or URL (e.g. 'https://portal.example.com')" },
                             "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json" },
                             "max_scripts": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max entry JS bundles from root HTML to inspect (default 6)" },
-                            "max_dynamic_chunks": { "type": "integer", "minimum": 0, "maximum": 24, "description": "Max 2nd-hop lazy-loaded SPA page/feature chunks to dynamically resolve and inspect (default 12)" },
-                            "check_cors": { "type": "boolean", "description": "Optional: send a gated Origin reflection probe via RuntimeBroker to characterize origin-wide CORS policy once upfront" }
+                            "max_dynamic_chunks": { "type": "integer", "minimum": 0, "maximum": 24, "description": "Max 2nd-hop lazy-loaded SPA chunks to inspect (default 12)" },
+                            "check_cors": { "type": "boolean", "description": "Send a gated Origin reflection probe to characterize origin-wide CORS policy" }
                         },
                         "required": ["origin"]
                     }),
                 },
                 ToolDefinition {
                     name: "http_request".into(),
-                    description: "Send a structured HTTP/HTTPS request through the scope-enforcing RuntimeBroker. Supports `auth_profile` (auto-injects credentials from `workspace/auth_profiles.json`, or `'none'` for unauthenticated control), automatic WAF detection (`waf_warning`), and SPA Soft-404 shell detection (`soft_404_hint`).".into(),
+                    description: "Send a gated HTTP/HTTPS request via `RuntimeBroker` with optional `auth_profile` injection (`'none'` for unauthenticated control), `waf_warning`, and `soft_404_hint` classification.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "method": { "type": "string" },
                             "url": { "type": "string" },
-                            "auth_profile": { "type": "string", "description": "Optional profile id/role from workspace/auth_profiles.json (e.g. 'user_a', 'user_b', or 'none')" },
+                            "auth_profile": { "type": "string", "description": "Profile role from workspace/auth_profiles.json (e.g. 'user_a', 'user_b', or 'none')" },
                             "headers": { "type": "object" },
-                            "body": { "type": "string", "description": "Request body string (for JSON payloads, pass serialized JSON string)" },
-                            "follow_redirects": { "type": "boolean", "description": "Optionally follow up to 5 in-scope HTTP 3xx redirects (default false)." },
-                            "session_slot": { "type": "string", "description": "Named stateful session slot — automatically persists and replays Set-Cookie jars across multi-step requests!" }
+                            "body": { "type": "string", "description": "Request body string (serialized JSON for JSON payloads)" },
+                            "follow_redirects": { "type": "boolean", "description": "Follow up to 5 in-scope 3xx redirects (default false)" },
+                            "session_slot": { "type": "string", "description": "Named session slot persisting Set-Cookie jars across requests" }
                         },
                         "required": ["method", "url"]
                     }),
                 },
                 ToolDefinition {
                     name: "auth_diff_probe".into(),
-                    description: "Veteran 1-call Multi-Role IDOR / BOLA Differential Probe: replays the same HTTP request across multiple `auth_profiles.json` roles (plus `'none'` unauthenticated control) and returns a side-by-side status, body-length, Soft-404, and snippet comparison matrix with `artifact_hashes`.".into(),
+                    description: "Replay an HTTP request across multiple `auth_profiles.json` roles (plus `'none'`) and return a side-by-side status, length, Soft-404, and snippet differential matrix with `artifact_hashes`.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -542,7 +542,7 @@ impl ToolExecutor {
                             "profiles": {
                                 "type": "array",
                                 "items": { "type": "string" },
-                                "description": "Optional profile names to compare (defaults to ['none', ...all roles in workspace/auth_profiles.json])"
+                                "description": "Profile names to compare (defaults to ['none', ...all roles in auth_profiles.json])"
                             },
                             "headers": { "type": "object" },
                             "body": { "type": "string", "description": "Optional serialized request body string" }
@@ -552,7 +552,7 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "browser_render".into(),
-                    description: "Render a JS-heavy SPA / dynamic Web page using local headless Chrome/Chromium (`--headless=new --dump-dom`), returning the post-JS live DOM, dynamically rendered `/api/...` routes, forms, and an immutable `artifact_hash`.".into(),
+                    description: "Render a dynamic Web/SPA page via headless Chromium and return post-JS DOM preview, extracted `/api/...` routes, and `artifact_hash`.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -564,13 +564,13 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "oob_probe".into(),
-                    description: "Out-of-Band (OOB) callback verifier for blind SSRF, XXE, blind RCE, and webhook flaws. `start_local` spawns a Case-scoped HTTP callback listener returning `callback_url` + `token` (incoming hits auto-record a verified `ssrf_pivot` Primitive + BLAKE3 `artifact_hash`); `poll_local` retrieves hits for `token`; `poll_external` polls an approved external OOB API (`webhook.site`, `*.oast.*`, `api.ceye.io`).".into(),
+                    description: "Out-of-Band callback verifier: `start_local` opens a Case HTTP listener (`callback_url` + `token`, auto-recording `ssrf_pivot` on hit); `poll_local` reads hits; `poll_external` queries approved OOB endpoints.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "action": { "type": "string", "enum": ["start_local", "poll_local", "poll_external"] },
-                            "token": { "type": "string", "description": "Token returned by `start_local` (required for `poll_local`)" },
-                            "allow_lan": { "type": "boolean", "description": "Bind `0.0.0.0:0` instead of `127.0.0.1:0` for Docker/LAN targets (default false)" },
+                            "token": { "type": "string", "description": "Token from `start_local` (for `poll_local`)" },
+                            "allow_lan": { "type": "boolean", "description": "Bind `0.0.0.0:0` instead of `127.0.0.1:0` (default false)" },
                             "poll_url": { "type": "string", "description": "External OOB polling URL for `poll_external`" }
                         },
                         "required": ["action"]
@@ -578,7 +578,7 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "shell_exec".into(),
-                    description: "Run any command, shell pipeline, script, debugger, decompiler, or probe inside the isolated Case sandbox. Output is captured as an immutable artifact (when Case EgressProxy is active, `HTTP_PROXY`/`HTTPS_PROXY` are set automatically).".into(),
+                    description: "Execute a command or script inside the Case sandbox with automatic EgressProxy env wiring and immutable artifact capture.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -595,7 +595,7 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "fs_read".into(),
-                    description: "Read a workspace file, mounted repo file (`repo:<id>/path`), binary target, or captured artifact (`artifact:<blake3_hash>`). Optional 1-based line range.".into(),
+                    description: "Read a workspace file, mounted repo file (`repo:<id>/path`), or captured artifact (`artifact:<blake3_hash>`), with optional 1-based line bounds.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -608,14 +608,14 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "fs_write".into(),
-                    description: "Write or append to a script, PoC, harness, or shared state file in the Case workspace. Use `mode=\"append\"` for `RECON_STATE.md` (structured 1-line bullets only; never dump raw HTML/JS). For one-off task-specific `.py`/`.sh`/`.js` probes or debugging iterations, pass `run_now_args` here to write + execute in 1 turn inside your `intents/<id>/` workspace WITHOUT polluting global `crystallized_tools`!".into(),
+                    description: "Write or append a workspace file, script, or note (`mode=\"append\"` for concise `RECON_STATE.md` bullets). Pass `run_now_args` to write and run a task-local `.py`/`.sh`/`.js` probe in one step.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
                             "content": { "type": "string" },
-                            "mode": { "type": "string", "enum": ["overwrite", "append"], "description": "Default 'overwrite'. Use 'append' for shared notes like RECON_STATE.md." },
-                            "run_now_args": { "type": "array", "items": { "type": "string" }, "description": "Optional CLI args: immediately executes the written `.py`/`.sh`/`.js` script inside your Intent sandbox and returns `stdout` + `artifact_hash` without registering in `crystallized_tools`." },
+                            "mode": { "type": "string", "enum": ["overwrite", "append"], "description": "Default 'overwrite'; use 'append' for RECON_STATE.md" },
+                            "run_now_args": { "type": "array", "items": { "type": "string" }, "description": "CLI args to execute the written `.py`/`.sh`/`.js` script immediately inside your Intent workspace" },
                             "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 }
                         },
                         "required": ["path", "content"]
@@ -646,7 +646,7 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "crystallize_tool".into(),
-                    description: "Promote a general-purpose, cross-Intent reusable tool (e.g. surface mapper, custom crypto signer, protocol client) into `workspace/tools/` (quota: max 2 distinct tools per Worker Intent). Prefer passing `source_path` to promote an already-tested script from your `intents/<id>/` workspace without resending inline source; for one-off probes or debugging iterations, use `fs_write(..., run_now_args=[...])` instead!".into(),
+                    description: "Register a reusable cross-Intent tool (e.g. custom signer, protocol client, surface mapper) under `workspace/tools/` (up to 2 per Intent). Pass `source_path` to promote an existing workspace script, or `run_now_args` to execute immediately.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -655,10 +655,10 @@ impl ToolExecutor {
                             "description": { "type": "string" },
                             "target": { "type": "string" },
                             "entrypoint": { "type": "string", "description": "Filename under workspace/tools/ (e.g. 'kk_route_enum.py')" },
-                            "script": { "type": "string", "description": "Inline Python/Bash/Node script source (optional when `source_path` is provided)" },
-                            "source_path": { "type": "string", "description": "Workspace-relative path of an already-written script (e.g. 'probe.py' in your Intent workspace) to promote without resending inline `script`." },
+                            "script": { "type": "string", "description": "Inline Python/Bash/Node script source (optional when `source_path` is set)" },
+                            "source_path": { "type": "string", "description": "Workspace-relative script path to promote instead of inline `script`" },
                             "usage": { "type": "string" },
-                            "run_now_args": { "type": "array", "items": { "type": "string" }, "description": "Optional CLI arguments — when provided, executes the crystallized tool immediately and returns stdout + artifact_hash in one call!" },
+                            "run_now_args": { "type": "array", "items": { "type": "string" }, "description": "Optional CLI arguments to execute the registered tool immediately" },
                             "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 }
                         },
                         "required": ["id", "name", "description", "entrypoint", "usage"]
@@ -666,7 +666,7 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "run_crystallized_tool".into(),
-                    description: "Execute a previously registered `crystallize_tool` by `id` with CLI `args`, returning deduplicated output and an immutable `artifact_hash`.".into(),
+                    description: "Run a registered `crystallize_tool` by `id` with CLI `args`, returning output and `artifact_hash`.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -684,7 +684,7 @@ impl ToolExecutor {
             if evo_snap.has_enabled_global_operators() {
                 defs.push(ToolDefinition {
                     name: "run_global_operator".into(),
-                    description: "Execute an Operator-audited read-only global operator (`operators/`) by `id` with CLI `args`. Verified via BLAKE3 and piped via `stdin` inside the sandbox (`stdin` parameter is strictly forbidden).".into(),
+                    description: "Execute an Operator-audited read-only global operator (`operators/`) by `id` with CLI `args` inside the Case sandbox.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -700,29 +700,26 @@ impl ToolExecutor {
             if allow_propose && self.broker.evolution_store().is_some() {
                 defs.push(ToolDefinition {
                     name: "nominate_global_operator".into(),
-                    description: "Nominate a single-file, strictly read-only (`local_analysis` or `network_read`) Python/Bash helper script into `operators/nominations.jsonl` for manual Operator diff review. Never activates automatically.".into(),
+                    description: "Nominate a single-file read-only (`local_analysis` or `network_read`) Python/Bash helper into `operators/nominations.jsonl` for manual Operator review.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "id": { "type": "string", "description": "Proposed lowercase operator slug (e.g. 'oidc-wellknown-audit')" },
                             "language": { "type": "string", "enum": ["python", "bash"] },
                             "action_class": { "type": "string", "enum": ["local_analysis", "network_read"] },
-                            "rationale": { "type": "string", "description": "Concise explanation of why this read-only operator compounds across Cases" },
-                            "script": { "type": "string", "description": "Self-contained single-file script source (no `__file__`, no relative imports, no POST/PUT/DELETE/PATCH)" },
-                            "source_path": { "type": "string", "description": "Optional workspace-relative script path to nominate instead of inline `script`" }
+                            "rationale": { "type": "string", "description": "Why this read-only operator compounds across Cases" },
+                            "script": { "type": "string", "description": "Self-contained single-file read-only script source" },
+                            "source_path": { "type": "string", "description": "Optional workspace-relative script path to nominate" }
                         },
                         "required": ["id", "language", "rationale"]
                     }),
                 });
             }
         } else if allow_readonly_fs {
-            // Keep Strategist's read surface surgical (`artifact:<hash>` / small notes ONLY):
-            // `war_board`, `RECON_STATE.md`, `auth_profiles.json`, `Workspace files`, and `BlackboardView`
-            // are ALREADY injected in Strategist's initial prompt, so removing `fs_list`/`fs_search`
-            // prevents 3-turn read-only research paralysis over multi-MB JS bundles!
+            // Keep Strategist's read surface surgical (`artifact:<hash>` / small notes).
             defs.push(ToolDefinition {
                 name: "fs_read".into(),
-                description: "Read a specific `artifact:<blake3_hash>` or small workspace note ONLY if essential detail is missing from the prompt. NEVER read `.js`/`.map` bundles or re-read `RECON_STATE.md`.".into(),
+                description: "Read a specific `artifact:<blake3_hash>` or small workspace note when raw evidence beyond the Case Digest is needed.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -799,14 +796,14 @@ impl ToolExecutor {
             if matches!(role, ActorRole::Lead | ActorRole::Worker) {
                 defs.push(ToolDefinition {
                     name: "complete_intent".into(),
-                    description: "Finish or park an Intent with a 1-sentence `summary` + optional `artifact_hashes`. Pass `outcome=\"parked\"` + `blocker_capability` (e.g. 'auth_session', 'ssrf_pivot', 'request_signer') when blocked by missing prerequisites so Reactive Graph Search wakes it automatically once acquired.".into(),
+                    description: "Finish or park an Intent with a 1-sentence `summary` and optional `artifact_hashes` (`outcome=\"parked\"` + `blocker_capability` wakes automatically once the prerequisite Primitive is recorded).".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "intent_id": { "type": "string", "description": "Defaults to your active Intent ID if omitted" },
                             "outcome": { "type": "string", "enum": ["completed", "parked", "dead_end"] },
                             "summary": { "type": "string", "description": "1-sentence takeaway of discovered routes, behavior, or blocker" },
-                            "blocker_capability": { "type": "string", "description": "When outcome='parked', missing capability tag (e.g. 'auth_session', 'ssrf_pivot', 'request_signer')" },
+                            "blocker_capability": { "type": "string", "description": "Missing capability tag when outcome='parked' (e.g. 'auth_session', 'ssrf_pivot', 'request_signer')" },
                             "artifact_hashes": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["outcome", "summary"]
@@ -816,7 +813,7 @@ impl ToolExecutor {
             defs.extend([
                 ToolDefinition {
                     name: "record_primitive".into(),
-                    description: "Record an acquired capability Primitive (e.g. `auth_session`, `ssrf_pivot`, `file_read`, `request_signer`, `sql_injection`) citing 64-char hex `artifact_hashes`. Automatically bridges matching Gaps and wakes Parked Intents!".into(),
+                    description: "Record an acquired capability Primitive (e.g. `auth_session`, `ssrf_pivot`, `file_read`, `request_signer`, `sql_injection`) citing `artifact_hashes`; bridges matching Gaps and wakes Parked Intents.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -833,20 +830,20 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "invalidate_primitive".into(),
-                    description: "Revoke a falsified or bogus capability Primitive (such as a false-positive `auto-prim-auth-*` cookie) citing >= 1 64-char hex `artifact_hashes` proving the failure. Automatically unbridges dependent Gaps (`Bridged -> Open`) and prunes unstarted `int-autochain-*` intents.".into(),
+                    description: "Revoke a falsified capability Primitive citing `artifact_hashes`, unbridging dependent Gaps and pruning unstarted auto-chain intents.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "primitive_id": { "type": "string", "description": "ID of the primitive to revoke (e.g. 'auto-prim-auth-58-34-165-76')" },
                             "reason": { "type": "string", "description": "Concrete falsification reason" },
-                            "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "At least one 64-char BLAKE3 artifact hash proving the primitive is invalid" }
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "BLAKE3 artifact hash(es) proving the primitive is invalid" }
                         },
                         "required": ["primitive_id", "reason", "artifact_hashes"]
                     }),
                 },
                 ToolDefinition {
                     name: "record_dead_end".into(),
-                    description: "Broadcast a verified negative-feedback DeadEnd fingerprint (and auto-prune matching Open intents) ONLY for confirmed non-exploitable stubs or static paths after testing differential variations (alternative HTTP methods, Content-Types, headers, parameter encodings, or auth roles). NEVER record a single WAF block or a single-method 403 as a path-wide DeadEnd!".into(),
+                    description: "Record a verified negative-feedback DeadEnd fingerprint (auto-pruning matching Open intents) once differential checks across methods, Content-Types, headers, encodings, or roles confirm a static or non-exploitable surface.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -860,15 +857,15 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "record_cognition_note".into(),
-                    description: "Persist a structured cognition note (`strategy`, `modeling`, or `learning`) onto the shared Case ledger — e.g. assumption audits, parser/gateway routing models, protocol quirks, or cross-attempt lessons grounded in `artifact_hashes`.".into(),
+                    description: "Persist a structured cognition note (`strategy`, `modeling`, or `learning`) on the Case ledger (e.g. parser/gateway models, assumption audits, or protocol quirks) grounded in `artifact_hashes`.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
-                            "id": { "type": "string", "description": "Optional lowercase slug ID (auto-generated as `note-<hex>` if omitted)" },
+                            "id": { "type": "string", "description": "Optional lowercase slug ID (auto-generated if omitted)" },
                             "kind": { "type": "string", "enum": ["strategy", "modeling", "learning"], "description": "Note category (`modeling` by default)" },
                             "target": { "type": "string", "description": "Optional target origin, endpoint, or component" },
                             "content": { "type": "string", "description": "Concise analytical observation, assumption audit, or behavioral model" },
-                            "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "Optional 64-char hex (or >=12-char unique prefix) BLAKE3 artifact hashes" }
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "Optional BLAKE3 artifact hashes (64-hex or >=12-hex prefix)" }
                         },
                         "required": ["content"]
                     }),
@@ -899,25 +896,25 @@ impl ToolExecutor {
         if allow_propose {
             defs.push(ToolDefinition {
                 name: "save_auth_profile".into(),
-                description: "Controlled Credential Vault API: save or update an authenticated test role (`user_a`, `user_b`, `admin`, etc.) in the Case Credential Vault (syncing only redacted metadata to `workspace/auth_profiles.json`), pin its `allowed_origins`, and register an `auth_session` Primitive (`verified=true` when `proof_artifact_hash` cites a live target-measured authenticated HTTP response). ALWAYS use `save_auth_profile` instead of manually editing `auth_profiles.json` with `fs_write`!".into(),
+                description: "Save or update an authenticated role (`user_a`, `user_b`, `admin`, etc.) in the Case Credential Vault, pin `allowed_origins`, sync redacted metadata to `workspace/auth_profiles.json`, and register an `auth_session` Primitive (`verified=true` with `proof_artifact_hash`).".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "role": { "type": "string", "description": "Role/profile identifier (e.g. 'user_a', 'user_b', 'store_op_a')" },
                         "header_name": { "type": "string", "description": "Primary auth header name (e.g. 'Cookie' or 'Authorization')" },
-                        "header_value": { "type": "string", "description": "Primary auth header value (e.g. 'SESSION=...; token=...' or 'Bearer eyJ...')" },
-                        "headers": { "type": "object", "description": "Optional additional headers required alongside the session (e.g. {'X-Tenant-Id': '10001'})" },
+                        "header_value": { "type": "string", "description": "Primary auth header value (e.g. 'SESSION=...' or 'Bearer eyJ...')" },
+                        "headers": { "type": "object", "description": "Optional additional headers required alongside the session" },
                         "allowed_origins": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Origin-Pinning allowlist of normalized Web Origins (e.g. ['https://app.example.com']) that may receive this profile's credentials"
+                            "description": "Origin-Pinning allowlist of Web Origins permitted to receive this profile"
                         },
                         "origin": { "type": "string", "description": "Single Web Origin alias when `allowed_origins` is omitted" },
                         "username": { "type": "string", "description": "Optional login username/account/email" },
-                        "secret": { "type": "string", "description": "Optional login password/secret stored strictly in the out-of-workspace vault" },
+                        "secret": { "type": "string", "description": "Optional login password/secret stored in the out-of-workspace vault" },
                         "login_url": { "type": "string", "description": "Optional login endpoint URL" },
                         "role_tier": { "type": "string", "enum": ["anon", "user", "admin", "cross_tenant"], "description": "Optional privilege tier" },
-                        "proof_artifact_hash": { "type": "string", "description": "BLAKE3 artifact hash of a live in-scope authenticated HTTP exchange proving this session works (`status < 500`, non-401/403, non-anonymous)" },
+                        "proof_artifact_hash": { "type": "string", "description": "BLAKE3 artifact hash of a live authenticated HTTP exchange proving this session works" },
                         "notes": { "type": "string", "description": "Optional principal/userId/tenantId note for multi-account IDOR tracking" }
                     },
                     "required": ["role"]
@@ -937,7 +934,7 @@ impl ToolExecutor {
             defs.extend([
                 ToolDefinition {
                     name: "upsert_intent".into(),
-                    description: "Single-Planner Authority: publish, re-prioritize, park, merge, prune, or chain an Intent on the shared Attack Graph (`title` and `description` are optional when updating an existing Intent; Lead-created Open intents are automatically promoted to P0 priority >= 400). `description` SHOULD carry a compact 4-part Handoff Packet: `[Known Facts] ... | [Single Mandate & Do-Not-Repeat] ... | [Scope] ... | [Deliverable] ...`. NEVER prune untouched initial `int-seed-*` targets without first-touch evidence, and NEVER schedule statistical census/population sweeps on already-confirmed findings.".into(),
+                    description: "Create, reprioritize, park, merge, prune, or chain an Intent on the Attack Graph (`title`/`description` optional on updates; Lead Open intents auto-boost to `priority >= 400`). Format `description` as `[Known Facts & Tool/Session] | [Single Mandate] | [Scope] | [Deliverable]`.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -1042,21 +1039,21 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "defer_direction".into(),
-                    description: "Explicitly record and proactively notify the Operator whenever you deprioritize, defer, or postpone a testing direction or workstream (e.g. primary-target version->CVE verification displaced by higher-priority findings, or a surface parked pending prerequisites). Records `Event::DirectionDeferred` on the ledger and broadcasts a structured decision + reason + affected_scope notice into the Operator chat stream.".into(),
+                    description: "Record and notify the Operator when deprioritizing, deferring, or pausing an in-scope testing direction (`Event::DirectionDeferred`).".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "id": { "type": "string", "description": "Optional stable slug ID (e.g. 'def-primary-cve')" },
-                            "workstream": { "type": "string", "description": "Name of the deprioritized/deferred testing direction (e.g. '主目标版本 → CVE 区间匹配验证')" },
+                            "workstream": { "type": "string", "description": "Name of the deprioritized/deferred testing direction" },
                             "kind": {
                                 "type": "string",
                                 "enum": ["deprioritized", "deferred", "stalled"],
-                                "description": "Classification (`deprioritized` when displaced by other priorities, `deferred` when postponed, `stalled` when blocked/idle)"
+                                "description": "Classification (`deprioritized`, `deferred`, or `stalled`)"
                             },
-                            "reason": { "type": "string", "description": "Concrete reason why this direction is being deprioritized or postponed" },
-                            "affected_scope": { "type": "string", "description": "Affected targets, endpoints, or open Intent IDs" },
+                            "reason": { "type": "string", "description": "Concrete reason for deferral or deprioritization" },
+                            "affected_scope": { "type": "string", "description": "Affected targets, endpoints, or Intent IDs" },
                             "related_intent_ids": { "type": "array", "items": { "type": "string" } },
-                            "resolved": { "type": "boolean", "description": "Set `true` to mark a previously deferred direction as resumed/resolved" }
+                            "resolved": { "type": "boolean", "description": "Set `true` to mark a deferred direction as resumed/resolved" }
                         },
                         "required": ["workstream", "reason", "affected_scope"]
                     }),
@@ -1070,22 +1067,22 @@ impl ToolExecutor {
         ) {
             defs.push(ToolDefinition {
                 name: "set_focus_targets".into(),
-                description: "Narrow or re-focus active Swarm scheduling onto specific already-authorized Case target(s) (e.g. when the Operator says 'stop testing UAT, focus on prod.example.com'). Strictly validated against authorized `CaseState.targets` (NEVER expands Scope); records `Event::FocusTargetsUpdated`, prevents `ProgramSync` from pulling unfocused sibling targets, and optionally defers unclaimed out-of-focus `Open` intents with a `DeferredDirection` audit trail. Pass `targets: []` to clear the focus filter.".into(),
+                description: "Focus Swarm scheduling onto a subset of authorized `CaseState.targets` (and optionally defer unclaimed out-of-focus `Open` intents). Pass `targets: []` to clear the focus filter.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "targets": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Authorized target hostnames, origins, wildcard subdomains, or canonical target keys to focus on (empty array `[]` clears focus restriction)"
+                            "description": "Authorized target hostnames, origins, wildcards, or target keys to focus on (`[]` clears restriction)"
                         },
                         "pause_out_of_focus_intents": {
                             "type": "boolean",
-                            "description": "Automatically prune/defer unclaimed `Open` intents targeting concrete hosts/origins outside `targets` (default `true` when `targets` is non-empty)"
+                            "description": "Defer unclaimed `Open` intents outside `targets` (default `true` when non-empty)"
                         },
                         "reason": {
                             "type": "string",
-                            "description": "Concise explanation for updating `focus_targets` (e.g. 'Operator directed Swarm to stop UAT and focus exclusively on prod')"
+                            "description": "Reason for updating `focus_targets`"
                         }
                     },
                     "required": ["targets", "reason"]
@@ -1143,33 +1140,33 @@ impl ToolExecutor {
         if allow_propose {
             let verification_schema = json!({
                 "type": "object",
-                "description": "Required deterministic verification contract (`kind`: 'http_replay', 'http_sequence', 'command_poc', 'static_code_proof', 'crash_trace', or 'browser_check'). Prefer `http_sequence` (2..=4 steps `Before -> Attack -> After` with `extract_json_pointers` & `{{var}}`) for write/delete/single-use access-control bugs! `http_replay` must target the same host/origin as `target` and include a victim-specific `expect_body_contains` or `expect_header_contains` value (or `204` with `negative_control_url`).",
+                "description": "Deterministic verification spec (`http_replay`, `http_sequence`, `command_poc`, `static_code_proof`, `crash_trace`, or `browser_check`). Use `http_sequence` (2..=4 steps `Before -> Attack -> After` with `extract_json_pointers` & `{{var}}`) for stateful/write/delete bugs; `http_replay` binds to `target`'s origin with a concrete `expect_body_contains` or `expect_header_contains` (or `204` + `negative_control_url`).",
                 "properties": {
                     "kind": { "type": "string", "enum": ["http_replay", "http_sequence", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
-                    "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (supported on `http_replay` and `browser_check`)" },
+                    "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (on `http_replay` and `browser_check`)" },
                     "method": { "type": "string" },
                     "url": { "type": "string" },
                     "headers": { "type": "object" },
                     "body": { "type": "string" },
                     "expect_status": { "type": "integer" },
-                    "expect_body_contains": { "type": "string", "description": "Victim-specific value or business-error literal proving unauthorized reach/read (never a bare JSON key name)" },
-                    "expect_header_contains": { "type": "string", "description": "Optional header substring (e.g. 'Location: https://...' or 'Access-Control-Allow-Origin') for redirect/header vulnerabilities" },
+                    "expect_body_contains": { "type": "string", "description": "Concrete victim-specific value or business-error literal proving reach/read" },
+                    "expect_header_contains": { "type": "string", "description": "Optional header substring (e.g. 'Location: https://...' or 'Access-Control-Allow-Origin')" },
                     "negative_control_url": { "type": "string" },
                     "negative_control_method": { "type": "string" },
                     "negative_control_headers": { "type": "object" },
                     "negative_control_body": { "type": "string" },
                     "negative_control_must_not_contain": { "type": "string" },
                     "negative_control_must_not_contain_header": { "type": "string" },
-                    "object_id_location": { "type": "string", "description": "Optional location of the target object ID in `url` for Gate B sentinel replay (e.g. 'path:2', 'path:-1', or 'query:orgId')" },
-                    "sentinel_object_id": { "type": "string", "description": "Optional non-existent sentinel ID of the exact same shape as the original ID (if omitted, Verifier synthesizes a shape-matched random sentinel automatically)" },
+                    "object_id_location": { "type": "string", "description": "Target object ID slot in `url` for Gate B sentinel replay (e.g. 'path:2', 'path:-1', 'query:orgId')" },
+                    "sentinel_object_id": { "type": "string", "description": "Optional shape-matched non-existent sentinel ID (auto-synthesized if omitted)" },
                     "steps": {
                         "type": "array",
-                        "description": "For `http_sequence`: 2..=4 HTTP step objects `{ method, url, auth_profile?, headers?, body?, expect_status?, expect_body_contains?, expect_body_not_contains?, expect_header_contains?, extract_json_pointers? }`. For `browser_check`: 1..=32 action description strings."
+                        "description": "For `http_sequence`: 2..=4 HTTP step objects `{ method, url, auth_profile?, headers?, body?, expect_status?, expect_body_contains?, expect_body_not_contains?, expect_header_contains?, extract_json_pointers? }`. For `browser_check`: 1..=32 action strings."
                     },
                     "start_url": { "type": "string" },
                     "expect_dom_or_cookie": { "type": "string" },
-                    "expect_cookie_contains": { "type": "string", "description": "Optional origin-scoped Cookie `name=value` substring expected after `browser_check` steps" },
-                    "expect_dialog_contains": { "type": "string", "description": "Optional JS `alert`/`confirm`/`prompt` dialog message substring expected during `browser_check` steps" },
+                    "expect_cookie_contains": { "type": "string", "description": "Optional origin-scoped Cookie `name=value` substring after `browser_check`" },
+                    "expect_dialog_contains": { "type": "string", "description": "Optional JS dialog message substring during `browser_check`" },
                     "command": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "cwd": { "type": "string" },
@@ -1182,7 +1179,7 @@ impl ToolExecutor {
             });
             defs.push(ToolDefinition {
                 name: "propose_finding".into(),
-                description: "Immediately register ANY confirmed, reproducible security defect across ALL severity tiers (`critical`, `high`, `medium`, `low`, `info`) — including unauthenticated config/version/metadata leaks, hardcoded JS keys/ciphers, missing-CAPTCHA username/tenant enumeration, session-in-URL, CORS/open-redirect, injection/XSS/SSRF, IDOR, and business logic. NEVER withhold confirmed Medium/Low/Pre-Auth issues while waiting on credentials! NEVER submit SPA Soft-404 HTML shells (`soft_404_hint`) or WAF block pages; cite registered `artifact_hashes` and a deterministic `VerificationSpec`.".into(),
+                description: "Register a confirmed, reproducible security defect (`critical`..`info`) backed by live `artifact_hashes` and a deterministic `verification` spec (distinct from `soft_404_hint` or `waf_warning` shells).".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1208,11 +1205,11 @@ impl ToolExecutor {
                         "granularity": {
                             "type": "string",
                             "enum": ["origin_config", "namespace_policy", "shared_asset", "endpoint_logic"],
-                            "description": "Single-Fix remediation scope: `origin_config` (global middleware/CORS/dev-mode build), `namespace_policy` (missing route-prefix filter), `shared_asset` (shared JS/config exposure), or `endpoint_logic` (default, single endpoint)."
+                            "description": "Single-Fix scope: `origin_config`, `namespace_policy`, `shared_asset`, or `endpoint_logic` (default)."
                         },
                         "root_cause_key": {
                             "type": "string",
-                            "description": "Canonical root-cause anchor `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` (e.g. `origin://http://127.0.0.1:3333#cors-credentialed-reflection`) when `granularity != endpoint_logic`."
+                            "description": "Canonical root-cause anchor `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` when `granularity != endpoint_logic`."
                         },
                         "primitive_ids": { "type": "array", "items": { "type": "string" } },
                         "artifact_hashes": { "type": "array", "items": { "type": "string" } },
@@ -1229,13 +1226,13 @@ impl ToolExecutor {
                 curate_findings_tool_def(),
                 ToolDefinition {
                     name: "dispatch_curator".into(),
-                    description: "Delegate full-board Finding Triage, Deduplication, VerificationSpec Repair, and SRC-grade Report Polishing to an asynchronous `Curator` specialist running in its own isolated context window (`ActorRole::Curator`). Use this whenever the Operator asks to organize/consolidate/deduplicate/polish all issues (`findings`), while using `curate_findings` directly for quick 1-2 item edits!".into(),
+                    description: "Dispatch an asynchronous `Curator` pass (`ActorRole::Curator`) for full-board finding deduplication, `verification` repair, and SRC report polishing (use `curate_findings` directly for 1–2 item updates).".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "focus": {
                                 "type": "string",
-                                "description": "Optional specific operator instructions or focus areas for the Curator (e.g. '合并重复漏洞、统一中文 SRC 报告格式并修复候选漏洞验证规约')"
+                                "description": "Optional focus instructions for the Curator pass"
                             }
                         }
                     }),
@@ -1243,15 +1240,19 @@ impl ToolExecutor {
             ]);
         }
 
-        // Expose the 13 first-class native Rust CDP `browser_*` tools to `Lead` and `Worker` (`#93`).
-        if matches!(role, ActorRole::Lead | ActorRole::Worker) {
+        let mcp_tools = self.mcp.all_tools_sync();
+        let has_mcp_chrome_hook = mcp_tools.iter().any(|info| info.server == "chrome-hook");
+
+        // Expose the 13 first-class native Rust CDP `browser_*` tools to `Lead` and `Worker` (`#93`)
+        // only when an external `chrome-hook` MCP server is not already mounted.
+        if matches!(role, ActorRole::Lead | ActorRole::Worker) && !has_mcp_chrome_hook {
             defs.extend(native_browser_tool_definitions());
         }
 
         // Attach dynamically discovered external MCP tools and optional mission-scoped
         // extension tools for execution-capable actors.
         if allow_exec {
-            for info in self.mcp.all_tools_sync() {
+            for info in mcp_tools {
                 if info.server == "chrome-hook"
                     && !CURATED_CHROME_HOOK_TOOLS.contains(&info.name.as_str())
                 {
@@ -7045,7 +7046,7 @@ fn http_batch_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "http_batch".into(),
         description: format!(
-            "Send up to {MAX_HTTP_BATCH_ITEMS} HTTP requests with bounded concurrency through the same scope-enforcing RuntimeBroker as `http_request`: every request is gated, captured as its own artifact, and folded into the endpoint ledger. Use it for route sweeps and role matrices instead of clicking 1-by-1 or writing a throwaway script. Exact duplicates are skipped. A batch never waits on an interactive approval (a gated request rejects the whole batch up front) and stops early once a WAF / rate-limit response appears. Returns one compact row per request; full bodies live in the cited artifacts."
+            "Send up to {MAX_HTTP_BATCH_ITEMS} gated HTTP requests concurrently via `RuntimeBroker` for route sweeps, parameter permutations, and role matrices; deduplicates identical requests, stops early on WAF/rate-limit signals, and folds every exchange into the endpoint ledger."
         ),
         parameters: json!({
             "type": "object",
@@ -7054,25 +7055,25 @@ fn http_batch_tool_def() -> ToolDefinition {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_HTTP_BATCH_ITEMS,
-                    "description": "Requests to send, in priority order (earlier ones are sent first if the batch stops early).",
+                    "description": "Requests in priority order.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "method": { "type": "string", "description": "HTTP method (default 'GET' if omitted)" },
+                            "method": { "type": "string", "description": "HTTP method (default 'GET')" },
                             "url": { "type": "string" },
-                            "auth_profile": { "type": "string", "description": "Credential-vault role for this request (e.g. 'user_a'); overrides the batch-level `auth_profile`" },
+                            "auth_profile": { "type": "string", "description": "Per-request credential-vault role (overrides batch `auth_profile`)" },
                             "headers": { "type": "object" },
-                            "body": { "type": "string", "description": "Request body string (pass serialized JSON string)" },
-                            "label": { "type": "string", "description": "Short note echoed back in the result row" },
+                            "body": { "type": "string", "description": "Request body string (serialized JSON)" },
+                            "label": { "type": "string", "description": "Short label echoed in result row" },
                             "follow_redirects": { "type": "boolean" },
                             "timeout_secs": { "type": "integer" }
                         },
                         "required": ["url"]
                     }
                 },
-                "auth_profile": { "type": "string", "description": "Default credential-vault role for requests that do not set their own" },
-                "concurrency": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Max requests in flight (default 6)" },
-                "stop_on_block": { "type": "boolean", "description": "Stop sending once a WAF / rate-limit response appears (default true)" }
+                "auth_profile": { "type": "string", "description": "Default credential-vault role" },
+                "concurrency": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Max in-flight requests (default 6)" },
+                "stop_on_block": { "type": "boolean", "description": "Stop on WAF / rate-limit response (default true)" }
             },
             "required": ["requests"]
         }),
@@ -7082,16 +7083,16 @@ fn http_batch_tool_def() -> ToolDefinition {
 fn endpoint_coverage_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "read_endpoint_coverage".into(),
-        description: "Read the Case's structured endpoint ledger: every endpoint is keyed by origin + path template, with the HTTP methods, GraphQL operations / id parameters, and credential roles it was requested under. Lists what is known but never requested, concrete HTTP methods (e.g. DELETE/PATCH/POST) discovered from frontend bundles that were never probed even if GET returned 404, and what was only ever tried under a single identity (a cross-role IDOR/BOLA comparison was never made). Self-reported script requests are flagged: the runtime did not see them on the wire.".into(),
+        description: "Query the structured endpoint ledger (`origin + path_template`), surfacing unprobed routes, discovered HTTP verbs (`DELETE`/`PATCH`/`POST`) not yet tested, single-role endpoints needing cross-role differential checks, and script self-reports.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "origin": { "type": "string", "description": "Restrict to one in-scope target (origin, host, or host:port)" },
-                "unprobed": { "type": "boolean", "description": "Only endpoints no request has reached yet (default true unless unprobed_methods=true)" },
-                "unprobed_methods": { "type": "boolean", "description": "Only endpoints carrying discovered concrete HTTP methods (e.g. DELETE/PATCH/POST) that have never been probed yet (default false)" },
-                "single_role": { "type": "boolean", "description": "Only endpoints that returned 2xx for exactly one credential role (default false)" },
-                "self_reported": { "type": "boolean", "description": "Only endpoints whose evidence is entirely script self-reports (default false)" },
-                "risk_gaps": { "type": "boolean", "description": "Include 2D `risk_coverage_summary` listing `needs_follow_up` entries and high-value on-wire endpoints with unexamined priority `risk_area`s (default false)" },
+                "unprobed": { "type": "boolean", "description": "Only endpoints never requested yet (default true unless unprobed_methods=true)" },
+                "unprobed_methods": { "type": "boolean", "description": "Only endpoints with discovered HTTP methods not yet probed (default false)" },
+                "single_role": { "type": "boolean", "description": "Only endpoints returning 2xx for a single credential role (default false)" },
+                "self_reported": { "type": "boolean", "description": "Only endpoints backed solely by script self-reports (default false)" },
+                "risk_gaps": { "type": "boolean", "description": "Include 2D `risk_coverage_summary` of open follow-ups and unexamined priority `risk_area`s (default false)" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
             }
         }),
@@ -7101,7 +7102,7 @@ fn endpoint_coverage_tool_def() -> ToolDefinition {
 fn dns_lookup_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "dns_lookup".into(),
-        description: "Native JSON-over-HTTPS DNS resolver with automatic wildcard canary filtering, dangling CNAME subdomain-takeover hints, IntelGuard secret-leak protection, and OSINT circuit breaker.".into(),
+        description: "Resolve DNS records over DoH with wildcard canary filtering, dangling CNAME takeover hints, and secret-leak protection.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -7110,7 +7111,7 @@ fn dns_lookup_tool_def() -> ToolDefinition {
                         { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
                         { "type": "string" }
                     ],
-                    "description": "Domain hostname(s) to resolve (array of up to 32 domain strings or a single domain string)"
+                    "description": "Domain hostname(s) to resolve (up to 32)"
                 },
                 "record_types": {
                     "type": "array",
@@ -7119,7 +7120,7 @@ fn dns_lookup_tool_def() -> ToolDefinition {
                 },
                 "wildcard_check": {
                     "type": "boolean",
-                    "description": "Probe a random canary subdomain to detect and filter wildcard DNS IPs (default true)"
+                    "description": "Filter wildcard DNS IPs via canary probe (default true)"
                 }
             },
             "required": ["names"]
@@ -7130,14 +7131,14 @@ fn dns_lookup_tool_def() -> ToolDefinition {
 fn calibrate_origin_baseline_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "calibrate_origin_baseline".into(),
-        description: "Register a calibrated uniform error/fault baseline (`OriginFaultSignature`, e.g. uniform HTTP 500 or custom 200 error shell) on an in-scope Web Origin so `http_request`/`http_batch` emit `soft_fault_hint` and Truth Gate #2 rejects uniform fault shells.".into(),
+        description: "Register a uniform fault/error shell baseline (`OriginFaultSignature`) on an in-scope Web Origin so `http_request`/`http_batch` emit `soft_fault_hint`.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "origin": { "type": "string", "description": "Target Web Origin (e.g. 'https://api.example.com')" },
-                "status": { "type": "integer", "minimum": 100, "maximum": 599, "description": "HTTP status code of the uniform fault/shell response (e.g. 500 or 200)" },
-                "body_len": { "type": "integer", "minimum": 0, "description": "Optional exact byte length of the uniform response (0 matches any length for that status)" },
-                "body_contains": { "type": "string", "description": "Optional characteristic substring of the uniform error shell" },
+                "status": { "type": "integer", "minimum": 100, "maximum": 599, "description": "HTTP status code of the uniform fault response" },
+                "body_len": { "type": "integer", "minimum": 0, "description": "Exact byte length of the uniform response (0 matches any length)" },
+                "body_contains": { "type": "string", "description": "Characteristic substring of the uniform error shell" },
                 "note": { "type": "string", "description": "Optional diagnostic note" }
             },
             "required": ["origin", "status"]
@@ -7148,11 +7149,11 @@ fn calibrate_origin_baseline_tool_def() -> ToolDefinition {
 fn record_risk_coverage_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "record_risk_coverage".into(),
-        description: "Record empirical 2D security risk-area test coverage (`surface_key` x `risk_area`) citing on-wire `artifact_hashes` so sibling Workers, Strategist, and the final report track which vulnerability classes were ruled out, reported, or need follow-up.".into(),
+        description: "Record empirical 2D risk-area coverage (`surface_key` x `risk_area`) citing on-wire `artifact_hashes`.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "surface_key": { "type": "string", "description": "Endpoint or surface identifier without '#' (e.g. 'POST https://api.example.com/v1/orders' or 'https://api.example.com/v1/users/{id}')" },
+                "surface_key": { "type": "string", "description": "Endpoint or surface identifier without '#' (e.g. 'POST https://api.example.com/v1/orders')" },
                 "risk_area": {
                     "type": "string",
                     "enum": [
@@ -7165,7 +7166,7 @@ fn record_risk_coverage_tool_def() -> ToolDefinition {
                     "enum": ["no_issue_observed", "ruled_out", "not_applicable", "needs_follow_up", "reported"]
                 },
                 "reason": { "type": "string", "description": "Concise empirical observation or follow-up blocker" },
-                "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "Supporting artifact hashes (full 64-hex or >=12-hex prefix)" },
+                "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "Supporting artifact hashes (64-hex or >=12-hex prefix)" },
                 "finding_id": { "type": "string", "description": "Optional Finding ID when outcome='reported'" }
             },
             "required": ["surface_key", "risk_area", "outcome", "reason"]
@@ -7176,7 +7177,7 @@ fn record_risk_coverage_tool_def() -> ToolDefinition {
 fn search_traffic_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "search_traffic".into(),
-        description: "Search the Case's captured HTTP/HAR traffic index by origin, path_template, method, status, role, response length, header name, query/body parameter name, or response body substring without resending network requests. Returns paginated 160B redacted snippets with `artifact:<hash>` references.".into(),
+        description: "Search captured Case HTTP/HAR traffic by origin, path_template, method, status, role, length, header/param name, or body substring, returning redacted snippets with `artifact:<hash>`.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -7191,7 +7192,7 @@ fn search_traffic_tool_def() -> ToolDefinition {
                 "param_name": { "type": "string" },
                 "body_contains": { "type": "string" },
                 "on_wire": { "type": "boolean" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max hits to return (default 20, max 50)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max hits (default 20, max 50)" },
                 "offset": { "type": "integer", "minimum": 0 }
             }
         }),
@@ -7386,13 +7387,13 @@ fn list_findings_detail_tool_def() -> ToolDefinition {
 fn curate_findings_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "curate_findings".into(),
-        description: "Batch-curate existing Case findings while preserving Truth Gate #2: (1) consolidate duplicate findings via `merged_into` (`finding_id` is archived as `Rejected` and its `artifact_hashes`/`primitive_ids` merge automatically into `merged_into`), (2) archive unverified false-positive Candidates via `archive_reason`, (3) upgrade `title`, `summary`, `impact`, `remediation`, `severity_candidate`, `cwe`, `class`, `add_artifact_hashes`, and repair broken `verification` specs (which automatically queues fresh Independent Verifier execution when the Case is Active). Keep batches <= 10 patches per call.".into(),
+        description: "Batch-curate Case findings (`<= 10` patches): merge duplicates via `merged_into`, archive false-positive Candidates via `archive_reason`, polish `title`/`summary`/`impact`/`remediation`/`granularity`/`root_cause_key`, and repair `verification` specs (re-queuing Verifier when Active).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "patches": {
                     "type": "array",
-                    "description": "List of finding curation patches (updates are applied before `merged_into` merges automatically)",
+                    "description": "Finding curation patches (field updates apply prior to `merged_into`)",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -7418,7 +7419,7 @@ fn curate_findings_tool_def() -> ToolDefinition {
                             "add_primitive_ids": { "type": "array", "items": { "type": "string" } },
                             "verification": {
                                 "type": "object",
-                                "description": "Optional repaired VerificationSpec (`http_replay` / `http_sequence` / `command_poc` / `browser_check`); supports `auth_profile`."
+                                "description": "Repaired VerificationSpec (`http_replay`, `http_sequence`, `command_poc`, or `browser_check`; supports `auth_profile`)."
                             },
                             "granularity": {
                                 "type": "string",
@@ -7426,14 +7427,14 @@ fn curate_findings_tool_def() -> ToolDefinition {
                             },
                             "root_cause_key": {
                                 "type": "string",
-                                "description": "Optional canonical root-cause key `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>`"
+                                "description": "Canonical root-cause key `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>`"
                             },
                             "appends_to": {
                                 "type": "string",
-                                "description": "Pending link to an Operator-Signed root-cause finding ID when automatic merge is deferred for Operator confirmation"
+                                "description": "Pending link to a `Signed` root-cause finding ID for Operator confirmation"
                             },
-                            "merged_into": { "type": "string", "description": "Primary `Candidate`/`Verified` `finding_id` to consolidate this duplicate finding into (if target is `Signed`, automatically converts to `appends_to` without modifying the `Signed` finding)" },
-                            "archive_reason": { "type": "string", "description": "Reason when merging duplicate or archiving an unverified false-positive Candidate" }
+                            "merged_into": { "type": "string", "description": "Primary `Candidate`/`Verified` `finding_id` to merge into (converts to `appends_to` if target is `Signed`)" },
+                            "archive_reason": { "type": "string", "description": "Reason for duplicate merge or false-positive Candidate archival" }
                         },
                         "required": ["finding_id"]
                     }
@@ -7449,7 +7450,7 @@ fn curator_tool_definitions() -> Vec<ToolDefinition> {
         list_findings_detail_tool_def(),
         ToolDefinition {
             name: "fs_read".into(),
-            description: "Read `artifact:<blake3_hash>`, `RECON_STATE.md`, or small workspace notes to verify exact HTTP request/response evidence when polishing findings or repairing `verification` specs.".into(),
+            description: "Read `artifact:<blake3_hash>`, `RECON_STATE.md`, or workspace notes to verify raw HTTP evidence while curating findings.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -12697,21 +12698,21 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "browser_launch".into(),
-            description: "Launch or reuse an isolated headless Chromium `BrowserContext` slot routed 100% through the Case `EgressProxy` (`--use-mock-keychain`, `--password-store=basic`, downloads denied, `crypto_log.js`/`xhr_log.js`/`fetch_log.js` pre-injected). Optionally pin a Case Vault `auth_profile` strictly to `start_url`'s Web Origin (#89).".into(),
+            description: "Launch or reuse an isolated headless Chromium slot routed via `EgressProxy` with JS crypto/XHR/fetch hooks preloaded and optional origin-pinned `auth_profile`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "start_url": { "type": "string", "description": "Optional initial in-scope HTTP(S) URL to open" },
-                    "slot": { "type": "string", "description": "Slot alias ('a' primary or 'b' secondary for dual-account comparison)" },
-                    "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json pinned strictly to start_url's origin" },
-                    "headers": { "type": "object", "description": "Optional extra headers pinned strictly to start_url's origin" },
+                    "start_url": { "type": "string", "description": "Optional initial in-scope HTTP(S) URL" },
+                    "slot": { "type": "string", "description": "Slot alias ('a' primary or 'b' secondary)" },
+                    "auth_profile": { "type": "string", "description": "Optional role from auth_profiles.json pinned to start_url's origin" },
+                    "headers": { "type": "object", "description": "Optional extra headers pinned to start_url's origin" },
                     "wait_ms": { "type": "integer", "minimum": 100, "maximum": 12000 }
                 }
             }),
         },
         ToolDefinition {
             name: "browser_open_real".into(),
-            description: "Launch a local headed desktop Chromium window isolated by `--use-mock-keychain`, `--password-store=basic`, and `EgressProxy` for manual SSO/CAPTCHA inspection (disabled when external web intel taint is active; prefer Web Console Browser Takeover tab on remote servers).".into(),
+            description: "Launch an isolated headed Chromium window via `EgressProxy` for interactive SSO/CAPTCHA flows.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -12723,11 +12724,11 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_attach".into(),
-            description: "Attach a browser slot to an existing local loopback (`127.0.0.1` / `localhost` / `[::1]`) CDP endpoint (`ws://` or `http://`), installing Scope/ban `Fetch` guards and download hard-blocks (disabled when external web intel taint is active).".into(),
+            description: "Attach a browser slot to a local loopback CDP endpoint (`ws://` or `http://`) with Case Scope guards.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "cdp_url": { "type": "string", "description": "Loopback CDP WebSocket or HTTP endpoint (e.g. 'ws://127.0.0.1:9222/devtools/browser/...')" },
+                    "cdp_url": { "type": "string", "description": "Loopback CDP WebSocket or HTTP endpoint" },
                     "start_url": { "type": "string" },
                     "slot": { "type": "string" }
                 },
@@ -12736,13 +12737,13 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_navigate".into(),
-            description: "Navigate the isolated browser slot to an in-scope HTTP(S) `url` (auto-creating the slot if not yet open), with optional origin-pinned `auth_profile` or `headers`.".into(),
+            description: "Navigate the browser slot to an in-scope HTTP(S) `url` with optional origin-pinned `auth_profile` or `headers`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "In-scope HTTP(S) URL" },
                     "slot": { "type": "string" },
-                    "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json pinned strictly to url's origin" },
+                    "auth_profile": { "type": "string", "description": "Optional role from auth_profiles.json pinned to url's origin" },
                     "headers": { "type": "object" },
                     "wait_ms": { "type": "integer", "minimum": 100, "maximum": 12000 }
                 },
@@ -12751,7 +12752,7 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_snapshot_actions".into(),
-            description: "Capture an indexed JEV interactive DOM snapshot (`e1..eN` buttons, links, inputs, selects, visible text, and captured JS dialogs) for fast deterministic `browser_action` driving.".into(),
+            description: "Capture an indexed JEV interactive DOM snapshot (`e1..eN` controls, visible text, and JS dialogs) for `browser_action`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -12761,19 +12762,19 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_action".into(),
-            description: "Execute an interactive UI action (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `reload`, `click_xy`) by JEV `action_id` (`e1..eN`), CSS `selector`, or `(x, y)` coordinates, automatically syncing any newly acquired in-scope session cookies/JWTs to the Case Vault.".into(),
+            description: "Perform a UI action (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `reload`, `click_xy`) by `action_id`, `selector`, or `(x, y)`, syncing acquired session tokens to the Case Vault.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action_id": { "type": "string", "description": "JEV element ID from `browser_snapshot_actions` (e.g. 'e1', 'e2', 'scroll_down')" },
+                    "action_id": { "type": "string", "description": "JEV element ID from `browser_snapshot_actions` (e.g. 'e1', 'scroll_down')" },
                     "kind": { "type": "string", "enum": ["click", "fill", "type", "press", "select", "scroll", "wait", "reload", "goto", "click_xy"] },
                     "selector": { "type": "string", "description": "Optional CSS selector when not using `action_id`" },
-                    "text": { "type": "string", "description": "Text to fill/type into input or select option value" },
-                    "key": { "type": "string", "description": "Keyboard key name for `press` (e.g. 'Enter', 'Tab', 'Escape', 'Backspace')" },
+                    "text": { "type": "string", "description": "Text to fill/type or option value" },
+                    "key": { "type": "string", "description": "Key name for `press` (e.g. 'Enter', 'Tab', 'Escape')" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
-                    "submit": { "type": "boolean", "description": "Press Enter immediately after filling text (default false)" },
-                    "observe": { "type": "boolean", "description": "Return fresh `next` JEV action snapshot after mutation (default true)" },
+                    "submit": { "type": "boolean", "description": "Press Enter after filling (default false)" },
+                    "observe": { "type": "boolean", "description": "Return updated JEV snapshot after action (default true)" },
                     "wait_ms": { "type": "integer", "minimum": 50, "maximum": 5000 },
                     "slot": { "type": "string" }
                 }
@@ -12781,19 +12782,19 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_eval".into(),
-            description: "Evaluate JavaScript in the page context (`js` / `expression`) or set `dump_hooks=true` to drain captured `crypto_log.js` (`crypto.subtle` / `CryptoJS` / `JSEncrypt` / `JSON.stringify`), `xhr_log.js`, and `fetch_log.js` events.".into(),
+            description: "Evaluate JavaScript in page context (`js`) or set `dump_hooks=true` to drain captured crypto/XHR/fetch hook events.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "js": { "type": "string", "description": "JavaScript expression or async IIFE to evaluate" },
-                    "dump_hooks": { "type": "boolean", "description": "When true, drains `window.__hookDump()` reverse-engineering hook buffer" },
+                    "js": { "type": "string", "description": "JavaScript expression or async IIFE" },
+                    "dump_hooks": { "type": "boolean", "description": "Drain `window.__hookDump()` buffer when true" },
                     "slot": { "type": "string" }
                 }
             }),
         },
         ToolDefinition {
             name: "browser_cookies_set".into(),
-            description: "Inject one or more in-scope cookies (`{ name, value, url?, domain?, path?, secure?, httpOnly?, sameSite? }`) into the isolated browser slot and sync to the Case Vault.".into(),
+            description: "Inject in-scope cookies (`{ name, value, url?, domain?, path?, secure?, httpOnly?, sameSite? }`) into the browser slot and sync to the Case Vault.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -12808,7 +12809,7 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_sitemap".into(),
-            description: "Summarize all in-scope origins, navigated SPA routes, and XHR/Fetch API endpoints (`method`, `path`, `status`, `count`) captured in the browser slot's network ring.".into(),
+            description: "Summarize in-scope origins, SPA routes, and XHR/Fetch endpoints captured in the browser slot's network ring.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -12818,11 +12819,11 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_network_dump".into(),
-            description: "Query recent HTTP/XHR/Fetch exchanges captured in the browser slot's network ring (`id`, `method`, `url`, `status`, `request_headers`, `request_body`, `response_body_preview`), ready for `browser_replay`.".into(),
+            description: "Query recent HTTP/XHR/Fetch exchanges in the browser slot (`id`, `method`, `url`, `status`, headers, body previews) for `browser_replay`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "contains": { "type": "string", "description": "Case-insensitive substring filter across URL, request body, and response body" },
+                    "contains": { "type": "string", "description": "Case-insensitive substring filter across URL and bodies" },
                     "method": { "type": "string" },
                     "status": { "type": "integer" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 256 },
@@ -12832,7 +12833,7 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_replay".into(),
-            description: "Replay a captured browser network exchange (`event_id` from `browser_network_dump`) with optional parameter/header/body/URL mutations (`find`/`replace_with`), enforced natively through `RuntimeBroker` Scope, `denied_by`, and `Risk Gate #1`, producing a wire `artifact_hash`.".into(),
+            description: "Replay a captured browser exchange (`event_id`) with optional parameter/header/body/URL overrides or `find`/`replace_with` via `RuntimeBroker`, returning `artifact_hash`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -12850,7 +12851,7 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_request_dual".into(),
-            description: "Send the same HTTP request across two browser session slots (`slot_a` vs `slot_b`, or `slot_b='anon'` for unauthenticated comparison) through `RuntimeBroker` + `Risk Gate #1` to verify BOLA/IDOR/privilege boundary differentials.".into(),
+            description: "Send an HTTP request across two browser session slots (`slot_a` vs `slot_b` or `'anon'`) via `RuntimeBroker` to compare cross-role BOLA/IDOR responses.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -12866,7 +12867,7 @@ fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "browser_close".into(),
-            description: "Sync any active in-scope cookies and `localStorage` auth tokens from the browser slot into `vault/auth_profiles.json` and deterministically close the isolated `BrowserContext`.".into(),
+            description: "Sync active in-scope cookies and `localStorage` tokens into `auth_profiles.json` and close the browser slot.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -13740,7 +13741,7 @@ impl ToolExecutor {
 fn query_estate_graph_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "query_estate_graph".into(),
-        description: "Query the tenant-isolated Cross-Case Estate Graph (`AssetProgram` scope) for sibling origins sharing an `AuthBoundary`/`Domain`, cross-Case `EndpointTemplate`s, verified `FindingRootCause` mechanisms, and `DeadEnd` exclusions. Results are epistemic priors ONLY — NEVER submit a finding without fresh current-Case on-wire artifact provenance and NEVER probe out-of-scope hosts.".into(),
+        description: "Query the tenant-isolated Cross-Case Estate Graph (`AssetProgram` scope) for sibling origins sharing an `AuthBoundary`/`Domain`, cross-Case `EndpointTemplate`s, verified `FindingRootCause` mechanisms, and `DeadEnd` exclusions. Treat results as cross-Case priors to verify on in-scope targets with fresh artifacts.".into(),
         parameters: json!({
             "type": "object",
             "properties": {

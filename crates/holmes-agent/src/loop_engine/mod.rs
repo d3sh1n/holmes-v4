@@ -21,6 +21,7 @@ pub use policy::{
 pub use runner::{
     AfterBatchAction, AfterToolAction, BeforeTurnContext, BeforeTurnFlow, CompactionSnapshot,
     NoToolCallsDecision, SingleShotSpec, TurnHooks, TurnRunner, TurnRunnerConfig, TurnToolContext,
+    spotlight_untrusted_tool_output,
 };
 pub use watchdog::{
     BLIND_JUDGE_MAX_WALL_SECS, CURATOR_FAST_FALLBACK_MAX_WALL_SECS, CURATOR_MAX_WALL_SECS,

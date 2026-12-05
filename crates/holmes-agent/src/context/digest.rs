@@ -177,7 +177,7 @@ pub fn build_worker_origin_findings_index(state: &CaseState, intent: &Intent) ->
         })
         .collect();
     format!(
-        "\n\n[ACTIVE FINDINGS ON TARGET ORIGIN — Single-Fix Principle: do NOT file separate findings for the same origin/namespace root cause; pass the matching `granularity` + `root_cause_key` so new routes append as instances]\n{}",
+        "\n\n[ACTIVE FINDINGS ON TARGET ORIGIN — Single-Fix consolidation: pass matching granularity + root_cause_key to append new route instances to an existing root cause]\n{}",
         lines.join("\n")
     )
 }
@@ -275,7 +275,7 @@ pub fn build_worker_origin_baseline_artifacts_block(state: &CaseState, intent: &
         if let Some(sigs) = state.origin_fault_baselines.get(orig) {
             for sig in sigs.iter().take(4) {
                 fault_lines.push(format!(
-                    "- [OriginFaultSignature] {} status={} len={}B{} — uniform error shell; do NOT re-probe or report as vulnerability!",
+                    "- [OriginFaultSignature] {} status={} len={}B{} — uniform error shell baseline",
                     sig.origin,
                     sig.status,
                     sig.body_len,
@@ -293,7 +293,7 @@ pub fn build_worker_origin_baseline_artifacts_block(state: &CaseState, intent: &
     }
 
     let mut out = String::from(
-        "[MEASURED ORIGIN BASELINE ARTIFACTS — inspect locally via fs_read(path=\"artifact:<12-hex>\", start_line=1, end_line=200) instead of re-probing]",
+        "[MEASURED ORIGIN BASELINE ARTIFACTS — inspect locally via fs_read(path=\"artifact:<12-hex>\", start_line=1, end_line=200)]",
     );
     for line in route_lines.iter().chain(fault_lines.iter()) {
         let next_len = out.len() + 1 + line.len();
@@ -327,7 +327,7 @@ pub fn build_worker_tactical_playbook_and_context_with_evolution(
     if !op_directives.is_empty() || !op_bans.is_empty() {
         let ban_labels: Vec<&str> = op_bans.iter().map(|(l, _)| *l).collect();
         blocks.push(format!(
-            "[PINNED OPERATOR DIRECTIVES & BANS]\n- Recent Operator Directives: {:?}\n- Hard Banned Scopes (DO NOT PROBE): {:?}",
+            "[PINNED OPERATOR DIRECTIVES & BANS]\n- Active Operator Directives: {:?}\n- Excluded Scopes: {:?}",
             op_directives, ban_labels
         ));
     }
@@ -347,7 +347,7 @@ pub fn build_worker_tactical_playbook_and_context_with_evolution(
             })
             .collect();
         blocks.push(format!(
-            "[REGISTERED CRYSTALLIZED TOOLS — REUSE DIRECTLY INSTEAD OF `ls`/`grep` ARCHAEOLOGY]\n{}",
+            "[REGISTERED CRYSTALLIZED TOOLS — reusable in workspace/tools/]\n{}",
             tool_lines.join("\n")
         ));
     }
