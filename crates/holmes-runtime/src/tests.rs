@@ -2929,8 +2929,10 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
     );
 
     // 7. #32: Fail-closed when upstream_proxy is unreachable (never falls back to direct!).
-    let mut bad_proxy_pol = BoundaryPolicy::default();
-    bad_proxy_pol.upstream_proxy = Some("socks5://127.0.0.1:1".into());
+    let bad_proxy_pol = BoundaryPolicy {
+        upstream_proxy: Some("socks5://127.0.0.1:1".into()),
+        ..BoundaryPolicy::default()
+    };
     let broker_bad_px = setup_broker(
         &temp.path().join("case-bad-px"),
         vec![TargetSpec::DomainWildcard {
@@ -8304,8 +8306,10 @@ async fn slice_a2_runtime_http_batch_partitions_mixed_items_and_defaults_get() {
     let (port, target) = spawn_ledger_target().await;
     let (other_port, other_target) = spawn_ledger_target().await;
     let store = CaseStore::new(temp.path().join("case-batch-part"));
-    let mut policy = BoundaryPolicy::default();
-    policy.deny_rules = vec![ban_rule("ban-sms", "/sso/sendSms")];
+    let policy = BoundaryPolicy {
+        deny_rules: vec![ban_rule("ban-sms", "/sso/sendSms")],
+        ..BoundaryPolicy::default()
+    };
     store
         .open_case(
             "case-batch-part",

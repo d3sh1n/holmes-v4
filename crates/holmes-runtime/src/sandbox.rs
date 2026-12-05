@@ -685,7 +685,7 @@ pub fn write_jailed_file_at(
         }
         std::io::Write::write_all(&mut file, content)?;
         resolved.push(leaf);
-        return Ok(resolved);
+        Ok(resolved)
     }
     #[cfg(not(unix))]
     {
@@ -833,9 +833,7 @@ impl LocalWorkspaceSandbox {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                if effective_up.is_none() {
-                    return None;
-                }
+                effective_up.as_ref()?;
                 let ws_ca = self.workspace_dir.join("mitm-ca.pem");
                 if fs::symlink_metadata(&ws_ca)
                     .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 262_144)
@@ -1222,9 +1220,7 @@ impl DockerSandbox {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && Path::new(s).is_file())
             .or_else(|| {
-                if effective_up.is_none() {
-                    return None;
-                }
+                effective_up.as_ref()?;
                 let ws_ca = self.workspace_dir.join("mitm-ca.pem");
                 if fs::symlink_metadata(&ws_ca)
                     .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 262_144)

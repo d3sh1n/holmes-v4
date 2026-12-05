@@ -220,10 +220,12 @@ fn candidate_rel_executables() -> &'static [&'static str] {
     ]
 }
 
+type ManagedBrowserProbe = (PathBuf, String, bool, Option<String>, Option<PathBuf>);
+
 fn probe_managed_browsers_dir(
     browsers_dir: &Path,
     source_prefix: &str,
-) -> Option<(PathBuf, String, bool, Option<String>, Option<PathBuf>)> {
+) -> Option<ManagedBrowserProbe> {
     if !browsers_dir.is_dir() || is_inside_case_workspace(browsers_dir) {
         return None;
     }
@@ -855,7 +857,7 @@ pub async fn browser_install(
         verified_at_ms: now_ms(),
     };
     fs::write(
-        &extract_dir.join(".sha256-verified"),
+        extract_dir.join(".sha256-verified"),
         serde_json::to_vec_pretty(&receipt)?,
     )?;
 

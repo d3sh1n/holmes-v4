@@ -19,8 +19,8 @@ use crate::engine::AblationSwitches;
 use crate::loop_engine::{
     AfterBatchAction, AfterToolAction, CURATOR_FAST_FALLBACK_MAX_WALL_SECS, LoopPhase, ModelRoute,
     NoToolCallsDecision, OperationalGate, PhaseSpec, PhaseStopReason, PriorityLane,
-    TokenEscalationPolicy, TurnHooks, TurnRunner, TurnRunnerConfig, TurnToolContext,
-    effective_curator_max_wall, effective_max_wall, effective_stream_idle_timeout,
+    TokenEscalationPolicy, TurnHooks, TurnRunner, TurnRunnerConfig, effective_curator_max_wall,
+    effective_max_wall, effective_stream_idle_timeout,
 };
 use crate::mcp::McpRegistry;
 use crate::prompts::build_curator_system_prompt;
@@ -168,11 +168,7 @@ struct CuratorBatchHooks<'a> {
 
 #[async_trait]
 impl TurnHooks for CuratorBatchHooks<'_> {
-    async fn prepare_turn_tools(
-        &mut self,
-        _tctx: TurnToolContext,
-        _messages: &mut Vec<LlmMessage>,
-    ) -> Vec<ToolDefinition> {
+    async fn initial_tools(&mut self) -> Vec<ToolDefinition> {
         let cur_turn_state = self
             .broker
             .store()

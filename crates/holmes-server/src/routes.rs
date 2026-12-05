@@ -218,12 +218,8 @@ async fn get_overview(State(state): State<AppState>) -> impl IntoResponse {
         let guard = state.live_cases.lock().await;
         guard
             .iter()
-            .filter_map(|(id, live)| {
-                live.mission
-                    .as_ref()
-                    .is_some_and(|m| !m.is_stopped())
-                    .then(|| id.clone())
-            })
+            .filter(|&(_id, live)| live.mission.as_ref().is_some_and(|m| !m.is_stopped()))
+            .map(|(id, _live)| id.clone())
             .collect()
     };
     let active_set: BTreeSet<String> = active_missions.iter().cloned().collect();
@@ -301,12 +297,8 @@ async fn list_programs(State(state): State<AppState>) -> impl IntoResponse {
         let guard = state.live_cases.lock().await;
         guard
             .iter()
-            .filter_map(|(id, live)| {
-                live.mission
-                    .as_ref()
-                    .is_some_and(|m| !m.is_stopped())
-                    .then(|| id.clone())
-            })
+            .filter(|&(_id, live)| live.mission.as_ref().is_some_and(|m| !m.is_stopped()))
+            .map(|(id, _live)| id.clone())
             .collect()
     };
     let overviews: Vec<AssetProgramOverview> = state
@@ -420,12 +412,8 @@ async fn get_program(
         let guard = state.live_cases.lock().await;
         guard
             .iter()
-            .filter_map(|(id, live)| {
-                live.mission
-                    .as_ref()
-                    .is_some_and(|m| !m.is_stopped())
-                    .then(|| id.clone())
-            })
+            .filter(|&(_id, live)| live.mission.as_ref().is_some_and(|m| !m.is_stopped()))
+            .map(|(id, _live)| id.clone())
             .collect()
     };
     let child_refs: Vec<&CaseOverview> = child_cases.iter().collect();
@@ -818,8 +806,7 @@ async fn write_program_shared_file(
                     &final_content,
                     req.replace,
                 ) && has_creds
-                {
-                    if let Ok(updated) = broker.store().record_primitive(
+                    && let Ok(updated) = broker.store().record_primitive(
                         ActorRole::Operator,
                         "operator",
                         holmes_kernel::Primitive {
@@ -842,7 +829,6 @@ async fn write_program_shared_file(
                             revision: updated.revision,
                         });
                     }
-                }
                 continue;
             }
             if let Ok(meta) = broker.fs_write(
@@ -851,8 +837,7 @@ async fn write_program_shared_file(
                 &req.filename,
                 final_content.as_bytes(),
             ) && has_creds
-            {
-                if let Ok(updated) = broker.store().record_primitive(
+                && let Ok(updated) = broker.store().record_primitive(
                     ActorRole::Operator,
                     "operator",
                     holmes_kernel::Primitive {
@@ -875,7 +860,6 @@ async fn write_program_shared_file(
                         revision: updated.revision,
                     });
                 }
-            }
         }
         if req.filename == "RECON_STATE.md" && !req.replace {
             let _ = pstore.write_shared_file(&program_id, "RECON_STATE.md", &final_content);
@@ -2089,10 +2073,12 @@ struct PersistedTraceStats {
     #[serde(default)]
     total_output_tokens: u64,
     #[serde(default)]
-    by_actor: BTreeMap<String, [u64; 4]>,
+    total_cached_input_tokens: u64,
+    #[serde(default)]
+    by_actor: BTreeMap<String, [u64; 5]>,
 }
 
-const TRACE_STATS_SCHEMA_VERSION: u32 = 2;
+const TRACE_STATS_SCHEMA_VERSION: u32 = 3;
 
 /// True when a `tool_exec` error reflects normal `BoundaryPolicy` / `RiskGate` / `Origin-Pinning` /
 /// `Operator ban` / `IntelGuard` enforcement rather than a broken tool or malformed schema (`#94` Item 7).
@@ -2138,9 +2124,11 @@ impl PersistedTraceStats {
                 self.llm_calls += 1;
                 let inp = v["input_tokens"].as_u64().unwrap_or(0);
                 let out = v["output_tokens"].as_u64().unwrap_or(0);
+                let cached_inp = v["cached_input_tokens"].as_u64().unwrap_or(0);
                 let has_err = v["error"].as_str().is_some();
                 self.total_input_tokens += inp;
                 self.total_output_tokens += out;
+                self.total_cached_input_tokens += cached_inp;
                 if v["compacted"].as_bool().unwrap_or(false) {
                     self.compactions += 1;
                 }
@@ -2154,6 +2142,7 @@ impl PersistedTraceStats {
                 if has_err {
                     e[3] += 1;
                 }
+                e[4] += cached_inp;
             }
             "tool_exec" => {
                 self.tool_calls += 1;
@@ -2243,19 +2232,20 @@ async fn get_case_trace(
         let stats_path = logs_dir.join("trace_stats.json");
 
         let exists = trace_path.is_file() || rotated_primary.is_file() || rotated_legacy.is_file();
-        let stats_file_existed = stats_path.is_file();
+        let mut loaded_valid_stats = false;
         let mut stats: PersistedTraceStats = std::fs::read(&stats_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .filter(|s: &PersistedTraceStats| s.stats_version == TRACE_STATS_SCHEMA_VERSION)
+            .inspect(|_| loaded_valid_stats = true)
             .unwrap_or_else(|| PersistedTraceStats {
                 stats_version: TRACE_STATS_SCHEMA_VERSION,
                 ..PersistedTraceStats::default()
             });
 
-        // Cold-start backfill across `[trace.jsonl.1, trace.1.jsonl]` in exact order (`#83` v6)
-        // when `trace_stats.json` was not yet created on disk.
-        if !stats_file_existed {
+        // Cold-start / schema-upgrade backfill across `[trace.jsonl.1, trace.1.jsonl]` in exact order (`#83` v6)
+        // when `trace_stats.json` was not yet created on disk or upgraded to a new schema version.
+        if !loaded_valid_stats {
             for rot in rotated_paths {
                 if let Ok(raw_rot) = std::fs::read_to_string(rot) {
                     for line in raw_rot.lines().filter(|l| !l.trim().is_empty()) {
@@ -2322,15 +2312,27 @@ async fn get_case_trace(
         let actors: Vec<Value> = stats
             .by_actor
             .into_iter()
-            .map(|(actor_id, [calls, input_tokens, output_tokens, errors])| {
-                json!({
-                    "actor_id": actor_id,
-                    "calls": calls,
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "errors": errors,
-                })
-            })
+            .map(
+                |(
+                    actor_id,
+                    [
+                        calls,
+                        input_tokens,
+                        output_tokens,
+                        errors,
+                        cached_input_tokens,
+                    ],
+                )| {
+                    json!({
+                        "actor_id": actor_id,
+                        "calls": calls,
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "cached_input_tokens": cached_input_tokens,
+                        "errors": errors,
+                    })
+                },
+            )
             .collect();
 
         let prog_id_opt = CaseStore::new(&dir)
@@ -2362,6 +2364,15 @@ async fn get_case_trace(
                     })
             });
 
+        let cache_hit_pct = if stats.total_input_tokens == 0 {
+            0.0
+        } else {
+            let clamped_cached = stats
+                .total_cached_input_tokens
+                .min(stats.total_input_tokens);
+            (((clamped_cached as f64) * 1000.0) / (stats.total_input_tokens as f64)).round() / 10.0
+        };
+
         json!({
             "exists": exists,
             "llm_calls": stats.llm_calls,
@@ -2373,6 +2384,8 @@ async fn get_case_trace(
             "folded_outputs": stats.folded_outputs,
             "total_input_tokens": stats.total_input_tokens,
             "total_output_tokens": stats.total_output_tokens,
+            "total_cached_input_tokens": stats.total_cached_input_tokens,
+            "cache_hit_pct": cache_hit_pct,
             "by_actor": actors,
             "recent": recent,
             "recon_state": recon_state,
@@ -3576,6 +3589,10 @@ fn scrub_mind_palace_text(
             }
         }
     };
+    static IPV4_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let ipv4_re = IPV4_RE.get_or_init(|| {
+        regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("valid ipv4 regex")
+    });
     collect_url_terms(finding_target, &mut sensitive_terms);
     for t in case_state.targets.values() {
         match t {
@@ -3605,11 +3622,7 @@ fn scrub_mind_palace_text(
             }
             TargetSpec::Cidr { .. } => {
                 // Scrub any IPv4 literal matching this CIDR target (`#80.4`)!
-                static IPV4_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-                let re = IPV4_RE.get_or_init(|| {
-                    regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("valid ipv4 regex")
-                });
-                out = re
+                out = ipv4_re
                     .replace_all(&out, |caps: &regex::Captures<'_>| {
                         let cand = &caps[0];
                         if t.matches_network(cand, None) {
@@ -4305,7 +4318,7 @@ async fn publish_mind_palace(
     };
     let mut allowed = req.allowed_case_ids;
     if allowed.is_empty() {
-        if let Some(ref explicit_pid) = req
+        if let Some(explicit_pid) = req
             .program_id
             .as_deref()
             .map(str::trim)
@@ -4320,7 +4333,7 @@ async fn publish_mind_palace(
                 if CaseStore::new(dir)
                     .read_arc()
                     .ok()
-                    .is_some_and(|s| s.program_id.as_deref() == Some(*explicit_pid))
+                    .is_some_and(|s| s.program_id.as_deref() == Some(explicit_pid))
                 {
                     allowed.insert(cid);
                 }
@@ -4555,6 +4568,7 @@ async fn test_provider(
             content: "Ping".into(),
         }],
         tools: Vec::new(),
+        tool_choice: holmes_agent::provider::ToolChoicePolicy::Auto,
         temperature: Some(0.0),
         max_tokens: Some(24),
     };

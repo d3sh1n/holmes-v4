@@ -723,19 +723,19 @@ fn render_finding_markdown(
                         }
                     }
                 }
-                if !opts.include_secrets {
-                    if let Some(sc_arr) = resp.get("set_cookies").and_then(Value::as_array) {
-                        for sc in sc_arr.iter().take(4) {
-                            if let Some(s) = sc.as_str()
-                                && resp["headers"].as_object().is_none_or(|m| {
-                                    !m.keys().any(|k| k.eq_ignore_ascii_case("set-cookie"))
-                                })
-                            {
-                                out.push_str(&format!(
-                                    "Set-Cookie: {}\n",
-                                    mask_header_value("set-cookie", s)
-                                ));
-                            }
+                if !opts.include_secrets
+                    && let Some(sc_arr) = resp.get("set_cookies").and_then(Value::as_array)
+                {
+                    for sc in sc_arr.iter().take(4) {
+                        if let Some(s) = sc.as_str()
+                            && resp["headers"].as_object().is_none_or(|m| {
+                                !m.keys().any(|k| k.eq_ignore_ascii_case("set-cookie"))
+                            })
+                        {
+                            out.push_str(&format!(
+                                "Set-Cookie: {}\n",
+                                mask_header_value("set-cookie", s)
+                            ));
                         }
                     }
                 }

@@ -1289,6 +1289,7 @@ impl CaseStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn escalate_finding_severity(
         &self,
         actor: ActorRole,
@@ -1469,6 +1470,7 @@ impl CaseStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn calibrate_origin_baseline(
         &self,
         actor: ActorRole,

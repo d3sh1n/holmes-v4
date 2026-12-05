@@ -366,6 +366,8 @@ export interface Finding {
 export interface TokenUsageSnapshot {
   input_tokens: number;
   output_tokens: number;
+  cached_input_tokens?: number;
+  cache_write_input_tokens?: number;
   llm_calls: number;
 }
 
@@ -374,6 +376,7 @@ export interface TraceActorSummary {
   calls: number;
   input_tokens: number;
   output_tokens: number;
+  cached_input_tokens?: number;
   errors: number;
 }
 
@@ -388,6 +391,8 @@ export interface TraceEntry {
   latency_ms?: number;
   input_tokens?: number;
   output_tokens?: number;
+  cached_input_tokens?: number;
+  cache_write_input_tokens?: number;
   prompt_chars?: number;
   tool_calls?: string[];
   text_preview?: string;
@@ -414,6 +419,8 @@ export interface CaseTraceReport {
   folded_outputs: number;
   total_input_tokens: number;
   total_output_tokens: number;
+  total_cached_input_tokens?: number;
+  cache_hit_pct?: number;
   by_actor: TraceActorSummary[];
   recent: TraceEntry[];
   recon_state?: string | null;

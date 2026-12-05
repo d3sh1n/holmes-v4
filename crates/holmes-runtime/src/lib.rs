@@ -186,6 +186,8 @@ pub enum RuntimeEvent {
         case_id: String,
         input_tokens: u64,
         output_tokens: u64,
+        #[serde(default)]
+        cached_input_tokens: u64,
         llm_calls: u64,
     },
     AgentProgress {

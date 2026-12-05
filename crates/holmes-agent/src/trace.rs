@@ -19,6 +19,10 @@ pub const MAX_LEDGER_CHAT_BYTES: usize = 60_000;
 pub struct UsageSnapshot {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_write_input_tokens: u64,
     pub llm_calls: u64,
 }
 
@@ -26,6 +30,8 @@ pub struct UsageSnapshot {
 pub struct UsageTracker {
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
+    cached_input_tokens: AtomicU64,
+    cache_write_input_tokens: AtomicU64,
     llm_calls: AtomicU64,
 }
 
@@ -39,10 +45,20 @@ impl UsageTracker {
             .output_tokens
             .fetch_add(usage.output_tokens, Ordering::Relaxed)
             + usage.output_tokens;
+        let cached_input = self
+            .cached_input_tokens
+            .fetch_add(usage.cached_input_tokens, Ordering::Relaxed)
+            + usage.cached_input_tokens;
+        let cache_write = self
+            .cache_write_input_tokens
+            .fetch_add(usage.cache_write_input_tokens, Ordering::Relaxed)
+            + usage.cache_write_input_tokens;
         let calls = self.llm_calls.fetch_add(1, Ordering::Relaxed) + 1;
         UsageSnapshot {
             input_tokens: input,
             output_tokens: output,
+            cached_input_tokens: cached_input,
+            cache_write_input_tokens: cache_write,
             llm_calls: calls,
         }
     }
@@ -51,6 +67,8 @@ impl UsageTracker {
         UsageSnapshot {
             input_tokens: self.input_tokens.load(Ordering::Relaxed),
             output_tokens: self.output_tokens.load(Ordering::Relaxed),
+            cached_input_tokens: self.cached_input_tokens.load(Ordering::Relaxed),
+            cache_write_input_tokens: self.cache_write_input_tokens.load(Ordering::Relaxed),
             llm_calls: self.llm_calls.load(Ordering::Relaxed),
         }
     }
@@ -228,6 +246,7 @@ pub fn record_and_emit_usage(broker: &RuntimeBroker, tracker: &UsageTracker, usa
             case_id: state.case_id.clone(),
             input_tokens: snap.input_tokens,
             output_tokens: snap.output_tokens,
+            cached_input_tokens: snap.cached_input_tokens,
             llm_calls: snap.llm_calls,
         });
     }
@@ -320,6 +339,14 @@ impl TraceRecorder {
                 let tc_names: Vec<&str> = resp.tool_calls.iter().map(|t| t.name.as_str()).collect();
                 obj.insert("input_tokens".into(), json!(resp.usage.input_tokens));
                 obj.insert("output_tokens".into(), json!(resp.usage.output_tokens));
+                obj.insert(
+                    "cached_input_tokens".into(),
+                    json!(resp.usage.cached_input_tokens),
+                );
+                obj.insert(
+                    "cache_write_input_tokens".into(),
+                    json!(resp.usage.cache_write_input_tokens),
+                );
                 obj.insert("prompt_chars".into(), json!(prompt_chars));
                 obj.insert("tool_calls".into(), json!(tc_names));
                 obj.insert(
@@ -332,6 +359,8 @@ impl TraceRecorder {
             Err(err_msg) => {
                 obj.insert("input_tokens".into(), json!(0u64));
                 obj.insert("output_tokens".into(), json!(0u64));
+                obj.insert("cached_input_tokens".into(), json!(0u64));
+                obj.insert("cache_write_input_tokens".into(), json!(0u64));
                 obj.insert("prompt_chars".into(), json!(prompt_chars));
                 obj.insert("tool_calls".into(), json!(Vec::<&str>::new()));
                 obj.insert("text_preview".into(), json!(""));

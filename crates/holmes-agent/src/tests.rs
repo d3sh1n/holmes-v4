@@ -22,17 +22,20 @@ use crate::mcp::McpRegistry;
 use crate::provider::{
     AnthropicProvider, AnthropicStreamAccumulator, ChatRequest, DeltaCallback, GeminiProvider,
     GeminiStreamAccumulator, LlmMessage, LlmProvider, LlmResponse, OpenAiCompatibleProvider,
-    OpenAiStreamAccumulator, ProviderConfig, ProviderKind, TokenUsage, ToolCall, ToolDefinition,
+    OpenAiStreamAccumulator, ProviderConfig, ProviderKind, TokenUsage, ToolCall, ToolChoicePolicy,
+    ToolDefinition,
 };
 use crate::tools::{ToolContext, ToolExecutor};
 
+type ScriptedStep = Box<dyn Fn(&ChatRequest) -> LlmResponse + Send>;
+
 struct ScriptedProvider {
     name: String,
-    script: Mutex<VecDeque<Box<dyn Fn(&ChatRequest) -> LlmResponse + Send>>>,
+    script: Mutex<VecDeque<ScriptedStep>>,
 }
 
 impl ScriptedProvider {
-    fn new(name: &str, steps: Vec<Box<dyn Fn(&ChatRequest) -> LlmResponse + Send>>) -> Arc<Self> {
+    fn new(name: &str, steps: Vec<ScriptedStep>) -> Arc<Self> {
         Arc::new(Self {
             name: name.to_string(),
             script: Mutex::new(steps.into_iter().collect()),
@@ -89,6 +92,7 @@ fn provider_wire_formats_round_trip_for_openai_anthropic_and_gemini() {
             description: "run cmd".into(),
             parameters: json!({"type": "object"}),
         }],
+        tool_choice: ToolChoicePolicy::Auto,
         temperature: Some(0.1),
         max_tokens: Some(1024),
     };
@@ -117,7 +121,8 @@ fn provider_wire_formats_round_trip_for_openai_anthropic_and_gemini() {
 
     // Anthropic Messages wire format.
     let an_req = AnthropicProvider::build_payload(&req);
-    assert_eq!(an_req["system"], "You are Holmes.");
+    assert_eq!(an_req["system"][0]["text"], "You are Holmes.");
+    assert_eq!(an_req["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(an_req["tools"][0]["name"], "shell_exec");
     let an_parsed = AnthropicProvider::parse_response(&json!({
         "content": [
@@ -208,6 +213,7 @@ async fn end_to_end_lead_tool_loop_crystallizes_tool_proposes_finding_and_auto_v
                 usage: TokenUsage {
                     input_tokens: 100,
                     output_tokens: 20,
+                    ..TokenUsage::default()
                 },
                 reasoning_exhausted: false,
             }),
@@ -254,6 +260,7 @@ async fn end_to_end_lead_tool_loop_crystallizes_tool_proposes_finding_and_auto_v
                     usage: TokenUsage {
                         input_tokens: 150,
                         output_tokens: 30,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 }
@@ -265,6 +272,7 @@ async fn end_to_end_lead_tool_loop_crystallizes_tool_proposes_finding_and_auto_v
                 usage: TokenUsage {
                     input_tokens: 200,
                     output_tokens: 40,
+                    ..TokenUsage::default()
                 },
                 reasoning_exhausted: false,
             }
@@ -365,8 +373,15 @@ async fn swarm_claims_seeded_intents_and_completes_with_scoped_lens() {
     let provider = ScriptedProvider::new(
         "mock-worker",
         vec![Box::new(|req| {
-            // Confirm ScopedContextLens was injected into worker prompt!
-            assert!(req.system.contains("ScopedContextLens"));
+            // Confirm `#102` 3-tier static-prefix layout: static `req.system` + per-Intent `req.messages[0]`!
+            assert!(req.system.contains("Veteran Specialist"));
+            assert!(!req.system.contains("ScopedContextLens"));
+            assert!(!req.system.contains("worker-"));
+            let first_user = match req.messages.first() {
+                Some(LlmMessage::User { content }) => content.as_str(),
+                other => panic!("expected LlmMessage::User[0], got {other:?}"),
+            };
+            assert!(first_user.contains("ScopedContextLens"));
             LlmResponse {
                 text: String::new(),
                 tool_calls: vec![ToolCall {
@@ -597,6 +612,7 @@ async fn provider_retries_transient_429_and_streams_sse_over_loopback() {
                     content: "run check".into(),
                 }],
                 tools: Vec::new(),
+                tool_choice: ToolChoicePolicy::Auto,
                 temperature: Some(0.1),
                 max_tokens: Some(128),
             },
@@ -883,7 +899,7 @@ async fn tsec_benchmark_runner_enforces_concurrency_scope_vpn_check_and_submits_
                                 json!({"code": "resource_unavailable", "message": "transient"})
                                     .to_string(),
                             )
-                        } else if g.active.len() >= 1 && !g.active.contains(code) {
+                        } else if !g.active.is_empty() && !g.active.contains(code) {
                             (
                                 "409 Conflict",
                                 json!({"code": "invalid_state", "message": "max active reached"})
@@ -1023,6 +1039,7 @@ async fn tsec_benchmark_runner_enforces_concurrency_scope_vpn_check_and_submits_
                     usage: TokenUsage {
                         input_tokens: 60,
                         output_tokens: 15,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 });
@@ -1066,6 +1083,7 @@ async fn tsec_benchmark_runner_enforces_concurrency_scope_vpn_check_and_submits_
                 usage: TokenUsage {
                     input_tokens: 80,
                     output_tokens: 20,
+                    ..TokenUsage::default()
                 },
                 reasoning_exhausted: false,
             })
@@ -1274,6 +1292,7 @@ async fn lead_recovers_after_turn_budget_exhaustion_and_llm_error_with_multi_fla
                     usage: TokenUsage {
                         input_tokens: 10,
                         output_tokens: 5,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 }),
@@ -1290,6 +1309,7 @@ async fn lead_recovers_after_turn_budget_exhaustion_and_llm_error_with_multi_fla
                     usage: TokenUsage {
                         input_tokens: 15,
                         output_tokens: 5,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 }),
@@ -1303,6 +1323,7 @@ async fn lead_recovers_after_turn_budget_exhaustion_and_llm_error_with_multi_fla
                     usage: TokenUsage {
                         input_tokens: 20,
                         output_tokens: 5,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 }),
@@ -1473,7 +1494,15 @@ async fn sliding_compaction_shared_recon_shell_wrap_and_trace_jsonl_work_end_to_
     let provider = ScriptedProvider::new(
         "mock-trace-worker",
         vec![Box::new(move |req| {
-            if req.system.contains("sid_777") && req.system.contains("/api/courses") {
+            assert!(req.system.contains("Veteran Specialist"));
+            assert!(!req.system.contains("ScopedContextLens"));
+            assert!(!req.system.contains("worker-"));
+            assert!(!req.system.contains("sid_777"));
+            if let Some(LlmMessage::User { content }) = req.messages.first()
+                && content.contains("ScopedContextLens")
+                && content.contains("sid_777")
+                && content.contains("/api/courses")
+            {
                 saw_flag.store(true, Ordering::SeqCst);
             }
             LlmResponse {
@@ -1490,6 +1519,7 @@ async fn sliding_compaction_shared_recon_shell_wrap_and_trace_jsonl_work_end_to_
                 usage: TokenUsage {
                     input_tokens: 120,
                     output_tokens: 25,
+                    ..TokenUsage::default()
                 },
                 reasoning_exhausted: false,
             }
@@ -1580,6 +1610,7 @@ async fn audit_fixes_utf8_sse_split_malformed_args_coalesce_and_tolerant_http_to
                     content: "hi".into(),
                 }],
                 tools: Vec::new(),
+                tool_choice: ToolChoicePolicy::Auto,
                 temperature: Some(0.1),
                 max_tokens: Some(64),
             },
@@ -1656,6 +1687,7 @@ async fn audit_fixes_utf8_sse_split_malformed_args_coalesce_and_tolerant_http_to
             },
         ],
         tools: Vec::new(),
+        tool_choice: ToolChoicePolicy::Auto,
         temperature: None,
         max_tokens: None,
     };
@@ -1844,6 +1876,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
             },
         ],
         tools: vec![],
+        tool_choice: ToolChoicePolicy::Auto,
         temperature: Some(0.2),
         max_tokens: Some(4096),
     });
@@ -2667,6 +2700,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
             content: "hi".into(),
         }],
         tools: Vec::new(),
+        tool_choice: ToolChoicePolicy::Auto,
         temperature: Some(0.2),
         max_tokens: Some(4096),
     });
@@ -2705,6 +2739,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
             },
         ],
         tools: Vec::new(),
+        tool_choice: ToolChoicePolicy::Auto,
         temperature: None,
         max_tokens: None,
     });
@@ -3779,32 +3814,43 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
     let saw_disabled_probe_err = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_disabled_clone = Arc::clone(&saw_disabled_probe_err);
 
+    let active_phase_tools: Arc<Mutex<Vec<ToolDefinition>>> = Arc::new(Mutex::new(Vec::new()));
+    let active_tools_t1 = Arc::clone(&active_phase_tools);
+    let active_tools_settle = Arc::clone(&active_phase_tools);
+
     let strong_prov = ScriptedProvider::new(
         "t2-settlement-worker",
         vec![
             // Normal Turn 1 (consumes entire 1-turn probe budget):
-            Box::new(move |_req| LlmResponse {
-                text: "Probing UAT debug endpoint via upstream proxy.".into(),
-                tool_calls: vec![ToolCall {
-                    id: "tc-probe-1".into(),
-                    name: "http_request".into(),
-                    arguments: json!({
-                        "method": "GET",
-                        "url": "http://uat-internal.corp.test/api/v1/debug"
-                    }),
-                }],
-                usage: TokenUsage::default(),
-                reasoning_exhausted: false,
+            Box::new(move |req| {
+                *active_tools_t1.lock().unwrap() = req.tools.clone();
+                LlmResponse {
+                    text: "Probing UAT debug endpoint via upstream proxy.".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc-probe-1".into(),
+                        name: "http_request".into(),
+                        arguments: json!({
+                            "method": "GET",
+                            "url": "http://uat-internal.corp.test/api/v1/debug"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                }
             }),
             // Mandatory Settlement Turn 1:
             Box::new(move |req| {
-                // Verify probing tools were stripped from tool schema!
-                assert!(
-                    !req.tools
-                        .iter()
-                        .any(|t| t.name == "shell_exec" || t.name == "http_request"),
-                    "Probing tools must be stripped from settlement schema!"
+                // Verify `req.tools` stays byte-identical between ActivePhase and SettlementPhase
+                // (preserving 100% position-0 KV Cache prefix) while `execute_settlement_only`
+                // physically blocks execution/network tools!
+                let frozen_t1 = active_tools_settle.lock().unwrap().clone();
+                assert_eq!(
+                    serde_json::to_string(&req.tools).unwrap(),
+                    serde_json::to_string(&frozen_t1).unwrap(),
+                    "SettlementPhase must preserve byte-identical tools schema for KV Cache!"
                 );
+                assert!(req.tools.iter().any(|t| t.name == "shell_exec"));
+                assert!(req.tools.iter().any(|t| t.name == "http_request"));
                 assert!(req.tools.iter().any(|t| t.name == "propose_finding"));
                 // Extract the artifact_hash from the previous http_request ToolResult:
                 let mut captured_hash = String::new();
@@ -5749,6 +5795,7 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
                     usage: TokenUsage {
                         input_tokens: 1200,
                         output_tokens: 450,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 }
@@ -5760,6 +5807,7 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
                 usage: TokenUsage {
                     input_tokens: 1400,
                     output_tokens: 120,
+                    ..TokenUsage::default()
                 },
                 reasoning_exhausted: false,
             }
@@ -5902,6 +5950,7 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
                         content: "bg".into(),
                     }],
                     tools: Vec::new(),
+                    tool_choice: ToolChoicePolicy::Auto,
                     temperature: Some(0.0),
                     max_tokens: Some(64),
                 })
@@ -5919,6 +5968,7 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
             content: "vip".into(),
         }],
         tools: Vec::new(),
+        tool_choice: ToolChoicePolicy::Auto,
         temperature: Some(0.0),
         max_tokens: Some(64),
     }))
@@ -6154,6 +6204,7 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
                     usage: TokenUsage {
                         input_tokens: 900,
                         output_tokens: 180,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 }
@@ -6185,6 +6236,7 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
                     usage: TokenUsage {
                         input_tokens: 500,
                         output_tokens: 140,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 }
@@ -6524,11 +6576,15 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
     let w_prov = ScriptedProvider::new(
         "playbook-check",
         vec![Box::new(move |req| {
-            if req
-                .system
-                .contains("TACTICAL PLAYBOOK — GRAPHQL & DATA EXPORT ASSESSMENT")
-                && req.system.contains("PINNED OPERATOR DIRECTIVES & BANS")
-                && req.system.contains("pageSize: 1")
+            assert!(req.system.contains("Veteran Specialist"));
+            assert!(!req.system.contains("ScopedContextLens"));
+            assert!(!req.system.contains("worker-"));
+            assert!(!req.system.contains("PINNED OPERATOR DIRECTIVES & BANS"));
+            if let Some(LlmMessage::User { content }) = req.messages.first()
+                && content.contains("ScopedContextLens")
+                && content.contains("TACTICAL PLAYBOOK — GRAPHQL & DATA EXPORT ASSESSMENT")
+                && content.contains("PINNED OPERATOR DIRECTIVES & BANS")
+                && content.contains("pageSize: 1")
             {
                 saw_flag.store(true, Ordering::SeqCst);
             }
@@ -6829,7 +6885,7 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
         let c3 = Arc::clone(&llm_calls);
         let u1 = sms_url.clone();
         let u2 = sms_url.clone();
-        let steps: Vec<Box<dyn Fn(&ChatRequest) -> LlmResponse + Send>> = vec![
+        let steps: Vec<ScriptedStep> = vec![
             // Turn 1: a normal probe that reaches the target.
             Box::new(move |_req| {
                 c1.fetch_add(1, Ordering::SeqCst);
@@ -7482,6 +7538,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
             input_tokens: 100,
             output_tokens: 50,
             llm_calls: 4,
+            ..UsageSnapshot::default()
         },
         tool_calls: 6,
         stop_reason: "all_reported".into(),
@@ -8051,11 +8108,20 @@ async fn lineage_capsule_hands_the_tier_two_worker_what_tier_one_already_tried()
                 if !is_worker(req) {
                     return reply("ok");
                 }
-                systems.lock().unwrap().push(req.system.clone());
+                assert!(req.system.contains("Veteran Specialist"));
+                assert!(!req.system.contains("ScopedContextLens"));
+                assert!(!req.system.contains("worker-"));
+                assert!(!req.system.contains("[LINEAGE CAPSULE"));
+                let first_user = match req.messages.first() {
+                    Some(LlmMessage::User { content }) => content.clone(),
+                    other => panic!("expected LlmMessage::User[0], got {other:?}"),
+                };
+                assert!(first_user.contains("ScopedContextLens"));
+                systems.lock().unwrap().push(first_user.clone());
                 if settlement_notice(req).is_some() {
                     return reply("Checkpoint: four paths probed.");
                 }
-                if req.system.contains("[LINEAGE CAPSULE") {
+                if first_user.contains("[LINEAGE CAPSULE") {
                     return reply("Continued from the capsule without repeating anything.");
                 }
                 let turn = assistant_turns(req);
@@ -8191,8 +8257,16 @@ async fn parent_intent_id_hands_a_continuation_the_parents_capsule() {
             if !is_worker(req) {
                 return reply("ok");
             }
-            systems.lock().unwrap().push(req.system.clone());
-            if req.system.contains("From parent intent") {
+            assert!(req.system.contains("Veteran Specialist"));
+            assert!(!req.system.contains("ScopedContextLens"));
+            assert!(!req.system.contains("worker-"));
+            let first_user = match req.messages.first() {
+                Some(LlmMessage::User { content }) => content.clone(),
+                other => panic!("expected LlmMessage::User[0], got {other:?}"),
+            };
+            assert!(first_user.contains("ScopedContextLens"));
+            systems.lock().unwrap().push(first_user.clone());
+            if first_user.contains("From parent intent") {
                 return reply("Continuation done without repeating the parent's work.");
             }
             let turn = assistant_turns(req);
@@ -8502,8 +8576,10 @@ async fn stall_guard_parks_the_queue_after_three_zero_yield_attempts_and_release
         let (port, _hits, tgt_task) = spawn_counting_target().await;
         let origin = format!("http://127.0.0.1:{port}");
         let store = CaseStore::new(temp.path().join("case"));
-        let mut policy = BoundaryPolicy::default();
-        policy.max_concurrent_workers = 1;
+        let policy = BoundaryPolicy {
+            max_concurrent_workers: 1,
+            ..BoundaryPolicy::default()
+        };
         store
             .open_case(
                 "case-queue-stall",
@@ -13124,6 +13200,7 @@ async fn issue_90_web_intel_tools_follow_policy_switch_guard_and_wrap_results() 
         ActorRole::Lead,
         ActorRole::Strategist,
         ActorRole::Verifier,
+        ActorRole::Curator,
     ] {
         let names = tool_names(&closed, role).await;
         assert!(
@@ -13190,15 +13267,24 @@ async fn issue_90_web_intel_tools_follow_policy_switch_guard_and_wrap_results() 
             .all(|r| r.tool != "web_search" && r.tool != "web_fetch")
     );
 
-    // 3. Open: listed for Worker and Lead only.
+    // 3. Open (`#102` clean-room brain): listed for Worker, Lead (incl. Swarm Supervisor), and Strategist;
+    //    never for Verifier or Curator.
     let (broker, evidence_hash) = intel_case(&temp.path().join("open"), true);
     let executor = ToolExecutor::new(broker.clone(), McpRegistry::new());
-    for role in [ActorRole::Worker, ActorRole::Lead] {
+    for role in [ActorRole::Worker, ActorRole::Lead, ActorRole::Strategist] {
         let names = tool_names(&executor, role).await;
         assert!(names.iter().any(|n| n == "web_search"), "{role:?}");
         assert!(names.iter().any(|n| n == "web_fetch"), "{role:?}");
     }
-    for role in [ActorRole::Strategist, ActorRole::Verifier] {
+    let sup_names: Vec<String> = executor
+        .definitions_for_swarm_supervisor()
+        .await
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(sup_names.iter().any(|n| n == "web_search"));
+    assert!(sup_names.iter().any(|n| n == "web_fetch"));
+    for role in [ActorRole::Verifier, ActorRole::Curator] {
         let names = tool_names(&executor, role).await;
         assert!(
             !names.iter().any(|n| n == "web_search" || n == "web_fetch"),
@@ -13524,12 +13610,16 @@ async fn issue_90_worker_prompt_carries_intel_discipline_only_when_enabled() {
     let temp = tempfile::tempdir().unwrap();
     for (case, enabled) in [("enabled", true), ("disabled", false)] {
         let (broker, _) = intel_case(&temp.path().join(case), enabled);
-        let saw = Arc::new(Mutex::new(String::new()));
+        let saw = Arc::new(Mutex::new((String::new(), String::new())));
         let saw_prompt = Arc::clone(&saw);
         let provider = ScriptedProvider::new(
             "mock-intel-worker",
             vec![Box::new(move |req| {
-                *saw_prompt.lock().unwrap() = req.system.clone();
+                let first_user = match req.messages.first() {
+                    Some(LlmMessage::User { content }) => content.clone(),
+                    other => panic!("expected LlmMessage::User[0], got {other:?}"),
+                };
+                *saw_prompt.lock().unwrap() = (req.system.clone(), first_user);
                 LlmResponse {
                     text: String::new(),
                     tool_calls: vec![ToolCall {
@@ -13566,16 +13656,21 @@ async fn issue_90_worker_prompt_carries_intel_discipline_only_when_enabled() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         handle.stop();
-        let system = saw.lock().unwrap().clone();
+        let (system, user_msg) = saw.lock().unwrap().clone();
         assert!(
             !system.is_empty(),
             "the Worker never ran for the {case} Case"
         );
-        let has_intel = system.contains("Web vulnerability intel (`web_search` / `web_fetch`");
+        assert!(system.contains("Veteran Specialist"));
+        assert!(!system.contains("ScopedContextLens"));
+        assert!(!system.contains("worker-"));
+        assert!(user_msg.contains("ScopedContextLens"));
+        let has_intel =
+            system.contains("Public Technical Research Discipline (`web_search` / `web_fetch`):");
         assert_eq!(has_intel, enabled, "{case}: {system}");
         assert!(
-            !system.contains("[EXECUTION GATE"),
-            "no intel was ingested: {system}"
+            !system.contains("[EXECUTION GATE") && !user_msg.contains("[EXECUTION GATE"),
+            "no intel was ingested: {system} | {user_msg}"
         );
         assert!(
             system.ends_with("APPENDIX") || !system.contains("APPENDIX"),
@@ -13663,25 +13758,46 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
     let executor = ToolExecutor::new(broker.clone(), McpRegistry::new())
         .with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
 
-    // Swarm Supervisor Lead must NOT see or execute `web_search` / `web_fetch` directly.
+    // `#102` Clean-Room Brain: Swarm Supervisor Lead exposes `web_search` & `web_fetch` for
+    // public mechanics/advisory lookup (still subject to `#90` leak guard), while direct
+    // target probing (`http_request`, `shell_exec`) remains physically disabled.
     let sup_defs = executor.definitions_for_swarm_supervisor().await;
-    assert!(
-        !sup_defs
-            .iter()
-            .any(|d| d.name == "web_search" || d.name == "web_fetch")
-    );
-    let sup_denied = executor
+    assert!(sup_defs.iter().any(|d| d.name == "web_search"));
+    assert!(sup_defs.iter().any(|d| d.name == "web_fetch"));
+    assert!(!sup_defs.iter().any(|d| d.name == "http_request"));
+    let sup_ctx = ToolContext {
+        actor: ActorRole::Lead,
+        actor_id: "lead".into(),
+        active_intent_id: None,
+    };
+    let sup_probe_denied = executor
         .execute_swarm_supervisor_only(
-            &ToolContext {
-                actor: ActorRole::Lead,
-                actor_id: "lead".into(),
-                active_intent_id: None,
-            },
-            "web_fetch",
-            json!({ "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-4242" }),
+            &sup_ctx,
+            "http_request",
+            json!({ "url": "https://app.acme-bank.test/" }),
         )
         .await;
-    assert!(sup_denied.is_error);
+    assert!(
+        sup_probe_denied.is_error
+            && sup_probe_denied
+                .content
+                .contains("physically disabled on Lead in Swarm Supervisor mode")
+    );
+    let sup_leak_refused = executor
+        .execute_swarm_supervisor_only(
+            &sup_ctx,
+            "web_search",
+            json!({ "query": "app.acme-bank.test" }),
+        )
+        .await;
+    assert!(
+        sup_leak_refused.is_error
+            && !sup_leak_refused
+                .content
+                .contains("physically disabled on Lead in Swarm Supervisor mode"),
+        "Swarm Supervisor web_search must dispatch to the leak-guarded web_intel handler: {}",
+        sup_leak_refused.content
+    );
 
     // Exact package coordinate routes directly to OSV/GitHub without hitting the Responses API.
     let (is_error, out) = run_tool(
@@ -14264,6 +14380,7 @@ async fn issue_91_end_to_end_digest_seed_guard_truncation_strategist_and_crystal
                 content: "ping".into(),
             }],
             tools: Vec::new(),
+            tool_choice: ToolChoicePolicy::Auto,
             temperature: Some(0.1),
             max_tokens: Some(16384),
         })
@@ -14355,6 +14472,7 @@ async fn opencode_protocol_and_stream_degeneration_guards_work() {
                 },
             ],
             tools: Vec::new(),
+            tool_choice: ToolChoicePolicy::Auto,
             temperature: Some(0.1),
             max_tokens: Some(1024),
         },
@@ -14494,6 +14612,7 @@ async fn opencode_protocol_and_stream_degeneration_guards_work() {
                     description: "probe".into(),
                     parameters: json!({"type":"object"}),
                 }],
+                tool_choice: ToolChoicePolicy::Auto,
                 temperature: Some(1.0),
                 max_tokens: Some(512),
             })
@@ -14522,6 +14641,7 @@ async fn opencode_protocol_and_stream_degeneration_guards_work() {
                     },
                 ],
                 tools: Vec::new(),
+                tool_choice: ToolChoicePolicy::Auto,
                 temperature: Some(1.0),
                 max_tokens: Some(512),
             })
@@ -15752,9 +15872,11 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
 
     let temp = tempfile::tempdir().unwrap();
     let store = CaseStore::new(temp.path());
-    let mut policy = BoundaryPolicy::default();
-    policy.max_concurrent_workers = 1;
-    policy.ignore_risk_approvals = true;
+    let policy = BoundaryPolicy {
+        max_concurrent_workers: 1,
+        ignore_risk_approvals: true,
+        ..BoundaryPolicy::default()
+    };
     store
         .open_case(
             "case-micro-curator",
@@ -16350,7 +16472,7 @@ async fn issue_83_agent_untrusted_preview_post_batch_reduction_trace_merge_and_p
         let store = CaseStore::new(&case_dir);
         store
             .open_case(
-                &format!("case-{arm_name}"),
+                format!("case-{arm_name}"),
                 "Measure post-batch fs_read(artifact:) reduction",
                 vec![TargetSpec::WebOrigin {
                     origin: origin.into(),
@@ -17543,6 +17665,7 @@ async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_str
                         usage: TokenUsage {
                             input_tokens: 100,
                             output_tokens: 16384,
+                            ..TokenUsage::default()
                         },
                         reasoning_exhausted: true,
                     });
@@ -17562,6 +17685,7 @@ async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_str
                     usage: TokenUsage {
                         input_tokens: 120,
                         output_tokens: 64,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 });
@@ -17576,6 +17700,7 @@ async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_str
                         usage: TokenUsage {
                             input_tokens: 100,
                             output_tokens: 16384,
+                            ..TokenUsage::default()
                         },
                         reasoning_exhausted: true,
                     });
@@ -17595,6 +17720,7 @@ async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_str
                     usage: TokenUsage {
                         input_tokens: 120,
                         output_tokens: 80,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 });
@@ -17611,6 +17737,7 @@ async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_str
                     usage: TokenUsage {
                         input_tokens: 80,
                         output_tokens: 40,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 });
@@ -17765,6 +17892,7 @@ async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_str
                 usage: TokenUsage {
                     input_tokens: 200,
                     output_tokens: 150,
+                    ..TokenUsage::default()
                 },
                 reasoning_exhausted: false,
             })
@@ -18249,12 +18377,16 @@ fn issue_101_slice1_context_compiler_single_snapshot_and_trace_recorder() {
             sticky_branch: Some(&sticky),
         },
     );
-    assert!(worker_ctx.system.contains("Veteran Specialist `worker-1`"));
+    assert!(worker_ctx.system.contains("Veteran Specialist"));
+    assert!(!worker_ctx.system.contains("worker-1"));
+    assert!(!worker_ctx.system.contains("ScopedContextLens"));
     assert!(worker_ctx.system.contains("CUSTOM_APPENDIX"));
     assert_eq!(worker_ctx.initial_messages.len(), 1);
     match &worker_ctx.initial_messages[0] {
         LlmMessage::User { content } => {
+            assert!(content.contains("Worker Slot: `worker-1`"));
             assert!(content.contains("Execute intent `int-compile-1`"));
+            assert!(content.contains("Focused ScopedContextLens:"));
             assert!(content.contains("[STICKY BRANCH HOT CONTEXT"));
         }
         other => panic!("unexpected initial message: {other:?}"),
@@ -18285,6 +18417,7 @@ fn issue_101_slice1_context_compiler_single_snapshot_and_trace_recorder() {
         usage: TokenUsage {
             input_tokens: 120,
             output_tokens: 45,
+            ..TokenUsage::default()
         },
         reasoning_exhausted: false,
     };
@@ -18341,7 +18474,7 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
     }
 
     struct RenewAndSettleProvider {
-        phase_tool_sets: Mutex<Vec<Vec<String>>>,
+        phase_tool_sets: Mutex<Vec<Vec<ToolDefinition>>>,
         art_hash: String,
     }
     #[async_trait]
@@ -18357,8 +18490,7 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
             req: ChatRequest,
             on_delta: Option<DeltaCallback>,
         ) -> Result<LlmResponse> {
-            let names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
-            self.phase_tool_sets.lock().unwrap().push(names);
+            self.phase_tool_sets.lock().unwrap().push(req.tools.clone());
             let is_settlement = req.messages.iter().any(|m| match m {
                 LlmMessage::User { content } => content.contains("[MANDATORY SETTLEMENT PHASE"),
                 _ => false,
@@ -18381,6 +18513,7 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
                     usage: TokenUsage {
                         input_tokens: 90,
                         output_tokens: 35,
+                        ..TokenUsage::default()
                     },
                     reasoning_exhausted: false,
                 });
@@ -18388,6 +18521,11 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
             Ok(LlmResponse {
                 text: "Persisting settlement takeaway and closing intent.".into(),
                 tool_calls: vec![
+                    ToolCall {
+                        id: "tc-settle-forbidden".into(),
+                        name: "shell_exec".into(),
+                        arguments: json!({"command": "id", "action_class": "local_analysis"}),
+                    },
                     ToolCall {
                         id: "tc-settle-write".into(),
                         name: "fs_write".into(),
@@ -18411,6 +18549,7 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
                 usage: TokenUsage {
                     input_tokens: 140,
                     output_tokens: 60,
+                    ..TokenUsage::default()
                 },
                 reasoning_exhausted: false,
             })
@@ -18581,18 +18720,31 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
         2,
         "Expected 1 ActivePhase turn + 1 SettlementPhase turn"
     );
-    assert!(tool_sets[0].iter().any(|t| t == "shell_exec"));
-    assert!(tool_sets[0].iter().any(|t| t == "http_request"));
-    assert!(tool_sets[1].iter().any(|t| t == "propose_finding"));
-    assert!(tool_sets[1].iter().any(|t| t == "fs_write"));
-    assert!(tool_sets[1].iter().any(|t| t == "complete_intent"));
-    assert!(!tool_sets[1].iter().any(|t| t == "shell_exec"));
-    assert!(!tool_sets[1].iter().any(|t| t == "http_request"));
+    assert_eq!(
+        serde_json::to_string(&tool_sets[0]).unwrap(),
+        serde_json::to_string(&tool_sets[1]).unwrap(),
+        "ActivePhase and SettlementPhase must preserve byte-identical tools schema for KV Cache!"
+    );
+    assert!(tool_sets[0].iter().any(|t| t.name == "shell_exec"));
+    assert!(tool_sets[0].iter().any(|t| t.name == "http_request"));
+    assert!(tool_sets[1].iter().any(|t| t.name == "propose_finding"));
+    assert!(tool_sets[1].iter().any(|t| t.name == "fs_write"));
+    assert!(tool_sets[1].iter().any(|t| t.name == "complete_intent"));
 
     let trace_entries: Vec<Value> = read_merged_case_trace_lines(&settle_dir)
         .iter()
         .flat_map(|l| parse_trace_json_line_lossless(l))
         .collect();
+    assert!(
+        trace_entries.iter().any(|e| {
+            e["kind"] == "tool_exec"
+                && e["actor"] == "worker"
+                && e["tool_name"] == "shell_exec"
+                && e["phase"] == "settlement"
+                && e["is_error"] == true
+        }),
+        "execute_settlement_only must physically block shell_exec during SettlementPhase"
+    );
     assert!(trace_entries.iter().any(|e| {
         e["kind"] == "llm_call"
             && e["actor"] == "worker"
@@ -18617,4 +18769,1343 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
             && e["tool_name"] == "complete_intent"
             && e["phase"] == "settlement"
     }));
+}
+
+#[tokio::test]
+async fn issue_102_slice1_kv_cache_breakpoints_frozen_tools_and_cached_token_metrics() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::{mpsc, watch};
+
+    use crate::graph::nodes::{
+        LeadSession, LlmSemanticTruthJudge, execute_lead_invocation, execute_strategist_invocation,
+    };
+    use crate::provider::{
+        OpenAiWireProtocol, ResponsesStreamAccumulator, active_llm_session_id,
+        supports_openai_prompt_cache_key, with_llm_session_id,
+    };
+    use crate::trace::{
+        TraceRecorder, UsageTracker, parse_trace_json_line_lossless, read_merged_case_trace_lines,
+    };
+
+    // 1. Anthropic `build_payload`: exact 3 ephemeral `cache_control` breakpoints + `tool_choice: {"type": "none"}`.
+    let base_req = ChatRequest {
+        model: "claude-sonnet-4-5".into(),
+        system: "System prefix for KV cache.".into(),
+        messages: vec![
+            LlmMessage::User {
+                content: "first user turn".into(),
+            },
+            LlmMessage::Assistant {
+                text: "probing".into(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "tu_1".into(),
+                        name: "fs_list".into(),
+                        arguments: json!({"path": "."}),
+                    },
+                    ToolCall {
+                        id: "tu_2".into(),
+                        name: "read_blackboard".into(),
+                        arguments: json!({}),
+                    },
+                ],
+            },
+            LlmMessage::ToolResult {
+                tool_call_id: "tu_1".into(),
+                name: "fs_list".into(),
+                content: "[\"a\"]".into(),
+                is_error: false,
+            },
+            LlmMessage::ToolResult {
+                tool_call_id: "tu_2".into(),
+                name: "read_blackboard".into(),
+                content: "{}".into(),
+                is_error: false,
+            },
+        ],
+        tools: vec![
+            ToolDefinition {
+                name: "fs_list".into(),
+                description: "list files".into(),
+                parameters: json!({"type": "object"}),
+            },
+            ToolDefinition {
+                name: "read_blackboard".into(),
+                description: "read blackboard".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ],
+        tool_choice: ToolChoicePolicy::None,
+        temperature: Some(0.2),
+        max_tokens: Some(2048),
+    };
+    let an_payload = AnthropicProvider::build_payload(&base_req);
+    assert_eq!(an_payload["tools"][0].get("cache_control"), None);
+    assert_eq!(an_payload["tools"][1]["cache_control"]["type"], "ephemeral");
+    assert_eq!(
+        an_payload["system"][0]["text"],
+        "System prefix for KV cache."
+    );
+    assert_eq!(
+        an_payload["system"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(an_payload["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        an_payload["messages"][0]["content"][0].get("cache_control"),
+        None
+    );
+    assert_eq!(
+        an_payload["messages"][2]["content"][0].get("cache_control"),
+        None
+    );
+    assert_eq!(
+        an_payload["messages"][2]["content"][1]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(an_payload["tool_choice"], json!({"type": "none"}));
+
+    let mut empty_sys_req = base_req.clone();
+    empty_sys_req.system.clear();
+    empty_sys_req.tool_choice = ToolChoicePolicy::Auto;
+    let an_empty_sys = AnthropicProvider::build_payload(&empty_sys_req);
+    assert_eq!(an_empty_sys["system"], "");
+    assert_eq!(an_empty_sys.get("tool_choice"), None);
+
+    // 2. OpenAI Chat & Responses `prompt_cache_key` + `tool_choice: "none"` + 400 fallback + Gemini `toolConfig`.
+    assert_eq!(active_llm_session_id(), None);
+    assert!(supports_openai_prompt_cache_key(
+        "https://api.openai.com/v1",
+        false,
+        OpenAiWireProtocol::ChatCompletions
+    ));
+    assert!(supports_openai_prompt_cache_key(
+        "https://gw.example.test/v1",
+        true,
+        OpenAiWireProtocol::ChatCompletions
+    ));
+    assert!(supports_openai_prompt_cache_key(
+        "https://gw.example.test/v1",
+        false,
+        OpenAiWireProtocol::Responses
+    ));
+    assert!(!supports_openai_prompt_cache_key(
+        "https://open.bigmodel.cn/api/paas/v4",
+        false,
+        OpenAiWireProtocol::ChatCompletions
+    ));
+
+    with_llm_session_id("case-1:worker-1".into(), async {
+        assert_eq!(active_llm_session_id().as_deref(), Some("case-1:worker-1"));
+        let oa_chat = OpenAiCompatibleProvider::build_chat_payload(&base_req, true);
+        assert_eq!(oa_chat["prompt_cache_key"], "case-1:worker-1");
+        assert_eq!(oa_chat["tool_choice"], "none");
+
+        let oa_resp = OpenAiCompatibleProvider::build_responses_payload(&base_req);
+        assert_eq!(oa_resp["prompt_cache_key"], "case-1:worker-1");
+        assert_eq!(oa_resp["tool_choice"], "none");
+    })
+    .await;
+
+    let gm_none = GeminiProvider::build_payload(&base_req);
+    assert_eq!(
+        gm_none["toolConfig"]["functionCallingConfig"]["mode"],
+        "NONE"
+    );
+
+    // Verify defensive HTTP 400 fallback strips `prompt_cache_key` and retries automatically.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fb_addr = fb_listener.local_addr().unwrap();
+    let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_bodies);
+    let fb_srv = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let Ok((mut sock, _)) = fb_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 16384];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let (_, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(body).unwrap_or(Value::Null));
+            let (status, resp_body) = if attempt == 0 {
+                (
+                    "400 Bad Request",
+                    r#"{"error":{"message":"Unknown parameter: 'prompt_cache_key'"}}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"role":"assistant","content":"CACHE_KEY_STRIPPED_OK"}}],"usage":{"prompt_tokens":50,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":32}}}"#,
+                )
+            };
+            let http = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = sock.write_all(http.as_bytes()).await;
+        }
+    });
+    let oc_prov = OpenAiCompatibleProvider::new(
+        "oc-fb".into(),
+        format!("http://{fb_addr}/v1"),
+        "sk-test".into(),
+    )
+    .unwrap()
+    .with_opencode_mode(true);
+    let fb_ok = with_llm_session_id("case-1:worker-1".into(), async {
+        oc_prov
+            .complete(ChatRequest {
+                model: "gpt-4.1".into(),
+                system: "sys".into(),
+                messages: vec![LlmMessage::User {
+                    content: "hi".into(),
+                }],
+                tools: Vec::new(),
+                tool_choice: ToolChoicePolicy::Auto,
+                temperature: Some(0.0),
+                max_tokens: Some(64),
+            })
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(fb_ok.text, "CACHE_KEY_STRIPPED_OK");
+    assert_eq!(fb_ok.usage.cached_input_tokens, 32);
+    {
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["prompt_cache_key"], "case-1:worker-1");
+        assert!(bodies[1].get("prompt_cache_key").is_none());
+    }
+    fb_srv.abort();
+
+    // 3. `TokenUsage` cache metrics across OpenAI, Responses, Anthropic (sync & SSE), Gemini + `trace.jsonl`.
+    let ds_parsed = OpenAiCompatibleProvider::parse_response(&json!({
+        "choices": [{ "message": { "content": "ok" } }],
+        "usage": {
+            "prompt_tokens": 1000,
+            "completion_tokens": 40,
+            "prompt_cache_hit_tokens": 800,
+            "prompt_tokens_details": { "cache_creation_input_tokens": 120 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(ds_parsed.usage.input_tokens, 1000);
+    assert_eq!(ds_parsed.usage.cached_input_tokens, 800);
+    assert_eq!(ds_parsed.usage.cache_write_input_tokens, 120);
+
+    let mut oa_stream = OpenAiStreamAccumulator::default();
+    oa_stream.push_chunk(
+        &json!({
+            "choices": [{ "delta": { "content": "hi" }, "finish_reason": "stop" }],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 10,
+                "prompt_tokens_details": { "cached_tokens": 384, "cache_creation_input_tokens": 64 }
+            }
+        }),
+        None,
+    );
+    let oa_done = oa_stream.finish();
+    assert_eq!(oa_done.usage.cached_input_tokens, 384);
+    assert_eq!(oa_done.usage.cache_write_input_tokens, 64);
+
+    let resp_parsed = OpenAiCompatibleProvider::parse_responses_body(&json!({
+        "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "ok" }] }],
+        "usage": { "input_tokens": 600, "output_tokens": 20, "input_tokens_details": { "cached_tokens": 512 } }
+    }))
+    .unwrap();
+    assert_eq!(resp_parsed.usage.input_tokens, 600);
+    assert_eq!(resp_parsed.usage.cached_input_tokens, 512);
+
+    let mut resp_stream = ResponsesStreamAccumulator::default();
+    resp_stream.push_event(
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "usage": { "input_tokens": 700, "output_tokens": 15, "input_tokens_details": { "cached_tokens": 640 } }
+            }
+        }),
+        None,
+    );
+    assert_eq!(resp_stream.finish().usage.cached_input_tokens, 640);
+
+    // Anthropic: `input_tokens = uncached + cache_read + cache_write` in both sync & SSE!
+    let an_sync = AnthropicProvider::parse_response(&json!({
+        "content": [{ "type": "text", "text": "cached reply" }],
+        "usage": {
+            "input_tokens": 50,
+            "cache_read_input_tokens": 1200,
+            "cache_creation_input_tokens": 300,
+            "output_tokens": 45
+        }
+    }))
+    .unwrap();
+    assert_eq!(an_sync.usage.input_tokens, 1550);
+    assert_eq!(an_sync.usage.cached_input_tokens, 1200);
+    assert_eq!(an_sync.usage.cache_write_input_tokens, 300);
+    assert_eq!(an_sync.usage.output_tokens, 45);
+
+    let mut an_sse = AnthropicStreamAccumulator::default();
+    an_sse.push_event(
+        &json!({
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 40,
+                    "cache_read_input_tokens": 900,
+                    "cache_creation_input_tokens": 100,
+                    "output_tokens": 1
+                }
+            }
+        }),
+        None,
+    );
+    an_sse.push_event(
+        &json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": "hello" }
+        }),
+        None,
+    );
+    an_sse.push_event(
+        &json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "output_tokens": 33 }
+        }),
+        None,
+    );
+    let an_sse_done = an_sse.finish();
+    assert_eq!(an_sse_done.usage.input_tokens, 1040);
+    assert_eq!(an_sse_done.usage.cached_input_tokens, 900);
+    assert_eq!(an_sse_done.usage.cache_write_input_tokens, 100);
+    assert_eq!(an_sse_done.usage.output_tokens, 33);
+
+    let gm_sync = GeminiProvider::parse_response(&json!({
+        "candidates": [{ "content": { "parts": [{ "text": "ok" }] } }],
+        "usageMetadata": { "promptTokenCount": 800, "candidatesTokenCount": 25, "cachedContentTokenCount": 600 }
+    }))
+    .unwrap();
+    assert_eq!(gm_sync.usage.input_tokens, 800);
+    assert_eq!(gm_sync.usage.cached_input_tokens, 600);
+
+    let mut gm_sse = GeminiStreamAccumulator::default();
+    gm_sse.push_chunk(
+        &json!({
+            "candidates": [{ "content": { "parts": [{ "text": "ok" }] }, "finishReason": "STOP" }],
+            "usageMetadata": { "promptTokenCount": 900, "candidatesTokenCount": 12, "cachedContentTokenCount": 750 }
+        }),
+        None,
+    );
+    assert_eq!(gm_sse.finish().usage.cached_input_tokens, 750);
+
+    // 4. `TraceRecorder`, `UsageTracker`, `BlindJudge` session affinity, Lead Settlement, & Strategist Turn 2.
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-102");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-102",
+            "Verify Issue #102 Slice 1 frozen tools & cache metrics",
+            vec![TargetSpec::HostPort {
+                host: "127.0.0.1".into(),
+                port: Some(8080),
+                protocol: Some("http".into()),
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (ev_tx, _) = broadcast::channel(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    broker
+        .fs_write(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "RECON_STATE.md",
+            b"# Recon\n- seed\n",
+        )
+        .unwrap();
+
+    let tracker = Arc::new(UsageTracker::default());
+    let snap = tracker.record(&an_sync.usage);
+    assert_eq!(snap.input_tokens, 1550);
+    assert_eq!(snap.cached_input_tokens, 1200);
+    assert_eq!(snap.cache_write_input_tokens, 300);
+
+    let tr = TraceRecorder::new(broker.clone(), "worker", "worker-1");
+    tr.record_llm_call("claude-sonnet-4-5", 1, 42, 2048, false, Ok(&an_sync));
+
+    // Verify `LlmSemanticTruthJudge` binds `case-102:blind-judge` session affinity!
+    struct JudgeSessionProbeProvider {
+        seen_sid: Mutex<Option<String>>,
+    }
+    #[async_trait]
+    impl LlmProvider for JudgeSessionProbeProvider {
+        fn provider_name(&self) -> &str {
+            "judge-probe"
+        }
+        async fn complete(&self, _req: ChatRequest) -> Result<LlmResponse> {
+            *self.seen_sid.lock().unwrap() = active_llm_session_id();
+            Ok(LlmResponse {
+                text: r#"{"verdict":"verified","reason":"confirmed"}"#.into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+    let judge_prov = Arc::new(JudgeSessionProbeProvider {
+        seen_sid: Mutex::new(None),
+    });
+    let judge = LlmSemanticTruthJudge::new(
+        broker.clone(),
+        Arc::clone(&judge_prov) as Arc<dyn LlmProvider>,
+        "judge-m".into(),
+        Some(Arc::clone(&tracker)),
+    );
+    let pkt = holmes_runtime::BlindJudgePacket {
+        finding_id: "f-1".into(),
+        instance_id: None,
+        class: FindingClass::CloudInfraMisconfig,
+        severity_candidate: SeverityCandidate::High,
+        target: "http://127.0.0.1:8080".into(),
+        spec_kind: "http_replay".into(),
+        tier1_passed: true,
+        tier1_summary: "200 OK".into(),
+        role_identity_anchors: BTreeMap::new(),
+        tier1_wire_evidence: Vec::new(),
+        original_wire_artifacts: Vec::new(),
+        command_poc_audit: None,
+        origin_fault_baselines: Vec::new(),
+    };
+    let _ = holmes_runtime::SemanticTruthJudge::judge(&judge, &pkt)
+        .await
+        .unwrap();
+    assert_eq!(
+        judge_prov.seen_sid.lock().unwrap().as_deref(),
+        Some("case-102:blind-judge")
+    );
+
+    // Lead Settlement: 4 active turns + 1 settlement turn -> `tool_choice == None` & 100% identical `tools`!
+    struct LeadSettleProbe {
+        seen: Mutex<Vec<(Vec<ToolDefinition>, ToolChoicePolicy)>>,
+    }
+    #[async_trait]
+    impl LlmProvider for LeadSettleProbe {
+        fn provider_name(&self) -> &str {
+            "lead-settle-probe"
+        }
+        async fn complete(&self, req: ChatRequest) -> Result<LlmResponse> {
+            let mut g = self.seen.lock().unwrap();
+            let idx = g.len();
+            g.push((req.tools.clone(), req.tool_choice));
+            if idx < 4 {
+                Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: format!("lead_tc_{idx}"),
+                        name: "read_blackboard".into(),
+                        arguments: json!({}),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                })
+            } else {
+                Ok(LlmResponse {
+                    text: "本轮已完成关键进展同步。\n\n### 被搁置方向\n无".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                })
+            }
+        }
+    }
+    let lead_probe = Arc::new(LeadSettleProbe {
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut lead_cfg = MissionConfig::with_single_provider(
+        Arc::clone(&lead_probe) as Arc<dyn LlmProvider>,
+        "mock-lead",
+    );
+    lead_cfg.enable_swarm = true;
+    lead_cfg.max_lead_turns_per_message = 4;
+    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let (_chat_tx, chat_rx) = mpsc::channel(8);
+    let (_steer_tx, steer_rx) = mpsc::channel(8);
+    let lead_session = LeadSession::new(&broker, &executor, &lead_cfg, chat_rx, steer_rx);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let lead_inflight = Arc::new(AtomicUsize::new(1));
+    let resume_pending = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let _ = execute_lead_invocation(
+        lead_session,
+        "汇报当前进展".into(),
+        false,
+        executor.clone(),
+        lead_cfg,
+        cancel_rx.clone(),
+        Arc::clone(&tracker),
+        Arc::clone(&lead_inflight),
+        resume_pending,
+        cmd_tx,
+    )
+    .await;
+    {
+        let calls = lead_probe.seen.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            5,
+            "Expected 4 Active turns + 1 Settlement turn"
+        );
+        for i in 0..4 {
+            assert_eq!(calls[i].1, ToolChoicePolicy::Auto);
+            assert_eq!(calls[i].0, calls[0].0);
+        }
+        assert_eq!(calls[4].1, ToolChoicePolicy::None);
+        assert_eq!(
+            serde_json::to_string(&calls[4].0).unwrap(),
+            serde_json::to_string(&calls[0].0).unwrap(),
+            "Lead Settlement must send byte-identical tools schema as ActivePhase!"
+        );
+    }
+
+    // Strategist Turn 2: keeps 100% identical `tools` vector (including `fs_read`) and rejects `fs_read` at execution!
+    struct StratCommitProbe {
+        seen_tools: Mutex<Vec<Vec<ToolDefinition>>>,
+    }
+    #[async_trait]
+    impl LlmProvider for StratCommitProbe {
+        fn provider_name(&self) -> &str {
+            "strat-commit-probe"
+        }
+        async fn complete(&self, req: ChatRequest) -> Result<LlmResponse> {
+            let mut g = self.seen_tools.lock().unwrap();
+            let turn = g.len();
+            g.push(req.tools.clone());
+            if turn == 0 {
+                Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "st_read_0".into(),
+                        name: "fs_read".into(),
+                        arguments: json!({"path": "RECON_STATE.md"}),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                })
+            } else {
+                Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "st_read_blocked".into(),
+                            name: "fs_read".into(),
+                            arguments: json!({"path": "RECON_STATE.md"}),
+                        },
+                        ToolCall {
+                            id: "st_upsert_1".into(),
+                            name: "upsert_intent".into(),
+                            arguments: json!({
+                                "id": "int-strat-102",
+                                "kind": "explore",
+                                "title": "Verify frozen strategist schema",
+                                "description": "Created on commit turn",
+                                "priority": 400
+                            }),
+                        },
+                    ],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                })
+            }
+        }
+    }
+    let strat_probe = Arc::new(StratCommitProbe {
+        seen_tools: Mutex::new(Vec::new()),
+    });
+    let strat_cfg = MissionConfig::with_single_provider(
+        Arc::clone(&strat_probe) as Arc<dyn LlmProvider>,
+        "mock-strat",
+    );
+    let strat_inflight = Arc::new(AtomicUsize::new(0));
+    let _ = execute_strategist_invocation(
+        executor,
+        strat_cfg,
+        cancel_rx,
+        Arc::clone(&tracker),
+        Arc::new(AtomicUsize::new(0)),
+        strat_inflight,
+        false,
+        None,
+    )
+    .await;
+    {
+        let st_tools = strat_probe.seen_tools.lock().unwrap();
+        assert_eq!(st_tools.len(), 2);
+        assert!(st_tools[1].iter().any(|t| t.name == "fs_read"));
+        assert_eq!(
+            serde_json::to_string(&st_tools[0]).unwrap(),
+            serde_json::to_string(&st_tools[1]).unwrap(),
+            "Strategist Turn 2 must preserve byte-identical tools schema as Turn 1!"
+        );
+    }
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .intents
+            .contains_key("int-strat-102")
+    );
+
+    let trace_entries: Vec<Value> = read_merged_case_trace_lines(&case_dir)
+        .iter()
+        .flat_map(|l| parse_trace_json_line_lossless(l))
+        .collect();
+    assert!(trace_entries.iter().any(|e| {
+        e["kind"] == "llm_call"
+            && e["model"] == "claude-sonnet-4-5"
+            && e["input_tokens"] == 1550
+            && e["cached_input_tokens"] == 1200
+            && e["cache_write_input_tokens"] == 300
+    }));
+    assert!(trace_entries.iter().any(|e| {
+        e["kind"] == "tool_exec"
+            && e["actor"] == "strategist"
+            && e["tool_name"] == "fs_read"
+            && e["is_error"] == true
+            && e["error_preview"]
+                .as_str()
+                .is_some_and(|s| s.contains("disabled on Strategist commit turn"))
+    }));
+}
+
+#[tokio::test]
+async fn issue_102_slice2_3_4_static_prefix_clean_room_intel_boundary_shift_and_metacognitive_pivot()
+ {
+    use crate::context::{ContextCompiler, WorkerCompileParams};
+    use crate::engine::AblationSwitches;
+    use crate::stall_guard::{AttemptStall, note_tool_result, pre_trip_stall_streak};
+    use crate::trace::{parse_trace_json_line_lossless, read_merged_case_trace_lines};
+    use holmes_kernel::{
+        AssetProgramStore, DeadEnd, ESTATE_PRIOR_BANNER, EmbeddedEstateGraph, EstateGraphStore,
+        EvolutionSnapshot, Primitive,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU16};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // =========================================================================
+    // Part A: Cross-Worker 100% Byte-Identical Static Prefix & Single EstatePrior
+    // =========================================================================
+    let estate: Arc<dyn EstateGraphStore> =
+        Arc::new(EmbeddedEstateGraph::open(temp.path().join("platform/estate")).unwrap());
+    let prog_store = AssetProgramStore::new(temp.path().join("platform/programs"));
+
+    let seed_store = CaseStore::new(temp.path().join("case-102-seed"));
+    seed_store
+        .open_case(
+            "case-102-seed",
+            "Seed sibling Acme estate knowledge",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://api.acme102.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    seed_store
+        .link_program(
+            ActorRole::Operator,
+            "operator",
+            "prog-102",
+            Some("Acme 102 Program".into()),
+            vec!["https://api.acme102.test".into()],
+        )
+        .unwrap();
+    let seed_art = seed_store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-seed",
+            "application/json",
+            "oidc-meta",
+            br#"{"issuer":"https://sso.acme102.test"}"#,
+        )
+        .unwrap();
+    seed_store
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-seed",
+            Primitive {
+                id: "prim-102-sso".into(),
+                kind: "auth_session".into(),
+                target: "https://api.acme102.test".into(),
+                summary: "Shared OIDC session across acme102.test".into(),
+                conditions: vec!["sso:acme102".into()],
+                artifact_hashes: [seed_art.hash].into(),
+                reusable_tool_id: None,
+                verified: true,
+                invalidated: false,
+                invalidated_reason: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    seed_store
+        .record_dead_end(
+            ActorRole::Worker,
+            "worker-seed",
+            DeadEnd {
+                fingerprint: "graphql-introspection-disabled-102".into(),
+                target: "https://api.acme102.test".into(),
+                reason: "Introspection returns 403".into(),
+                artifact_hashes: Default::default(),
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    {
+        let st_seed = seed_store.read_arc().unwrap();
+        prog_store.sync_from_case("prog-102", &st_seed).unwrap();
+        estate.sync_case_state("prog-102", &st_seed).unwrap();
+    }
+
+    let case_a_store = CaseStore::new(temp.path().join("case-102-sibling"));
+    case_a_store
+        .open_case(
+            "case-102-sibling",
+            "Audit portal.acme102.test",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://portal.acme102.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    case_a_store
+        .link_program(
+            ActorRole::Operator,
+            "operator",
+            "prog-102",
+            Some("Acme 102 Program".into()),
+            vec!["https://portal.acme102.test".into()],
+        )
+        .unwrap();
+    let (tx_a, _) = broadcast::channel(32);
+    let broker_a = RuntimeBroker::new(case_a_store.clone(), ApprovalHub::new(), tx_a).unwrap();
+    broker_a.set_estate_graph(Some(Arc::clone(&estate)));
+
+    let int_alpha = Intent {
+        id: "int-alpha".into(),
+        kind: IntentKind::Explore,
+        title: "Map portal routes".into(),
+        description: "Enumerate portal.acme102.test".into(),
+        target: Some("https://portal.acme102.test".into()),
+        ..Intent::default()
+    };
+    let int_beta = Intent {
+        id: "int-beta".into(),
+        kind: IntentKind::DeepDive,
+        title: "Test OIDC session reuse".into(),
+        description: "Verify cross-subdomain OIDC cookie".into(),
+        target: Some("https://portal.acme102.test".into()),
+        ..Intent::default()
+    };
+    let evo = EvolutionSnapshot::default_seeded();
+    let st_a = case_a_store.read_arc().unwrap();
+    let ctx_a = ContextCompiler::compile_worker_turn(
+        &st_a,
+        &broker_a,
+        WorkerCompileParams {
+            worker_id: "worker-a",
+            intent: &int_alpha,
+            intent_ws_rel: "intents/int-alpha",
+            evolution: &evo,
+            max_mounted_playbooks: 2,
+            ablation: AblationSwitches::all_on(),
+            appendix: None,
+            sticky_branch: None,
+        },
+    );
+    let ctx_b = ContextCompiler::compile_worker_turn(
+        &st_a,
+        &broker_a,
+        WorkerCompileParams {
+            worker_id: "worker-b",
+            intent: &int_beta,
+            intent_ws_rel: "intents/int-beta",
+            evolution: &evo,
+            max_mounted_playbooks: 2,
+            ablation: AblationSwitches::all_on(),
+            appendix: None,
+            sticky_branch: None,
+        },
+    );
+    assert_eq!(
+        ctx_a.system, ctx_b.system,
+        "Cross-Worker System prefix must be 100% byte-identical!"
+    );
+    assert!(!ctx_a.system.contains("worker-a"));
+    assert!(!ctx_a.system.contains("int-alpha"));
+    let user_msg_a = match &ctx_a.initial_messages[0] {
+        LlmMessage::User { content } => content.as_str(),
+        other => panic!("expected LlmMessage::User, got {other:?}"),
+    };
+    assert_eq!(
+        user_msg_a.matches(ESTATE_PRIOR_BANNER).count(),
+        1,
+        "ESTATE_PRIOR_BANNER must be injected once without double-injection!"
+    );
+
+    // =========================================================================
+    // Part B: Clean-Room Brain web_intel, Worker cognition/hypothesis, & Per-Intent Taint
+    // =========================================================================
+    let (intel_broker, _) = intel_case(&temp.path().join("case-102-intel"), true);
+    let (free_base, _free_reqs, free_srv) = spawn_responses_stand_in(
+        200,
+        r#"{"vulns":[{"id":"GHSA-102-1","aliases":["CVE-2025-9999"],"summary":"router parser differential"}]}"#,
+    )
+    .await;
+    let free_root = free_base.trim_end_matches("/v1").to_string();
+    for host in ["api.osv.dev", "api.github.com", "services.nvd.nist.gov"] {
+        intel_broker.set_web_intel_test_endpoint(host, &free_root);
+    }
+    let intel_exec = ToolExecutor::new(intel_broker.clone(), McpRegistry::new());
+    let strat_defs = intel_exec.definitions_for(ActorRole::Strategist).await;
+    assert!(strat_defs.iter().any(|d| d.name == "web_search"));
+    assert!(strat_defs.iter().any(|d| d.name == "web_fetch"));
+    let sup_defs = intel_exec.definitions_for_swarm_supervisor().await;
+    assert!(sup_defs.iter().any(|d| d.name == "web_search"));
+    assert!(sup_defs.iter().any(|d| d.name == "web_fetch"));
+
+    let tainted_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-tainted".into()),
+    };
+    let note_out = intel_exec
+        .execute(
+            &tainted_ctx,
+            "record_cognition_note",
+            json!({
+                "id": "note-worker-102",
+                "kind": "learning",
+                "target": "https://app.acme-bank.test",
+                "content": "Observed Nginx front proxy stripping trailing slash before upstream"
+            }),
+        )
+        .await;
+    assert!(!note_out.is_error, "{}", note_out.content);
+    let hyp_out = intel_exec
+        .execute(
+            &tainted_ctx,
+            "upsert_hypothesis",
+            json!({
+                "id": "hyp-worker-102",
+                "target": "https://app.acme-bank.test",
+                "title": "Semicolon matrix param bypasses Nginx location prefix",
+                "mechanism": "Nginx matches /admin/ strictly while Spring strips ;jsessionid=x"
+            }),
+        )
+        .await;
+    assert!(!hyp_out.is_error, "{}", hyp_out.content);
+
+    let ws_out = intel_exec
+        .execute(
+            &tainted_ctx,
+            "web_search",
+            json!({
+                "query": "router parser differential",
+                "ecosystem": "npm",
+                "package": "express",
+                "version": "4.18.0"
+            }),
+        )
+        .await;
+    assert!(!ws_out.is_error, "{}", ws_out.content);
+
+    let blocked_shell = intel_exec
+        .execute(
+            &tainted_ctx,
+            "shell_exec",
+            json!({ "command": "echo blocked" }),
+        )
+        .await;
+    assert!(
+        blocked_shell.is_error
+            && blocked_shell
+                .content
+                .contains("external intel has been ingested")
+    );
+
+    let untainted_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-untainted".into()),
+    };
+    let clean_shell = intel_exec
+        .execute(
+            &untainted_ctx,
+            "shell_exec",
+            json!({ "command": "echo untainted_ok" }),
+        )
+        .await;
+    assert!(
+        !clean_shell.is_error && clean_shell.content.contains("untainted_ok"),
+        "{}",
+        clean_shell.content
+    );
+    free_srv.abort();
+
+    // =========================================================================
+    // Part C: Boundary-Shift AttemptStall & 3-Stage Normal -> E5-Meta -> Breakthrough
+    // =========================================================================
+    let dyn_status = Arc::new(AtomicU16::new(403));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let dyn_status_srv = Arc::clone(&dyn_status);
+    let target_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let st_code = dyn_status_srv.load(Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let resp = if first_line.contains("/api/v1/internal-export") {
+                    let body = r#"{"export_token":"BREAKTHROUGH_PRIM_102","rows":1}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if st_code == 422 {
+                    let body = r#"{"error":"unprocessable_entity"}"#;
+                    format!(
+                        "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if st_code == 500 {
+                    let body = r#"{"exception":"NullPointerException at OrderParser"}"#;
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = "Attention Required! | Cloudflare WAF Block";
+                    format!(
+                        "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let stall_case_dir = temp.path().join("case-102-pivot");
+    let stall_store = CaseStore::new(&stall_case_dir);
+    let mut pol = BoundaryPolicy::authorized_assessment_default();
+    pol.max_concurrent_workers = 1;
+    stall_store
+        .open_case(
+            "case-102-pivot",
+            "Break through WAF/parser seam via E5-Meta pivot",
+            vec![loopback_origin_target(&origin)],
+            pol,
+        )
+        .unwrap();
+    let (tx_c, _) = broadcast::channel(128);
+    let stall_broker = RuntimeBroker::new(stall_store.clone(), ApprovalHub::new(), tx_c).unwrap();
+    let stall_exec = ToolExecutor::new(stall_broker.clone(), McpRegistry::new());
+    let probe_ctx = ToolContext {
+        actor: ActorRole::Operator,
+        actor_id: "operator".into(),
+        active_intent_id: None,
+    };
+    let orders_url = format!("{origin}/api/v1/orders");
+
+    // Pre-seed 422 and 500 outcomes on `/api/v1/orders` so repeats are already in the ledger,
+    // then verify boundary shifts (`403 WafBlock` -> `422 ClientError` / `500 ServerError`) reset `no_info`!
+    for code in [422u16, 500u16, 403u16] {
+        dyn_status.store(code, Ordering::SeqCst);
+        let r = stall_exec
+            .execute(
+                &probe_ctx,
+                "http_request",
+                json!({ "method": "GET", "url": orders_url }),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+    }
+    let mut attempt_stall = AttemptStall::default();
+    let mut total_probes_survived = 0usize;
+    for shift_status in [422u16, 500u16] {
+        dyn_status.store(403, Ordering::SeqCst);
+        for _ in 0..5 {
+            let r = stall_exec
+                .execute(
+                    &probe_ctx,
+                    "http_request",
+                    json!({ "method": "GET", "url": orders_url }),
+                )
+                .await;
+            assert!(
+                note_tool_result(
+                    Some(&stall_broker),
+                    "http_request",
+                    &r.content,
+                    r.is_error,
+                    &mut attempt_stall
+                )
+                .is_none()
+            );
+            total_probes_survived += 1;
+        }
+        dyn_status.store(shift_status, Ordering::SeqCst);
+        let shifted = stall_exec
+            .execute(
+                &probe_ctx,
+                "http_request",
+                json!({ "method": "GET", "url": orders_url }),
+            )
+            .await;
+        assert!(
+            note_tool_result(
+                Some(&stall_broker),
+                "http_request",
+                &shifted.content,
+                shifted.is_error,
+                &mut attempt_stall
+            )
+            .is_none(),
+            "Boundary shift 403 -> {shift_status} must reset AttemptStall.no_info!"
+        );
+        total_probes_survived += 1;
+    }
+    assert!(total_probes_survived >= 12);
+    dyn_status.store(403, Ordering::SeqCst);
+    let mut identical_stall = AttemptStall::default();
+    let mut tripped_at = None;
+    for i in 1..=6 {
+        let r = stall_exec
+            .execute(
+                &probe_ctx,
+                "http_request",
+                json!({ "method": "GET", "url": orders_url }),
+            )
+            .await;
+        if note_tool_result(
+            Some(&stall_broker),
+            "http_request",
+            &r.content,
+            r.is_error,
+            &mut identical_stall,
+        )
+        .is_some()
+        {
+            tripped_at = Some(i);
+            break;
+        }
+    }
+    assert_eq!(
+        tripped_at,
+        Some(6),
+        "6 identical 403 WafBlock responses must still trip AttemptStall!"
+    );
+
+    // Now run a live MissionEngine Case where 3 attempts settle with 0 yield -> E5:metacognitive_pivot -> Breakthrough!
+    for idx in 1..=4 {
+        stall_store
+            .upsert_intent(
+                ActorRole::Lead,
+                "lead-1",
+                Intent {
+                    id: format!("int-stalled-{idx}"),
+                    kind: IntentKind::Explore,
+                    title: format!("Routine orders probe {idx}"),
+                    description: "Probe /api/v1/orders".into(),
+                    target: Some(origin.clone()),
+                    priority: 200,
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+
+    struct PivotE2EProvider {
+        origin: String,
+        saw_pivot_prompt: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for PivotE2EProvider {
+        fn provider_name(&self) -> &str {
+            "mock-102-pivot"
+        }
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            let user0 = req
+                .messages
+                .first()
+                .and_then(|m| match m {
+                    LlmMessage::User { content } => Some(content.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            if req.system.contains("Full-Spectrum Security Strategist") {
+                let has_tool_res = req
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, LlmMessage::ToolResult { .. }));
+                if !has_tool_res && user0.contains("[METACOGNITIVE BREAKTHROUGH PIVOT") {
+                    self.saw_pivot_prompt.store(true, Ordering::SeqCst);
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "st-note".into(),
+                                name: "record_cognition_note".into(),
+                                arguments: json!({
+                                    "id": "note-102-pivot",
+                                    "kind": "strategy",
+                                    "target": self.origin,
+                                    "content": "Assumption audit: direct /api/v1/orders blocked at edge WAF; pivot to internal-export seam."
+                                }),
+                            },
+                            ToolCall {
+                                id: "st-hyp".into(),
+                                name: "upsert_hypothesis".into(),
+                                arguments: json!({
+                                    "id": "hyp-102-pivot",
+                                    "target": self.origin,
+                                    "title": "Unprotected /api/v1/internal-export secondary consumer",
+                                    "mechanism": "Edge WAF rule covers /api/v1/orders only while /api/v1/internal-export exposes export token"
+                                }),
+                            },
+                            ToolCall {
+                                id: "st-int".into(),
+                                name: "upsert_intent".into(),
+                                arguments: json!({
+                                    "id": "int-102-breakthrough",
+                                    "kind": "chain",
+                                    "escalation_tier": 2,
+                                    "priority": 380,
+                                    "target": self.origin,
+                                    "title": "Execute E5-Meta lateral export chain",
+                                    "description": "[Known Facts] /api/v1/orders WAF 403 | [Single Mandate & Do-Not-Repeat] verify /api/v1/internal-export | [Scope] loopback | [Deliverable] primitive"
+                                }),
+                            },
+                        ],
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: "No additional intents needed.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if req.system.contains("Veteran Specialist") {
+                let done = req.messages.iter().any(|m| {
+                    matches!(m, LlmMessage::ToolResult { name, .. } if name == "complete_intent")
+                });
+                if done {
+                    return Ok(LlmResponse {
+                        text: "Settled.".into(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                let http_results: Vec<String> = req
+                    .messages
+                    .iter()
+                    .filter_map(|m| match m {
+                        LlmMessage::ToolResult { name, content, .. } if name == "http_request" => {
+                            Some(content.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if user0.contains("Execute intent `int-102-breakthrough`") {
+                    if http_results.len() < 3 {
+                        return Ok(LlmResponse {
+                            text: String::new(),
+                            tool_calls: vec![ToolCall {
+                                id: format!("bp-{}", http_results.len()),
+                                name: "http_request".into(),
+                                arguments: json!({
+                                    "method": "GET",
+                                    "url": format!("{}/api/v1/internal-export?step={}", self.origin, http_results.len())
+                                }),
+                            }],
+                            usage: TokenUsage::default(),
+                            reasoning_exhausted: false,
+                        });
+                    }
+                    let art_hash =
+                        serde_json::from_str::<Value>(&http_results[0]).unwrap()["artifact_hash"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "bp-prim".into(),
+                                name: "record_primitive".into(),
+                                arguments: json!({
+                                    "id": "prim-102-breakthrough",
+                                    "kind": "auth_bypass",
+                                    "target": self.origin,
+                                    "summary": "Verified /api/v1/internal-export bypasses WAF",
+                                    "artifact_hashes": [art_hash],
+                                    "verified": true
+                                }),
+                            },
+                            ToolCall {
+                                id: "bp-done".into(),
+                                name: "complete_intent".into(),
+                                arguments: json!({
+                                    "outcome": "completed",
+                                    "summary": "Breakthrough primitive recorded"
+                                }),
+                            },
+                        ],
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                if user0.contains("Execute intent `int-stalled-4`") {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "s4-done".into(),
+                            name: "complete_intent".into(),
+                            arguments: json!({
+                                "outcome": "completed",
+                                "summary": "Closed cleanly after breakthrough"
+                            }),
+                        }],
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                if http_results.len() < 3 {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: format!("st-h-{}", http_results.len()),
+                            name: "http_request".into(),
+                            arguments: json!({
+                                "method": "GET",
+                                "url": format!("{}/api/v1/orders", self.origin)
+                            }),
+                        }],
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "st-done".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "outcome": "completed",
+                            "summary": "3 probes hit 403 WAF"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            Ok(LlmResponse {
+                text: "ok".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let pivot_prov = Arc::new(PivotE2EProvider {
+        origin: origin.clone(),
+        saw_pivot_prompt: AtomicBool::new(false),
+    });
+    let mut cfg = MissionConfig::with_single_provider(
+        Arc::clone(&pivot_prov) as Arc<dyn LlmProvider>,
+        "mock-102",
+    );
+    cfg.enable_swarm = true;
+    cfg.enable_strategist = true;
+    cfg.ablation.stall_guard = true;
+
+    let handle = MissionEngine::start(stall_broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+    let broke_through = wait_until(Duration::from_secs(20), || {
+        stall_store.read_arc().is_ok_and(|s| {
+            s.primitives.contains_key("prim-102-breakthrough")
+                && s.intents
+                    .get("int-102-breakthrough")
+                    .is_some_and(|i| i.status == IntentStatus::Completed)
+                && s.intents
+                    .get("int-stalled-4")
+                    .is_some_and(|i| i.status == IntentStatus::Completed)
+        })
+    })
+    .await;
+    handle.stop();
+    target_srv.abort();
+
+    assert!(
+        broke_through,
+        "MissionEngine did not complete E5-Meta pivot -> breakthrough!"
+    );
+    assert!(pivot_prov.saw_pivot_prompt.load(Ordering::SeqCst));
+    assert_eq!(
+        pre_trip_stall_streak(&stall_broker),
+        None,
+        "Breakthrough attempt must clear pre_trip_stall_streak!"
+    );
+    let final_state = stall_store.read_arc().unwrap();
+    assert_eq!(
+        final_state
+            .intents
+            .values()
+            .filter(|i| i.parked_by_guard)
+            .count(),
+        0,
+        "E5-Meta pivot must prevent StallGuard from parking ready intents!"
+    );
+    assert!(final_state.notes.contains_key("note-102-pivot"));
+    assert!(final_state.hypotheses.contains_key("hyp-102-pivot"));
+    assert!(
+        final_state
+            .primitives
+            .get("prim-102-breakthrough")
+            .is_some_and(|p| !p.invalidated && !p.artifact_hashes.is_empty())
+    );
+
+    let pivot_traces: Vec<Value> = read_merged_case_trace_lines(&stall_case_dir)
+        .iter()
+        .flat_map(|l| parse_trace_json_line_lossless(l))
+        .collect();
+    assert!(
+        pivot_traces.iter().any(|e| {
+            e["kind"] == "graph_dispatch"
+                && e["edge"] == "E5:metacognitive_pivot"
+                && e["node"] == "strategist-1"
+        }),
+        "logs/trace.jsonl must record E5:metacognitive_pivot dispatch!"
+    );
 }

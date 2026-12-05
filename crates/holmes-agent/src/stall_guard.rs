@@ -56,11 +56,51 @@ const VIEWED: [&str; 8] = [
     "cognition_note_recorded",
 ];
 
-/// Per-attempt counters for the in-intent breakers.
+/// Maximum boundary-shift status/layer transitions in one attempt that reset `no_info`
+/// without discovering a brand-new endpoint/outcome, preventing infinite ping-pong loops.
+const MAX_BOUNDARY_SHIFTS_PER_ATTEMPT: u8 = 4;
+
+/// Per-attempt counters and last-probe boundary state for the in-intent breakers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AttemptStall {
     harness_errors: u32,
     no_info: u32,
+    last_origin_path_hash: Option<u64>,
+    last_status: Option<u16>,
+    last_signal: Option<EndpointSignal>,
+    boundary_shifts: u8,
+}
+
+fn hash_origin_path(origin: &str, path_template: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    origin.hash(&mut hasher);
+    path_template.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn is_perimeter_wall_signal(sig: EndpointSignal) -> bool {
+    matches!(sig, EndpointSignal::WafBlock | EndpointSignal::AuthWall)
+}
+
+fn is_backend_parser_or_server_signal(sig: EndpointSignal, status: u16) -> bool {
+    matches!(sig, EndpointSignal::ClientError)
+        || (matches!(sig, EndpointSignal::ServerError) && (500..=599).contains(&status))
+}
+
+fn is_boundary_shift_transition(
+    prev_status: u16,
+    prev_signal: EndpointSignal,
+    cur_status: u16,
+    cur_signal: EndpointSignal,
+) -> bool {
+    if cur_status == prev_status {
+        return false;
+    }
+    (is_perimeter_wall_signal(prev_signal)
+        && is_backend_parser_or_server_signal(cur_signal, cur_status))
+        || (is_backend_parser_or_server_signal(prev_signal, prev_status)
+            && is_perimeter_wall_signal(cur_signal))
 }
 
 const CRASH_MARKERS: &[&str] = &[
@@ -117,9 +157,7 @@ pub fn harness_error(tool_name: &str, content: &str, is_error: bool) -> Option<S
     if !is_script_tool(tool_name) {
         return None;
     }
-    let Some(value) = value else {
-        return None;
-    };
+    let value = value?;
     let failed = value
         .get("exit_code")
         .and_then(Value::as_i64)
@@ -141,8 +179,10 @@ pub fn harness_error(tool_name: &str, content: &str, is_error: bool) -> Option<S
 }
 
 /// True when an `http_request` result told the ledger nothing it did not already hold
-/// (same endpoint, vector, identity, status, AND near-identical body size).
-fn http_added_nothing(broker: &RuntimeBroker, content: &str) -> bool {
+/// (same endpoint, vector, identity, status, AND near-identical body size), unless the
+/// probe crossed a perimeter/backend layer boundary (`WafBlock`/`AuthWall` <-> `ClientError`/non-`Soft500` `ServerError`)
+/// on the same `(origin, path_template)` with a distinct HTTP status (`#102` Slice 4).
+fn http_added_nothing(broker: &RuntimeBroker, content: &str, stall: &mut AttemptStall) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(content) else {
         return false;
     };
@@ -159,23 +199,52 @@ fn http_added_nothing(broker: &RuntimeBroker, content: &str) -> bool {
     else {
         return false;
     };
-    if matches!(
+    let mut boundary_shift = false;
+    if !matches!(
+        observation.signal,
+        EndpointSignal::Denied | EndpointSignal::Soft404
+    ) && let Some(cur_status) = observation.status
+    {
+        let cur_hash = hash_origin_path(&observation.origin, &observation.path_template);
+        boundary_shift = stall.boundary_shifts < MAX_BOUNDARY_SHIFTS_PER_ATTEMPT
+            && stall.last_origin_path_hash == Some(cur_hash)
+            && stall
+                .last_status
+                .zip(stall.last_signal)
+                .is_some_and(|(prev_st, prev_sig)| {
+                    is_boundary_shift_transition(prev_st, prev_sig, cur_status, observation.signal)
+                });
+        stall.last_origin_path_hash = Some(cur_hash);
+        stall.last_status = Some(cur_status);
+        stall.last_signal = Some(observation.signal);
+    }
+    let ledger_added_nothing = if matches!(
         observation.signal,
         EndpointSignal::WafBlock
             | EndpointSignal::Soft404
             | EndpointSignal::Soft500
             | EndpointSignal::Denied
     ) {
-        return true;
+        true
+    } else {
+        let key = format!("{}{}", observation.origin, observation.path_template);
+        state
+            .endpoints
+            .get(&key)
+            .and_then(|node| node.methods.get(&observation.method))
+            .and_then(|method| method.vectors.get(&observation.vector))
+            .and_then(|vector| vector.roles.get(&observation.role))
+            .is_some_and(|outcome| outcome.request_count > 1 && outcome.same_outcome_streak >= 1)
+    };
+    if !ledger_added_nothing {
+        stall.boundary_shifts = 0;
+        return false;
     }
-    let key = format!("{}{}", observation.origin, observation.path_template);
-    state
-        .endpoints
-        .get(&key)
-        .and_then(|node| node.methods.get(&observation.method))
-        .and_then(|method| method.vectors.get(&observation.vector))
-        .and_then(|vector| vector.roles.get(&observation.role))
-        .is_some_and(|outcome| outcome.request_count > 1 && outcome.same_outcome_streak >= 1)
+    if boundary_shift {
+        stall.boundary_shifts = stall.boundary_shifts.saturating_add(1);
+        return false;
+    }
+    true
 }
 
 /// True when every row in an `http_batch` result either errored/blocked or repeated an
@@ -263,7 +332,7 @@ pub fn note_tool_result(
     if matches!(tool_name, "http_request" | "http_batch") {
         let nothing_new = is_error
             || if tool_name == "http_request" {
-                broker.is_some_and(|broker| http_added_nothing(broker, content))
+                broker.is_some_and(|broker| http_added_nothing(broker, content, stall))
             } else {
                 http_batch_added_nothing(broker, content)
             };
@@ -659,6 +728,15 @@ fn stall_reason(streak: usize) -> String {
     format!(
         "the last {streak} settled worker attempts made real probes yet produced no new endpoint, primitive, or finding."
     )
+}
+
+/// Pure pre-trip inspection (`#102` Slice 4): returns `Some(streak)` when `evaluate`
+/// finds `!verdict.tripped && verdict.should_trip`, WITHOUT mutating the ledger or
+/// parking ready intents yet so `GraphReactor` can run one `E5-Meta` Metacognitive Pivot first.
+pub fn pre_trip_stall_streak(broker: &RuntimeBroker) -> Option<usize> {
+    let state = broker.store().read_arc().ok()?;
+    let verdict = evaluate(&state, broker.store());
+    (!verdict.tripped && verdict.should_trip).then_some(verdict.streak)
 }
 
 /// Called by a worker that has a ready intent to claim. `Tripped` means: do not claim.

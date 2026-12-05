@@ -45,11 +45,13 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
+type ActiveProxyConns = Arc<Mutex<HashMap<u64, (Option<String>, AbortHandle)>>>;
+
 pub struct EgressProxy {
     addr: SocketAddr,
     auth_token: Option<String>,
     task: JoinHandle<()>,
-    active_conns: Arc<Mutex<HashMap<u64, (Option<String>, AbortHandle)>>>,
+    active_conns: ActiveProxyConns,
 }
 
 impl EgressProxy {
@@ -132,8 +134,7 @@ impl EgressProxy {
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(30))
             .build()?;
-        let active_conns: Arc<Mutex<HashMap<u64, (Option<String>, AbortHandle)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let active_conns: ActiveProxyConns = Arc::new(Mutex::new(HashMap::new()));
         let conn_sem = Arc::new(Semaphore::new(MAX_ACTIVE_PROXY_CONNECTIONS));
         let pre_auth_sem = Arc::new(Semaphore::new(MAX_ACTIVE_PROXY_CONNECTIONS * 2));
         let shared = Arc::new(ProxyState {
@@ -268,7 +269,7 @@ struct ProxyState {
     upstream_clients: Mutex<HashMap<String, reqwest::Client>>,
     auth_token: Option<String>,
     conn_sem: Arc<Semaphore>,
-    active_conns: Arc<Mutex<HashMap<u64, (Option<String>, AbortHandle)>>>,
+    active_conns: ActiveProxyConns,
     host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
     sms_dispatches: Arc<Mutex<HashSet<String>>>,
     dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
@@ -1777,7 +1778,7 @@ async fn socks5_connect_tunnel(
     pinned_ip: Option<IpAddr>,
     creds: Option<(&str, &str)>,
 ) -> std::result::Result<(), String> {
-    let handshake = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
+    tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
         if creds.is_some() {
             upstream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
         } else {
@@ -1878,7 +1879,6 @@ async fn socks5_connect_tunnel(
     .map_err(|_| "SOCKS5 handshake timed out".to_string())?
     .map_err(|e| e.to_string())?;
 
-    let _ = handshake;
     client_stream
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await

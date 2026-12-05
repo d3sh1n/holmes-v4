@@ -2449,22 +2449,23 @@ impl CaseState {
                         format!("risk_coverage cites unregistered artifact '{h}'"),
                     )?;
                 }
-                if !is_replay && entry.actor != ActorRole::Operator {
-                    if matches!(
+                if !is_replay
+                    && entry.actor != ActorRole::Operator
+                    && matches!(
                         cov.outcome,
                         RiskCoverageOutcome::NoIssueObserved | RiskCoverageOutcome::RuledOut
-                    ) {
-                        ensure(
-                            !cov.reason.trim().is_empty(),
-                            "NoIssueObserved and RuledOut require a non-empty reason",
-                        )?;
-                        ensure(
-                            cov.artifact_hashes
-                                .iter()
-                                .any(|h| self.is_target_measured_artifact(h)),
-                            "NoIssueObserved and RuledOut require at least one target-measured artifact_hash",
-                        )?;
-                    }
+                    )
+                {
+                    ensure(
+                        !cov.reason.trim().is_empty(),
+                        "NoIssueObserved and RuledOut require a non-empty reason",
+                    )?;
+                    ensure(
+                        cov.artifact_hashes
+                            .iter()
+                            .any(|h| self.is_target_measured_artifact(h)),
+                        "NoIssueObserved and RuledOut require at least one target-measured artifact_hash",
+                    )?;
                 }
                 let key = cov.canonical_key();
                 if !is_replay && !self.risk_coverage.contains_key(&key) {
@@ -3036,7 +3037,7 @@ impl CaseState {
         if actor == ActorRole::Operator || self.policy.ignore_risk_approvals {
             return tier;
         }
-        let tainted = self.is_actor_or_intent_intel_tainted(actor_id, intent_id);
+        let tainted = self.is_actor_intent_context_tainted(actor, actor_id, intent_id);
         if !tainted {
             return tier;
         }
@@ -3073,9 +3074,35 @@ impl CaseState {
             && self.intel_tainted_intents.is_empty()
     }
 
-    /// Scoped `#90` / `#94` host-side execution gate: blocks `shell_exec` / `crystallize_tool` ONLY
-    /// for actors or intents tainted by external web intel, leaving independent Swarm Workers on
-    /// untainted intents unblocked!
+    /// Role-aware `#102` context taint check:
+    /// - Swarm `ActorRole::Worker` starts every `Intent` with a brand-new blank LLM context window,
+    ///   so when a non-empty `intent_id` is supplied, taint is scoped strictly to that `intent_id`
+    ///   (plus the legacy synthetic fallback when both taint sets are empty) rather than permanently
+    ///   blocking a reused `worker-*` slot across future untainted intents.
+    /// - Persistent-session roles (e.g. `ActorRole::Lead`) or calls with `None`/empty `intent_id`
+    ///   continue checking `is_context_intel_tainted(actor_id, intent_id)`.
+    pub fn is_actor_intent_context_tainted(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        intent_id: Option<&str>,
+    ) -> bool {
+        if actor == ActorRole::Worker
+            && let Some(iid) = intent_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            if self.intel_tainted_intents.contains(iid) {
+                return true;
+            }
+            return self.has_ingested_external_intel
+                && self.intel_tainted_actors.is_empty()
+                && self.intel_tainted_intents.is_empty();
+        }
+        self.is_context_intel_tainted(actor_id, intent_id)
+    }
+
+    /// Scoped `#90` / `#94` / `#102` host-side execution gate: blocks `shell_exec` / `crystallize_tool`
+    /// ONLY for contexts tainted by external web intel, leaving Swarm Workers on untainted intents
+    /// (including reused `worker-*` slots from earlier intents) unblocked!
     pub fn web_intel_exec_gate_active_for(
         &self,
         actor: ActorRole,
@@ -3085,7 +3112,7 @@ impl CaseState {
         if actor == ActorRole::Operator
             || self.policy.web_intel.allow_local_exec_after_intel
             || self.policy.ignore_risk_approvals
-            || !self.is_context_intel_tainted(actor_id, intent_id)
+            || !self.is_actor_intent_context_tainted(actor, actor_id, intent_id)
         {
             return false;
         }
@@ -3372,8 +3399,11 @@ impl CaseState {
                         }
                 });
                 if (in_scope
-                    && !self
-                        .is_context_intel_tainted(&record.actor_id, record.intent_id.as_deref()))
+                    && !self.is_actor_intent_context_tainted(
+                        record.actor,
+                        &record.actor_id,
+                        record.intent_id.as_deref(),
+                    ))
                     || has_proxy_correlation
                 {
                     self.target_measured_artifacts

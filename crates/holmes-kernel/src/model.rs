@@ -1153,8 +1153,10 @@ fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
 /// Execution sandbox backend selected for a Case.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum SandboxMode {
     /// Default zero-setup isolated local workspace jail under `cases/<id>/workspace/`.
+    #[default]
     LocalWorkspace,
     /// Optional Docker container sandbox with configurable image and network mode.
     Docker {
@@ -1162,12 +1164,6 @@ pub enum SandboxMode {
         #[serde(default)]
         network_enabled: bool,
     },
-}
-
-impl Default for SandboxMode {
-    fn default() -> Self {
-        Self::LocalWorkspace
-    }
 }
 
 /// Risk gate classification for runtime actions.

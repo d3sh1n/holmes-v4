@@ -30,7 +30,8 @@ use crate::loop_engine::watchdog::{
     VipInflightGuard, complete_streaming_with_idle_watchdog, yield_to_active_lead,
 };
 use crate::provider::{
-    ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, ToolCall, ToolDefinition,
+    ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, ToolCall, ToolChoicePolicy,
+    ToolDefinition,
 };
 use crate::tools::ToolExecutionOutput;
 use crate::trace::{TraceRecorder, UsageTracker, emit_tool_call_started, record_and_emit_usage};
@@ -44,7 +45,7 @@ pub struct BeforeTurnContext {
     pub turn_budget: usize,
 }
 
-/// Read-only turn metadata passed to `TurnHooks::prepare_turn_tools`.
+/// Read-only turn metadata passed to `TurnHooks::prepare_turn`.
 #[derive(Clone, Copy, Debug)]
 pub struct TurnToolContext {
     pub phase: LoopPhase,
@@ -114,11 +115,15 @@ pub trait TurnHooks: Send {
         None
     }
 
-    async fn prepare_turn_tools(
+    async fn initial_tools(&mut self) -> Vec<ToolDefinition>;
+
+    async fn prepare_turn(
         &mut self,
-        ctx: TurnToolContext,
-        messages: &mut Vec<LlmMessage>,
-    ) -> Vec<ToolDefinition>;
+        _ctx: TurnToolContext,
+        _messages: &mut Vec<LlmMessage>,
+    ) -> ToolChoicePolicy {
+        ToolChoicePolicy::Auto
+    }
 
     fn on_operational_not_active(
         &mut self,
@@ -265,6 +270,7 @@ impl TurnRunner {
         cancel_rx: &mut watch::Receiver<bool>,
         hooks: &mut H,
     ) -> LoopOutcome {
+        let frozen_tools: Vec<ToolDefinition> = hooks.initial_tools().await;
         let active_params = InternalPhaseParams {
             phase: LoopPhase::Active,
             initial_turn_budget: cfg.active_phase.initial_turn_budget,
@@ -278,8 +284,15 @@ impl TurnRunner {
             trace: cfg.trace.clone(),
         };
 
-        let (active_stop, active_turns_completed, final_active_turn_budget) =
-            Self::run_phase(&cfg, active_params, messages, cancel_rx, hooks).await;
+        let (active_stop, active_turns_completed, final_active_turn_budget) = Self::run_phase(
+            &cfg,
+            active_params,
+            &frozen_tools,
+            messages,
+            cancel_rx,
+            hooks,
+        )
+        .await;
 
         let mut settlement_ran = false;
         let mut settlement_stop = None;
@@ -313,8 +326,15 @@ impl TurnRunner {
                 user_delta_cb: None,
                 trace: settle_trace,
             };
-            let (s_stop, s_turns, _) =
-                Self::run_phase(&cfg, settle_params, messages, cancel_rx, hooks).await;
+            let (s_stop, s_turns, _) = Self::run_phase(
+                &cfg,
+                settle_params,
+                &frozen_tools,
+                messages,
+                cancel_rx,
+                hooks,
+            )
+            .await;
             settlement_stop = Some(s_stop);
             settlement_turns_completed = s_turns;
         }
@@ -339,6 +359,7 @@ impl TurnRunner {
                 content: spec.user_prompt,
             }],
             tools: Vec::new(),
+            tool_choice: ToolChoicePolicy::Auto,
             temperature: spec.temperature,
             max_tokens: spec.max_tokens,
         };
@@ -393,6 +414,7 @@ impl TurnRunner {
     async fn run_phase<H: TurnHooks>(
         cfg: &TurnRunnerConfig,
         params: InternalPhaseParams,
+        frozen_tools: &[ToolDefinition],
         messages: &mut Vec<LlmMessage>,
         cancel_rx: &mut watch::Receiver<bool>,
         hooks: &mut H,
@@ -520,9 +542,9 @@ impl TurnRunner {
                 });
             }
 
-            // 5. Turn tool definitions & turn-specific notices (wrap-up notice, commit-turn strip):
-            let tools = hooks
-                .prepare_turn_tools(
+            // 5. Turn-specific notices & `ToolChoicePolicy` (while keeping `frozen_tools` byte-identical):
+            let tool_choice = hooks
+                .prepare_turn(
                     TurnToolContext {
                         phase: params.phase,
                         turn_index,
@@ -548,7 +570,8 @@ impl TurnRunner {
                 cfg,
                 &params,
                 messages,
-                tools,
+                frozen_tools.to_vec(),
+                tool_choice,
                 current_max_tokens,
                 vip_priority,
                 turn_index,
@@ -722,6 +745,7 @@ impl TurnRunner {
         params: &InternalPhaseParams,
         messages: &[LlmMessage],
         tools: Vec<ToolDefinition>,
+        tool_choice: ToolChoicePolicy,
         max_tokens: u32,
         vip_priority: bool,
         turn_index: usize,
@@ -739,6 +763,7 @@ impl TurnRunner {
                     system: cfg.system.clone(),
                     messages: messages.to_vec(),
                     tools,
+                    tool_choice,
                     temperature: params.temperature,
                     max_tokens: Some(max_tokens),
                 };
@@ -795,6 +820,7 @@ impl TurnRunner {
                     system: cfg.system.clone(),
                     messages: messages.to_vec(),
                     tools: tools.clone(),
+                    tool_choice,
                     temperature: params.temperature,
                     max_tokens: Some(max_tokens),
                 };
@@ -851,6 +877,7 @@ impl TurnRunner {
                             system: cfg.system.clone(),
                             messages: messages.to_vec(),
                             tools,
+                            tool_choice,
                             temperature: params.temperature,
                             max_tokens: Some(max_tokens),
                         };

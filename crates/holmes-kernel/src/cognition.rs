@@ -328,15 +328,13 @@ pub enum IntentKind {
 /// Worker affinity: stateless pool vs. sticky specialist keeping hot context.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum IntentAffinity {
+    #[default]
     Stateless,
-    Sticky { worker_id: String },
-}
-
-impl Default for IntentAffinity {
-    fn default() -> Self {
-        Self::Stateless
-    }
+    Sticky {
+        worker_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

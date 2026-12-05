@@ -5,7 +5,7 @@ use holmes_kernel::{ActorRole, CaseState, EvolutionSnapshot, Intent, IntentKind}
 use holmes_runtime::RuntimeBroker;
 
 use crate::context::compaction::{
-    clip_head_tail, compile_estate_neighborhood_prior, load_shared_workspace_snapshot,
+    clip_head_tail, compile_estate_neighborhood_prior, load_worker_workspace_snapshot,
 };
 use crate::context::digest::{
     StickyBranchState, build_strategist_compact_digest, build_strategist_risk_briefing,
@@ -14,9 +14,7 @@ use crate::context::digest::{
 };
 use crate::engine::AblationSwitches;
 use crate::prompts::strategist::build_strategist_system_prompt;
-use crate::prompts::worker::{
-    WorkerPromptInput, build_worker_system_prompt, worker_web_intel_paragraph,
-};
+use crate::prompts::worker::{WORKER_WEB_INTEL_EXEC_GATE_NOTE, build_worker_static_system_prompt};
 use crate::provider::LlmMessage;
 use crate::trace::preview_chars;
 
@@ -57,7 +55,7 @@ impl ContextCompiler {
         let lens_json = serde_json::to_string(&state_r.scoped_lens(lens_target))
             .unwrap_or_else(|_| "{}".into());
 
-        let shared_workspace = load_shared_workspace_snapshot(broker);
+        let shared_workspace = load_worker_workspace_snapshot(state_r, broker);
         let mut playbook_and_handoff = build_worker_tactical_playbook_and_context_with_evolution(
             state_r,
             params.intent,
@@ -106,22 +104,12 @@ impl ContextCompiler {
             params.worker_id,
             Some(&params.intent.id),
         );
-        let web_intel = worker_web_intel_paragraph(intel_available, exec_gate_active);
 
-        let system = build_worker_system_prompt(&WorkerPromptInput {
-            worker_id: params.worker_id,
-            intent_id: &params.intent.id,
-            kind: params.intent.kind,
-            lens_json: &lens_json,
-            intent_ws_rel: params.intent_ws_rel,
-            playbook_and_handoff: &playbook_and_handoff,
-            shared_workspace: &shared_workspace,
-            appendix: params.appendix.filter(|s| !s.trim().is_empty()),
-            http_batch: params.ablation.http_batch,
-            endpoint_brief: endpoint_brief.as_deref(),
-            lineage_capsule: lineage_capsule.as_deref(),
-            web_intel: web_intel.as_deref(),
-        });
+        let system = build_worker_static_system_prompt(
+            params.ablation.http_batch,
+            intel_available,
+            params.appendix.filter(|s| !s.trim().is_empty()),
+        );
 
         let sticky_note = if params.ablation.lineage_capsule
             && let Some(prev) = params.sticky_branch
@@ -153,16 +141,48 @@ impl ContextCompiler {
         };
 
         let origin_findings_block = build_worker_origin_findings_index(state_r, params.intent);
+
+        let mut user_content = format!(
+            "Worker Slot: `{}`\nExecute intent `{}` ({:?}): {}\nDetails: {}\nIsolated scratch dir: `{}/`\nSource primitives: {:?}\nFills gaps: {:?}",
+            params.worker_id,
+            params.intent.id,
+            params.intent.kind,
+            params.intent.title,
+            params.intent.description,
+            params.intent_ws_rel,
+            params.intent.source_primitive_ids,
+            params.intent.fills_gap_ids
+        );
+        user_content.push_str("\n\nFocused ScopedContextLens:\n");
+        user_content.push_str(&lens_json);
+        if let Some(ref capsule) = lineage_capsule {
+            user_content.push_str(
+                "\n\n[LINEAGE CAPSULE — what earlier attempts on this line already did; do not repeat it]\n",
+            );
+            user_content.push_str(capsule.trim_end());
+        }
+        if !playbook_and_handoff.is_empty() {
+            user_content.push_str("\n\n");
+            user_content.push_str(&playbook_and_handoff);
+        }
+        if !shared_workspace.is_empty() {
+            user_content.push_str("\n\nShared Workspace State:\n");
+            user_content.push_str(&shared_workspace);
+        }
+        if let Some(ref brief) = endpoint_brief {
+            user_content
+                .push_str("\n\nEndpoint coverage ledger (structured, costs no tokens to build):\n");
+            user_content.push_str(brief);
+        }
+        if exec_gate_active {
+            user_content.push_str("\n\n");
+            user_content.push_str(WORKER_WEB_INTEL_EXEC_GATE_NOTE);
+        }
+        user_content.push_str(&sticky_note);
+        user_content.push_str(&origin_findings_block);
+
         let initial_messages = vec![LlmMessage::User {
-            content: format!(
-                "Execute intent `{}`: {}\nDetails: {}\nIsolated scratch dir: `{}/`\nSource primitives: {:?}\nFills gaps: {:?}{sticky_note}{origin_findings_block}",
-                params.intent.id,
-                params.intent.title,
-                params.intent.description,
-                params.intent_ws_rel,
-                params.intent.source_primitive_ids,
-                params.intent.fills_gap_ids
-            ),
+            content: user_content,
         }];
 
         CompiledWorkerContext {

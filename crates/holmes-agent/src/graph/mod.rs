@@ -30,6 +30,7 @@ pub use triggers::{
     evaluate_e3_pending_verification, evaluate_e4_urgent_micro_curator,
     evaluate_e5_strategist_schedule, evaluate_e6_drain_auto_curator,
     evaluate_e7_estate_delta_project, finding_has_urgent_needs_repair_with_hint,
-    max_case_finding_or_instance_rev, should_suppress_strategist_wakeup,
-    should_trigger_auto_curator, total_finding_verification_receipts,
+    is_information_scarcity_pivot_ready, max_case_finding_or_instance_rev,
+    should_suppress_strategist_wakeup, should_trigger_auto_curator,
+    total_finding_verification_receipts,
 };

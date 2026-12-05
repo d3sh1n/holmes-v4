@@ -1376,7 +1376,10 @@ async fn execute_started_challenge(
         tokio::spawn(async move {
             while let Ok(ev) = rx.recv().await {
                 match ev {
-                    RuntimeEvent::AgentProgress { actor, .. } if actor == ActorRole::Lead => {
+                    RuntimeEvent::AgentProgress {
+                        actor: ActorRole::Lead,
+                        ..
+                    } => {
                         last_lead_act.store(now_ms(), Ordering::Relaxed);
                     }
                     RuntimeEvent::ChatDelta { ref actor_id, .. } if actor_id == "lead-1" => {

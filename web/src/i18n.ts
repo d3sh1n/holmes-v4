@@ -299,6 +299,8 @@ const DICT = {
   toolCalls: { zh: "工具调用", en: "Tool Calls" },
   toolErrors: { zh: "工具报错", en: "Tool Errors" },
   foldedOutputs: { zh: "输出折叠", en: "Folded Outputs" },
+  kvCacheHit: { zh: "KV 缓存命中", en: "KV Cache Hit" },
+  colCachedTokens: { zh: "缓存命中", en: "Cached In" },
   actorBreakdown: { zh: "按角色消耗统计", en: "Usage by Actor" },
   recentTraceTimeline: { zh: "最近执行时间线", en: "Recent Trace Timeline" },
   reconStateTitle: {

@@ -1644,11 +1644,25 @@ async fn issue_101_slice6_e7_estate_projection_khop_context_and_cross_case_tool_
         compile_elapsed < Duration::from_millis(10),
         "k-hop ContextCompiler injection must run in < 10ms (took {compile_elapsed:?})"
     );
-    assert!(worker_ctx.system.contains(ESTATE_PRIOR_BANNER));
-    assert!(worker_ctx.system.contains("unauthenticated-debug-export"));
-    assert!(worker_ctx.system.contains("graphql-introspection-blocked"));
-    assert!(worker_ctx.system.contains("/api/v1/exports/debug"));
-    assert!(!worker_ctx.system.contains("VICTIM_TENANT_CROWN_JEWEL_999"));
+    assert!(worker_ctx.system.contains("Veteran Specialist"));
+    assert!(!worker_ctx.system.contains("worker-b-1"));
+    assert!(!worker_ctx.system.contains("ScopedContextLens"));
+    assert!(!worker_ctx.system.contains(ESTATE_PRIOR_BANNER));
+    let worker_user = match &worker_ctx.initial_messages[0] {
+        LlmMessage::User { content } => content.as_str(),
+        other => panic!("expected User message, got {other:?}"),
+    };
+    assert!(worker_user.contains("Worker Slot: `worker-b-1`"));
+    assert!(worker_user.contains("Focused ScopedContextLens:"));
+    assert_eq!(
+        worker_user.matches(ESTATE_PRIOR_BANNER).count(),
+        1,
+        "ESTATE_PRIOR_BANNER must occur exactly once in initial_messages[0]"
+    );
+    assert!(worker_user.contains("unauthenticated-debug-export"));
+    assert!(worker_user.contains("graphql-introspection-blocked"));
+    assert!(worker_user.contains("/api/v1/exports/debug"));
+    assert!(!worker_user.contains("VICTIM_TENANT_CROWN_JEWEL_999"));
 
     let strat_user = match &strat_ctx.initial_messages[0] {
         LlmMessage::User { content } => content.as_str(),

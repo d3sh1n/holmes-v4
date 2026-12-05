@@ -16,6 +16,7 @@ pub use lease::{
 pub use policy::{
     EmptyRetryPrompt, LoopOutcome, LoopPhase, ModelRoute, OperationalGate, PhaseSpec,
     PhaseStopReason, PriorityLane, RateLimitRetryPolicy, SettlementSpec, TokenEscalationPolicy,
+    ToolChoicePolicy,
 };
 pub use runner::{
     AfterBatchAction, AfterToolAction, BeforeTurnContext, BeforeTurnFlow, CompactionSnapshot,

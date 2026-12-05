@@ -9,7 +9,8 @@ pub use compaction::{
     COMPACTION_THRESHOLD_MESSAGES, MAX_COMPACT_BLACKBOARD_CHARS, MAX_SHARED_RECON_CHARS,
     clip_head_tail, compact_history_sliding, compile_estate_neighborhood_prior,
     estimate_history_chars, fold_tool_output, load_shared_workspace_snapshot,
-    sync_and_load_program_context, sync_and_load_program_context_for_test,
+    load_worker_workspace_snapshot, sync_and_load_program_context,
+    sync_and_load_program_context_for_test,
 };
 pub use compiler::{
     CompiledStrategistContext, CompiledWorkerContext, ContextCompiler, WorkerCompileParams,

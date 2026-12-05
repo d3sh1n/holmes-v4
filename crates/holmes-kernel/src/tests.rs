@@ -1778,15 +1778,17 @@ fn deny_rules_match_validate_and_stay_compatible_with_old_ledgers() {
         created_at_ms: 1,
         active: true,
     };
-    let mut policy = BoundaryPolicy::default();
-    policy.deny_rules = vec![
-        rule(None, "/sso/sendSms"),
-        rule(Some("admin.example.com"), "/console"),
-        DenyRule {
-            id: "ban-blocked-host".into(),
-            ..rule(Some("blocked.example.com"), "/*")
-        },
-    ];
+    let mut policy = BoundaryPolicy {
+        deny_rules: vec![
+            rule(None, "/sso/sendSms"),
+            rule(Some("admin.example.com"), "/console"),
+            DenyRule {
+                id: "ban-blocked-host".into(),
+                ..rule(Some("blocked.example.com"), "/*")
+            },
+        ],
+        ..BoundaryPolicy::default()
+    };
     policy.validate().unwrap();
     // Matching normalizes case, trailing slashes and bracketed hosts.
     assert_eq!(
@@ -1836,21 +1838,25 @@ fn deny_rules_match_validate_and_stay_compatible_with_old_ledgers() {
     assert_eq!(normalized.path_pattern, "/console");
     // ... and malformed rules are rejected.
     for bad in ["sso/sendSms", "/a**b", "/a?x=1", "/a b"] {
-        let mut p = BoundaryPolicy::default();
-        p.deny_rules = vec![rule(None, bad)];
+        let p = BoundaryPolicy {
+            deny_rules: vec![rule(None, bad)],
+            ..BoundaryPolicy::default()
+        };
         assert!(p.validate().is_err(), "{bad} must be rejected");
     }
-    let mut dup = BoundaryPolicy::default();
-    dup.deny_rules = vec![
-        DenyRule {
-            id: "ban-x".into(),
-            ..rule(None, "/a")
-        },
-        DenyRule {
-            id: "ban-x".into(),
-            ..rule(None, "/b")
-        },
-    ];
+    let dup = BoundaryPolicy {
+        deny_rules: vec![
+            DenyRule {
+                id: "ban-x".into(),
+                ..rule(None, "/a")
+            },
+            DenyRule {
+                id: "ban-x".into(),
+                ..rule(None, "/b")
+            },
+        ],
+        ..BoundaryPolicy::default()
+    };
     assert!(dup.validate().is_err(), "rule ids must be unique");
 }
 
@@ -6997,10 +7003,12 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
 
     let case_dir = temp.path().join("case-94-95");
     let store = CaseStore::new(&case_dir);
-    let mut pol = BoundaryPolicy::default();
-    pol.web_intel = WebIntelPolicy {
-        enabled: true,
-        ..WebIntelPolicy::default()
+    let pol = BoundaryPolicy {
+        web_intel: WebIntelPolicy {
+            enabled: true,
+            ..WebIntelPolicy::default()
+        },
+        ..BoundaryPolicy::default()
     };
     store
         .open_case(
@@ -8222,4 +8230,162 @@ fn issue_101_slice1_revision_observer_pulse_and_finding_verification_helpers() {
     assert!(f.instances_needing_verification().is_empty());
     f.status = FindingStatus::Rejected;
     assert!(f.instances_needing_verification().is_empty());
+}
+
+#[test]
+fn issue_102_worker_per_intent_taint_scoping_and_elite_bypass_playbooks() {
+    use crate::{
+        DEFAULT_MAX_MOUNTED_PLAYBOOKS, MAX_PLAYBOOK_BYTES, WEB_SEARCH_TOOL, builtin_seed_playbooks,
+        select_playbooks_for_haystack,
+    };
+
+    // 1. Worker per-intent taint scoping vs Lead persistent-session taint!
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-102");
+    let store = CaseStore::new(&case_dir);
+    let pol = BoundaryPolicy {
+        web_intel: WebIntelPolicy {
+            enabled: true,
+            ..WebIntelPolicy::default()
+        },
+        ..BoundaryPolicy::default()
+    };
+    store
+        .open_case(
+            "case-102",
+            "Issue #102 per-intent worker taint scoping",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://app.issue102.test".into(),
+                notes: None,
+            }],
+            pol,
+        )
+        .unwrap();
+
+    let intel_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/vnd.holmes.web-intel+json",
+            "web_search: issue 102",
+            br#"{"query":"cve"}"#,
+        )
+        .unwrap();
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-102-w1-intel".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: WEB_SEARCH_TOOL.into(),
+            target: None,
+            args_preview: "cve".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [intel_art.hash.clone()].into(),
+            started_at_ms: 1_000,
+            finished_at_ms: Some(1_050),
+            intent_id: Some("intent-a".into()),
+            error: None,
+            endpoint: None,
+            intel_usage: Some(WebIntelUsage {
+                prompt_tokens: 10,
+                completion_tokens: 15,
+                search_calls: 1,
+                derived_allowed_urls: Vec::new(),
+            }),
+        })
+        .unwrap();
+
+    let st_w1 = store.read_arc().unwrap();
+    assert!(st_w1.intel_tainted_actors.contains("worker-1"));
+    assert!(st_w1.intel_tainted_intents.contains("intent-a"));
+    assert!(st_w1.web_intel_exec_gate_active_for(ActorRole::Worker, "worker-1", Some("intent-a")));
+    // When `worker-1` later claims untainted `intent-b` with a fresh blank LLM context window,
+    // it MUST NOT be blocked by `intent-a`'s earlier `web_search`!
+    assert!(!st_w1.web_intel_exec_gate_active_for(ActorRole::Worker, "worker-1", Some("intent-b")));
+    assert!(!st_w1.is_actor_intent_context_tainted(
+        ActorRole::Worker,
+        "worker-1",
+        Some("intent-b")
+    ));
+    // Without an `intent_id` (`None` / empty), `worker-1` conservatively falls back to actor taint.
+    assert!(st_w1.web_intel_exec_gate_active_for(ActorRole::Worker, "worker-1", None));
+    assert!(st_w1.web_intel_exec_gate_active_for(ActorRole::Worker, "worker-1", Some("   ")));
+    drop(st_w1);
+
+    // Persistent-session `ActorRole::Lead` stays gated across turns once tainted!
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-102-lead-intel".into(),
+            actor: ActorRole::Lead,
+            actor_id: "lead-1".into(),
+            tool: WEB_SEARCH_TOOL.into(),
+            target: None,
+            args_preview: "lead research".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [intel_art.hash].into(),
+            started_at_ms: 2_000,
+            finished_at_ms: Some(2_050),
+            intent_id: None,
+            error: None,
+            endpoint: None,
+            intel_usage: Some(WebIntelUsage {
+                prompt_tokens: 8,
+                completion_tokens: 12,
+                search_calls: 1,
+                derived_allowed_urls: Vec::new(),
+            }),
+        })
+        .unwrap();
+    let st_lead = store.read_arc().unwrap();
+    assert!(st_lead.intel_tainted_actors.contains("lead-1"));
+    assert!(st_lead.web_intel_exec_gate_active_for(ActorRole::Lead, "lead-1", None));
+    assert!(st_lead.web_intel_exec_gate_active_for(ActorRole::Lead, "lead-1", Some("intent-b")));
+    assert!(!st_lead.web_intel_exec_gate_active_for(ActorRole::Operator, "operator-1", None));
+    drop(st_lead);
+
+    // 2. Elite bypass & unorthodox chaining seed playbooks validate (`<= 1400B`) and mount cleanly!
+    let seeds = builtin_seed_playbooks();
+    for card in &seeds {
+        card.validate()
+            .unwrap_or_else(|e| panic!("seed playbook '{}' failed validate(): {e}", card.id));
+        assert!(
+            card.content.len() <= MAX_PLAYBOOK_BYTES,
+            "seed playbook '{}' exceeded {MAX_PLAYBOOK_BYTES}B (got {}B)",
+            card.id,
+            card.content.len()
+        );
+    }
+    let pb08 = seeds
+        .iter()
+        .find(|p| p.id == "08-architectural-waf-auth-bypass")
+        .expect("missing 08-architectural-waf-auth-bypass");
+    assert!(pb08.enabled && pb08.priority == 0);
+    let pb09 = seeds
+        .iter()
+        .find(|p| p.id == "09-unorthodox-seams-and-chaining")
+        .expect("missing 09-unorthodox-seams-and-chaining");
+    assert!(pb09.enabled && pb09.priority == 0);
+
+    let mounted_bypass =
+        select_playbooks_for_haystack(&seeds, "403 waf bypass", DEFAULT_MAX_MOUNTED_PLAYBOOKS);
+    assert!(
+        mounted_bypass
+            .iter()
+            .any(|c| c.contains("[TACTICAL PLAYBOOK — 5-LAYER ARCHITECTURAL & PARSER BYPASS]")),
+        "expected 08-architectural-waf-auth-bypass to mount on '403 waf bypass', got: {mounted_bypass:?}"
+    );
+
+    let mounted_chain = select_playbooks_for_haystack(
+        &seeds,
+        "chain escalate pdf export",
+        DEFAULT_MAX_MOUNTED_PLAYBOOKS,
+    );
+    assert!(
+        mounted_chain.iter().any(|c| {
+            c.contains("[TACTICAL PLAYBOOK — UNORTHODOX SEAMS & CHAIN-TO-IMPACT ESCALATION]")
+        }),
+        "expected 09-unorthodox-seams-and-chaining to mount on 'chain escalate pdf export', got: {mounted_chain:?}"
+    );
 }

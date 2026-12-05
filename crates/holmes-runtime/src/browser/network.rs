@@ -81,6 +81,7 @@ impl NetworkCaptureRing {
         self.entries.is_empty()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_request(
         &mut self,
         cdp_request_id: &str,

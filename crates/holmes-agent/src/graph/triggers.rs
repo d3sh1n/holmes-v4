@@ -520,6 +520,34 @@ pub fn evaluate_e4_urgent_micro_curator(
     })
 }
 
+/// True when all active exploration/seed intents have finished (`active_or_claimed == 0`),
+/// zero Findings and zero active Primitives exist, no intents are guard-parked, and the
+/// Case has not yet used its once-per-cycle `E5-Meta` Metacognitive Breakthrough Pivot (`#102`).
+pub fn is_information_scarcity_pivot_ready(state: &CaseState, cursors: &GraphCursors) -> bool {
+    if state.operational_state != CaseOperationalState::Active
+        || cursors.metacognitive_pivot_used_in_cycle
+        || !state.findings.is_empty()
+        || active_primitive_count(state) > 0
+        || state.intents.is_empty()
+        || state
+            .intents
+            .values()
+            .any(crate::stall_guard::is_guard_parked)
+    {
+        return false;
+    }
+    let active_or_claimed = state
+        .intents
+        .values()
+        .filter(|i| matches!(i.status, IntentStatus::Open | IntentStatus::Claimed))
+        .count();
+    let any_settled = state
+        .intents
+        .values()
+        .any(|i| matches!(i.status, IntentStatus::Completed | IntentStatus::Exhausted));
+    active_or_claimed == 0 && any_settled
+}
+
 /// `E5 (StrategistSchedule)`: pure cognitive-signature + backpressure + exact cooldown scheduler.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_e5_strategist_schedule(
@@ -538,6 +566,9 @@ pub fn evaluate_e5_strategist_schedule(
         || state.operational_state != CaseOperationalState::Active
     {
         return None;
+    }
+    if is_information_scarcity_pivot_ready(state, cursors) {
+        return Some(StrategistDecision::FireNow);
     }
     let cur_cog_sig = strategist_cognitive_signature(state);
     if cur_cog_sig == cursors.strategist_cog_sig && cur_recon_len == cursors.strategist_recon_len {

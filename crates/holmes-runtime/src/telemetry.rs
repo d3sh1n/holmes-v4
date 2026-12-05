@@ -579,30 +579,28 @@ pub fn is_anonymous_or_failed_auth_response(
             return true;
         }
         let trimmed = body_preview.trim();
-        if trimmed.starts_with('{') {
-            if let Ok(serde_json::Value::Object(obj)) =
+        if trimmed.starts_with('{')
+            && let Ok(serde_json::Value::Object(obj)) =
                 serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            let has_token = ["token", "access_token", "id_token", "session", "jwt"]
+                .iter()
+                .any(|k| match obj.get(*k) {
+                    Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                    Some(serde_json::Value::Object(m)) => !m.is_empty(),
+                    _ => false,
+                });
+            if !has_token
+                && (obj.get("authenticated") == Some(&serde_json::Value::Bool(false))
+                    || obj.get("isAuthenticated") == Some(&serde_json::Value::Bool(false))
+                    || obj.get("loginFailed") == Some(&serde_json::Value::Bool(true))
+                    || obj.get("success") == Some(&serde_json::Value::Bool(false))
+                    || obj
+                        .get("errorMessages")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|a| !a.is_empty()))
             {
-                let has_token = ["token", "access_token", "id_token", "session", "jwt"]
-                    .iter()
-                    .any(|k| match obj.get(*k) {
-                        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
-                        Some(serde_json::Value::Object(m)) => !m.is_empty(),
-                        _ => false,
-                    });
-                if !has_token {
-                    if obj.get("authenticated") == Some(&serde_json::Value::Bool(false))
-                        || obj.get("isAuthenticated") == Some(&serde_json::Value::Bool(false))
-                        || obj.get("loginFailed") == Some(&serde_json::Value::Bool(true))
-                        || obj.get("success") == Some(&serde_json::Value::Bool(false))
-                        || obj
-                            .get("errorMessages")
-                            .and_then(serde_json::Value::as_array)
-                            .is_some_and(|a| !a.is_empty())
-                    {
-                        return true;
-                    }
-                }
+                return true;
             }
         }
     }

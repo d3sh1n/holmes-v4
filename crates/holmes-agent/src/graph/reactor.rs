@@ -1,6 +1,6 @@
 //! Event-driven `GraphReactor` orchestrating all Case actors in a single `JoinSet` (`#101` Slice 3).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,10 +30,11 @@ use super::triggers::{
     evaluate_e1_lead_checkpoint_wakeup, evaluate_e2_worker_intent_claim,
     evaluate_e3_pending_verification, evaluate_e4_urgent_micro_curator,
     evaluate_e5_strategist_schedule, evaluate_e6_drain_auto_curator,
-    evaluate_e7_estate_delta_project, max_case_finding_or_instance_rev,
+    evaluate_e7_estate_delta_project, is_information_scarcity_pivot_ready,
+    max_case_finding_or_instance_rev,
 };
 use crate::Result;
-use crate::context::{StickyBranchState, strategist_cognitive_signature};
+use crate::context::{StickyBranchState, operator_chat_cursor, strategist_cognitive_signature};
 use crate::engine::MissionConfig;
 use crate::loop_engine::{InFlightGuard, WORKER_INTENT_LEASE_MS};
 use crate::stall_guard::{GuardAction, GuardCache, detect_and_notify_stalled_workstreams};
@@ -143,6 +144,7 @@ pub struct GraphReactor {
     consecutive_strat_errors: u32,
     strategist_cooldown_timer: Option<tokio::time::Instant>,
     strategist_error_backoff_until: Option<tokio::time::Instant>,
+    pivot_pre_open_intents: Option<BTreeSet<String>>,
     last_estate_dispatched_rev: u64,
     #[cfg(test)]
     watchdog_override: Option<(u64, u64)>,
@@ -364,6 +366,7 @@ impl GraphReactor {
             consecutive_strat_errors: 0,
             strategist_cooldown_timer: None,
             strategist_error_backoff_until: None,
+            pivot_pre_open_intents: None,
             last_estate_dispatched_rev: 0,
             #[cfg(test)]
             watchdog_override: init.watchdog_override,
@@ -654,6 +657,66 @@ impl GraphReactor {
         }
     }
 
+    fn reset_metacognitive_pivot_cycle(&mut self) {
+        if self.cursors.metacognitive_pivot_used_in_cycle
+            || self.cursors.pivot_triggered_by_stall_streak
+            || !self.cursors.pivot_spawned_intent_ids.is_empty()
+        {
+            self.cursors.metacognitive_pivot_used_in_cycle = false;
+            self.cursors.pivot_triggered_by_stall_streak = false;
+            self.cursors.pivot_spawned_intent_ids.clear();
+            save_graph_cursors(&self.logs_dir, &self.cursors);
+        }
+    }
+
+    fn spawn_strategist_node(
+        &mut self,
+        state: &holmes_kernel::CaseState,
+        edge: &str,
+        pivot_streak: Option<usize>,
+    ) {
+        self.strategist_cooldown_timer = None;
+        self.inflight.strategist_busy = true;
+        self.strategist_inflight.fetch_add(1, Ordering::SeqCst);
+        self.last_strategist_run_at = Instant::now();
+        if let Some(streak) = pivot_streak {
+            self.cursors.metacognitive_pivot_used_in_cycle = true;
+            self.cursors.pivot_triggered_by_stall_streak = streak > 0;
+            self.cursors.last_metacognitive_pivot_rev = state.revision;
+            self.cursors.pivot_spawned_intent_ids.clear();
+            save_graph_cursors(&self.logs_dir, &self.cursors);
+            let pre_open = state
+                .intents
+                .values()
+                .filter(|i| matches!(i.status, IntentStatus::Open | IntentStatus::Claimed))
+                .map(|i| i.id.clone())
+                .collect();
+            self.pivot_pre_open_intents = Some(pre_open);
+        }
+        self.emit_dispatch_trace(edge, "strategist-1", state.revision);
+        let exec = self.executor.clone();
+        let cfg = self.config.clone();
+        let cancel = self.cancel_rx.clone();
+        let usage = Arc::clone(&self.usage);
+        let lead_inf = Arc::clone(&self.lead_inflight);
+        let strat_inf = Arc::clone(&self.strategist_inflight);
+        self.spawn_node("strategist-1", async move {
+            GraphTaskOutcome::Strategist(
+                execute_strategist_invocation(
+                    exec,
+                    cfg,
+                    cancel,
+                    usage,
+                    lead_inf,
+                    strat_inf,
+                    true,
+                    pivot_streak,
+                )
+                .await,
+            )
+        });
+    }
+
     fn spawn_verifier_for_key(
         &mut self,
         key: String,
@@ -787,6 +850,29 @@ impl GraphReactor {
             }
             GraphTaskOutcome::Strategist(out) => {
                 self.inflight.strategist_busy = false;
+                if let Some(pre_open) = self.pivot_pre_open_intents.take()
+                    && let Ok(st) = self.broker.store().read_arc()
+                {
+                    let pre_rev = self.cursors.last_metacognitive_pivot_rev;
+                    let spawned: BTreeSet<String> = st
+                        .intents
+                        .values()
+                        .filter(|i| {
+                            i.status == IntentStatus::Open
+                                && (!pre_open.contains(&i.id)
+                                    || (i.updated_at_revision > pre_rev
+                                        && i.escalation_tier >= 2
+                                        && matches!(
+                                            i.kind,
+                                            holmes_kernel::IntentKind::DeepDive
+                                                | holmes_kernel::IntentKind::Chain
+                                        )))
+                        })
+                        .map(|i| i.id.clone())
+                        .collect();
+                    self.cursors.pivot_spawned_intent_ids = spawned;
+                    save_graph_cursors(&self.logs_dir, &self.cursors);
+                }
                 if out.call_succeeded {
                     self.consecutive_strat_errors = 0;
                     self.strategist_error_backoff_until = None;
@@ -880,6 +966,26 @@ impl GraphReactor {
             }
         }
 
+        // Reset per-cycle Metacognitive Pivot budget on new Operator directive or post-pivot breakthrough
+        if operator_chat_cursor(&state) > self.cursors.strategist_seen_op_msgs {
+            self.reset_metacognitive_pivot_cycle();
+        } else if self.cursors.metacognitive_pivot_used_in_cycle && !self.inflight.strategist_busy {
+            let new_prim_or_finding = state
+                .findings
+                .values()
+                .any(|f| f.proposed_at_revision > self.cursors.last_metacognitive_pivot_rev)
+                || state.primitives.values().any(|p| {
+                    !p.invalidated
+                        && p.recorded_at_revision > self.cursors.last_metacognitive_pivot_rev
+                });
+            let stall_broken = self.cursors.pivot_triggered_by_stall_streak
+                && (!self.config.ablation.stall_guard
+                    || crate::stall_guard::pre_trip_stall_streak(&self.broker).is_none());
+            if new_prim_or_finding || stall_broken {
+                self.reset_metacognitive_pivot_cycle();
+            }
+        }
+
         // E2: Idle Swarm Worker intent claims
         if self.config.enable_swarm && state.operational_state == CaseOperationalState::Active {
             let now_inst = tokio::time::Instant::now();
@@ -895,6 +1001,9 @@ impl GraphReactor {
                 let Ok(mut cur_st) = self.broker.store().read_arc() else {
                     break;
                 };
+                if operator_chat_cursor(&cur_st) > self.cursors.strategist_seen_op_msgs {
+                    self.reset_metacognitive_pivot_cycle();
+                }
                 let mut claim = evaluate_e2_worker_intent_claim(
                     &cur_st,
                     &wid,
@@ -910,6 +1019,7 @@ impl GraphReactor {
                     )
                 {
                     self.guard_cache = GuardCache::default();
+                    self.reset_metacognitive_pivot_cycle();
                     if let Ok(s) = self.broker.store().read_arc() {
                         cur_st = s;
                         claim = evaluate_e2_worker_intent_claim(
@@ -921,16 +1031,74 @@ impl GraphReactor {
                         );
                     }
                 }
-                let Some((intent, rev)) = claim else {
+                let Some((mut intent, mut rev)) = claim else {
                     continue;
                 };
-                if self.config.ablation.stall_guard
-                    && !matches!(
-                        crate::stall_guard::guard_before_claim(&self.broker, &mut self.guard_cache),
-                        GuardAction::Proceed
-                    )
-                {
-                    break;
+                if self.config.ablation.stall_guard {
+                    if let Some(streak) = crate::stall_guard::pre_trip_stall_streak(&self.broker) {
+                        if self.config.enable_strategist
+                            && !self.cursors.metacognitive_pivot_used_in_cycle
+                        {
+                            if !self.inflight.strategist_busy {
+                                self.spawn_strategist_node(
+                                    &cur_st,
+                                    "E5:metacognitive_pivot",
+                                    Some(streak),
+                                );
+                            }
+                            break;
+                        }
+                        if self.inflight.strategist_busy && self.pivot_pre_open_intents.is_some() {
+                            break;
+                        }
+                        let any_active_pivot = cur_st.intents.values().any(|i| {
+                            self.cursors.pivot_spawned_intent_ids.contains(&i.id)
+                                && (i.status == IntentStatus::Claimed
+                                    || (i.status == IntentStatus::Open
+                                        && cur_st.is_intent_dag_ready(i)))
+                        });
+                        if any_active_pivot {
+                            if !self.cursors.pivot_spawned_intent_ids.contains(&intent.id) {
+                                if let Some(piv) = cur_st
+                                    .next_claimable_intents(&wid, now_ms(), 16)
+                                    .into_iter()
+                                    .find(|c| self.cursors.pivot_spawned_intent_ids.contains(&c.id))
+                                {
+                                    intent = piv.clone();
+                                    rev = cur_st.revision;
+                                } else {
+                                    break;
+                                }
+                            }
+                            // Bypass `guard_before_claim` for pivot breakthrough intents!
+                        } else {
+                            match crate::stall_guard::guard_before_claim(
+                                &self.broker,
+                                &mut self.guard_cache,
+                            ) {
+                                GuardAction::Proceed => {}
+                                GuardAction::Released => {
+                                    self.guard_cache = GuardCache::default();
+                                    self.reset_metacognitive_pivot_cycle();
+                                    break;
+                                }
+                                GuardAction::Tripped => break,
+                            }
+                        }
+                    } else {
+                        match crate::stall_guard::guard_before_claim(
+                            &self.broker,
+                            &mut self.guard_cache,
+                        ) {
+                            GuardAction::Proceed => {}
+                            GuardAction::Released => {
+                                self.guard_cache = GuardCache::default();
+                                self.reset_metacognitive_pivot_cycle();
+                                break;
+                            }
+                            GuardAction::Tripped => break,
+                        }
+                    }
                 }
                 match self.broker.store().claim_intent(
                     rev,
@@ -1133,25 +1301,11 @@ impl GraphReactor {
                         self.strategist_cooldown_timer = Some(tokio::time::Instant::now() + rem);
                     }
                     Some(StrategistDecision::FireNow) => {
-                        self.strategist_cooldown_timer = None;
-                        self.inflight.strategist_busy = true;
-                        self.strategist_inflight.fetch_add(1, Ordering::SeqCst);
-                        self.last_strategist_run_at = Instant::now();
-                        self.emit_dispatch_trace("E5", "strategist-1", state.revision);
-                        let exec = self.executor.clone();
-                        let cfg = self.config.clone();
-                        let cancel = self.cancel_rx.clone();
-                        let usage = Arc::clone(&self.usage);
-                        let lead_inf = Arc::clone(&self.lead_inflight);
-                        let strat_inf = Arc::clone(&self.strategist_inflight);
-                        self.spawn_node("strategist-1", async move {
-                            GraphTaskOutcome::Strategist(
-                                execute_strategist_invocation(
-                                    exec, cfg, cancel, usage, lead_inf, strat_inf, true,
-                                )
-                                .await,
-                            )
-                        });
+                        if is_information_scarcity_pivot_ready(&state, &self.cursors) {
+                            self.spawn_strategist_node(&state, "E5:metacognitive_pivot", Some(0));
+                        } else {
+                            self.spawn_strategist_node(&state, "E5", None);
+                        }
                     }
                     None => {
                         self.strategist_cooldown_timer = None;

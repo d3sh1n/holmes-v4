@@ -28,7 +28,7 @@ use crate::loop_engine::{
     TurnRunner, TurnRunnerConfig, TurnToolContext, WORKER_INTENT_LEASE_MS, WorkerCleanupOnAbort,
     effective_stream_idle_timeout, effective_worker_max_wall,
 };
-use crate::provider::{LlmMessage, LlmResponse, ToolCall, ToolDefinition};
+use crate::provider::{LlmMessage, LlmResponse, ToolCall, ToolChoicePolicy, ToolDefinition};
 use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor};
 use crate::trace::{TraceRecorder, UsageTracker, preview_chars};
 
@@ -48,7 +48,6 @@ struct WorkerTurnHooks<'a> {
     ablation: AblationSwitches,
     consecutive_errors: &'a mut u32,
     intent_failures: &'a Arc<std::sync::Mutex<HashMap<String, u32>>>,
-    settle_tools: Vec<ToolDefinition>,
     aborted_by_error: bool,
     stopped_externally_flag: bool,
     last_llm_error: Option<String>,
@@ -102,15 +101,19 @@ impl TurnHooks for WorkerTurnHooks<'_> {
         }
     }
 
-    async fn prepare_turn_tools(
+    async fn initial_tools(&mut self) -> Vec<ToolDefinition> {
+        let cur_tools_state = self.broker.store().read_arc().unwrap_or_default();
+        self.executor
+            .definitions_for_context(self.ctx, &cur_tools_state, self.ablation)
+    }
+
+    async fn prepare_turn(
         &mut self,
         tctx: TurnToolContext,
         messages: &mut Vec<LlmMessage>,
-    ) -> Vec<ToolDefinition> {
-        if tctx.phase == LoopPhase::Settlement {
-            return self.settle_tools.clone();
-        }
-        if tctx.empty_retries == 0
+    ) -> ToolChoicePolicy {
+        if tctx.phase == LoopPhase::Active
+            && tctx.empty_retries == 0
             && tctx.turn_budget >= 4
             && tctx.turn_index + 2 == tctx.turn_budget
         {
@@ -118,9 +121,7 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                 content: "[SYSTEM WRAP-UP NOTICE: 2 turns remaining in this intent budget] Stop starting new broad scans. Immediately call `propose_finding` for EVERY reproducible security defect discovered so far (including Medium/Low config or info leaks, hardcoded JS keys, auth/enumeration/session flaws, CORS/redirect, or logic bugs), append concise takeaway bullets to `RECON_STATE.md`, and close with `complete_intent`.".into(),
             });
         }
-        let cur_tools_state = self.broker.store().read_arc().unwrap_or_default();
-        self.executor
-            .definitions_for_context(self.ctx, &cur_tools_state, self.ablation)
+        ToolChoicePolicy::Auto
     }
 
     fn on_llm_success(
@@ -297,11 +298,11 @@ impl TurnHooks for WorkerTurnHooks<'_> {
         {
             return false;
         }
-        self.settle_tools = self.executor.settlement_definitions_for_worker().await;
         messages.push(LlmMessage::User {
             content: format!(
                 "{}[MANDATORY SETTLEMENT PHASE — PROBE BUDGET REACHED, ALL EXECUTION & NETWORK TOOLS PHYSICALLY DISABLED]\n\
-                      Stop probing immediately. Persist all results already identified in this run:\n\
+                      Stop probing immediately. Only settlement write-back tools are permitted (`propose_finding`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `record_risk_coverage`, `fs_write`, `fs_read`, `complete_intent`); all execution and network tools will be rejected.\n\
+                      Persist all results already identified in this run:\n\
                       1. Call `propose_finding` for EVERY confirmed reproducible vulnerability (Critical/High/Medium/Low/Info) not yet logged.\n\
                       2. Call `discover_asset` / `record_primitive` for newly verified assets or capabilities.\n\
                       3. Append concise `[OBSERVED]` / `[INFERRED]` / `[LEAD-FOR-PLANNER]` takeaways to `RECON_STATE.md` (`mode=\"append\"`).\n\
@@ -409,7 +410,6 @@ pub async fn execute_worker_attempt(
         ablation: config.ablation,
         consecutive_errors: &mut consecutive_errors,
         intent_failures: &intent_failures,
-        settle_tools: Vec::new(),
         aborted_by_error: false,
         stopped_externally_flag: false,
         last_llm_error: None,

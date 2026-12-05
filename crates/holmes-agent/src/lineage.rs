@@ -354,7 +354,7 @@ pub fn lineage_prompt(broker: &RuntimeBroker, intent: &Intent) -> Option<String>
             out.push('\n');
         }
     }
-    (!out.is_empty()).then(|| out)
+    (!out.is_empty()).then_some(out)
 }
 
 fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str, max_bytes: usize) -> String {

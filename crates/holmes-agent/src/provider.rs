@@ -57,11 +57,17 @@ pub async fn with_llm_session_id<F: std::future::Future>(session_id: String, fut
     LLM_SESSION_ID.scope(session_id, fut).await
 }
 
+/// Explicit session identifier bound via [`with_llm_session_id`] (never the fallback UUID).
+pub fn active_llm_session_id() -> Option<String> {
+    LLM_SESSION_ID
+        .try_with(|v| v.clone())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
 /// Active session identifier for `x-opencode-session` headers (`#96`).
 pub fn current_llm_session_id() -> String {
-    if let Ok(s) = LLM_SESSION_ID.try_with(|v| v.clone())
-        && !s.trim().is_empty()
-    {
+    if let Some(s) = active_llm_session_id() {
         return s;
     }
     static FALLBACK_SES: OnceLock<String> = OnceLock::new();
@@ -217,11 +223,19 @@ impl ProviderConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoicePolicy {
+    #[default]
+    Auto,
+    None,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -258,6 +272,7 @@ pub struct ChatRequest {
     pub system: String,
     pub messages: Vec<LlmMessage>,
     pub tools: Vec<ToolDefinition>,
+    pub tool_choice: ToolChoicePolicy,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
 }
@@ -266,6 +281,10 @@ pub struct ChatRequest {
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_write_input_tokens: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -322,6 +341,16 @@ pub enum OpenAiWireProtocol {
     ChatCompletions,
     AnthropicMessages,
     Responses,
+}
+
+pub fn supports_openai_prompt_cache_key(
+    base_url: &str,
+    opencode_mode: bool,
+    proto: OpenAiWireProtocol,
+) -> bool {
+    proto == OpenAiWireProtocol::Responses
+        || opencode_mode
+        || base_url.to_ascii_lowercase().contains("api.openai.com")
 }
 
 fn split_url_path_and_query(raw: &str) -> (&str, Option<&str>) {
@@ -844,9 +873,7 @@ where
         if let Some(data) = line.trim().strip_prefix("data:") {
             saw_data_frame = true;
             let trimmed = data.trim();
-            if trimmed == "[DONE]" {
-                saw_done_marker = true;
-            } else if !trimmed.is_empty() && !on_data(trimmed)? {
+            if trimmed == "[DONE]" || (!trimmed.is_empty() && !on_data(trimmed)?) {
                 saw_done_marker = true;
             }
         }
@@ -974,6 +1001,19 @@ impl OpenAiStreamAccumulator {
             if let Some(o) = u.get("completion_tokens").and_then(Value::as_u64) {
                 self.usage.output_tokens = o;
             }
+            if let Some(c) = u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| u.get("prompt_cache_hit_tokens"))
+                .and_then(Value::as_u64)
+            {
+                self.usage.cached_input_tokens = c;
+            }
+            if let Some(cw) = u
+                .pointer("/prompt_tokens_details/cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+            {
+                self.usage.cache_write_input_tokens = cw;
+            }
             if u.pointer("/completion_tokens_details/reasoning_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
@@ -1030,7 +1070,7 @@ impl OpenAiStreamAccumulator {
                     self.tool_calls
                         .iter()
                         .find_map(|(&k, (existing_id, _, _))| (existing_id == id).then_some(k))
-                        .unwrap_or_else(|| self.tool_calls.len())
+                        .unwrap_or(self.tool_calls.len())
                 } else {
                     self.tool_calls.keys().next_back().copied().unwrap_or(0)
                 };
@@ -1283,6 +1323,12 @@ impl ResponsesStreamAccumulator {
                 {
                     self.usage.output_tokens = o;
                 }
+                if let Some(c) = val
+                    .pointer("/response/usage/input_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    self.usage.cached_input_tokens = c;
+                }
                 if val
                     .pointer("/response/usage/output_tokens_details/reasoning_tokens")
                     .and_then(Value::as_u64)
@@ -1427,6 +1473,19 @@ impl OpenAiCompatibleProvider {
     }
 
     pub fn build_chat_payload(request: &ChatRequest, opencode_mode: bool) -> Value {
+        let cache_key = if opencode_mode {
+            active_llm_session_id()
+        } else {
+            None
+        };
+        Self::build_chat_payload_with_cache_key(request, opencode_mode, cache_key.as_deref())
+    }
+
+    pub fn build_chat_payload_with_cache_key(
+        request: &ChatRequest,
+        opencode_mode: bool,
+        prompt_cache_key: Option<&str>,
+    ) -> Value {
         let mut msgs: Vec<Value> = Vec::with_capacity(request.messages.len() + 1);
         if !request.system.is_empty() {
             msgs.push(json!({ "role": "system", "content": request.system }));
@@ -1514,6 +1573,12 @@ impl OpenAiCompatibleProvider {
                     })
                     .collect(),
             );
+            if request.tool_choice == ToolChoicePolicy::None {
+                payload["tool_choice"] = json!("none");
+            }
+        }
+        if let Some(ck) = prompt_cache_key.filter(|s| !s.is_empty()) {
+            payload["prompt_cache_key"] = Value::String(ck.to_string());
         }
         let reasoning_model = is_openai_reasoning_model(&request.model);
         if let Some(temp) = request.temperature
@@ -1594,6 +1659,12 @@ impl OpenAiCompatibleProvider {
                     })
                     .collect(),
             );
+            if request.tool_choice == ToolChoicePolicy::None {
+                payload["tool_choice"] = json!("none");
+            }
+        }
+        if let Some(sid) = active_llm_session_id() {
+            payload["prompt_cache_key"] = Value::String(sid);
         }
         let reasoning_model = is_openai_reasoning_model(&request.model);
         if let Some(temp) = request.temperature
@@ -1685,6 +1756,11 @@ impl OpenAiCompatibleProvider {
                 .pointer("/usage/output_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            cached_input_tokens: val
+                .pointer("/usage/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_write_input_tokens: 0,
         };
         let text = text_parts.join("\n");
         let reasoning_exhausted = compute_reasoning_exhausted(
@@ -1761,6 +1837,15 @@ impl OpenAiCompatibleProvider {
                 .pointer("/usage/completion_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            cached_input_tokens: val
+                .pointer("/usage/prompt_tokens_details/cached_tokens")
+                .or_else(|| val.pointer("/usage/prompt_cache_hit_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_write_input_tokens: val
+                .pointer("/usage/prompt_tokens_details/cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         };
         let saw_reasoning = !reasoning.trim().is_empty()
             || val
@@ -1789,12 +1874,26 @@ impl OpenAiCompatibleProvider {
         request: &ChatRequest,
         proto: OpenAiWireProtocol,
     ) -> Value {
+        let cache_key =
+            if supports_openai_prompt_cache_key(&self.base_url, self.opencode_mode, proto) {
+                active_llm_session_id()
+            } else {
+                None
+            };
         match proto {
-            OpenAiWireProtocol::ChatCompletions => {
-                Self::build_chat_payload(request, self.opencode_mode)
-            }
+            OpenAiWireProtocol::ChatCompletions => Self::build_chat_payload_with_cache_key(
+                request,
+                self.opencode_mode,
+                cache_key.as_deref(),
+            ),
             OpenAiWireProtocol::AnthropicMessages => AnthropicProvider::build_payload(request),
-            OpenAiWireProtocol::Responses => Self::build_responses_payload(request),
+            OpenAiWireProtocol::Responses => {
+                let mut payload = Self::build_responses_payload(request);
+                if let Some(sid) = cache_key {
+                    payload["prompt_cache_key"] = Value::String(sid);
+                }
+                payload
+            }
         }
     }
 
@@ -1825,14 +1924,30 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let (url, proto) =
             resolve_openai_wire_route(&self.base_url, &request.model, self.opencode_mode);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
+        let mut strip_cache_key = false;
         loop {
-            let payload = self.build_payload_for_protocol(&request, proto);
+            let mut payload = self.build_payload_for_protocol(&request, proto);
+            if strip_cache_key && let Some(m) = payload.as_object_mut() {
+                m.remove("prompt_cache_key");
+            }
             let (status, text) = send_and_read_text_with_retry(&self.name, || {
                 let r = self.client.post(&url).json(&payload);
                 self.decorate_request(r, proto)
             })
             .await?;
             if !status.is_success() {
+                if status == reqwest::StatusCode::BAD_REQUEST
+                    && !strip_cache_key
+                    && payload.get("prompt_cache_key").is_some()
+                    && text.to_ascii_lowercase().contains("prompt_cache_key")
+                {
+                    strip_cache_key = true;
+                    tracing::warn!(
+                        provider = %self.name,
+                        "OpenAI-compatible gateway rejected prompt_cache_key with HTTP 400; retrying without it"
+                    );
+                    continue;
+                }
                 if let Some(fallback_tok) =
                     fallback_max_tokens_on_400(status, &text, request.max_tokens)
                 {
@@ -1887,6 +2002,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let emitted = Arc::new(AtomicBool::new(false));
         let tracked_cb = wrap_delta_tracker(on_delta.as_ref(), &emitted);
 
+        let mut strip_cache_key = false;
         let mut max_tok_downgrades = 0u8;
         let mut stream_attempt = 0usize;
         while stream_attempt <= 3 {
@@ -1899,6 +2015,21 @@ impl LlmProvider for OpenAiCompatibleProvider {
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::BAD_REQUEST
+                    && !strip_cache_key
+                    && payload.get("prompt_cache_key").is_some()
+                    && text.to_ascii_lowercase().contains("prompt_cache_key")
+                {
+                    strip_cache_key = true;
+                    if let Some(m) = payload.as_object_mut() {
+                        m.remove("prompt_cache_key");
+                    }
+                    tracing::warn!(
+                        provider = %self.name,
+                        "OpenAI-compatible streaming gateway rejected prompt_cache_key with HTTP 400; retrying without it"
+                    );
+                    continue;
+                }
                 if max_tok_downgrades < 2
                     && let Some(fallback_tok) =
                         fallback_max_tokens_on_400(status, &text, request.max_tokens)
@@ -1912,6 +2043,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     );
                     request.max_tokens = Some(fallback_tok);
                     payload = self.build_payload_for_protocol(&request, proto);
+                    if strip_cache_key && let Some(m) = payload.as_object_mut() {
+                        m.remove("prompt_cache_key");
+                    }
                     payload["stream"] = json!(true);
                     if proto == OpenAiWireProtocol::ChatCompletions {
                         payload["stream_options"] = json!({ "include_usage": true });
@@ -2109,6 +2243,7 @@ pub struct AnthropicStreamAccumulator {
     saw_thinking: bool,
     blocks: BTreeMap<usize, (String, String, String)>,
     degenerated_slots: BTreeSet<usize>,
+    uncached_input_tokens: u64,
     usage: TokenUsage,
     saw_finish: bool,
     stop_reason: Option<String>,
@@ -2116,6 +2251,13 @@ pub struct AnthropicStreamAccumulator {
 }
 
 impl AnthropicStreamAccumulator {
+    fn sync_total_input_tokens(&mut self) {
+        self.usage.input_tokens = self
+            .uncached_input_tokens
+            .saturating_add(self.usage.cached_input_tokens)
+            .saturating_add(self.usage.cache_write_input_tokens);
+    }
+
     pub fn push_event(&mut self, val: &Value, on_delta: Option<&DeltaCallback>) {
         match val.get("type").and_then(Value::as_str) {
             Some("error") => {
@@ -2133,11 +2275,20 @@ impl AnthropicStreamAccumulator {
                 self.stream_error = Some(msg.chars().take(500).collect());
             }
             Some("message_start") => {
-                if let Some(i) = val
-                    .pointer("/message/usage/input_tokens")
-                    .and_then(Value::as_u64)
-                {
-                    self.usage.input_tokens = i;
+                if let Some(u) = val.pointer("/message/usage").filter(|v| v.is_object()) {
+                    if let Some(i) = u.get("input_tokens").and_then(Value::as_u64) {
+                        self.uncached_input_tokens = i;
+                    }
+                    if let Some(cr) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                        self.usage.cached_input_tokens = cr;
+                    }
+                    if let Some(cw) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                        self.usage.cache_write_input_tokens = cw;
+                    }
+                    if let Some(o) = u.get("output_tokens").and_then(Value::as_u64) {
+                        self.usage.output_tokens = o;
+                    }
+                    self.sync_total_input_tokens();
                 }
             }
             Some("content_block_start") => {
@@ -2204,8 +2355,20 @@ impl AnthropicStreamAccumulator {
                 }
             }
             Some("message_delta") => {
-                if let Some(o) = val.pointer("/usage/output_tokens").and_then(Value::as_u64) {
-                    self.usage.output_tokens = o;
+                if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
+                    if let Some(i) = u.get("input_tokens").and_then(Value::as_u64) {
+                        self.uncached_input_tokens = i;
+                    }
+                    if let Some(cr) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                        self.usage.cached_input_tokens = cr;
+                    }
+                    if let Some(cw) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                        self.usage.cache_write_input_tokens = cw;
+                    }
+                    if let Some(o) = u.get("output_tokens").and_then(Value::as_u64) {
+                        self.usage.output_tokens = o;
+                    }
+                    self.sync_total_input_tokens();
                 }
                 if let Some(sr) = val.pointer("/delta/stop_reason").filter(|v| !v.is_null()) {
                     self.saw_finish = true;
@@ -2403,26 +2566,46 @@ impl AnthropicProvider {
                 }
             }
         }
+        if let Some(last_msg) = msgs.last_mut()
+            && let Some(content_arr) = last_msg.get_mut("content").and_then(Value::as_array_mut)
+            && let Some(last_block) = content_arr.last_mut()
+        {
+            last_block["cache_control"] = json!({ "type": "ephemeral" });
+        }
+        let system_val = if request.system.is_empty() {
+            json!("")
+        } else {
+            json!([{
+                "type": "text",
+                "text": request.system,
+                "cache_control": { "type": "ephemeral" }
+            }])
+        };
         let mut payload = json!({
             "model": request.model,
             "max_tokens": request.max_tokens.unwrap_or(4096),
-            "system": request.system,
+            "system": system_val,
             "messages": msgs,
         });
         if !request.tools.is_empty() {
-            payload["tools"] = Value::Array(
-                request
-                    .tools
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "name": t.name,
-                            "description": t.description,
-                            "input_schema": t.parameters,
-                        })
+            let mut tools_arr: Vec<Value> = request
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
                     })
-                    .collect(),
-            );
+                })
+                .collect();
+            if let Some(last_tool) = tools_arr.last_mut() {
+                last_tool["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            payload["tools"] = Value::Array(tools_arr);
+            if request.tool_choice == ToolChoicePolicy::None {
+                payload["tool_choice"] = json!({ "type": "none" });
+            }
         }
         if let Some(temp) = request.temperature {
             payload["temperature"] = json!(temp);
@@ -2472,15 +2655,28 @@ impl AnthropicProvider {
                 _ => {}
             }
         }
+        let uncached = val
+            .pointer("/usage/input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_read = val
+            .pointer("/usage/cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_write = val
+            .pointer("/usage/cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let usage = TokenUsage {
-            input_tokens: val
-                .pointer("/usage/input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            input_tokens: uncached
+                .saturating_add(cache_read)
+                .saturating_add(cache_write),
             output_tokens: val
                 .pointer("/usage/output_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            cached_input_tokens: cache_read,
+            cache_write_input_tokens: cache_write,
         };
         let text = text_parts.join("\n");
         let reasoning_exhausted = compute_reasoning_exhausted(
@@ -2688,6 +2884,12 @@ impl GeminiStreamAccumulator {
             .and_then(Value::as_u64)
         {
             self.usage.input_tokens = i;
+        }
+        if let Some(c) = val
+            .pointer("/usageMetadata/cachedContentTokenCount")
+            .and_then(Value::as_u64)
+        {
+            self.usage.cached_input_tokens = c;
         }
         let candidates_tok = val
             .pointer("/usageMetadata/candidatesTokenCount")
@@ -2920,6 +3122,11 @@ impl GeminiProvider {
                     "parameters": t.parameters,
                 })).collect::<Vec<_>>()
             }]);
+            if request.tool_choice == ToolChoicePolicy::None {
+                payload["toolConfig"] = json!({
+                    "functionCallingConfig": { "mode": "NONE" }
+                });
+            }
         }
         let mut gen_cfg = serde_json::Map::new();
         if let Some(temp) = request.temperature {
@@ -3003,6 +3210,11 @@ impl GeminiProvider {
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
                 ),
+            cached_input_tokens: val
+                .pointer("/usageMetadata/cachedContentTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_write_input_tokens: 0,
         };
         let text = text_parts.join("\n");
         let reasoning_exhausted = compute_reasoning_exhausted(
@@ -3221,16 +3433,13 @@ pub fn requires_interleaved_reasoning_content(model: &str, opencode_mode: bool) 
         || leaf.starts_with("qwq")
 }
 
-fn openai_reasoning_store() -> &'static std::sync::Mutex<(
+type LruCallStore = std::sync::Mutex<(
     std::collections::VecDeque<String>,
     std::collections::HashMap<String, String>,
-)> {
-    static RC_STORE: std::sync::OnceLock<
-        std::sync::Mutex<(
-            std::collections::VecDeque<String>,
-            std::collections::HashMap<String, String>,
-        )>,
-    > = std::sync::OnceLock::new();
+)>;
+
+fn openai_reasoning_store() -> &'static LruCallStore {
+    static RC_STORE: std::sync::OnceLock<LruCallStore> = std::sync::OnceLock::new();
     RC_STORE.get_or_init(|| {
         std::sync::Mutex::new((
             std::collections::VecDeque::new(),
@@ -3266,16 +3475,8 @@ pub(crate) fn lookup_openai_reasoning_content(call_id: &str) -> Option<String> {
         .cloned()
 }
 
-fn gemini_sig_store() -> &'static std::sync::Mutex<(
-    std::collections::VecDeque<String>,
-    std::collections::HashMap<String, String>,
-)> {
-    static SIGS: std::sync::OnceLock<
-        std::sync::Mutex<(
-            std::collections::VecDeque<String>,
-            std::collections::HashMap<String, String>,
-        )>,
-    > = std::sync::OnceLock::new();
+fn gemini_sig_store() -> &'static LruCallStore {
+    static SIGS: std::sync::OnceLock<LruCallStore> = std::sync::OnceLock::new();
     SIGS.get_or_init(|| {
         std::sync::Mutex::new((
             std::collections::VecDeque::new(),

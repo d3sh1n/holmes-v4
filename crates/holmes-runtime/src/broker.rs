@@ -889,6 +889,7 @@ impl RuntimeBroker {
 
     /// Public Risk Gate #1 entry point for out-of-broker network/browser actions
     /// (such as `mcp:chrome-hook:browser_replay` after effective URL resolution).
+    #[allow(clippy::too_many_arguments)]
     pub async fn enforce_external_risk_gate(
         &self,
         state: &CaseState,
@@ -1430,42 +1431,42 @@ impl RuntimeBroker {
 
         // #95 Step 1: Validate Origin-Pinned vault credential injection BEFORE Risk Gate or network I/O!
         let mut vault_injected_headers = req.headers.clone();
-        if let Some(ref auth_role) = req.auth_role {
-            if let Err(err) = self.inject_optional_vault_role_headers_for_url(
+        if let Some(ref auth_role) = req.auth_role
+            && let Err(err) = self.inject_optional_vault_role_headers_for_url(
                 auth_role,
                 &canonical_req_url,
                 &state,
                 &mut vault_injected_headers,
-            ) {
-                let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-                let endpoint = denied_observation(
-                    &denied_id,
-                    &method_upper,
-                    &parsed,
-                    req.auth_role.as_deref(),
-                    req.body.as_deref(),
-                    req.intent_id.clone(),
-                    actor,
-                );
-                let _ = self.store.record_execution(ExecutionRecord {
-                    id: denied_id,
-                    actor,
-                    actor_id: actor_id.to_string(),
-                    tool: "http_request".into(),
-                    target: Some(host),
-                    args_preview: pattern_key,
-                    status: ExecutionStatus::Denied,
-                    exit_code: None,
-                    artifact_hashes: BTreeSet::new(),
-                    started_at_ms: now_ms(),
-                    finished_at_ms: Some(now_ms()),
-                    intent_id: req.intent_id,
-                    error: Some(err.to_string()),
-                    endpoint,
-                    intel_usage: None,
-                });
-                return Err(err);
-            }
+            )
+        {
+            let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let endpoint = denied_observation(
+                &denied_id,
+                &method_upper,
+                &parsed,
+                req.auth_role.as_deref(),
+                req.body.as_deref(),
+                req.intent_id.clone(),
+                actor,
+            );
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: denied_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "http_request".into(),
+                target: Some(host),
+                args_preview: pattern_key,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id: req.intent_id,
+                error: Some(err.to_string()),
+                endpoint,
+                intel_usage: None,
+            });
+            return Err(err);
         }
 
         let (in_scope, is_osint, is_sms_endpoint, action_class) = classify_http_action(
@@ -1598,40 +1599,42 @@ impl RuntimeBroker {
 
         // #94 Item 2: External OSINT Host Transport Circuit Breaker — fail fast (< 5ms, 0 sockets)
         // when an external passive OSINT host has repeatedly timed out / reset.
-        if !in_scope && is_osint && !is_loopback_literal {
-            if let Some((failures, remaining_ms)) = self.check_osint_circuit_open(&host) {
-                let msg = format!(
-                    "OSINT host '{host}' is temporarily circuit-broken after {failures} consecutive transport timeouts/resets (cooldown remaining: {remaining_ms}ms); use native `dns_lookup` or reachable OSINT alternatives instead of retrying '{host}'"
-                );
-                let now = now_ms();
-                let endpoint = transport_error_observation(
-                    &exec_id,
-                    &method_upper,
-                    &parsed,
-                    req.auth_role.as_deref(),
-                    req.body.as_deref(),
-                    req.intent_id.clone(),
-                    actor,
-                );
-                let _ = self.store.record_execution(ExecutionRecord {
-                    id: exec_id,
-                    actor,
-                    actor_id: actor_id.to_string(),
-                    tool: "http_request".into(),
-                    target: Some(host),
-                    args_preview: pattern_key,
-                    status: ExecutionStatus::Failed,
-                    exit_code: None,
-                    artifact_hashes: BTreeSet::new(),
-                    started_at_ms: now,
-                    finished_at_ms: Some(now),
-                    intent_id: req.intent_id,
-                    error: Some(msg.clone()),
-                    endpoint,
-                    intel_usage: None,
-                });
-                return Err(RuntimeError::Http(msg));
-            }
+        if !in_scope
+            && is_osint
+            && !is_loopback_literal
+            && let Some((failures, remaining_ms)) = self.check_osint_circuit_open(&host)
+        {
+            let msg = format!(
+                "OSINT host '{host}' is temporarily circuit-broken after {failures} consecutive transport timeouts/resets (cooldown remaining: {remaining_ms}ms); use native `dns_lookup` or reachable OSINT alternatives instead of retrying '{host}'"
+            );
+            let now = now_ms();
+            let endpoint = transport_error_observation(
+                &exec_id,
+                &method_upper,
+                &parsed,
+                req.auth_role.as_deref(),
+                req.body.as_deref(),
+                req.intent_id.clone(),
+                actor,
+            );
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: exec_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "http_request".into(),
+                target: Some(host),
+                args_preview: pattern_key,
+                status: ExecutionStatus::Failed,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now,
+                finished_at_ms: Some(now),
+                intent_id: req.intent_id,
+                error: Some(msg.clone()),
+                endpoint,
+                intel_usage: None,
+            });
+            return Err(RuntimeError::Http(msg));
         }
 
         let up_proxy_opt = if is_loopback_literal {
@@ -1787,10 +1790,10 @@ impl RuntimeBroker {
                 "127.0.0.1" | "localhost" | "::1" | "[::1]"
             );
             let hop_client = if !cur_is_loopback && let Some(ref pc) = proxied_client_opt {
-                if !cur_host_str
+                if cur_host_str
                     .trim_matches(['[', ']'])
                     .parse::<IpAddr>()
-                    .is_ok()
+                    .is_err()
                     && !current_pinned_addrs.is_empty()
                     && let Some(ref up_str) = up_proxy_opt
                     && let Ok(px) = reqwest::Proxy::all(up_str)
@@ -1956,7 +1959,7 @@ impl RuntimeBroker {
 
                 let mut next_method = current_method.clone();
                 let mut next_body = current_body.clone();
-                if matches!(status_code, 301 | 302 | 303)
+                if matches!(status_code, 301..=303)
                     && next_method != Method::GET
                     && next_method != Method::HEAD
                 {
@@ -2973,7 +2976,7 @@ impl RuntimeBroker {
                 path_spec
             )));
         }
-        let mut bytes = Vec::with_capacity(declared_len.min(512 * 1024 + 1).max(256));
+        let mut bytes = Vec::with_capacity(declared_len.clamp(256, 512 * 1024 + 1));
         file.take(512 * 1024 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > 512 * 1024 {
             return Err(RuntimeError::Denied(format!(
@@ -3002,7 +3005,7 @@ impl RuntimeBroker {
         let path = self.resolve_readable_path(&state, path_spec)?;
         let file = open_nofollow_read(&path)?;
         let declared_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-        let mut bytes = Vec::with_capacity(declared_len.min(MAX_READ_BYTES + 1).max(256));
+        let mut bytes = Vec::with_capacity(declared_len.clamp(256, MAX_READ_BYTES + 1));
         file.take(MAX_READ_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         let was_truncated = bytes.len() > MAX_READ_BYTES || declared_len > MAX_READ_BYTES;
@@ -3415,6 +3418,7 @@ impl RuntimeBroker {
     /// Execute a registered `CrystallizedTool` from `workspace/tools/<entrypoint>` inside the
     /// Case sandbox, capturing stdout/stderr as immutable BLAKE3 artifacts without flooding
     /// the Case ledger with hundreds of individual HTTP requests.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_crystallized_tool(
         &self,
         actor: ActorRole,
@@ -6070,13 +6074,14 @@ impl RuntimeBroker {
             )
             .await?;
 
-        let check_run: Result<(
+        type BrowserCheckRunOutput = (
             String,
             String,
             Vec<serde_json::Value>,
             Vec<String>,
             Vec<crate::browser::CapturedJsDialog>,
-        )> = async {
+        );
+        let check_run: Result<BrowserCheckRunOutput> = async {
             let nav = slot.navigate(parsed_start.as_str(), 1_200).await?;
             let mut cur_url = nav
                 .get("url")
@@ -7539,23 +7544,14 @@ pub(crate) fn extract_real_mobile_number(blob: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'1' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'3'..=b'9') {
             // Allow bare boundary OR explicit `+86` / `0086` / `86-` / `86 ` prefix (#39).
-            let valid_left_boundary = if i == 0 || !bytes[i - 1].is_ascii_digit() {
-                true
-            } else if i >= 3 && (&bytes[i - 3..i] == b"+86" || &bytes[i - 3..i] == b" 86") {
-                true
-            } else if i >= 2
-                && &bytes[i - 2..i] == b"86"
-                && (i == 2 || !bytes[i - 3].is_ascii_digit())
-            {
-                true
-            } else if i >= 4
-                && &bytes[i - 4..i] == b"0086"
-                && (i == 4 || !bytes[i - 5].is_ascii_digit())
-            {
-                true
-            } else {
-                false
-            };
+            let valid_left_boundary = (i == 0 || !bytes[i - 1].is_ascii_digit())
+                || (i >= 3 && (&bytes[i - 3..i] == b"+86" || &bytes[i - 3..i] == b" 86"))
+                || (i >= 2
+                    && &bytes[i - 2..i] == b"86"
+                    && (i == 2 || !bytes[i - 3].is_ascii_digit()))
+                || (i >= 4
+                    && &bytes[i - 4..i] == b"0086"
+                    && (i == 4 || !bytes[i - 5].is_ascii_digit()));
             if valid_left_boundary {
                 let mut digits = String::with_capacity(11);
                 let mut j = i;
@@ -9488,38 +9484,38 @@ fn decode_b64url_bytes(segment: &str) -> Option<Vec<u8>> {
 fn extract_jwt_identity_claims(raw: &str, out: &mut BTreeSet<String>) {
     for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '=' | '"')) {
         let parts: Vec<&str> = tok.split('.').collect();
-        if parts.len() == 3 && parts[0].starts_with("eyJ") {
-            if let Some(decoded) = decode_b64url_bytes(parts[1])
-                && let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&decoded)
-                && let Some(obj) = claims.as_object()
-            {
-                for claim_key in [
-                    "sub",
-                    "id",
-                    "userId",
-                    "user_id",
-                    "orgId",
-                    "org_id",
-                    "tenantId",
-                    "tenant_id",
-                    "email",
-                    "username",
-                    "role",
-                ] {
-                    if out.len() >= 12 {
-                        break;
-                    }
-                    if let Some(val) = obj.get(claim_key) {
-                        let rendered = match val {
-                            serde_json::Value::String(s) if !s.trim().is_empty() => {
-                                Some(clip_str_utf8(s.trim(), 96))
-                            }
-                            serde_json::Value::Number(n) => Some(n.to_string()),
-                            _ => None,
-                        };
-                        if let Some(r) = rendered {
-                            out.insert(format!("{claim_key}={r}"));
+        if parts.len() == 3
+            && parts[0].starts_with("eyJ")
+            && let Some(decoded) = decode_b64url_bytes(parts[1])
+            && let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&decoded)
+            && let Some(obj) = claims.as_object()
+        {
+            for claim_key in [
+                "sub",
+                "id",
+                "userId",
+                "user_id",
+                "orgId",
+                "org_id",
+                "tenantId",
+                "tenant_id",
+                "email",
+                "username",
+                "role",
+            ] {
+                if out.len() >= 12 {
+                    break;
+                }
+                if let Some(val) = obj.get(claim_key) {
+                    let rendered = match val {
+                        serde_json::Value::String(s) if !s.trim().is_empty() => {
+                            Some(clip_str_utf8(s.trim(), 96))
                         }
+                        serde_json::Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    };
+                    if let Some(r) = rendered {
+                        out.insert(format!("{claim_key}={r}"));
                     }
                 }
             }

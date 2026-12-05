@@ -24,7 +24,9 @@ use crate::loop_engine::{
     effective_lead_max_wall, effective_max_wall, effective_stream_idle_timeout,
 };
 use crate::prompts::{build_lead_system_prompt, render_deferred_directions_sitrep_section};
-use crate::provider::{DeltaCallback, LlmMessage, LlmResponse, ToolCall, ToolDefinition};
+use crate::provider::{
+    DeltaCallback, LlmMessage, LlmResponse, ToolCall, ToolChoicePolicy, ToolDefinition,
+};
 use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor};
 use crate::trace::{MAX_LEDGER_CHAT_BYTES, TraceRecorder, UsageTracker, clip_chat_for_ledger};
 
@@ -291,14 +293,7 @@ impl TurnHooks for LeadTurnHooks<'_> {
             .then(|| (format!("lead_turn_{}", turn_index + 1), "reasoning".into()))
     }
 
-    async fn prepare_turn_tools(
-        &mut self,
-        tctx: TurnToolContext,
-        _messages: &mut Vec<LlmMessage>,
-    ) -> Vec<ToolDefinition> {
-        if tctx.phase == LoopPhase::Settlement {
-            return Vec::new();
-        }
+    async fn initial_tools(&mut self) -> Vec<ToolDefinition> {
         let cur_tools_state = self.broker.store().read_arc().unwrap_or_default();
         if self.config.enable_swarm {
             self.executor.definitions_for_swarm_supervisor_context(
@@ -309,6 +304,18 @@ impl TurnHooks for LeadTurnHooks<'_> {
         } else {
             self.executor
                 .definitions_for_context(self.ctx, &cur_tools_state, self.config.ablation)
+        }
+    }
+
+    async fn prepare_turn(
+        &mut self,
+        tctx: TurnToolContext,
+        _messages: &mut Vec<LlmMessage>,
+    ) -> ToolChoicePolicy {
+        if tctx.phase == LoopPhase::Settlement {
+            ToolChoicePolicy::None
+        } else {
+            ToolChoicePolicy::Auto
         }
     }
 
@@ -387,7 +394,20 @@ impl TurnHooks for LeadTurnHooks<'_> {
         NoToolCallsDecision::FinishPhase
     }
 
-    async fn execute_tool(&mut self, _phase: LoopPhase, tc: &ToolCall) -> ToolExecutionOutput {
+    async fn execute_tool(&mut self, phase: LoopPhase, tc: &ToolCall) -> ToolExecutionOutput {
+        if phase == LoopPhase::Settlement {
+            return ToolExecutionOutput {
+                content: json!({
+                    "error": format!(
+                        "Tool `{}` is disabled during Supervisor Mandatory Settlement. Reply directly to the Operator in text.",
+                        tc.name
+                    )
+                })
+                .to_string(),
+                is_error: true,
+                proposed_finding_id: None,
+            };
+        }
         if tc.name == "dispatch_curator" {
             let focus = tc
                 .arguments

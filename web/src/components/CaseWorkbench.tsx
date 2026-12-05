@@ -227,6 +227,7 @@ export function CaseWorkbench({
   const [tokenUsage, setTokenUsage] = useState<TokenUsageSnapshot>({
     input_tokens: 0,
     output_tokens: 0,
+    cached_input_tokens: 0,
     llm_calls: 0,
   });
   const [error, setError] = useState<string | null>(null);
@@ -620,6 +621,7 @@ export function CaseWorkbench({
           setTokenUsage({
             input_tokens: Number(ev.input_tokens || 0),
             output_tokens: Number(ev.output_tokens || 0),
+            cached_input_tokens: Number(ev.cached_input_tokens || 0),
             llm_calls: Number(ev.llm_calls || 0),
           });
         } else if (kind === "agent_progress") {
@@ -1530,15 +1532,23 @@ export function CaseWorkbench({
             >
               {snap.overview.operational_state}
             </span>
-            {(tokenUsage.llm_calls > 0 || snap.mission_running) && (
-              <span
-                className="badge mono"
-                title={`Input: ${tokenUsage.input_tokens} · Output: ${tokenUsage.output_tokens} · Calls: ${tokenUsage.llm_calls}`}
-              >
-                {tokenUsage.input_tokens.toLocaleString()} in /{" "}
-                {tokenUsage.output_tokens.toLocaleString()} out · {tokenUsage.llm_calls}c
-              </span>
-            )}
+            {(tokenUsage.llm_calls > 0 || snap.mission_running) && (() => {
+              const cachedIn = tokenUsage.cached_input_tokens ?? 0;
+              const cachePct =
+                cachedIn > 0 && tokenUsage.input_tokens > 0
+                  ? Math.round((Math.min(cachedIn, tokenUsage.input_tokens) / tokenUsage.input_tokens) * 1000) / 10
+                  : 0;
+              return (
+                <span
+                  className="badge mono"
+                  title={`Input: ${tokenUsage.input_tokens} · Cached: ${cachedIn} (${cachePct.toFixed(1)}%) · Output: ${tokenUsage.output_tokens} · Calls: ${tokenUsage.llm_calls}`}
+                >
+                  {tokenUsage.input_tokens.toLocaleString()} in
+                  {cachedIn > 0 && tokenUsage.input_tokens > 0 ? ` (${cachePct.toFixed(1)}% cached)` : ""} /{" "}
+                  {tokenUsage.output_tokens.toLocaleString()} out · {tokenUsage.llm_calls}c
+                </span>
+              );
+            })()}
             <span className="status-chip">
               <span className={`pulse-dot ${liveConnected ? "live" : ""}`} />
               <span>{liveConnected ? t(lang, "sseLive") : t(lang, "sseOffline")}</span>
@@ -2742,6 +2752,15 @@ export function CaseWorkbench({
                           <div className="kpi-label">{t(lang, "foldedOutputs")}</div>
                           <div className="kpi-value">{traceData.folded_outputs}</div>
                         </div>
+                        <div
+                          className="kpi-cell"
+                          title={`${(traceData.total_cached_input_tokens ?? 0).toLocaleString()} / ${traceData.total_input_tokens.toLocaleString()} input tokens`}
+                        >
+                          <div className="kpi-label">{t(lang, "kvCacheHit")}</div>
+                          <div className="kpi-value">
+                            {(traceData.cache_hit_pct ?? 0).toFixed(1)}%
+                          </div>
+                        </div>
                       </div>
 
                       {traceData.by_actor.length > 0 && (
@@ -2757,6 +2776,7 @@ export function CaseWorkbench({
                                   <th>{t(lang, "colCalls")}</th>
                                   <th>{t(lang, "colErrors")}</th>
                                   <th>{t(lang, "colInputTokens")}</th>
+                                  <th>{t(lang, "colCachedTokens")}</th>
                                   <th>{t(lang, "colOutputTokens")}</th>
                                 </tr>
                               </thead>
@@ -2771,6 +2791,9 @@ export function CaseWorkbench({
                                       </span>
                                     </td>
                                     <td className="mono td-nowrap">{a.input_tokens.toLocaleString()}</td>
+                                    <td className="mono td-nowrap">
+                                      {(a.cached_input_tokens ?? 0).toLocaleString()}
+                                    </td>
                                     <td className="mono td-nowrap">{a.output_tokens.toLocaleString()}</td>
                                   </tr>
                                 ))}
@@ -2826,7 +2849,11 @@ export function CaseWorkbench({
                             {ev.kind === "llm_call" ? (
                               <span className="mono" style={{ flex: 1 }}>
                                 {ev.model} · {ev.latency_ms ?? 0}ms · tok={ev.input_tokens ?? 0}/
-                                {ev.output_tokens ?? 0} · tools=[{(ev.tool_calls || []).join(", ")}]
+                                {ev.output_tokens ?? 0}
+                                {(ev.cached_input_tokens ?? 0) > 0
+                                  ? ` (cached=${ev.cached_input_tokens})`
+                                  : ""}{" "}
+                                · tools=[{(ev.tool_calls || []).join(", ")}]
                                 {ev.compacted ? " [COMPACTED]" : ""}
                                 {ev.error ? ` ERR: ${ev.error}` : ""}
                               </span>

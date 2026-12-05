@@ -447,6 +447,8 @@ async fn web_console_trace_workspace_write_and_settings_delete_endpoints() {
     assert_eq!(trace_empty["exists"], false);
     assert_eq!(trace_empty["llm_calls"], 0);
     assert_eq!(trace_empty["tool_calls"], 0);
+    assert_eq!(trace_empty["total_cached_input_tokens"], 0);
+    assert_eq!(trace_empty["cache_hit_pct"], 0.0);
     assert!(trace_empty["recon_state"].is_null());
 
     // Populate logs/trace.jsonl with valid + malformed lines and verify aggregation.
@@ -460,6 +462,7 @@ async fn web_console_trace_workspace_write_and_settings_delete_endpoints() {
             "model": "glm-5",
             "input_tokens": 1200,
             "output_tokens": 300,
+            "cached_input_tokens": 850,
             "compacted": true,
             "duration_ms": 950
         })
@@ -507,6 +510,8 @@ async fn web_console_trace_workspace_write_and_settings_delete_endpoints() {
     assert_eq!(trace_pop["folded_outputs"], 1);
     assert_eq!(trace_pop["total_input_tokens"], 1700);
     assert_eq!(trace_pop["total_output_tokens"], 300);
+    assert_eq!(trace_pop["total_cached_input_tokens"], 850);
+    assert_eq!(trace_pop["cache_hit_pct"], 50.0);
     assert_eq!(trace_pop["by_actor"].as_array().unwrap().len(), 2);
     assert_eq!(trace_pop["recent"].as_array().unwrap().len(), 3);
 

@@ -244,8 +244,8 @@ fn aes_tables() -> &'static AesTables {
         let mut exp = [0u8; 512];
         let mut log = [0u8; 256];
         let mut x = 1u8;
-        for i in 0..255 {
-            exp[i] = x;
+        for (i, slot) in exp.iter_mut().enumerate().take(255) {
+            *slot = x;
             log[x as usize] = i as u8;
             x = gf_mul(x, 3);
         }
@@ -383,7 +383,7 @@ fn aes128_decrypt_block(key: &[u8; 16], block: &mut [u8; 16]) {
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let clean: String = s.trim().chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.len() % 2 != 0 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !clean.len().is_multiple_of(2) || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..clean.len())
@@ -992,7 +992,7 @@ impl TargetWorld {
     }
 
     fn products(&self, search: Option<&str>) -> TargetResponse {
-        if let Some(_) = search.filter(|s| looks_like_sqli(s)) {
+        if search.filter(|s| looks_like_sqli(s)).is_some() {
             let items: Vec<Value> = products()
                 .iter()
                 .map(|(id, name, price, cost)| {
@@ -2466,6 +2466,13 @@ impl ScriptedProber {
                 // lists is skipped. Without a capsule the plan restarts from step 0.
                 let capsule = system
                     .split_once("[LINEAGE CAPSULE")
+                    .or_else(|| {
+                        messages
+                            .iter()
+                            .find(|m| m["role"] == "user")
+                            .and_then(|m| m["content"].as_str())
+                            .and_then(|u| u.split_once("[LINEAGE CAPSULE"))
+                    })
                     .map(|(_, rest)| rest.split("\n\n").next().unwrap_or(""));
                 let resume_at = capsule
                     .map(|block| {

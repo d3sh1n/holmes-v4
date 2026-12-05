@@ -264,26 +264,24 @@ pub(crate) fn load_or_replay(
     if let Some(cached) = maybe_cached
         && cached.stamp.same_file(&stamp)
         && stamp.len > cached.stamp.len
-    {
-        if let Ok(Some((next_state, next_events, next_lines))) =
+        && let Ok(Some((next_state, next_events, next_lines))) =
             try_tail_replay(file, &cached, stamp.len)
-        {
-            let prev_rev = cached.state.revision;
-            let new_rev = next_state.revision;
-            let state = Arc::new(next_state);
-            let events = Arc::new(next_events);
-            store_cached(
-                key.clone(),
-                stamp,
-                next_lines,
-                Arc::clone(&state),
-                Arc::clone(&events),
-            );
-            if new_rev > prev_rev {
-                notify_revision_observers(&key, new_rev);
-            }
-            return Ok((state, events));
+    {
+        let prev_rev = cached.state.revision;
+        let new_rev = next_state.revision;
+        let state = Arc::new(next_state);
+        let events = Arc::new(next_events);
+        store_cached(
+            key.clone(),
+            stamp,
+            next_lines,
+            Arc::clone(&state),
+            Arc::clone(&events),
+        );
+        if new_rev > prev_rev {
+            notify_revision_observers(&key, new_rev);
         }
+        return Ok((state, events));
     }
 
     // 3. Full fail-closed replay from byte 0.
@@ -391,14 +389,14 @@ fn store_cached(
     events: Arc<Vec<EventRecordView>>,
 ) {
     if let Ok(mut guard) = cache_map().write() {
-        if guard.len() >= MAX_CACHED_CASES && !guard.contains_key(&key) {
-            if let Some(evict_key) = guard
+        if guard.len() >= MAX_CACHED_CASES
+            && !guard.contains_key(&key)
+            && let Some(evict_key) = guard
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone())
-            {
-                guard.remove(&evict_key);
-            }
+        {
+            guard.remove(&evict_key);
         }
         guard.insert(
             key,

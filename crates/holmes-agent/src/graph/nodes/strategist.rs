@@ -18,7 +18,7 @@ use crate::loop_engine::{
     PriorityLane, TokenEscalationPolicy, TurnHooks, TurnRunner, TurnRunnerConfig, TurnToolContext,
     effective_strategist_max_wall, effective_stream_idle_timeout,
 };
-use crate::provider::{LlmMessage, LlmResponse, ToolCall, ToolDefinition};
+use crate::provider::{LlmMessage, LlmResponse, ToolCall, ToolChoicePolicy, ToolDefinition};
 use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor};
 use crate::trace::{TraceRecorder, UsageTracker, preview_chars};
 
@@ -38,7 +38,11 @@ struct StrategistTurnHooks {
     ctx: ToolContext,
     ablation: AblationSwitches,
     fallback_state: Arc<CaseState>,
+    turn_budget: usize,
+    is_metacognitive_pivot: bool,
+    current_turn_index: usize,
     emitted_graph_mutation: bool,
+    emitted_intent_commit: bool,
     commit_prompt_pushed: bool,
     call_succeeded: bool,
     last_err: Option<String>,
@@ -46,29 +50,38 @@ struct StrategistTurnHooks {
 
 #[async_trait]
 impl TurnHooks for StrategistTurnHooks {
-    async fn prepare_turn_tools(
-        &mut self,
-        tctx: TurnToolContext,
-        messages: &mut Vec<LlmMessage>,
-    ) -> Vec<ToolDefinition> {
+    async fn initial_tools(&mut self) -> Vec<ToolDefinition> {
         let cur_tools_state = self
             .broker
             .store()
             .read_arc()
             .unwrap_or_else(|_| Arc::clone(&self.fallback_state));
-        let mut turn_tools =
-            self.executor
-                .definitions_for_context(&self.ctx, &cur_tools_state, self.ablation);
-        if tctx.turn_index >= 1 {
-            turn_tools.retain(|t| t.name != "fs_read");
-            if !self.emitted_graph_mutation && !self.commit_prompt_pushed {
-                self.commit_prompt_pushed = true;
-                messages.push(LlmMessage::User {
-                    content: "[PLANNING COMMIT TURN — ZERO PROSE, READ TOOLS DISABLED] Immediately emit 1..=3 concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or output a 1-sentence status if zero changes are needed.".into(),
-                });
-            }
+        self.executor
+            .definitions_for_context(&self.ctx, &cur_tools_state, self.ablation)
+    }
+
+    async fn prepare_turn(
+        &mut self,
+        tctx: TurnToolContext,
+        messages: &mut Vec<LlmMessage>,
+    ) -> ToolChoicePolicy {
+        self.current_turn_index = tctx.turn_index;
+        let on_final_commit_turn = tctx.turn_index + 1 >= self.turn_budget;
+        let needs_commit_nudge = if self.is_metacognitive_pivot {
+            !self.emitted_intent_commit
+        } else {
+            !self.emitted_graph_mutation
+        };
+        if on_final_commit_turn && needs_commit_nudge && !self.commit_prompt_pushed {
+            self.commit_prompt_pushed = true;
+            let content = if self.is_metacognitive_pivot {
+                "[PLANNING COMMIT TURN — ZERO PROSE, READ TOOLS DISABLED] Immediately emit 1..=2 `escalation_tier=2` (`priority >= 360`) `deep_dive` or `chain` `upsert_intent` calls testing your unorthodox hypotheses, or output a 1-sentence status with 0 intents if genuinely every angle is exhausted.".into()
+            } else {
+                "[PLANNING COMMIT TURN — ZERO PROSE, READ TOOLS DISABLED] Immediately emit 1..=3 concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or output a 1-sentence status if zero changes are needed.".into()
+            };
+            messages.push(LlmMessage::User { content });
         }
-        turn_tools
+        ToolChoicePolicy::Auto
     }
 
     fn on_llm_success(
@@ -105,8 +118,18 @@ impl TurnHooks for StrategistTurnHooks {
     }
 
     async fn execute_tool(&mut self, _phase: LoopPhase, tc: &ToolCall) -> ToolExecutionOutput {
-        if tc.name != "fs_read" {
+        if self.current_turn_index + 1 >= self.turn_budget && tc.name == "fs_read" {
+            return ToolExecutionOutput {
+                content: "{\"error\":\"Read tools (`fs_read`) are disabled on Strategist commit turn. Immediately emit `upsert_intent` / `upsert_gap` / `upsert_goal` or finish.\"}".into(),
+                is_error: true,
+                proposed_finding_id: None,
+            };
+        }
+        if !matches!(tc.name.as_str(), "fs_read" | "web_search" | "web_fetch") {
             self.emitted_graph_mutation = true;
+        }
+        if tc.name == "upsert_intent" {
+            self.emitted_intent_commit = true;
         }
         self.executor
             .execute(&self.ctx, &tc.name, tc.arguments.clone())
@@ -114,7 +137,28 @@ impl TurnHooks for StrategistTurnHooks {
     }
 }
 
-/// Execute ONE 2-turn Async Strategist planning synthesis pass inside `GraphReactor`'s `JoinSet`.
+fn build_metacognitive_pivot_directive(streak: usize) -> String {
+    let trigger_summary = if streak > 0 {
+        format!(
+            "Trigger: The last {streak} settled Swarm Worker attempts made real HTTP probes yet yielded ZERO new endpoints, primitives, or findings (`StallGuard` pre-trip intervention)."
+        )
+    } else {
+        "Trigger: All active seed/exploration Intents have finished (`active_or_claimed == 0`) with ZERO Findings and ZERO active Primitives (Information-Scarcity breakthrough intervention).".to_string()
+    };
+    format!(
+        "\n\n[METACOGNITIVE BREAKTHROUGH PIVOT — MANDATORY ASSUMPTION AUDIT & UNORTHODOX HYPOTHESIS GENERATION]\n\
+         {trigger_summary}\n\
+         Routine surface repetition has hit diminishing returns. Before `StallGuard` parks the queue, execute a disciplined 4-step lateral pivot across up to 3 turns:\n\
+         1. **Mandatory Assumption Audit (`record_cognition_note`)**: Call `record_cognition_note(kind=\"strategy\", ...)` naming the exact implicit assumptions prior attempts made about protocol framing, reverse-proxy/gateway path normalization, Content-Type/serializer binding, auth/session boundary, or unexplored secondary assets.\n\
+         2. **Clean-Room Public Mechanics Lookup (`web_search`, optional)**: If fingerprinted frameworks, gateways, proxies, or error signatures exist, optionally query public parser/routing quirks or advisories via `web_search` / `web_fetch` (STRICT RED LINE: public product/framework terms ONLY — zero Case target domains, IPs, org/program names, or credentials).\n\
+         3. **Unorthodox Lateral Hypotheses (`upsert_hypothesis`)**: Formulate `1..=2` non-obvious `upsert_hypothesis` entries with concrete falsification criteria — e.g. gateway-vs-backend parser differentials (`;`, `%2f`, hop-by-hop headers, Content-Type switching), async/webhook/export secondary execution contexts, state-machine step inversions, client-side path traversal (CSPT) / cache-key seams, or vertical primitive chains.\n\
+         4. **High-Tier Breakthrough Dispatch (`upsert_intent`)**: Dispatch `1..=2` surgical `deep_dive` or `chain` intents with `escalation_tier = 2` (`strong_model`) and `priority >= 360` carrying a crisp 4-part Handoff Packet (`[Known Facts] | [Single Mandate & Do-Not-Repeat] | [Scope] | [Deliverable]`) — OR emit `0` new intents if genuinely every plausible technical angle on the authorized scope is exhausted."
+    )
+}
+
+/// Execute ONE Async Strategist planning synthesis pass (`2` turns normal `E5`, `3` turns on
+/// `E5:metacognitive_pivot` when `metacognitive_pivot_streak` is `Some(streak)`) inside `GraphReactor`'s `JoinSet`.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_strategist_invocation(
     executor: ToolExecutor,
     config: MissionConfig,
@@ -123,6 +167,7 @@ pub async fn execute_strategist_invocation(
     lead_inflight: Arc<AtomicUsize>,
     strategist_inflight: Arc<AtomicUsize>,
     pre_acquired_inflight: bool,
+    metacognitive_pivot_streak: Option<usize>,
 ) -> StrategistRunOutcome {
     let _strat_guard = if pre_acquired_inflight {
         InFlightGuard::from_acquired(strategist_inflight)
@@ -144,15 +189,23 @@ pub async fn execute_strategist_invocation(
     let strat_trace = TraceRecorder::new(broker.clone(), "strategist", ctx.actor_id.clone());
 
     let _ = executor.mcp().all_tools().await;
+    let phase_label = if metacognitive_pivot_streak.is_some() {
+        format!("strategist_metacognitive_pivot_r{}", state.revision)
+    } else {
+        format!("strategist_r{}", state.revision)
+    };
     let _ = broker.events().send(RuntimeEvent::AgentProgress {
         case_id: state.case_id.clone(),
         actor: ActorRole::Strategist,
         actor_id: ctx.actor_id.clone(),
-        phase: format!("strategist_r{}", state.revision),
+        phase: phase_label,
         detail: format!(
-            "synthesizing {} primitives, {} gaps",
+            "synthesizing {} primitives, {} gaps{}",
             state.primitives.len(),
-            state.gaps.len()
+            state.gaps.len(),
+            metacognitive_pivot_streak
+                .map(|s| format!(" (E5-Meta pivot streak={s})"))
+                .unwrap_or_default()
         ),
     });
 
@@ -165,6 +218,16 @@ pub async fn execute_strategist_invocation(
         config.ablation,
         config.system_prompt_appendix.as_deref(),
     );
+    if let Some(streak) = metacognitive_pivot_streak
+        && let Some(LlmMessage::User { content }) = strat_messages.first_mut()
+    {
+        content.push_str(&build_metacognitive_pivot_directive(streak));
+    }
+    let turn_budget = if metacognitive_pivot_streak.is_some() {
+        3
+    } else {
+        2
+    };
     let strat_max_out = executor
         .effective_tuning()
         .resolve_for_model(&config.models.strong_model)
@@ -176,7 +239,11 @@ pub async fn execute_strategist_invocation(
         ctx: ctx.clone(),
         ablation: config.ablation,
         fallback_state: Arc::clone(&state),
+        turn_budget,
+        is_metacognitive_pivot: metacognitive_pivot_streak.is_some(),
+        current_turn_index: 0,
         emitted_graph_mutation: false,
+        emitted_intent_commit: false,
         commit_prompt_pushed: false,
         call_succeeded: false,
         last_err: None,
@@ -199,7 +266,7 @@ pub async fn execute_strategist_invocation(
         max_tool_output_chars: strat_max_out,
         batch_cancel_error_json: "{\"error\":\"mission stopped before tool execution\"}",
         active_phase: PhaseSpec {
-            initial_turn_budget: 2,
+            initial_turn_budget: turn_budget,
             temperature: Some(0.2),
             token_policy: TokenEscalationPolicy::strategist(),
             rate_limit_retry: None,

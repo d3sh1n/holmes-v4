@@ -41,6 +41,10 @@ pub struct GraphCursors {
     pub last_urgent_origin_sets: BTreeMap<String, BTreeSet<String>>,
     pub dispatched_verifier_specs: BTreeMap<String, String>,
     pub last_estate_projected_rev: u64,
+    pub metacognitive_pivot_used_in_cycle: bool,
+    pub pivot_triggered_by_stall_streak: bool,
+    pub last_metacognitive_pivot_rev: u64,
+    pub pivot_spawned_intent_ids: BTreeSet<String>,
 }
 
 fn read_private_file_to_string(path: &Path) -> Option<String> {

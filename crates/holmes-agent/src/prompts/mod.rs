@@ -15,5 +15,6 @@ pub use strategist::build_strategist_system_prompt;
 pub use worker::{
     WORKER_EXEC_GATE_NOTE, WORKER_SOP_PROBING_BASELINE, WORKER_SOP_PROBING_HTTP_BATCH,
     WORKER_WEB_INTEL_BASE, WORKER_WEB_INTEL_DISCIPLINE, WORKER_WEB_INTEL_EXEC_GATE_NOTE,
-    WorkerPromptInput, build_worker_system_prompt, worker_web_intel_paragraph,
+    WorkerPromptInput, build_worker_static_system_prompt, build_worker_system_prompt,
+    worker_web_intel_paragraph,
 };

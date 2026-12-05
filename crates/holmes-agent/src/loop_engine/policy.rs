@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use holmes_kernel::CaseOperationalState;
 
+pub use crate::provider::ToolChoicePolicy;
 use crate::provider::{DeltaCallback, LlmProvider};
 
 /// Execution phase within a bounded `TurnRunner` invocation.

@@ -116,24 +116,34 @@ impl holmes_runtime::SemanticTruthJudge for LlmSemanticTruthJudge {
         Box::pin(async move {
             let user_json =
                 serde_json::to_string_pretty(packet).map_err(holmes_runtime::RuntimeError::Json)?;
+            let case_id = self
+                .broker
+                .as_ref()
+                .and_then(|b| b.store().read_arc().ok())
+                .map(|s| s.case_id.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "standalone".into());
             let trace = self
                 .broker
                 .as_ref()
                 .map(|b| TraceRecorder::new(b.clone(), "blind_judge", "blind-judge-1"));
-            let resp = TurnRunner::run_single_shot(SingleShotSpec {
-                provider: Arc::clone(&self.provider),
-                model: self.model.clone(),
-                system: BLIND_JUDGE_SYSTEM_PROMPT.to_string(),
-                user_prompt: user_json,
-                temperature: Some(0.0),
-                max_tokens: Some(TokenEscalationPolicy::blind_judge().initial_max_tokens),
-                idle_timeout: effective_stream_idle_timeout(),
-                max_wall: effective_max_wall(BLIND_JUDGE_MAX_WALL_SECS),
-                vip_priority: false,
-                broker: self.broker.clone(),
-                usage: self.usage.clone(),
-                trace,
-            })
+            let resp = crate::provider::with_llm_session_id(
+                format!("{case_id}:blind-judge"),
+                TurnRunner::run_single_shot(SingleShotSpec {
+                    provider: Arc::clone(&self.provider),
+                    model: self.model.clone(),
+                    system: BLIND_JUDGE_SYSTEM_PROMPT.to_string(),
+                    user_prompt: user_json,
+                    temperature: Some(0.0),
+                    max_tokens: Some(TokenEscalationPolicy::blind_judge().initial_max_tokens),
+                    idle_timeout: effective_stream_idle_timeout(),
+                    max_wall: effective_max_wall(BLIND_JUDGE_MAX_WALL_SECS),
+                    vip_priority: false,
+                    broker: self.broker.clone(),
+                    usage: self.usage.clone(),
+                    trace,
+                }),
+            )
             .await
             .map_err(holmes_runtime::RuntimeError::Sandbox)?;
             parse_blind_judge_json(&resp.text).ok_or_else(|| {

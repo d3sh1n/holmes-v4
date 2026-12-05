@@ -337,8 +337,8 @@ impl TacticalPlaybookSpec {
 }
 
 /// Built-in tactical playbooks seeded into `<platform_root>/platform/evolution/playbooks/` with
-/// `priority = 0` and 100% byte-identical content to the pre-#83 Worker playbook blocks, plus
-/// `07-immediate-settlement` (`priority = 0`, `enabled = false` by default).
+/// `priority = 0` (`01`..`06` pre-#83 Worker playbook blocks, `07-immediate-settlement` disabled by
+/// default, and `#102` elite `08-architectural-waf-auth-bypass` & `09-unorthodox-seams-and-chaining`).
 pub fn builtin_seed_playbooks() -> Vec<TacticalPlaybookSpec> {
     vec![
         TacticalPlaybookSpec {
@@ -479,6 +479,60 @@ pub fn builtin_seed_playbooks() -> Vec<TacticalPlaybookSpec> {
             content: "[TACTICAL PLAYBOOK — IMMEDIATE EVIDENCE SETTLEMENT]\n\
              1. As soon as an on-wire response + negative/sentinel control proves a vulnerability, call `propose_finding` in the VERY NEXT turn before pivoting to new endpoints.\n\
              2. Persist verified auth capabilities or dead ends immediately so zero discoveries remain stranded in local chat memory."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "08-architectural-waf-auth-bypass".into(),
+            title: "5-Layer Architectural, Parser & Protocol Bypass".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec![
+                "403".into(),
+                "401".into(),
+                "waf".into(),
+                "bypass".into(),
+                "forbidden".into(),
+                "blocked".into(),
+                "gateway".into(),
+                "middleware".into(),
+                "proxy".into(),
+                "filter".into(),
+                "绕过".into(),
+                "拦截".into(),
+            ],
+            content: "[TACTICAL PLAYBOOK — 5-LAYER ARCHITECTURAL & PARSER BYPASS]\n\
+             1. L1 Edge/Proxy <-> Origin Desync: test path normalization differentials (`/api/v1/..;/admin`, `/admin;v=1`, `%2e%2e%2f`, double URL-encoding, trailing `.`/`/`), routing headers (`X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Prefix`), and HTTP/2 `:authority` vs `Host`. Treat `403 -> 400/415/422/500` transitions as breakthrough proof you bypassed the gateway!\n\
+             2. L2 Content-Type & Serializer Confusion: switch `application/json` <-> `application/x-www-form-urlencoded` <-> `multipart/form-data` <-> `application/xml`; test duplicate JSON keys (`{\"role\":\"user\",\"role\":\"admin\"}` first-wins vs last-wins), array/object folding (`id[]=1`), and non-ASCII charsets (`charset=utf-16be` / `ibm037`) to blind WAF body lexers.\n\
+             3. L3 Entrypoint & Plane Switching: if REST returns 403, pivot to the same domain service via GraphQL resolvers, batch/import/export endpoints, mobile/legacy prefixes (`/v1/`, `/internal/`, `/m/api`), or WebSocket frames.\n\
+             4. L4 Identity, Crypto & Normalization: test Unicode NFKC equivalence (`K`/`ﬁ`/case-folding) past blocklists, JWT `kid` path/SQLi & `jku`/`aud` confusion, and `X-HTTP-Method-Override`.\n\
+             5. L5 Temporal & State Skipping: test concurrent single-packet TOCTOU races and cross-flow step-skipping (seed state in low-privilege flow A, finalize in flow B)."
+                .into(),
+        },
+        TacticalPlaybookSpec {
+            id: "09-unorthodox-seams-and-chaining".into(),
+            title: "Unorthodox Seams, Async Secondary Contexts & Impact Escalation".into(),
+            priority: 0,
+            enabled: true,
+            triggers: vec![
+                "chain".into(),
+                "escalat".into(),
+                "primitive".into(),
+                "export".into(),
+                "pdf".into(),
+                "render".into(),
+                "cache".into(),
+                "async".into(),
+                "race".into(),
+                "second".into(),
+                "leak".into(),
+                "redirect".into(),
+                "深挖".into(),
+                "串联".into(),
+            ],
+            content: "[TACTICAL PLAYBOOK — UNORTHODOX SEAMS & CHAIN-TO-IMPACT ESCALATION]\n\
+             1. Mandatory Impact Escalation (Low Primitive != Final Stop): NEVER stop at filing an isolated `info`/`low` config leak, JS key, open redirect, SSRF, or file read. Register it via `record_primitive` and IMMEDIATELY test harmless vertical chaining: use leaked secrets/keys to forge signed high-privilege requests, use file read on env/config secrets, chain open redirect + OAuth `redirect_uri` quirks for ATO, or pivot SSRF to internal admin/metadata services.\n\
+             2. Async & Secondary Execution Contexts: plant benign identifiable markers in low-privilege inputs that later execute inside high-privilege async consumers — headless PDF/HTML exporters (`wkhtmltopdf`/Chromium LFI/SSRF), webhook dispatchers, scheduled jobs, or admin review views.\n\
+             3. Client-Side Seams & Cache Deception: test CSPT (Client-Side Path Traversal) + Web Cache Deception (`/api/me/..%2fstatic.css`), `postMessage` origin-regex flaws, and RSC / Server Action boundary deserialization."
                 .into(),
         },
     ]

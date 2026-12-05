@@ -292,8 +292,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let root = root.unwrap_or_else(default_platform_root);
             let mut st = holmes_runtime::browser_status(Some(&root));
-            if !st.ready || mirror.is_some() {
-                if let Ok(installed) = holmes_runtime::browser_install(
+            if (!st.ready || mirror.is_some())
+                && let Ok(installed) = holmes_runtime::browser_install(
                     &root,
                     holmes_runtime::BrowserInstallOptions {
                         mirror_base_url: mirror,
@@ -303,9 +303,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )
                 .await
-                {
-                    st = installed;
-                }
+            {
+                st = installed;
             }
             let rt = holmes_runtime::ensure_bundled_browser_runtime(&root, !st.ready)?;
             println!("{}", serde_json::to_string_pretty(&rt)?);
@@ -773,9 +772,23 @@ async fn run_bench_tsec_cli(flags: Vec<String>) -> Result<(), Box<dyn std::error
         report.flags_total,
         report.total_awarded_score
     );
+    let bench_cache_pct = if report.total_usage.input_tokens == 0 {
+        0.0
+    } else {
+        (((report
+            .total_usage
+            .cached_input_tokens
+            .min(report.total_usage.input_tokens) as f64)
+            * 1000.0)
+            / (report.total_usage.input_tokens as f64))
+            .round()
+            / 10.0
+    };
     println!(
-        "Token usage   : {} in / {} out ({} LLM calls) in {:.1}s",
+        "Token usage   : {} in ({} cached, {:.1}% hit) / {} out ({} LLM calls) in {:.1}s",
         report.total_usage.input_tokens,
+        report.total_usage.cached_input_tokens,
+        bench_cache_pct,
         report.total_usage.output_tokens,
         report.total_usage.llm_calls,
         report.elapsed_secs
@@ -1130,6 +1143,7 @@ fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error
     let mut folded_outputs = 0u64;
     let mut total_in = 0u64;
     let mut total_out = 0u64;
+    let mut total_cached_in = 0u64;
     let mut by_actor: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new(); // (calls, in_tok, out_tok, errs)
     let mut slow_tools: Vec<(u64, String, String, bool)> = Vec::new();
     let mut tail_lines: Vec<String> = Vec::new();
@@ -1145,10 +1159,12 @@ fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error
                 llm_calls += 1;
                 let inp = v["input_tokens"].as_u64().unwrap_or(0);
                 let out = v["output_tokens"].as_u64().unwrap_or(0);
+                let cached_inp = v["cached_input_tokens"].as_u64().unwrap_or(0);
                 let lat = v["latency_ms"].as_u64().unwrap_or(0);
                 let err = v["error"].as_str();
                 total_in += inp;
                 total_out += out;
+                total_cached_in += cached_inp;
                 if v["compacted"].as_bool().unwrap_or(false) {
                     compactions += 1;
                 }
@@ -1175,8 +1191,13 @@ fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error
                 let status_str = err
                     .map(|m| format!("ERR({m})"))
                     .unwrap_or_else(|| "ok".into());
+                let cache_tag = if cached_inp > 0 {
+                    format!("(cached={cached_inp})")
+                } else {
+                    String::new()
+                };
                 tail_lines.push(format!(
-                    "[LLM] {actor_id} ({model}) {lat}ms tok={inp}/{out} tools=[{tcs}] {status_str}"
+                    "[LLM] {actor_id} ({model}) {lat}ms tok={inp}/{out}{cache_tag} tools=[{tcs}] {status_str}"
                 ));
             }
             "tool_exec" => {
@@ -1210,8 +1231,13 @@ fn print_case_trace(case_dir: &std::path::Path) -> Result<(), Box<dyn std::error
         "=== Holmes v4 Case Trace Summary ({}) ===",
         case_dir.join("logs/trace.jsonl").display()
     );
+    let cache_hit_pct = if total_in == 0 {
+        0.0
+    } else {
+        (((total_cached_in.min(total_in) as f64) * 1000.0) / (total_in as f64)).round() / 10.0
+    };
     println!(
-        "LLM calls     : {llm_calls} (errors={llm_errors}, compactions={compactions}) | tokens={total_in} in / {total_out} out"
+        "LLM calls     : {llm_calls} (errors={llm_errors}, compactions={compactions}) | tokens={total_in} in ({total_cached_in} cached, {cache_hit_pct:.1}% hit) / {total_out} out"
     );
     println!(
         "Tool calls    : {tool_calls} (errors={tool_errors}, policy_denials={policy_denials}, folded_outputs={folded_outputs})"

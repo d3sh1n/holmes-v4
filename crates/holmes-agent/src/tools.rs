@@ -275,8 +275,6 @@ impl ToolExecutor {
                         | "run_crystallized_tool"
                         | "run_global_operator"
                         | "nominate_global_operator"
-                        | "web_search"
-                        | "web_fetch"
                 ) && !is_native_browser_tool(&d.name)
                     && !d.name.starts_with("mcp__")
             })
@@ -314,8 +312,6 @@ impl ToolExecutor {
                 | "run_crystallized_tool"
                 | "run_global_operator"
                 | "nominate_global_operator"
-                | "web_search"
-                | "web_fetch"
         ) || is_native_browser_tool(name)
             || name.starts_with("mcp__")
         {
@@ -387,6 +383,7 @@ impl ToolExecutor {
                     | "record_primitive"
                     | "invalidate_primitive"
                     | "record_dead_end"
+                    | "record_cognition_note"
                     | "upsert_intent"
                     | "upsert_goal"
                     | "upsert_gap"
@@ -396,6 +393,8 @@ impl ToolExecutor {
                     | "defer_direction"
                     | "search_mind_palace"
                     | "query_estate_graph"
+                    | "web_search"
+                    | "web_fetch"
             ),
             ActorRole::Worker => {
                 matches!(
@@ -425,6 +424,8 @@ impl ToolExecutor {
                         | "record_primitive"
                         | "invalidate_primitive"
                         | "record_dead_end"
+                        | "record_cognition_note"
+                        | "upsert_hypothesis"
                         | "save_auth_profile"
                         | "search_mind_palace"
                         | "query_estate_graph"
@@ -738,9 +739,12 @@ impl ToolExecutor {
         if allow_exec && switches.http_batch {
             defs.push(http_batch_tool_def());
         }
-        // `#90`: web intel needs the mission switch AND the Operator's Case-level opt-in.
+        // `#90` / `#102`: web intel needs the mission switch AND the Operator's Case-level opt-in.
         if switches.web_intel
-            && matches!(role, ActorRole::Lead | ActorRole::Worker)
+            && matches!(
+                role,
+                ActorRole::Lead | ActorRole::Strategist | ActorRole::Worker
+            )
             && state.policy.web_intel.enabled
         {
             defs.push(web_search_definition());
@@ -842,15 +846,51 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "record_dead_end".into(),
-                    description: "Broadcast a negative-feedback DeadEnd fingerprint to prevent sibling workers from repeating a falsified path or WAF block.".into(),
+                    description: "Broadcast a verified negative-feedback DeadEnd fingerprint (and auto-prune matching Open intents) ONLY for confirmed non-exploitable stubs or static paths after testing differential variations (alternative HTTP methods, Content-Types, headers, parameter encodings, or auth roles). NEVER record a single WAF block or a single-method 403 as a path-wide DeadEnd!".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "fingerprint": { "type": "string" },
                             "target": { "type": "string" },
-                            "reason": { "type": "string" }
+                            "reason": { "type": "string" },
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["fingerprint", "target", "reason"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "record_cognition_note".into(),
+                    description: "Persist a structured cognition note (`strategy`, `modeling`, or `learning`) onto the shared Case ledger — e.g. assumption audits, parser/gateway routing models, protocol quirks, or cross-attempt lessons grounded in `artifact_hashes`.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Optional lowercase slug ID (auto-generated as `note-<hex>` if omitted)" },
+                            "kind": { "type": "string", "enum": ["strategy", "modeling", "learning"], "description": "Note category (`modeling` by default)" },
+                            "target": { "type": "string", "description": "Optional target origin, endpoint, or component" },
+                            "content": { "type": "string", "description": "Concise analytical observation, assumption audit, or behavioral model" },
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "Optional 64-char hex (or >=12-char unique prefix) BLAKE3 artifact hashes" }
+                        },
+                        "required": ["content"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "upsert_hypothesis".into(),
+                    description: "Record or update a concrete exploit or mechanism Hypothesis with expected observations, falsification conditions, and supporting/contrary artifact hashes.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "target": { "type": "string" },
+                            "title": { "type": "string" },
+                            "mechanism": { "type": "string" },
+                            "status": { "type": "string", "enum": ["open", "active", "supported", "refuted", "parked", "dead_end"] },
+                            "competing_hypothesis_ids": { "type": "array", "items": { "type": "string" } },
+                            "expected_observations": { "type": "array", "items": { "type": "string" } },
+                            "falsification_conditions": { "type": "array", "items": { "type": "string" } },
+                            "supporting_artifacts": { "type": "array", "items": { "type": "string" } },
+                            "contrary_artifacts": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["id", "target", "title", "mechanism"]
                     }),
                 },
             ]);
@@ -998,26 +1038,6 @@ impl ToolExecutor {
                             "conditions": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["id", "target", "product_model_id", "statement"]
-                    }),
-                },
-                ToolDefinition {
-                    name: "upsert_hypothesis".into(),
-                    description: "Optional: record a concrete exploit Hypothesis with falsification conditions.".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "target": { "type": "string" },
-                            "title": { "type": "string" },
-                            "mechanism": { "type": "string" },
-                            "status": { "type": "string", "enum": ["open", "active", "supported", "refuted", "parked", "dead_end"] },
-                            "competing_hypothesis_ids": { "type": "array", "items": { "type": "string" } },
-                            "expected_observations": { "type": "array", "items": { "type": "string" } },
-                            "falsification_conditions": { "type": "array", "items": { "type": "string" } },
-                            "supporting_artifacts": { "type": "array", "items": { "type": "string" } },
-                            "contrary_artifacts": { "type": "array", "items": { "type": "string" } }
-                        },
-                        "required": ["id", "target", "title", "mechanism"]
                     }),
                 },
                 ToolDefinition {
@@ -1737,23 +1757,21 @@ impl ToolExecutor {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && *s != "about:blank")
-                {
-                    if let Err(err) = self
+                    && let Err(err) = self
                         .broker
                         .validate_effective_url_target(&state, raw_url)
                         .await
-                    {
-                        return ToolExecutionOutput {
-                            content: json!({
-                                "error": format!(
-                                    "chrome-hook `{remote_tool}` `{url_field}` denied: {err}"
-                                )
-                            })
-                            .to_string(),
-                            is_error: true,
-                            proposed_finding_id: None,
-                        };
-                    }
+                {
+                    return ToolExecutionOutput {
+                        content: json!({
+                            "error": format!(
+                                "chrome-hook `{remote_tool}` `{url_field}` denied: {err}"
+                            )
+                        })
+                        .to_string(),
+                        is_error: true,
+                        proposed_finding_id: None,
+                    };
                 }
             }
             if let Some(cdp_url) = args
@@ -1993,7 +2011,7 @@ impl ToolExecutor {
                             };
                         }
                         let confined = match holmes_runtime::resolve_jailed_path(
-                            &ws_dir, &norm_rel, false,
+                            &ws_dir, norm_rel, false,
                         ) {
                             Ok(p) => p,
                             Err(err) => {
@@ -2484,16 +2502,16 @@ impl ToolExecutor {
         let store = self.broker.store();
         match tool_name {
             "http_batch" if !self.ablation.http_batch => {
-                return Err("http_batch is switched off for this mission".into());
+                Err("http_batch is switched off for this mission".into())
             }
             "read_endpoint_coverage" if !self.ablation.endpoint_ledger => {
-                return Err("read_endpoint_coverage is switched off for this mission".into());
+                Err("read_endpoint_coverage is switched off for this mission".into())
             }
             "record_risk_coverage" if !self.ablation.risk_coverage_ledger => {
-                return Err("record_risk_coverage is switched off for this mission".into());
+                Err("record_risk_coverage is switched off for this mission".into())
             }
             "search_traffic" if !self.ablation.traffic_search => {
-                return Err("search_traffic is switched off for this mission".into());
+                Err("search_traffic is switched off for this mission".into())
             }
             "web_search" | "web_fetch" if !self.ablation.web_intel => Err(format!(
                 "{tool_name} is switched off for this mission (ablation: --no-web-intel)"
@@ -2507,7 +2525,7 @@ impl ToolExecutor {
 
             name if is_native_browser_tool(name) => {
                 let val = self.execute_native_browser_tool(ctx, name, args).await?;
-                return Ok((val, None));
+                Ok((val, None))
             }
             "web_fetch" => return self.execute_web_fetch(ctx, args).await,
 
@@ -4037,11 +4055,11 @@ impl ToolExecutor {
                         };
                         self.broker
                             .fs_read_bytes(&candidate)
-                            .or_else(|_| self.broker.fs_read_bytes(&norm_src))
+                            .or_else(|_| self.broker.fs_read_bytes(norm_src))
                             .map_err(|e| e.to_string())?
                     } else {
                         self.broker
-                            .fs_read_bytes(&norm_src)
+                            .fs_read_bytes(norm_src)
                             .map_err(|e| e.to_string())?
                     }
                 } else {
@@ -4202,7 +4220,7 @@ impl ToolExecutor {
                     let norm_src = holmes_runtime::normalize_workspace_rel_path(&src_raw);
                     let bytes = self
                         .broker
-                        .fs_read_bytes(&norm_src)
+                        .fs_read_bytes(norm_src)
                         .map_err(|e| e.to_string())?;
                     String::from_utf8(bytes)
                         .map_err(|_| "nominated source_path is not valid UTF-8".to_string())?
@@ -4648,11 +4666,10 @@ impl ToolExecutor {
                     .get("kind")
                     .cloned()
                     .and_then(|v| serde_json::from_value::<IntentKind>(v).ok())
-                    .or_else(|| existing.as_ref().map(|e| e.kind.clone()))
+                    .or_else(|| existing.as_ref().map(|e| e.kind))
                     .unwrap_or(IntentKind::Explore);
                 let mut status = explicit_status
-                    .clone()
-                    .or_else(|| existing.as_ref().map(|e| e.status.clone()))
+                    .or_else(|| existing.as_ref().map(|e| e.status))
                     .unwrap_or(IntentStatus::Open);
                 let affinity = existing
                     .as_ref()
@@ -4824,7 +4841,7 @@ impl ToolExecutor {
                     goal_id: opt_str(&args, "goal_id")
                         .or_else(|| existing.as_ref().and_then(|e| e.goal_id.clone())),
                     priority: effective_prio,
-                    status: status.clone(),
+                    status,
                     depends_on_intent_ids: if args.get("depends_on_intent_ids").is_some() {
                         opt_str_set(&args, "depends_on_intent_ids")
                     } else {
@@ -5246,6 +5263,65 @@ impl ToolExecutor {
                     json!({
                         "revision": final_rev,
                         "auto_pruned_intents": pruned_intents,
+                    }),
+                    None,
+                ))
+            }
+
+            "record_cognition_note" => {
+                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                let kind = args
+                    .get("kind")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<NoteKind>(v).ok())
+                    .filter(|k| match k {
+                        NoteKind::OperatorHint => ctx.actor == ActorRole::Operator,
+                        NoteKind::Strategy | NoteKind::Modeling | NoteKind::Learning => true,
+                        NoteKind::IntentCalibration => false,
+                    })
+                    .unwrap_or(NoteKind::Modeling);
+                let note_id = opt_str(&args, "id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| sanitize_slug_id(&raw, "note"))
+                    .unwrap_or_else(|| {
+                        format!("note-{}", &Uuid::new_v4().simple().to_string()[..10])
+                    });
+                let target = opt_str(&args, "target")
+                    .map(|s| clip_utf8_bytes(s.trim(), 256))
+                    .filter(|s| !s.is_empty());
+                let raw_content = req_str(&args, "content")?;
+                let content = clip_utf8_bytes(raw_content.trim(), holmes_kernel::MAX_TEXT_BYTES);
+                if content.is_empty() {
+                    return Err("record_cognition_note `content` cannot be empty".into());
+                }
+                let artifact_hashes = resolve_artifact_hashes(
+                    &cur_state,
+                    opt_str_set(&args, "artifact_hashes"),
+                );
+                let note = CognitionNote {
+                    id: note_id.clone(),
+                    kind,
+                    target,
+                    content,
+                    artifact_hashes,
+                    calibrated_confirmed: None,
+                    recorded_at_revision: 0,
+                };
+                let state = store
+                    .record_note(ctx.actor, &ctx.actor_id, note)
+                    .map_err(|e| e.to_string())?;
+                let _ = self
+                    .broker
+                    .events()
+                    .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                        case_id: state.case_id.clone(),
+                        revision: state.revision,
+                    });
+                Ok((
+                    json!({
+                        "revision": state.revision,
+                        "id": note_id,
                     }),
                     None,
                 ))
@@ -6082,7 +6158,7 @@ fn instance_location_for_finding(f: &Finding) -> String {
     if let Some(u) = ver_url
         && let Ok(parsed) = reqwest::Url::parse(u)
     {
-        if parsed.path().trim_matches('/') != "" || parsed.query().is_some() {
+        if !parsed.path().trim_matches('/').is_empty() || parsed.query().is_some() {
             return clip_utf8_bytes(u, 250);
         }
         if let Some(norm) = holmes_kernel::normalize_web_origin_url(u) {
@@ -6706,13 +6782,11 @@ fn normalize_verification_spec_json(
             if !obj.contains_key("expect_body_contains")
                 && !obj.contains_key("expected_body_contains")
                 && !obj.contains_key("body_contains")
+                && let Some(alias) = obj.remove("must_contain").or_else(|| obj.remove("pattern"))
+                && let Some(s) = alias.as_str()
+                && !s.trim().is_empty()
             {
-                if let Some(alias) = obj.remove("must_contain").or_else(|| obj.remove("pattern"))
-                    && let Some(s) = alias.as_str()
-                    && !s.trim().is_empty()
-                {
-                    obj.insert("expect_body_contains".into(), json!(s));
-                }
+                obj.insert("expect_body_contains".into(), json!(s));
             }
             if let Some(prof) = obj
                 .remove("auth_profile")
@@ -6789,12 +6863,11 @@ fn normalize_verification_spec_json(
                     });
                 obj.insert("start_url".into(), json!(u));
             }
-            if !obj.contains_key("steps") {
-                obj.insert("steps".into(), json!(["navigate_and_dump_dom"]));
-            } else if obj
-                .get("steps")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
+            if !obj.contains_key("steps")
+                || obj
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
             {
                 obj.insert("steps".into(), json!(["navigate_and_dump_dom"]));
             }
@@ -6902,7 +6975,7 @@ fn validate_single_verification_url_binding(
     let host_is_ip = spec_host.parse::<std::net::IpAddr>().is_ok();
     if !state.targets.is_empty()
         && !state.is_network_in_scope(&spec_host, spec_port)
-        && !(has_cidr_scope && !host_is_ip)
+        && (!has_cidr_scope || host_is_ip)
     {
         return Err(format!(
             "verification URL '{raw_u}' is outside authorized Case Scope"
@@ -6949,24 +7022,20 @@ fn validate_single_verification_url_binding(
         }
         return Ok(());
     }
-    if !ft.contains(':') || !ft.starts_with("repo:") && !ft.starts_with("binary:") {
-        if let Ok(parsed_ft) = url::Url::parse(&format!("http://{ft}"))
-            && let Some(fh) = parsed_ft.host_str()
+    if (!ft.contains(':') || !ft.starts_with("repo:") && !ft.starts_with("binary:"))
+        && let Ok(parsed_ft) = url::Url::parse(&format!("http://{ft}"))
+        && let Some(fh) = parsed_ft.host_str()
+    {
+        let fh_clean = fh
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if fh_clean != spec_host
+            && !holmes_kernel::model::host_matches_domain_rule(&spec_host, &format!("*.{fh_clean}"))
         {
-            let fh_clean = fh
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_ascii_lowercase();
-            if fh_clean != spec_host
-                && !holmes_kernel::model::host_matches_domain_rule(
-                    &spec_host,
-                    &format!("*.{fh_clean}"),
-                )
-            {
-                return Err(format!(
-                    "verification URL host '{spec_host}' does not match finding target '{ft}'"
-                ));
-            }
+            return Err(format!(
+                "verification URL host '{spec_host}' does not match finding target '{ft}'"
+            ));
         }
     }
     Ok(())
@@ -11576,14 +11645,11 @@ struct OobHit {
     artifact_hash: String,
 }
 
-fn oob_registry() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, (String, Arc<std::sync::Mutex<Vec<OobHit>>>)>,
-> {
-    static REG: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<String, (String, Arc<std::sync::Mutex<Vec<OobHit>>>)>,
-        >,
-    > = std::sync::OnceLock::new();
+type OobRegistryMap =
+    std::collections::HashMap<String, (String, Arc<std::sync::Mutex<Vec<OobHit>>>)>;
+
+fn oob_registry() -> &'static std::sync::Mutex<OobRegistryMap> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<OobRegistryMap>> = std::sync::OnceLock::new();
     REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -12558,10 +12624,11 @@ fn auto_prune_open_intents_for_dead_end(
                 &intent.description,
             ));
         }
-        if intent_hosts.is_empty() && cur_state.targets.len() == 1 {
-            if let Some(only_key) = cur_state.targets.keys().next() {
-                intent_hosts.extend(extract_host_tokens_from_spec(&cur_state, only_key));
-            }
+        if intent_hosts.is_empty()
+            && cur_state.targets.len() == 1
+            && let Some(only_key) = cur_state.targets.keys().next()
+        {
+            intent_hosts.extend(extract_host_tokens_from_spec(&cur_state, only_key));
         }
         if !intent_hosts.iter().any(|h| de_hosts.contains(h)) {
             continue;

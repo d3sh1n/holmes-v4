@@ -199,6 +199,99 @@ pub fn load_shared_workspace_snapshot(broker: &RuntimeBroker) -> String {
     sections.join("\n")
 }
 
+/// Pure read-only workspace + `AssetProgram` cognition snapshot for Swarm Workers (`#102`):
+/// - Lists workspace files (`<= 40`) and clips `RECON_STATE.md` / `recon_state.json` /
+///   `auth_profiles.json` within `MAX_SHARED_RECON_CHARS`;
+/// - Reads shared `AssetProgram` cognition overlay strictly read-only (`AssetProgramStore::load`
+///   + `format_shared_cognition_prompt`) WITHOUT writing files to disk or mutating Case scope;
+/// - Omits `compile_estate_neighborhood_prior` (compiled once in `compile_worker_turn` with
+///   `worker_seeds`), duplicate `[OPERATOR HARD BANS]`, and global `war_board_summary()`.
+pub fn load_worker_workspace_snapshot(state_r: &CaseState, broker: &RuntimeBroker) -> String {
+    let files = broker.fs_list(None).unwrap_or_default();
+    let mut sections = Vec::new();
+    if !files.is_empty() {
+        let listed: Vec<String> = files.iter().take(40).cloned().collect();
+        let extra = files.len().saturating_sub(listed.len());
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        sections.push(format!("Workspace files: {}{}", listed.join(", "), suffix));
+    }
+
+    let mut remaining_budget = MAX_SHARED_RECON_CHARS;
+    let mut recon_files: Vec<String> = Vec::new();
+    for primary in ["RECON_STATE.md", "recon_state.json", "auth_profiles.json"] {
+        if files.iter().any(|f| f == primary) {
+            recon_files.push(primary.to_string());
+        }
+    }
+    for f in &files {
+        if (f.starts_with("recon_") || f.starts_with("RECON_"))
+            && f.ends_with(".md")
+            && !recon_files.iter().any(|existing| existing == f)
+        {
+            recon_files.push(f.clone());
+        }
+    }
+    for candidate in recon_files.into_iter().take(4) {
+        if remaining_budget < 256 {
+            break;
+        }
+        if let Ok(raw) = broker.fs_read(&candidate, None, None)
+            && !raw.trim().is_empty()
+        {
+            let clipped = clip_head_tail(raw.trim(), remaining_budget);
+            remaining_budget = remaining_budget.saturating_sub(clipped.chars().count());
+            sections.push(format!("--- {candidate} ---\n{clipped}"));
+        }
+    }
+
+    let has_local_recon = files.iter().any(|f| f == "RECON_STATE.md");
+    let has_local_auth = files.iter().any(|f| f == "auth_profiles.json");
+    if let Some(program_id) = state_r
+        .program_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(root_dir) = broker.store().directory().parent()
+    {
+        let prog_store = AssetProgramStore::new(root_dir.join("platform/programs"));
+        if let Ok(prog) = prog_store.load(program_id) {
+            let shared_recon = (!has_local_recon)
+                .then(|| prog_store.read_shared_file(program_id, "RECON_STATE.md"))
+                .flatten();
+            let redacted_auth_for_prompt = if !has_local_auth {
+                prog_store
+                    .read_shared_file(program_id, "auth_profiles.json")
+                    .as_deref()
+                    .and_then(|sa| serde_json::from_str::<serde_json::Value>(sa).ok())
+                    .and_then(|v| holmes_runtime::normalize_vault_profiles_json(&v).ok())
+                    .and_then(|entries| {
+                        serde_json::to_string_pretty(
+                            &holmes_runtime::build_redacted_projection_array(&entries),
+                        )
+                        .ok()
+                    })
+            } else {
+                None
+            };
+            let prog_ctx = prog.format_shared_cognition_prompt(
+                Some(&state_r.case_id),
+                &state_r.focus_targets,
+                shared_recon.as_deref(),
+                redacted_auth_for_prompt.as_deref(),
+            );
+            if !prog_ctx.trim().is_empty() {
+                sections.push(prog_ctx);
+            }
+        }
+    }
+
+    sections.join("\n")
+}
+
 /// Bidirectionally syncs a Case's discovered assets, Scope targets, ProductModels, Invariants,
 /// Primitives, DeadEnds, and shared credentials/recon with its parent `AssetProgram` (if linked),
 /// returning a compact prompt overlay so sibling Cases under the same Asset share cognition live.

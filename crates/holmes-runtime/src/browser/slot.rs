@@ -1884,12 +1884,11 @@ fn handle_fetch_paused(
                     .find(|ek| ek.eq_ignore_ascii_case("Cookie"))
                     .cloned()
                     && let Some(cur_val) = final_headers.get_mut(&existing_key)
+                    && !cur_val.contains(pv.as_str())
                 {
-                    if !cur_val.contains(pv.as_str()) {
-                        cur_val.push_str("; ");
-                        cur_val.push_str(pv);
-                        injected_any = true;
-                    }
+                    cur_val.push_str("; ");
+                    cur_val.push_str(pv);
+                    injected_any = true;
                 }
             }
         }
