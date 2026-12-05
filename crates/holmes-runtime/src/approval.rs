@@ -49,16 +49,27 @@ impl ApprovalHub {
             }
         };
 
-        // Race-free check: if the operator concurrently enabled `ignore_risk_approvals` right as
-        // this request was appended, resolve it immediately instead of parking (#ignore-risk).
-        if state.policy.ignore_risk_approvals {
+        // Race-free check: if the operator concurrently enabled `ignore_risk_approvals` or granted
+        // a matching `ApprovedPattern` right as this request was appended, resolve it immediately
+        // instead of parking (#ignore-risk / #100 Item 1).
+        let eff_key = request.effective_pattern_key();
+        let auto_by_pattern = !eff_key.is_empty()
+            && state.policy.matches_approved_pattern(eff_key)
+            && state.evaluate_risk(request.action_class, Some(eff_key))
+                == holmes_kernel::RiskTier::Auto;
+        if state.policy.ignore_risk_approvals || auto_by_pattern {
             if let Ok(mut guard) = self.pending.lock() {
                 guard.remove(&req_id);
             }
+            let note = if state.policy.ignore_risk_approvals {
+                "Auto-approved: Ignore Risk mode is active"
+            } else {
+                "Auto-approved: matching pattern already approved"
+            };
             if let Ok(resolved) = store.resolve_approval_latest(
                 &req_id,
                 ApprovalDecision::ApprovedOnce,
-                Some("Auto-approved: Ignore Risk mode is active".into()),
+                Some(note.into()),
             ) {
                 let _ = events.send(RuntimeEvent::ApprovalDecided {
                     case_id: resolved.case_id.clone(),
@@ -164,7 +175,8 @@ impl ApprovalHub {
             )));
         }
 
-        let state = store.resolve_approval_latest(request_id, decision.clone(), operator_note)?;
+        let mut state =
+            store.resolve_approval_latest(request_id, decision.clone(), operator_note)?;
         let sender = self
             .pending
             .lock()
@@ -176,12 +188,71 @@ impl ApprovalHub {
         let _ = events.send(RuntimeEvent::ApprovalDecided {
             case_id: state.case_id.clone(),
             request_id: request_id.to_string(),
-            decision,
+            decision: decision.clone(),
         });
         let _ = events.send(RuntimeEvent::CaseUpdated {
             case_id: state.case_id.clone(),
             revision: state.revision,
         });
+
+        // #100 Item 1 Live Sibling Auto-Drain: when the Operator approves with `ApprovedPattern`,
+        // immediately drain & wake all other currently pending `ApprovalRequest`s whose `pattern_key`
+        // matches `wildcard_matches(&pattern, req.effective_pattern_key())` in 0ms!
+        if let ApprovalDecision::ApprovedPattern { ref pattern } = decision {
+            let matching_sibling_ids: Vec<String> = state
+                .approvals
+                .values()
+                .filter(|r| {
+                    r.id != request_id
+                        && r.status == holmes_kernel::ApprovalStatus::Pending
+                        && holmes_kernel::wildcard_matches(pattern, r.effective_pattern_key())
+                })
+                .map(|r| r.id.clone())
+                .collect();
+            for other_id in matching_sibling_ids {
+                let has_other_waiter = self
+                    .pending
+                    .lock()
+                    .ok()
+                    .is_some_and(|guard| guard.contains_key(&other_id));
+                if has_other_waiter {
+                    if let Ok(next_state) = store.resolve_approval_latest(
+                        &other_id,
+                        ApprovalDecision::ApprovedOnce,
+                        Some(format!("Auto-approved by matching pattern `{pattern}`")),
+                    ) {
+                        let other_tx = self
+                            .pending
+                            .lock()
+                            .ok()
+                            .and_then(|mut guard| guard.remove(&other_id));
+                        if let Some(tx) = other_tx {
+                            let _ = tx.send(ApprovalDecision::ApprovedOnce);
+                        }
+                        let _ = events.send(RuntimeEvent::ApprovalDecided {
+                            case_id: next_state.case_id.clone(),
+                            request_id: other_id,
+                            decision: ApprovalDecision::ApprovedOnce,
+                        });
+                        let _ = events.send(RuntimeEvent::CaseUpdated {
+                            case_id: next_state.case_id.clone(),
+                            revision: next_state.revision,
+                        });
+                        state = next_state;
+                    }
+                } else if let Ok(expired_state) = store.expire_approval(
+                    &other_id,
+                    "stale pending approval expired (no active runtime waiter)",
+                ) {
+                    let _ = events.send(RuntimeEvent::CaseUpdated {
+                        case_id: expired_state.case_id.clone(),
+                        revision: expired_state.revision,
+                    });
+                    state = expired_state;
+                }
+            }
+        }
+
         Ok(state)
     }
 

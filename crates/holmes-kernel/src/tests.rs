@@ -149,6 +149,7 @@ fn risk_gate_enforces_operator_only_approval_and_pattern_grant() {
         actor_id: "worker-1".into(),
         action_class: RiskActionClass::NetworkWrite,
         target: Some("https://app.example.test:8443".into()),
+        pattern_key: String::new(),
         summary: "POST /api/refund with concurrent replay".into(),
         details_artifact_hash: None,
         requested_at_ms: unix_millis(),
@@ -1336,6 +1337,7 @@ fn runtime_expire_approval_stays_fail_closed_and_direct_cache_append_stays_consi
         actor_id: "worker-1".into(),
         action_class: RiskActionClass::NetworkWrite,
         target: Some("https://app.example.test:8443".into()),
+        pattern_key: String::new(),
         summary: "POST /api/transfer".into(),
         details_artifact_hash: None,
         requested_at_ms: unix_millis(),
@@ -7729,4 +7731,304 @@ fn issue_97_bare_ip_unaligned_range_and_mixed_list_cidr_decomposition_and_replay
         .read_arc()
         .unwrap();
     assert_eq!(reloaded.targets.len(), 5);
+}
+
+#[test]
+fn issue_100_post_intel_approved_pattern_scoped_taint_program_sync_and_focus_targets() {
+    use crate::program::AssetProgramStore;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-100");
+    let store = CaseStore::new(&case_dir);
+
+    let mut policy = BoundaryPolicy::default();
+    policy
+        .risk_rules
+        .insert(RiskActionClass::NetworkWrite, RiskTier::Approve);
+    let _st0 = store
+        .open_case(
+            "case-100",
+            "Issue #100 kernel suite",
+            vec![TargetSpec::DomainWildcard {
+                pattern: "*.example.com".into(),
+                exclude_hosts: Vec::new(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+
+    // 1. Pre-intel ApprovedPattern works for untainted workers even after another worker ingests intel,
+    //    while tainted workers require post-intel approval!
+    let pre_req = ApprovalRequest {
+        id: "appr-pre-100".into(),
+        execution_id: "exec-pre-100".into(),
+        actor: ActorRole::Worker,
+        actor_id: "worker-clean".into(),
+        action_class: RiskActionClass::NetworkWrite,
+        target: Some("api.example.com".into()),
+        pattern_key: "POST https://api.example.com/v1/pre".into(),
+        summary: "POST https://api.example.com/v1/pre".into(),
+        details_artifact_hash: None,
+        requested_at_ms: unix_millis(),
+        status: ApprovalStatus::Pending,
+        resolved_at_ms: None,
+        operator_note: None,
+    };
+    store.request_approval(pre_req).unwrap();
+    let st_pre = store
+        .resolve_approval_latest(
+            "appr-pre-100",
+            ApprovalDecision::ApprovedPattern {
+                pattern: "POST https://api.example.com/v1/*".into(),
+            },
+            Some("pre-intel pattern".into()),
+        )
+        .unwrap();
+    assert!(
+        st_pre
+            .policy
+            .matches_approved_pattern("POST https://api.example.com/v1/x")
+    );
+    assert!(st_pre.post_intel_approved_patterns.is_empty());
+
+    // Worker-tainted ingests `web_search` external intel.
+    let intel_meta = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.web-intel+json",
+            "web_search: example cve",
+            br#"{"query":"cve"}"#,
+        )
+        .unwrap();
+    let st_after_intel = store
+        .record_execution(ExecutionRecord {
+            id: "exec-intel-100".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-tainted".into(),
+            tool: "web_search".into(),
+            target: None,
+            args_preview: "cve".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [intel_meta.hash].into(),
+            started_at_ms: 10,
+            finished_at_ms: Some(20),
+            intent_id: Some("int-tainted".into()),
+            error: None,
+            endpoint: None,
+            intel_usage: Some(crate::WebIntelUsage {
+                prompt_tokens: 10,
+                completion_tokens: 10,
+                search_calls: 1,
+                derived_allowed_urls: Vec::new(),
+            }),
+        })
+        .unwrap();
+    assert!(st_after_intel.has_ingested_external_intel);
+
+    // Untainted sibling worker (`worker-clean`, `int-clean`) is NOT collateral-damaged!
+    assert_eq!(
+        st_after_intel.evaluate_risk_for(
+            ActorRole::Worker,
+            "worker-clean",
+            Some("int-clean"),
+            RiskActionClass::NetworkWrite,
+            Some("POST https://api.example.com/v1/items"),
+        ),
+        RiskTier::Auto
+    );
+    // Tainted worker (`worker-tainted`) CANNOT reuse pre-intel pattern without post-intel approval!
+    assert_eq!(
+        st_after_intel.evaluate_risk_for(
+            ActorRole::Worker,
+            "worker-tainted",
+            Some("int-tainted"),
+            RiskActionClass::NetworkWrite,
+            Some("POST https://api.example.com/v1/items"),
+        ),
+        RiskTier::Approve
+    );
+
+    // Blanket `NetworkWrite = Auto` with `pattern_key == None` STILL falls back to `Approve` (#90)!
+    let mut blanket_pol = st_after_intel.policy.clone();
+    blanket_pol
+        .risk_rules
+        .insert(RiskActionClass::NetworkWrite, RiskTier::Auto);
+    let st_blanket = store
+        .update_policy(st_after_intel.revision, blanket_pol, "set auto write")
+        .unwrap();
+    assert_eq!(
+        st_blanket.evaluate_risk(RiskActionClass::NetworkWrite, None),
+        RiskTier::Approve
+    );
+
+    // Post-intel `ApprovedPattern` is recorded in `post_intel_approved_patterns` and unlocks matching writes!
+    let post_req = ApprovalRequest {
+        id: "appr-post-100".into(),
+        execution_id: "exec-post-100".into(),
+        actor: ActorRole::Worker,
+        actor_id: "worker-tainted".into(),
+        action_class: RiskActionClass::NetworkWrite,
+        target: Some("target.example.com".into()),
+        pattern_key: "POST https://target.example.com/api/a".into(),
+        summary: "POST https://target.example.com/api/a".into(),
+        details_artifact_hash: None,
+        requested_at_ms: unix_millis(),
+        status: ApprovalStatus::Pending,
+        resolved_at_ms: None,
+        operator_note: None,
+    };
+    store.request_approval(post_req).unwrap();
+    let st_post = store
+        .resolve_approval_latest(
+            "appr-post-100",
+            ApprovalDecision::ApprovedPattern {
+                pattern: "POST https://target.example.com/*".into(),
+            },
+            Some("approved post-intel pattern".into()),
+        )
+        .unwrap();
+    assert!(BoundaryPolicy::matches_pattern_set(
+        &st_post.post_intel_approved_patterns,
+        "POST https://target.example.com/api/c"
+    ));
+    assert_eq!(
+        st_post.evaluate_risk(
+            RiskActionClass::NetworkWrite,
+            Some("POST https://target.example.com/api/c")
+        ),
+        RiskTier::Auto
+    );
+    assert_eq!(
+        st_post.evaluate_risk_for(
+            ActorRole::Worker,
+            "worker-tainted",
+            Some("int-tainted"),
+            RiskActionClass::NetworkWrite,
+            Some("POST https://target.example.com/api/c"),
+        ),
+        RiskTier::Auto
+    );
+    // Unmatched method (`DELETE`) still requires approval when NetworkWrite/ExploitDelivery is Approve!
+    let mut strict_pol = st_post.policy.clone();
+    strict_pol
+        .risk_rules
+        .insert(RiskActionClass::NetworkWrite, RiskTier::Approve);
+    strict_pol
+        .approved_patterns
+        .insert("PUT https://target.example.com/api/*".into());
+    let st_pol_upd = store
+        .update_policy(
+            st_post.revision,
+            strict_pol,
+            "add PUT pattern post-intel via PolicyUpdated",
+        )
+        .unwrap();
+    assert!(
+        st_pol_upd
+            .post_intel_approved_patterns
+            .contains("PUT https://target.example.com/api/*")
+    );
+    assert_eq!(
+        st_pol_upd.evaluate_risk_for(
+            ActorRole::Worker,
+            "worker-tainted",
+            Some("int-tainted"),
+            RiskActionClass::NetworkWrite,
+            Some("DELETE https://target.example.com/api/c"),
+        ),
+        RiskTier::Approve
+    );
+
+    // 2. AssetProgram legacy `Organization { name: "*.example.com" }` normalizes cleanly +
+    //    `update_targets` / `update_targets_latest` short-circuit idempotent syncs!
+    let pstore = AssetProgramStore::new(temp.path().join("programs"));
+    let prog_dir = temp.path().join("programs/prog-100");
+    std::fs::create_dir_all(&prog_dir).unwrap();
+    let legacy_json = serde_json::json!({
+        "id": "prog-100",
+        "name": "Example Program",
+        "description": "",
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+        "targets": {
+            "org:.example.com": {
+                "kind": "organization",
+                "id": "org-example",
+                "name": "*.example.com",
+                "aliases": []
+            }
+        }
+    });
+    std::fs::write(
+        prog_dir.join("program.json"),
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_prog = pstore.load("prog-100").unwrap();
+    assert!(loaded_prog.targets.contains_key("*.example.com"));
+    assert!(!loaded_prog.targets.contains_key("org:.example.com"));
+
+    let rev_before_sync = store.read_arc().unwrap().revision;
+    let st_noop1 = store
+        .update_targets(
+            rev_before_sync,
+            loaded_prog.targets.values().cloned().collect(),
+            Vec::new(),
+            "[ProgramSync] idempotent sync 1",
+        )
+        .unwrap();
+    assert_eq!(
+        st_noop1.revision, rev_before_sync,
+        "idempotent update_targets must NOT append redundant TargetsUpdated!"
+    );
+    let st_noop2 = store
+        .update_targets_latest(
+            vec![TargetSpec::Organization {
+                id: "org-example".into(),
+                name: "*.example.com".into(),
+                aliases: Vec::new(),
+                icp_or_asn: None,
+                notes: None,
+            }],
+            Vec::new(),
+            "[ProgramSync] idempotent sync 2",
+        )
+        .unwrap();
+    assert_eq!(st_noop2.revision, rev_before_sync);
+
+    // 3. `FocusTargetsUpdated` enforces authorized Scope & replays cleanly from disk!
+    assert!(
+        store
+            .update_focus_targets(
+                ActorRole::Lead,
+                "lead-1",
+                vec!["evil-out-of-scope.org".into()],
+                "attempt scope escape",
+            )
+            .is_err()
+    );
+    let st_focused = store
+        .update_focus_targets(
+            ActorRole::Lead,
+            "lead-1",
+            vec!["prod.example.com".into()],
+            "operator requested prod focus",
+        )
+        .unwrap();
+    assert_eq!(st_focused.focus_targets, vec!["prod.example.com"]);
+    assert!(st_focused.matches_focus_targets("https://prod.example.com/api/v1"));
+    assert!(!st_focused.matches_focus_targets("https://uat.example.com/api/v1"));
+
+    let cold_replayed = CaseStore::new(&case_dir).read_arc().unwrap();
+    assert_eq!(
+        cold_replayed.post_intel_approved_patterns,
+        st_focused.post_intel_approved_patterns
+    );
+    assert_eq!(cold_replayed.focus_targets, vec!["prod.example.com"]);
+    let _ = BTreeMap::<String, String>::new();
+    let _ = BTreeSet::<String>::new();
 }

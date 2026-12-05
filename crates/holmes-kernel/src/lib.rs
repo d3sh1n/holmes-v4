@@ -84,7 +84,7 @@ pub use model::{
     normalize_deny_rule, normalize_web_origin_url, resolve_url_object_id_slot,
     rewrite_url_object_id, sanitize_sequence_template_url, sentinel_matches_id_shape,
     substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
-    upsert_target_deduping_origin, validate_root_cause_key,
+    upsert_target_deduping_origin, validate_root_cause_key, wildcard_matches,
 };
 pub use program::{
     AssetProgram, AssetProgramOverview, AssetProgramStore, derive_program_seed_from_case,
@@ -228,4 +228,16 @@ pub fn unix_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Open a regular private append-only file (`O_APPEND`, `0600` + `O_NOFOLLOW` on Unix) (`#100` Item 6).
+pub fn open_private_append_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
 }

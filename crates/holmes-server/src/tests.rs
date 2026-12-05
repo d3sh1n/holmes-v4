@@ -4778,6 +4778,7 @@ async fn ignore_risk_program_inheritance_and_live_pending_approval_auto_drain() 
             actor_id: "worker-1".into(),
             action_class: RiskActionClass::ExploitDelivery,
             target: Some("app.yolo.test".into()),
+            pattern_key: "DELETE https://app.yolo.test/api/v1/items/42".into(),
             summary: "DELETE https://app.yolo.test/api/v1/items/42".into(),
             details_artifact_hash: None,
             requested_at_ms: 1_000,
@@ -6398,6 +6399,159 @@ async fn issue_97_and_99_server_scope_range_api_and_deferred_report_export() {
     let js_str = crate::report::json_report(&broker.store().read_arc().unwrap());
     let js_val: Value = serde_json::from_str(&js_str).unwrap();
     assert_eq!(js_val["deferred_directions"][0]["id"], json!("def-cve-99"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_100_server_trace_concatenated_line_recovery_and_live_pattern_approval_drain() {
+    use holmes_kernel::{
+        ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, RiskActionClass,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api");
+
+    let create_resp = client
+        .post(format!("{base}/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-srv-100",
+            "objective": "Issue #100 server trace + pattern approval drain",
+            "targets": [{ "kind": "web_origin", "origin": "https://app.srv100.test" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(create_resp.status().is_success());
+
+    // 1. Write a `logs/trace.jsonl` containing a legacy concatenated `}{` line and verify
+    //    `GET /api/cases/case-srv-100/trace` parses all records with 0 dropped entries!
+    let case_dir = state.case_dir("case-srv-100").unwrap();
+    std::fs::create_dir_all(case_dir.join("logs")).unwrap();
+    let trace_content = concat!(
+        r#"{"ts_ms":1,"kind":"llm_call","actor":"worker","actor_id":"w-1","input_tokens":100,"output_tokens":50,"compacted":false,"error":null}"#,
+        "\n",
+        r#"{"ts_ms":2,"kind":"tool_exec","actor":"worker","actor_id":"w-1","tool_name":"http_request","is_error":false,"folded":false}{"ts_ms":3,"kind":"tool_exec","actor":"worker","actor_id":"w-2","tool_name":"fs_read","is_error":false,"folded":true}"#,
+        "\n"
+    );
+    std::fs::write(case_dir.join("logs/trace.jsonl"), trace_content).unwrap();
+
+    let trace_json: Value = client
+        .get(format!("{base}/cases/case-srv-100/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trace_json["llm_calls"], json!(1));
+    assert_eq!(
+        trace_json["tool_calls"],
+        json!(2),
+        "both concatenated `}}{{` tool_exec objects must be counted: {trace_json}"
+    );
+    assert_eq!(trace_json["folded_outputs"], json!(1));
+    assert_eq!(trace_json["recent"].as_array().unwrap().len(), 3);
+
+    // 2. Park 2 matching pending approvals on live `ApprovalHub` and resolve 1 via HTTP route with
+    //    `ApprovedPattern` -> verify BOTH resolve immediately!
+    let broker = state.ensure_live_broker("case-srv-100").await.unwrap();
+    let b1 = broker.clone();
+    let w1 = tokio::spawn(async move {
+        b1.approvals()
+            .request_and_wait(
+                b1.store(),
+                b1.events(),
+                ApprovalRequest {
+                    id: "appr-s100-1".into(),
+                    execution_id: "exec-s100-1".into(),
+                    actor: ActorRole::Worker,
+                    actor_id: "worker-1".into(),
+                    action_class: RiskActionClass::NetworkWrite,
+                    target: Some("app.srv100.test".into()),
+                    pattern_key: "POST https://app.srv100.test/api/a".into(),
+                    summary: "POST https://app.srv100.test/api/a".into(),
+                    details_artifact_hash: None,
+                    requested_at_ms: 100,
+                    status: ApprovalStatus::Pending,
+                    resolved_at_ms: None,
+                    operator_note: None,
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await
+    });
+    let b2 = broker.clone();
+    let w2 = tokio::spawn(async move {
+        b2.approvals()
+            .request_and_wait(
+                b2.store(),
+                b2.events(),
+                ApprovalRequest {
+                    id: "appr-s100-2".into(),
+                    execution_id: "exec-s100-2".into(),
+                    actor: ActorRole::Worker,
+                    actor_id: "worker-2".into(),
+                    action_class: RiskActionClass::NetworkWrite,
+                    target: Some("app.srv100.test".into()),
+                    pattern_key: "POST https://app.srv100.test/api/b".into(),
+                    summary: "POST https://app.srv100.test/api/b".into(),
+                    details_artifact_hash: None,
+                    requested_at_ms: 101,
+                    status: ApprovalStatus::Pending,
+                    resolved_at_ms: None,
+                    operator_note: None,
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await
+    });
+
+    let wait_dl = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if broker.approvals().active_waiters() == 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < wait_dl);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let rev = broker.store().read_arc().unwrap().revision;
+    let appr_resp = client
+        .post(format!("{base}/cases/case-srv-100/approvals/appr-s100-1"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": rev,
+            "decision": ApprovalDecision::ApprovedPattern {
+                pattern: "POST https://app.srv100.test/api/*".into(),
+            },
+            "operator_note": "approve API posts"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(appr_resp.status(), reqwest::StatusCode::OK);
+
+    assert!(w1.await.unwrap().is_ok());
+    assert!(w2.await.unwrap().is_ok());
+    assert_eq!(
+        broker.store().read_arc().unwrap().pending_approvals_count(),
+        0
+    );
 
     srv.abort();
 }

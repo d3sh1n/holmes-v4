@@ -268,11 +268,13 @@ pub struct TokenUsage {
     pub output_tokens: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LlmResponse {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: TokenUsage,
+    #[serde(default)]
+    pub reasoning_exhausted: bool,
 }
 
 #[async_trait]
@@ -513,6 +515,47 @@ pub(crate) fn fallback_max_tokens_on_400(
     }
 }
 
+pub(crate) fn compute_reasoning_exhausted(
+    text: &str,
+    tool_calls: &[ToolCall],
+    saw_reasoning: bool,
+    finish_reason: Option<&str>,
+    output_tokens: u64,
+    request_max_tokens: Option<u32>,
+) -> bool {
+    if !text.trim().is_empty() || !tool_calls.is_empty() {
+        return false;
+    }
+    if saw_reasoning || is_length_truncation_reason(finish_reason) {
+        return true;
+    }
+    if let Some(req_max) = request_max_tokens.filter(|&m| m > 0)
+        && output_tokens >= u64::from(req_max.saturating_sub(32))
+    {
+        return true;
+    }
+    false
+}
+
+fn finalize_response_with_request(
+    mut resp: LlmResponse,
+    request_max_tokens: Option<u32>,
+) -> LlmResponse {
+    if !resp.reasoning_exhausted
+        && compute_reasoning_exhausted(
+            &resp.text,
+            &resp.tool_calls,
+            false,
+            None,
+            resp.usage.output_tokens,
+            request_max_tokens,
+        )
+    {
+        resp.reasoning_exhausted = true;
+    }
+    resp
+}
+
 pub(crate) fn is_length_truncation_reason(reason: Option<&str>) -> bool {
     reason.is_some_and(|r| {
         matches!(
@@ -642,8 +685,8 @@ fn wrap_delta_tracker(
         Arc::new(move |chunk: &str| {
             if !chunk.is_empty() {
                 flag.store(true, Ordering::Relaxed);
-                cb(chunk);
             }
+            cb(chunk);
         }) as DeltaCallback
     })
 }
@@ -909,6 +952,7 @@ pub struct OpenAiCompatibleProvider {
 pub struct OpenAiStreamAccumulator {
     text: String,
     reasoning: String,
+    saw_reasoning_tokens: bool,
     tool_calls: BTreeMap<usize, (String, String, String)>,
     degenerated_slots: BTreeSet<usize>,
     usage: TokenUsage,
@@ -930,6 +974,13 @@ impl OpenAiStreamAccumulator {
             if let Some(o) = u.get("completion_tokens").and_then(Value::as_u64) {
                 self.usage.output_tokens = o;
             }
+            if u.pointer("/completion_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            {
+                self.saw_reasoning_tokens = true;
+            }
         }
         if let Some(fr) = val
             .pointer("/choices/0/finish_reason")
@@ -943,14 +994,18 @@ impl OpenAiStreamAccumulator {
         let Some(delta) = val.pointer("/choices/0/delta") else {
             return;
         };
+        let mut non_text_progress = false;
         if let Some(rc) = delta
             .get("reasoning_content")
             .or_else(|| delta.get("reasoning"))
             .and_then(Value::as_str)
             && !rc.is_empty()
-            && self.reasoning.len() < 131_072
         {
-            self.reasoning.push_str(rc);
+            self.saw_reasoning_tokens = true;
+            non_text_progress = true;
+            if self.reasoning.len() < 131_072 {
+                self.reasoning.push_str(rc);
+            }
         }
         if let Some(piece) = delta.get("content").and_then(Value::as_str)
             && !piece.is_empty()
@@ -961,6 +1016,9 @@ impl OpenAiStreamAccumulator {
             }
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            if !calls.is_empty() {
+                non_text_progress = true;
+            }
             for item in calls {
                 let incoming_id = item
                     .get("id")
@@ -1002,6 +1060,9 @@ impl OpenAiStreamAccumulator {
                     }
                 }
             }
+        }
+        if non_text_progress && let Some(cb) = on_delta {
+            cb("");
         }
     }
 
@@ -1047,10 +1108,20 @@ impl OpenAiStreamAccumulator {
         {
             record_openai_reasoning_content(&first.id, &reasoning);
         }
+        let saw_reasoning = self.saw_reasoning_tokens || !reasoning.trim().is_empty();
+        let reasoning_exhausted = compute_reasoning_exhausted(
+            &self.text,
+            &tool_calls,
+            saw_reasoning,
+            finish_reason.as_deref(),
+            self.usage.output_tokens,
+            None,
+        );
         LlmResponse {
             text: self.text,
             tool_calls,
             usage: self.usage,
+            reasoning_exhausted,
         }
     }
 
@@ -1073,6 +1144,7 @@ impl OpenAiStreamAccumulator {
 #[derive(Default)]
 pub struct ResponsesStreamAccumulator {
     text: String,
+    saw_reasoning: bool,
     calls: BTreeMap<usize, (String, String, String)>,
     degenerated_slots: BTreeSet<usize>,
     usage: TokenUsage,
@@ -1087,7 +1159,14 @@ impl ResponsesStreamAccumulator {
             self.stream_error = Some(format_stream_error_json(err_val));
             return;
         }
-        match val.get("type").and_then(Value::as_str) {
+        let ev_type = val.get("type").and_then(Value::as_str);
+        if ev_type.is_some_and(|t| t.contains("reasoning")) {
+            self.saw_reasoning = true;
+            if let Some(cb) = on_delta {
+                cb("");
+            }
+        }
+        match ev_type {
             Some("error") | Some("response.failed") => {
                 let err_obj = val
                     .pointer("/response/error")
@@ -1107,7 +1186,13 @@ impl ResponsesStreamAccumulator {
             }
             Some("response.output_item.added") => {
                 let idx = val.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if val.pointer("/item/type").and_then(Value::as_str) == Some("function_call") {
+                let item_type = val.pointer("/item/type").and_then(Value::as_str);
+                if item_type == Some("reasoning") {
+                    self.saw_reasoning = true;
+                    if let Some(cb) = on_delta {
+                        cb("");
+                    }
+                } else if item_type == Some("function_call") {
                     let call_id = val
                         .pointer("/item/call_id")
                         .or_else(|| val.pointer("/item/id"))
@@ -1125,6 +1210,9 @@ impl ResponsesStreamAccumulator {
                         .unwrap_or_default()
                         .to_string();
                     self.calls.insert(idx, (call_id, name, init_args));
+                    if let Some(cb) = on_delta {
+                        cb("");
+                    }
                 }
             }
             Some("response.function_call_arguments.delta") => {
@@ -1140,6 +1228,9 @@ impl ResponsesStreamAccumulator {
                     if has_degenerate_tool_arg_tail(&entry.2) {
                         self.degenerated_slots.insert(idx);
                         self.saw_finish = true;
+                    }
+                    if let Some(cb) = on_delta {
+                        cb("");
                     }
                 }
             }
@@ -1192,6 +1283,14 @@ impl ResponsesStreamAccumulator {
                 {
                     self.usage.output_tokens = o;
                 }
+                if val
+                    .pointer("/response/usage/output_tokens_details/reasoning_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+                {
+                    self.saw_reasoning = true;
+                }
             }
             _ => {}
         }
@@ -1219,7 +1318,7 @@ impl ResponsesStreamAccumulator {
     pub fn finish(self) -> LlmResponse {
         let fr = self.finish_reason;
         let degenerated = self.degenerated_slots;
-        let tool_calls = self
+        let tool_calls: Vec<ToolCall> = self
             .calls
             .into_iter()
             .filter(|(_, (_, name, _))| !name.is_empty())
@@ -1233,10 +1332,19 @@ impl ResponsesStreamAccumulator {
                 },
             })
             .collect();
+        let reasoning_exhausted = compute_reasoning_exhausted(
+            &self.text,
+            &tool_calls,
+            self.saw_reasoning,
+            fr.as_deref(),
+            self.usage.output_tokens,
+            None,
+        );
         LlmResponse {
             text: self.text,
             tool_calls,
             usage: self.usage,
+            reasoning_exhausted,
         }
     }
 
@@ -1515,8 +1623,16 @@ impl OpenAiCompatibleProvider {
         };
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut saw_reasoning = val
+            .pointer("/usage/output_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0;
         for item in items {
             match item.get("type").and_then(Value::as_str) {
+                Some("reasoning") => {
+                    saw_reasoning = true;
+                }
                 Some("message") => {
                     if let Some(content) = item.get("content").and_then(Value::as_array) {
                         for c in content {
@@ -1570,10 +1686,20 @@ impl OpenAiCompatibleProvider {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         };
+        let text = text_parts.join("\n");
+        let reasoning_exhausted = compute_reasoning_exhausted(
+            &text,
+            &tool_calls,
+            saw_reasoning,
+            finish_reason,
+            usage.output_tokens,
+            None,
+        );
         Ok(LlmResponse {
-            text: text_parts.join("\n"),
+            text,
             tool_calls,
             usage,
+            reasoning_exhausted,
         })
     }
 
@@ -1636,10 +1762,25 @@ impl OpenAiCompatibleProvider {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         };
+        let saw_reasoning = !reasoning.trim().is_empty()
+            || val
+                .pointer("/usage/completion_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0;
+        let reasoning_exhausted = compute_reasoning_exhausted(
+            &text,
+            &tool_calls,
+            saw_reasoning,
+            finish_reason,
+            usage.output_tokens,
+            None,
+        );
         Ok(LlmResponse {
             text,
             tool_calls,
             usage,
+            reasoning_exhausted,
         })
     }
 
@@ -1717,7 +1858,8 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     self.name
                 ))
             })?;
-            return Self::parse_body_for_protocol(&body, proto);
+            return Self::parse_body_for_protocol(&body, proto)
+                .map(|r| finalize_response_with_request(r, request.max_tokens));
         }
     }
 
@@ -1796,7 +1938,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 {
                     cb(&parsed.text);
                 }
-                return Ok(parsed);
+                return Ok(finalize_response_with_request(parsed, request.max_tokens));
             }
 
             let final_res = match proto {
@@ -1917,7 +2059,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             };
 
             match final_res {
-                Ok(done) => return Ok(done),
+                Ok(done) => return Ok(finalize_response_with_request(done, request.max_tokens)),
                 Err(err)
                     if !emitted.load(Ordering::Relaxed)
                         && should_retry_stream_error(&err.to_string(), stream_attempt) =>
@@ -1964,6 +2106,7 @@ pub struct AnthropicProvider {
 #[derive(Default)]
 pub struct AnthropicStreamAccumulator {
     text: String,
+    saw_thinking: bool,
     blocks: BTreeMap<usize, (String, String, String)>,
     degenerated_slots: BTreeSet<usize>,
     usage: TokenUsage,
@@ -1999,7 +2142,13 @@ impl AnthropicStreamAccumulator {
             }
             Some("content_block_start") => {
                 let idx = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if val.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use") {
+                let cb_type = val.pointer("/content_block/type").and_then(Value::as_str);
+                if matches!(cb_type, Some("thinking" | "redacted_thinking")) {
+                    self.saw_thinking = true;
+                    if let Some(cb) = on_delta {
+                        cb("");
+                    }
+                } else if cb_type == Some("tool_use") {
                     let id = val
                         .pointer("/content_block/id")
                         .and_then(Value::as_str)
@@ -2011,6 +2160,9 @@ impl AnthropicStreamAccumulator {
                         .unwrap_or_default()
                         .to_string();
                     self.blocks.insert(idx, (id, name, String::new()));
+                    if let Some(cb) = on_delta {
+                        cb("");
+                    }
                 }
             }
             Some("content_block_delta") => {
@@ -2026,6 +2178,12 @@ impl AnthropicStreamAccumulator {
                             }
                         }
                     }
+                    Some("thinking_delta" | "signature_delta") => {
+                        self.saw_thinking = true;
+                        if let Some(cb) = on_delta {
+                            cb("");
+                        }
+                    }
                     Some("input_json_delta") => {
                         if !self.degenerated_slots.contains(&idx)
                             && let Some(piece) =
@@ -2036,6 +2194,9 @@ impl AnthropicStreamAccumulator {
                             if has_degenerate_tool_arg_tail(&entry.2) {
                                 self.degenerated_slots.insert(idx);
                                 self.saw_finish = true;
+                            }
+                            if let Some(cb) = on_delta {
+                                cb("");
                             }
                         }
                     }
@@ -2086,7 +2247,7 @@ impl AnthropicStreamAccumulator {
     pub fn finish(self) -> LlmResponse {
         let stop_reason = self.stop_reason;
         let degenerated = self.degenerated_slots;
-        let tool_calls = self
+        let tool_calls: Vec<ToolCall> = self
             .blocks
             .into_iter()
             .filter(|(_, (_, name, _))| !name.is_empty())
@@ -2100,10 +2261,19 @@ impl AnthropicStreamAccumulator {
                 },
             })
             .collect();
+        let reasoning_exhausted = compute_reasoning_exhausted(
+            &self.text,
+            &tool_calls,
+            self.saw_thinking,
+            stop_reason.as_deref(),
+            self.usage.output_tokens,
+            None,
+        );
         LlmResponse {
             text: self.text,
             tool_calls,
             usage: self.usage,
+            reasoning_exhausted,
         }
     }
 
@@ -2267,8 +2437,13 @@ impl AnthropicProvider {
             .ok_or_else(|| AgentError::Provider(format!("missing content blocks: {val}")))?;
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut saw_thinking = false;
+        let stop_reason = val.get("stop_reason").and_then(Value::as_str);
         for b in blocks {
             match b.get("type").and_then(Value::as_str) {
+                Some("thinking" | "redacted_thinking") => {
+                    saw_thinking = true;
+                }
                 Some("text") => {
                     if let Some(t) = b.get("text").and_then(Value::as_str) {
                         text_parts.push(t.to_string());
@@ -2307,10 +2482,20 @@ impl AnthropicProvider {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         };
+        let text = text_parts.join("\n");
+        let reasoning_exhausted = compute_reasoning_exhausted(
+            &text,
+            &tool_calls,
+            saw_thinking,
+            stop_reason,
+            usage.output_tokens,
+            None,
+        );
         Ok(LlmResponse {
-            text: text_parts.join("\n"),
+            text,
             tool_calls,
             usage,
+            reasoning_exhausted,
         })
     }
 }
@@ -2351,7 +2536,7 @@ impl LlmProvider for AnthropicProvider {
                 self.name
             ))
         })?;
-        Self::parse_response(&body)
+        Self::parse_response(&body).map(|r| finalize_response_with_request(r, request.max_tokens))
     }
 
     async fn complete_streaming(
@@ -2431,7 +2616,7 @@ impl LlmProvider for AnthropicProvider {
             };
 
             match final_res {
-                Ok(done) => return Ok(done),
+                Ok(done) => return Ok(finalize_response_with_request(done, request.max_tokens)),
                 Err(err)
                     if !emitted.load(Ordering::Relaxed)
                         && should_retry_stream_error(&err.to_string(), stream_attempt) =>
@@ -2476,6 +2661,8 @@ pub struct GeminiProvider {
 #[derive(Default)]
 pub struct GeminiStreamAccumulator {
     text: String,
+    saw_thought: bool,
+    finish_reason: Option<String>,
     tool_calls: Vec<ToolCall>,
     usage: TokenUsage,
     saw_finish: bool,
@@ -2508,23 +2695,34 @@ impl GeminiStreamAccumulator {
         let thoughts_tok = val
             .pointer("/usageMetadata/thoughtsTokenCount")
             .and_then(Value::as_u64);
+        if thoughts_tok.unwrap_or(0) > 0 {
+            self.saw_thought = true;
+        }
         if candidates_tok.is_some() || thoughts_tok.is_some() {
             self.usage.output_tokens = candidates_tok
                 .unwrap_or(0)
                 .saturating_add(thoughts_tok.unwrap_or(0));
         }
-        if val
+        if let Some(fr) = val
             .pointer("/candidates/0/finishReason")
-            .is_some_and(|v| !v.is_null())
+            .filter(|v| !v.is_null())
         {
             self.saw_finish = true;
+            if let Some(s) = fr.as_str().filter(|s| !s.is_empty()) {
+                self.finish_reason = Some(s.to_string());
+            }
         }
         if let Some(parts) = val
             .pointer("/candidates/0/content/parts")
             .and_then(Value::as_array)
         {
+            let mut non_text_progress = false;
             for part in parts {
                 let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                if is_thought {
+                    self.saw_thought = true;
+                    non_text_progress = true;
+                }
                 if !is_thought
                     && let Some(piece) = part.get("text").and_then(Value::as_str)
                     && !piece.is_empty()
@@ -2535,6 +2733,7 @@ impl GeminiStreamAccumulator {
                     }
                 }
                 if let Some(fc) = part.get("functionCall") {
+                    non_text_progress = true;
                     let name = fc
                         .get("name")
                         .and_then(Value::as_str)
@@ -2565,6 +2764,9 @@ impl GeminiStreamAccumulator {
                     }
                 }
             }
+            if non_text_progress && let Some(cb) = on_delta {
+                cb("");
+            }
         }
     }
 
@@ -2584,10 +2786,19 @@ impl GeminiStreamAccumulator {
     }
 
     pub fn finish(self) -> LlmResponse {
+        let reasoning_exhausted = compute_reasoning_exhausted(
+            &self.text,
+            &self.tool_calls,
+            self.saw_thought,
+            self.finish_reason.as_deref(),
+            self.usage.output_tokens,
+            None,
+        );
         LlmResponse {
             text: self.text,
             tool_calls: self.tool_calls,
             usage: self.usage,
+            reasoning_exhausted,
         }
     }
 
@@ -2732,8 +2943,19 @@ impl GeminiProvider {
             })?;
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
+        let finish_reason = val
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str);
+        let mut saw_thought = val
+            .pointer("/usageMetadata/thoughtsTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0;
         for (idx, part) in parts.iter().enumerate() {
             let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+            if is_thought {
+                saw_thought = true;
+            }
             if !is_thought && let Some(t) = part.get("text").and_then(Value::as_str) {
                 text_parts.push(t.to_string());
             }
@@ -2782,10 +3004,20 @@ impl GeminiProvider {
                         .unwrap_or(0),
                 ),
         };
+        let text = text_parts.join("\n");
+        let reasoning_exhausted = compute_reasoning_exhausted(
+            &text,
+            &tool_calls,
+            saw_thought,
+            finish_reason,
+            usage.output_tokens,
+            None,
+        );
         Ok(LlmResponse {
-            text: text_parts.join("\n"),
+            text,
             tool_calls,
             usage,
+            reasoning_exhausted,
         })
     }
 }
@@ -2830,7 +3062,7 @@ impl LlmProvider for GeminiProvider {
                 self.name
             ))
         })?;
-        Self::parse_response(&body)
+        Self::parse_response(&body).map(|r| finalize_response_with_request(r, request.max_tokens))
     }
 
     async fn complete_streaming(
@@ -2916,7 +3148,7 @@ impl LlmProvider for GeminiProvider {
             };
 
             match final_res {
-                Ok(done) => return Ok(done),
+                Ok(done) => return Ok(finalize_response_with_request(done, request.max_tokens)),
                 Err(err)
                     if !emitted.load(Ordering::Relaxed)
                         && should_retry_stream_error(&err.to_string(), stream_attempt) =>

@@ -242,6 +242,18 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
             focus_targets.first().cloned(),
             format!("linked to asset program '{program_id}'"),
         ),
+        Event::FocusTargetsUpdated {
+            focus_targets,
+            reason,
+        } => (
+            String::new(),
+            focus_targets.first().cloned(),
+            if focus_targets.is_empty() {
+                format!("cleared focus targets: {reason}")
+            } else {
+                format!("focus targets -> [{}]: {reason}", focus_targets.join(", "))
+            },
+        ),
         Event::TargetsUpdated {
             add,
             remove_keys,

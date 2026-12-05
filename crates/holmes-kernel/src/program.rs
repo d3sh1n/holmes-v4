@@ -126,6 +126,37 @@ pub struct AssetProgramOverview {
 }
 
 impl AssetProgram {
+    /// Normalize legacy mis-typed target entries (such as `Organization { name: "*.lorealchina.com" }`)
+    /// via `TargetSpec::normalize_user_input()` and deduplicate `WebOrigin` vs `HostPort(80/443)` via
+    /// `upsert_target_deduping_origin` so `self.targets` keys are always canonical (`#100` Item 5).
+    /// Returns `true` if `self.targets` or `self.discovered_assets` changed.
+    pub fn normalize_targets_in_place(&mut self) -> bool {
+        let mut canonical_targets = BTreeMap::new();
+        for raw_spec in self.targets.values() {
+            let norm = raw_spec
+                .clone()
+                .normalize_user_input()
+                .normalize_for_replay();
+            crate::model::upsert_target_deduping_origin(&mut canonical_targets, norm);
+        }
+        let mut changed = canonical_targets != self.targets;
+        if changed {
+            self.targets = canonical_targets;
+        }
+        for asset in self.discovered_assets.values_mut() {
+            let norm_t = asset
+                .target
+                .clone()
+                .normalize_user_input()
+                .normalize_for_replay();
+            if norm_t != asset.target {
+                asset.target = norm_t;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn build_overview(
         &self,
         child_cases: &[&CaseOverview],
@@ -553,7 +584,9 @@ impl AssetProgramStore {
 
         let dest = dir.join("program.json");
         let tmp = Self::next_tmp_path(&dir, "program.json");
-        let bytes = serde_json::to_vec_pretty(program)?;
+        let mut normalized_copy = program.clone();
+        normalized_copy.normalize_targets_in_place();
+        let bytes = serde_json::to_vec_pretty(&normalized_copy)?;
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -579,7 +612,7 @@ impl AssetProgramStore {
         self.save_unlocked(program)
     }
 
-    fn load_unlocked(&self, program_id: &str) -> Result<AssetProgram> {
+    fn load_unlocked_with_dirty(&self, program_id: &str) -> Result<(AssetProgram, bool)> {
         let path = self.json_path(program_id)?;
         if !path.exists() {
             return Err(Error::NotInitialized);
@@ -591,7 +624,12 @@ impl AssetProgramStore {
         prog.osint_allowed_hosts
             .retain(|h| validate_osint_hosts(std::slice::from_ref(h)).is_ok());
         prog.osint_allowed_hosts.truncate(128);
-        Ok(prog)
+        let targets_normalized = prog.normalize_targets_in_place();
+        Ok((prog, targets_normalized))
+    }
+
+    fn load_unlocked(&self, program_id: &str) -> Result<AssetProgram> {
+        self.load_unlocked_with_dirty(program_id).map(|(p, _)| p)
     }
 
     pub fn load(&self, program_id: &str) -> Result<AssetProgram> {
@@ -1003,12 +1041,17 @@ impl AssetProgramStore {
         lock.lock_exclusive()?;
         let now = unix_millis();
         let mut changed = false;
-        let mut prog = match self.load_unlocked(program_id) {
-            Ok(existing) => existing,
+        let mut prog = match self.load_unlocked_with_dirty(program_id) {
+            Ok((existing, normalized_dirty)) => {
+                if normalized_dirty {
+                    changed = true;
+                }
+                existing
+            }
             Err(Error::NotInitialized) => {
                 let (_, derived_name) = derive_program_seed_from_case(state);
                 changed = true;
-                AssetProgram {
+                let mut fresh = AssetProgram {
                     id: program_id.to_string(),
                     name: derived_name,
                     description: String::new(),
@@ -1030,7 +1073,9 @@ impl AssetProgramStore {
                     primitives: BTreeMap::new(),
                     dead_ends: BTreeMap::new(),
                     source_cases: BTreeSet::new(),
-                }
+                };
+                fresh.normalize_targets_in_place();
+                fresh
             }
             Err(other) => return Err(other),
         };
@@ -1048,30 +1093,34 @@ impl AssetProgramStore {
                 })
             })
         };
-        for (k, t) in &state.targets {
-            let has_equiv = prog.targets.contains_key(k)
-                || crate::model::canonical_origin_dedup_key(t).is_some_and(|dk| {
+        for (raw_k, raw_t) in &state.targets {
+            let t = raw_t.clone().normalize_user_input().normalize_for_replay();
+            let k = t.canonical_key();
+            let has_equiv = prog.targets.contains_key(&k)
+                || crate::model::canonical_origin_dedup_key(&t).is_some_and(|dk| {
                     prog.targets.values().any(|ex| {
                         crate::model::canonical_origin_dedup_key(ex).as_deref() == Some(&dk)
                     })
                 });
+            let suppressed = prog.suppressed_target_keys.contains(raw_k)
+                || prog.suppressed_target_keys.contains(&k);
             if !has_equiv
-                && !prog.suppressed_target_keys.contains(k)
-                && !is_excluded_in_prog(t, &prog.targets)
+                && !suppressed
+                && !is_excluded_in_prog(&t, &prog.targets)
                 && prog.targets.len() < MAX_CASE_TARGETS
             {
-                crate::model::upsert_target_deduping_origin(&mut prog.targets, t.clone());
+                crate::model::upsert_target_deduping_origin(&mut prog.targets, t);
                 changed = true;
             } else if matches!(t, TargetSpec::WebOrigin { .. })
-                && let Some(dk) = crate::model::canonical_origin_dedup_key(t)
+                && let Some(dk) = crate::model::canonical_origin_dedup_key(&t)
                 && prog.targets.values().any(|ex| {
                     matches!(ex, TargetSpec::HostPort { .. })
                         && crate::model::canonical_origin_dedup_key(ex).as_deref() == Some(&dk)
                 })
-                && !prog.suppressed_target_keys.contains(k)
-                && !is_excluded_in_prog(t, &prog.targets)
+                && !suppressed
+                && !is_excluded_in_prog(&t, &prog.targets)
             {
-                crate::model::upsert_target_deduping_origin(&mut prog.targets, t.clone());
+                crate::model::upsert_target_deduping_origin(&mut prog.targets, t);
                 changed = true;
             }
         }
@@ -1082,6 +1131,7 @@ impl AssetProgramStore {
             match prog.discovered_assets.get(aid) {
                 None => {
                     let mut copy = asset.clone();
+                    copy.target = copy.target.normalize_user_input().normalize_for_replay();
                     let k = copy.target.canonical_key();
                     if prog.suppressed_target_keys.contains(&k)
                         && copy.status == AssetPromotionStatus::Promoted
@@ -1093,7 +1143,11 @@ impl AssetProgramStore {
                         && !is_excluded_in_prog(&copy.target, &prog.targets)
                         && prog.targets.len() < MAX_CASE_TARGETS
                     {
-                        prog.targets.insert(k, copy.target.clone());
+                        let (_, eff_t) = crate::model::upsert_target_deduping_origin(
+                            &mut prog.targets,
+                            copy.target.clone(),
+                        );
+                        copy.target = eff_t;
                     } else if copy.status == AssetPromotionStatus::Rejected {
                         prog.rejected_asset_ids.insert(aid.clone());
                         prog.suppressed_target_keys.insert(k.clone());
@@ -1113,25 +1167,34 @@ impl AssetProgramStore {
                     {
                         continue;
                     }
-                    let k = asset.target.canonical_key();
-                    if asset.status == AssetPromotionStatus::Promoted
+                    let mut norm_asset = asset.clone();
+                    norm_asset.target = norm_asset
+                        .target
+                        .normalize_user_input()
+                        .normalize_for_replay();
+                    let k = norm_asset.target.canonical_key();
+                    if norm_asset.status == AssetPromotionStatus::Promoted
                         && prog.suppressed_target_keys.contains(&k)
                     {
                         continue;
                     }
-                    prog.discovered_assets.insert(aid.clone(), asset.clone());
-                    if asset.status == AssetPromotionStatus::Promoted
-                        && !is_excluded_in_prog(&asset.target, &prog.targets)
+                    if norm_asset.status == AssetPromotionStatus::Promoted
+                        && !is_excluded_in_prog(&norm_asset.target, &prog.targets)
                         && prog.targets.len() < MAX_CASE_TARGETS
                     {
-                        prog.targets.insert(k, asset.target.clone());
-                    } else if asset.status == AssetPromotionStatus::Rejected {
+                        let (_, eff_t) = crate::model::upsert_target_deduping_origin(
+                            &mut prog.targets,
+                            norm_asset.target.clone(),
+                        );
+                        norm_asset.target = eff_t;
+                    } else if norm_asset.status == AssetPromotionStatus::Rejected {
                         prog.rejected_asset_ids.insert(aid.clone());
                         prog.suppressed_target_keys.insert(k.clone());
                         if prog.targets.len() > 1 {
                             prog.targets.remove(&k);
                         }
                     }
+                    prog.discovered_assets.insert(aid.clone(), norm_asset);
                     changed = true;
                 }
                 _ => {}

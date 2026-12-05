@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::cognition::{
     CognitionNote, DeadEnd, Gap, GapStatus, Goal, Hypothesis, HypothesisStatus,
@@ -31,9 +32,9 @@ use crate::model::{
     MAX_RISK_COVERAGE_ENTRIES, OriginFaultSignature, RiskActionClass, RiskCoverageEntry,
     RiskCoverageOutcome, RiskTier, SandboxMode, SeverityCandidate, TargetSpec, VerificationOutcome,
     VerificationSpec, canonical_origin_dedup_key, endpoint_path_template,
-    extract_single_finding_origin, is_non_concrete_origin_target, is_static_asset_path,
-    is_valid_http_approval_pattern, normalize_web_origin_url, upsert_target_deduping_origin,
-    validate_root_cause_key,
+    extract_single_finding_origin, host_matches_domain_rule, is_non_concrete_origin_target,
+    is_static_asset_path, is_valid_http_approval_pattern, normalize_web_origin_url,
+    upsert_target_deduping_origin, validate_root_cause_key,
 };
 use crate::{
     Error, MAX_CASE_FINDINGS, MAX_CASE_TARGETS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure,
@@ -124,6 +125,10 @@ pub struct CaseState {
     /// Actor IDs that directly executed or consumed external web intelligence (`#94` Item 1).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub intel_tainted_actors: BTreeSet<String>,
+    /// Operator-approved action patterns explicitly granted AFTER external web intelligence
+    /// was ingested on this Case (`#100` Item 1).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub post_intel_approved_patterns: BTreeSet<String>,
     /// Artifacts produced by in-scope target measurement (folded at `ExecutionRecorded`).
     #[serde(default, skip_serializing)]
     pub target_measured_artifacts: BTreeSet<String>,
@@ -212,6 +217,7 @@ impl Default for CaseState {
             has_ingested_external_intel: false,
             intel_tainted_intents: BTreeSet::new(),
             intel_tainted_actors: BTreeSet::new(),
+            post_intel_approved_patterns: BTreeSet::new(),
             target_measured_artifacts: BTreeSet::new(),
             allowed_intel_fetch_urls: BTreeSet::new(),
             derived_intel_fetch_urls: BTreeSet::new(),
@@ -304,6 +310,7 @@ impl CaseState {
                 && matches!(
                     entry.event,
                     Event::CaseReopened { .. }
+                        | Event::FocusTargetsUpdated { .. }
                         | Event::TargetsUpdated { .. }
                         | Event::AssetDecisionRecorded { .. }
                         | Event::PolicyUpdated { .. }
@@ -408,6 +415,44 @@ impl CaseState {
                 }
             }
 
+            Event::FocusTargetsUpdated {
+                focus_targets,
+                reason,
+            } => {
+                ensure(
+                    matches!(entry.actor, ActorRole::Operator | ActorRole::Lead),
+                    "only Operator or Lead may update Case focus_targets",
+                )?;
+                if !is_replay {
+                    ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
+                    ensure(
+                        focus_targets.len() <= MAX_CASE_TARGETS,
+                        "focus_targets exceeds 256 limit",
+                    )?;
+                }
+                let mut cleaned = Vec::new();
+                let mut seen_lc = BTreeSet::new();
+                for raw_ft in focus_targets {
+                    let ft = raw_ft.trim();
+                    if ft.is_empty() {
+                        continue;
+                    }
+                    if !is_replay {
+                        ensure(valid_text(ft, 512), "focus_targets entry is invalid")?;
+                        ensure(
+                            self.is_focus_target_within_scope(ft),
+                            format!(
+                                "focus target '{ft}' is outside authorized Case Scope (set_focus_targets can only narrow within existing Case targets)"
+                            ),
+                        )?;
+                    }
+                    if seen_lc.insert(ft.to_ascii_lowercase()) {
+                        cleaned.push(ft.to_string());
+                    }
+                }
+                self.focus_targets = cleaned;
+            }
+
             Event::TargetsUpdated {
                 add,
                 remove_keys,
@@ -417,48 +462,10 @@ impl CaseState {
                     entry.actor == ActorRole::Operator,
                     "only Operator may modify Case target scope",
                 )?;
-                ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
-                ensure(
-                    !add.is_empty() || !remove_keys.is_empty(),
-                    "targets_updated must add or remove at least one target",
-                )?;
-                let mut next = self.targets.clone();
-                let is_program_sync = reason.starts_with("[ProgramSync]");
-                for key in remove_keys {
-                    next.remove(key);
-                    self.suppressed_target_keys.insert(key.clone());
-                    // Also normalize legacy bracketed IPv6 HostPort keys (`[::1]:8080` -> `::1:8080`, `#74.3`).
-                    let norm_key = if let Some(rest) = key.strip_prefix('[')
-                        && let Some((ipv6, after)) = rest.split_once(']')
-                    {
-                        format!("{}{}", ipv6.to_ascii_lowercase(), after)
-                    } else {
-                        key.trim().to_ascii_lowercase()
-                    };
-                    if norm_key != *key {
-                        next.remove(&norm_key);
-                        self.suppressed_target_keys.insert(norm_key);
-                    }
-                }
-                for raw_target in add {
-                    let target = if is_replay {
-                        raw_target.normalize_for_replay()
-                    } else {
-                        raw_target.validate()?;
-                        raw_target.clone()
-                    };
-                    let raw_key = target.canonical_key();
-                    let (eff_key, _) = upsert_target_deduping_origin(&mut next, target);
-                    if !is_program_sync {
-                        self.suppressed_target_keys.remove(&raw_key);
-                        self.suppressed_target_keys.remove(&eff_key);
-                    }
-                }
-                ensure(
-                    (is_replay || !next.is_empty()) && next.len() <= MAX_CASE_TARGETS,
-                    "Case must keep between 1 and 256 targets",
-                )?;
+                let (next, next_suppressed) =
+                    self.compute_targets_update(add, remove_keys, reason, is_replay)?;
                 self.targets = next;
+                self.suppressed_target_keys = next_suppressed;
             }
 
             Event::AssetDiscovered { asset } => {
@@ -585,11 +592,26 @@ impl CaseState {
                     "only Operator may update BoundaryPolicy",
                 )?;
                 ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
+                let prev_approved = self.policy.approved_patterns.clone();
                 if is_replay {
                     self.policy = policy.normalize_for_replay();
                 } else {
                     policy.validate()?;
                     self.policy = policy.clone();
+                }
+                self.post_intel_approved_patterns
+                    .retain(|p| self.policy.approved_patterns.contains(p));
+                if self.has_ingested_external_intel {
+                    for p in self.policy.approved_patterns.difference(&prev_approved) {
+                        if !self.post_intel_approved_patterns.contains(p)
+                            && self.post_intel_approved_patterns.len() >= 256
+                            && let Some(evict) =
+                                self.post_intel_approved_patterns.iter().next().cloned()
+                        {
+                            self.post_intel_approved_patterns.remove(&evict);
+                        }
+                        self.post_intel_approved_patterns.insert(p.clone());
+                    }
                 }
             }
 
@@ -766,8 +788,19 @@ impl CaseState {
                                 self.policy.approved_patterns.iter().next().cloned()
                         {
                             self.policy.approved_patterns.remove(&evict);
+                            self.post_intel_approved_patterns.remove(&evict);
                         }
                         self.policy.approved_patterns.insert(pattern.clone());
+                        if self.has_ingested_external_intel {
+                            if !self.post_intel_approved_patterns.contains(pattern)
+                                && self.post_intel_approved_patterns.len() >= 256
+                                && let Some(evict) =
+                                    self.post_intel_approved_patterns.iter().next().cloned()
+                            {
+                                self.post_intel_approved_patterns.remove(&evict);
+                            }
+                            self.post_intel_approved_patterns.insert(pattern.clone());
+                        }
                     } else if !is_replay {
                         return Err(Error::Denied(
                             "approved pattern must be '<METHOD> http(s)://host[:port]/path[*]'"
@@ -2703,17 +2736,316 @@ impl CaseState {
                 .any(|target| target.matches_network(host, port))
     }
 
-    /// Effective Risk Gate #1 tier with the `#90` intel-ingestion fallback: after external
+    /// Pure helper computing `(next_targets, next_suppressed_target_keys)` for `TargetsUpdated`
+    /// so `CaseStore::update_targets` / `update_targets_latest` can short-circuit idempotent
+    /// `[ProgramSync]` / duplicate updates without appending redundant ledger events (`#100` Item 5).
+    pub(crate) fn compute_targets_update(
+        &self,
+        add: &[TargetSpec],
+        remove_keys: &[String],
+        reason: &str,
+        is_replay: bool,
+    ) -> Result<(BTreeMap<String, TargetSpec>, BTreeSet<String>)> {
+        ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
+        ensure(
+            !add.is_empty() || !remove_keys.is_empty(),
+            "targets_updated must add or remove at least one target",
+        )?;
+        let mut next = self.targets.clone();
+        let mut next_suppressed = self.suppressed_target_keys.clone();
+        let is_program_sync = reason.starts_with("[ProgramSync]");
+        for key in remove_keys {
+            next.remove(key);
+            next_suppressed.insert(key.clone());
+            // Also normalize legacy bracketed IPv6 HostPort keys (`[::1]:8080` -> `::1:8080`, `#74.3`).
+            let norm_key = if let Some(rest) = key.strip_prefix('[')
+                && let Some((ipv6, after)) = rest.split_once(']')
+            {
+                format!("{}{}", ipv6.to_ascii_lowercase(), after)
+            } else {
+                key.trim().to_ascii_lowercase()
+            };
+            if norm_key != *key {
+                next.remove(&norm_key);
+                next_suppressed.insert(norm_key);
+            }
+        }
+        for raw_target in add {
+            let target = if is_replay {
+                raw_target.normalize_for_replay()
+            } else {
+                let norm = raw_target.clone().normalize_user_input();
+                norm.validate()?;
+                norm
+            };
+            let raw_key = target.canonical_key();
+            let (eff_key, _) = upsert_target_deduping_origin(&mut next, target);
+            if !is_program_sync {
+                next_suppressed.remove(&raw_key);
+                next_suppressed.remove(&eff_key);
+            }
+        }
+        ensure(
+            (is_replay || !next.is_empty()) && next.len() <= MAX_CASE_TARGETS,
+            "Case must keep between 1 and 256 targets",
+        )?;
+        Ok((next, next_suppressed))
+    }
+
+    /// True when `raw_focus` narrows or selects within already-authorized `CaseState.targets`
+    /// (`#100` Item 5: `set_focus_targets` can NEVER expand Case Scope).
+    pub fn is_focus_target_within_scope(&self, raw_focus: &str) -> bool {
+        let ft = raw_focus.trim();
+        if ft.is_empty() {
+            return false;
+        }
+        if self.targets.iter().any(|(k, t)| {
+            k.eq_ignore_ascii_case(ft)
+                || t.display_label().eq_ignore_ascii_case(ft)
+                || match t {
+                    TargetSpec::Organization { id, name, .. } => {
+                        id.eq_ignore_ascii_case(ft) || name.eq_ignore_ascii_case(ft)
+                    }
+                    TargetSpec::RepoPath { id, .. }
+                    | TargetSpec::BinaryFile { id, .. }
+                    | TargetSpec::ContainerLab { id, .. } => id.eq_ignore_ascii_case(ft),
+                    _ => false,
+                }
+        }) {
+            return true;
+        }
+        let stripped = ft
+            .strip_prefix("domain:")
+            .or_else(|| ft.strip_prefix("web:"))
+            .or_else(|| ft.strip_prefix("host:"))
+            .unwrap_or(ft)
+            .trim();
+        if let Some(suffix) = stripped.to_ascii_lowercase().strip_prefix("*.") {
+            if suffix.is_empty() {
+                return false;
+            }
+            return self.targets.values().any(|t| match t {
+                TargetSpec::DomainWildcard {
+                    pattern,
+                    exclude_hosts,
+                    ..
+                } => {
+                    host_matches_domain_rule(suffix, pattern)
+                        && !exclude_hosts
+                            .iter()
+                            .any(|ex| host_matches_domain_rule(suffix, ex))
+                }
+                _ => false,
+            });
+        }
+        if let Some((host, explicit_port, default_port)) = parse_focus_network_endpoint(stripped) {
+            return self.is_network_in_scope(&host, explicit_port.or(default_port));
+        }
+        false
+    }
+
+    /// True when `candidate_target` matches at least one entry in `self.focus_targets`
+    /// (or when `self.focus_targets` is empty).
+    pub fn matches_focus_targets(&self, candidate_target: &str) -> bool {
+        if self.focus_targets.is_empty() {
+            return true;
+        }
+        let cand = candidate_target.trim().trim_end_matches('/');
+        if cand.is_empty() {
+            return false;
+        }
+        let cand_stripped = cand
+            .strip_prefix("domain:")
+            .or_else(|| cand.strip_prefix("web:"))
+            .or_else(|| cand.strip_prefix("host:"))
+            .unwrap_or(cand)
+            .trim()
+            .trim_end_matches('/');
+        let cand_endpoint = parse_focus_network_endpoint(cand_stripped);
+
+        for raw_ft in &self.focus_targets {
+            let ft = raw_ft.trim().trim_end_matches('/');
+            if ft.is_empty() {
+                continue;
+            }
+            if ft.eq_ignore_ascii_case(cand) || ft.eq_ignore_ascii_case(cand_stripped) {
+                return true;
+            }
+            let ft_stripped = ft
+                .strip_prefix("domain:")
+                .or_else(|| ft.strip_prefix("web:"))
+                .or_else(|| ft.strip_prefix("host:"))
+                .unwrap_or(ft)
+                .trim()
+                .trim_end_matches('/');
+            if ft_stripped.eq_ignore_ascii_case(cand_stripped) {
+                return true;
+            }
+            let ft_lc = ft_stripped.to_ascii_lowercase();
+            if ft_lc.starts_with("*.") {
+                if let Some(cand_suffix) = cand_stripped.to_ascii_lowercase().strip_prefix("*.") {
+                    if host_matches_domain_rule(cand_suffix, &ft_lc) {
+                        return true;
+                    }
+                } else if let Some((ref ch, _, _)) = cand_endpoint
+                    && host_matches_domain_rule(ch, &ft_lc)
+                {
+                    return true;
+                }
+                continue;
+            }
+            if let (Some((fh, f_exp_port, _)), Some((ch, c_exp_port, _))) = (
+                parse_focus_network_endpoint(ft_stripped),
+                cand_endpoint.as_ref(),
+            ) && &fh == ch
+                && match (f_exp_port, *c_exp_port) {
+                    (Some(fp), Some(cp)) => fp == cp,
+                    _ => true,
+                }
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when `spec` belongs to `self.focus_targets` (used by `ProgramSync` so focused Cases
+    /// do not auto-import unfocused sibling targets from their parent `AssetProgram`).
+    pub fn is_target_spec_in_focus(&self, spec: &TargetSpec) -> bool {
+        if self.focus_targets.is_empty() {
+            return true;
+        }
+        self.matches_focus_targets(&spec.canonical_key())
+            || self.matches_focus_targets(&spec.display_label())
+            || spec
+                .primary_host()
+                .is_some_and(|h| self.matches_focus_targets(&h))
+    }
+
+    /// True when `self.focus_targets` is non-empty AND `intent` carries a concrete target
+    /// (`host` / `origin` / specific asset) that falls outside `self.focus_targets` (`#100` Item 5).
+    pub fn is_intent_out_of_focus(&self, intent: &Intent) -> bool {
+        if self.focus_targets.is_empty() {
+            return false;
+        }
+        let Some(raw_t) = intent
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.matches_focus_targets(raw_t) {
+            return false;
+        }
+        let lc = raw_t.to_ascii_lowercase();
+        if lc == "*" || lc.starts_with("org:") {
+            return false;
+        }
+        let stripped_wc = lc.strip_prefix("domain:").unwrap_or(&lc);
+        if stripped_wc.starts_with("*.") {
+            // A broad parent wildcard (e.g. `*.example.com`) that covers at least one focus target
+            // is non-concrete rather than an out-of-focus sibling; an unrelated wildcard (`*.other.com`)
+            // is out-of-focus.
+            let covers_any_focus = self.focus_targets.iter().any(|ft| {
+                let ft_s = ft
+                    .trim()
+                    .strip_prefix("domain:")
+                    .or_else(|| ft.trim().strip_prefix("web:"))
+                    .or_else(|| ft.trim().strip_prefix("host:"))
+                    .unwrap_or(ft.trim());
+                if let Some(sub) = ft_s.to_ascii_lowercase().strip_prefix("*.") {
+                    host_matches_domain_rule(sub, stripped_wc)
+                } else if let Some((fh, _, _)) = parse_focus_network_endpoint(ft_s) {
+                    host_matches_domain_rule(&fh, stripped_wc)
+                } else {
+                    false
+                }
+            });
+            return !covers_any_focus;
+        }
+        true
+    }
+
+    /// True when `intent` explicitly targets one of `self.focus_targets`.
+    pub fn is_intent_in_primary_focus(&self, intent: &Intent) -> bool {
+        if self.focus_targets.is_empty() {
+            return true;
+        }
+        intent
+            .target
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && self.matches_focus_targets(t))
+    }
+
+    /// Effective Risk Gate #1 tier with the `#90` / `#100` intel-ingestion fallback: after external
     /// intel has been read on this Case, mutating requests and credential use need Operator
-    /// approval again unless the Operator accepted that risk explicitly.
+    /// approval again unless the Operator accepted that risk explicitly OR approved a matching
+    /// pattern AFTER external intel was ingested (`post_intel_approved_patterns`).
     pub fn evaluate_risk(&self, class: RiskActionClass, pattern_key: Option<&str>) -> RiskTier {
         let tier = self.policy.evaluate_risk(class, pattern_key);
         if self.policy.ignore_risk_approvals {
             return tier;
         }
+        let post_intel_pattern_approved = pattern_key.is_some_and(|key| {
+            BoundaryPolicy::matches_pattern_set(&self.post_intel_approved_patterns, key)
+        });
         if tier == RiskTier::Auto
             && self.has_ingested_external_intel
             && !self.policy.web_intel.allow_auto_write_after_intel
+            && !post_intel_pattern_approved
+            && matches!(
+                class,
+                RiskActionClass::NetworkWrite | RiskActionClass::CredentialUse
+            )
+        {
+            RiskTier::Approve
+        } else {
+            tier
+        }
+    }
+
+    /// True when `(actor_id, intent_id)` has directly ingested or been tainted by external web intel
+    /// (`#94` Item 1 / `#100` Item 1), falling back to `has_ingested_external_intel` ONLY for pre-`#94`
+    /// ledgers where both taint sets are empty.
+    pub fn is_actor_or_intent_intel_tainted(
+        &self,
+        actor_id: &str,
+        intent_id: Option<&str>,
+    ) -> bool {
+        self.is_context_intel_tainted(actor_id, intent_id)
+    }
+
+    /// Scoped Risk Gate #1 evaluation (`#100` Item 1):
+    /// - `Operator` or `ignore_risk_approvals` -> `self.policy.evaluate_risk(class, pattern_key)`
+    /// - Untainted `(actor_id, intent_id)` -> `self.policy.evaluate_risk(class, pattern_key)` directly
+    ///   (parallel Workers on untainted intents suffer zero collateral damage!)
+    /// - Tainted `(actor_id, intent_id)` -> applies `#90` `NetworkWrite | CredentialUse` fallback ONLY
+    ///   when `!allow_auto_write_after_intel` AND `pattern_key` does NOT match `post_intel_approved_patterns`!
+    pub fn evaluate_risk_for(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        intent_id: Option<&str>,
+        class: RiskActionClass,
+        pattern_key: Option<&str>,
+    ) -> RiskTier {
+        let tier = self.policy.evaluate_risk(class, pattern_key);
+        if actor == ActorRole::Operator || self.policy.ignore_risk_approvals {
+            return tier;
+        }
+        let tainted = self.is_actor_or_intent_intel_tainted(actor_id, intent_id);
+        if !tainted {
+            return tier;
+        }
+        let post_intel_pattern_approved = pattern_key.is_some_and(|k| {
+            BoundaryPolicy::matches_pattern_set(&self.post_intel_approved_patterns, k)
+        });
+        if tier == RiskTier::Auto
+            && !self.policy.web_intel.allow_auto_write_after_intel
+            && !post_intel_pattern_approved
             && matches!(
                 class,
                 RiskActionClass::NetworkWrite | RiskActionClass::CredentialUse
@@ -3410,6 +3742,7 @@ impl CaseState {
                 | IntentStatus::Pruned
                 | IntentStatus::Merged => false,
             })
+            .filter(|intent| !self.is_intent_out_of_focus(intent))
             .filter(|intent| self.is_intent_dag_ready(intent))
             .filter(|intent| match &intent.affinity {
                 IntentAffinity::Stateless => true,
@@ -3418,14 +3751,17 @@ impl CaseState {
             .collect();
 
         candidates.sort_by(|a, b| {
+            let focus_a = self.is_intent_in_primary_focus(a);
+            let focus_b = self.is_intent_in_primary_focus(b);
             let sticky_a =
                 matches!(&a.affinity, IntentAffinity::Sticky { worker_id: w } if w == worker_id);
             let sticky_b =
                 matches!(&b.affinity, IntentAffinity::Sticky { worker_id: w } if w == worker_id);
             let score_a = self.intent_search_score(a);
             let score_b = self.intent_search_score(b);
-            sticky_b
-                .cmp(&sticky_a)
+            focus_b
+                .cmp(&focus_a)
+                .then_with(|| sticky_b.cmp(&sticky_a))
                 .then_with(|| score_b.cmp(&score_a))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -3454,6 +3790,65 @@ impl CaseState {
             .map(|d| d.fingerprint.clone())
             .collect()
     }
+}
+
+fn parse_focus_network_endpoint(raw: &str) -> Option<(String, Option<u16>, Option<u16>)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.starts_with("*.") {
+        return None;
+    }
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && let Ok(parsed) = Url::parse(trimmed)
+        && let Some(h) = parsed.host_str()
+    {
+        let host_lc = h
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host_lc.is_empty() {
+            return None;
+        }
+        return Some((host_lc, parsed.port(), parsed.port_or_known_default()));
+    }
+    let host_part = trimmed.split('/').next().unwrap_or(trimmed);
+    if let Some(rest) = host_part.strip_prefix('[')
+        && let Some((ipv6, after)) = rest.split_once(']')
+    {
+        let exp_port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p > 0);
+        if after.is_empty() || exp_port.is_some() {
+            return Some((ipv6.to_ascii_lowercase(), exp_port, exp_port));
+        }
+        return None;
+    }
+    if host_part.parse::<std::net::IpAddr>().is_ok() {
+        return Some((host_part.to_ascii_lowercase(), None, None));
+    }
+    if let Some((h, p_str)) = host_part.rsplit_once(':')
+        && !h.contains(':')
+        && !h.is_empty()
+        && let Ok(p) = p_str.parse::<u16>()
+        && p > 0
+    {
+        return Some((
+            h.trim_end_matches('.').to_ascii_lowercase(),
+            Some(p),
+            Some(p),
+        ));
+    }
+    if !host_part.contains(':')
+        && !host_part.contains('*')
+        && (host_part.contains('.') || host_part.eq_ignore_ascii_case("localhost"))
+    {
+        return Some((
+            host_part.trim_end_matches('.').to_ascii_lowercase(),
+            None,
+            None,
+        ));
+    }
+    None
 }
 
 fn clip_utf8_state(s: &str, max_bytes: usize) -> String {

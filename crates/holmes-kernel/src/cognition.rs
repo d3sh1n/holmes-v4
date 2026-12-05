@@ -456,7 +456,10 @@ impl Intent {
         ensure(valid_text(&self.title, 256), "intent title is invalid")?;
         ensure(
             valid_text(&self.description, MAX_TEXT_BYTES),
-            "intent description is invalid",
+            format!(
+                "intent description is invalid (must be non-empty and <= {MAX_TEXT_BYTES} bytes; got {} bytes)",
+                self.description.len()
+            ),
         )?;
         for dep in &self.depends_on_intent_ids {
             ensure(

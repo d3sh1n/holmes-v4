@@ -2685,7 +2685,7 @@ pub fn count_post_batch_artifact_reads_from_trace_lines<'a>(
 pub fn count_tool_calls(case_dir: &Path) -> u64 {
     crate::engine::read_merged_case_trace_lines(case_dir)
         .iter()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .flat_map(|l| crate::engine::parse_trace_json_line_lossless(l))
         .filter(|v| v["kind"] == "tool_exec")
         .count() as u64
 }
@@ -2698,7 +2698,7 @@ pub fn compute_b0_efficiency_metrics(
     let lines = crate::engine::read_merged_case_trace_lines(case_dir);
     let tool_calls = lines
         .iter()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .flat_map(|l| crate::engine::parse_trace_json_line_lossless(l))
         .filter(|v| v["kind"] == "tool_exec")
         .count() as u64;
     let (http_batch_calls, post_batch_artifact_reads) =

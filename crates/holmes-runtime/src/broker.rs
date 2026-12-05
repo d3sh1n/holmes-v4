@@ -474,6 +474,7 @@ impl RuntimeBroker {
             exec_id,
             actor,
             actor_id,
+            None,
             RiskActionClass::OsintQuery,
             target,
             args_preview,
@@ -850,6 +851,35 @@ impl RuntimeBroker {
             exec_id,
             actor,
             actor_id,
+            None,
+            action_class,
+            target,
+            pattern_key,
+            summary,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enforce_external_risk_gate_with_intent(
+        &self,
+        state: &CaseState,
+        exec_id: &str,
+        actor: ActorRole,
+        actor_id: &str,
+        intent_id: Option<&str>,
+        action_class: RiskActionClass,
+        target: Option<String>,
+        pattern_key: &str,
+        summary: &str,
+    ) -> Result<()> {
+        self.enforce_risk_gate(
+            state,
+            exec_id,
+            actor,
+            actor_id,
+            intent_id,
             action_class,
             target,
             pattern_key,
@@ -866,13 +896,14 @@ impl RuntimeBroker {
         exec_id: &str,
         actor: ActorRole,
         actor_id: &str,
+        intent_id: Option<&str>,
         action_class: RiskActionClass,
         target: Option<String>,
         pattern_key: &str,
         summary: &str,
         verifier_bypass_allowed: bool,
     ) -> Result<()> {
-        match state.evaluate_risk(action_class, Some(pattern_key)) {
+        match state.evaluate_risk_for(actor, actor_id, intent_id, action_class, Some(pattern_key)) {
             RiskTier::Auto => Ok(()),
             RiskTier::Deny => Err(RuntimeError::Denied(format!(
                 "action [{action_class:?}] '{summary}' is denied by BoundaryPolicy"
@@ -892,6 +923,7 @@ impl RuntimeBroker {
                     actor_id: actor_id.to_string(),
                     action_class,
                     target,
+                    pattern_key: pattern_key.to_string(),
                     summary: summary.to_string(),
                     details_artifact_hash: None,
                     requested_at_ms: now_ms(),
@@ -1036,7 +1068,8 @@ impl RuntimeBroker {
                     &state,
                     &exec_id,
                     actor,
-                    actor_id,
+                    taint_subject_id,
+                    req.intent_id.as_deref(),
                     effective_action_class,
                     req.target.clone(),
                     &args_preview,
@@ -1424,6 +1457,7 @@ impl RuntimeBroker {
                 &exec_id,
                 actor,
                 actor_id,
+                req.intent_id.as_deref(),
                 action_class,
                 Some(host.clone()),
                 &pattern_key,
@@ -1980,6 +2014,7 @@ impl RuntimeBroker {
                             &exec_id,
                             actor,
                             actor_id,
+                            req.intent_id.as_deref(),
                             next_action_class,
                             Some(next_host.clone()),
                             &hop_pattern_key,
@@ -2475,7 +2510,13 @@ impl RuntimeBroker {
                 }
             }
             let pattern_key = format!("{method_upper} {}", parsed.as_str());
-            match state.evaluate_risk(class, Some(&pattern_key)) {
+            match state.evaluate_risk_for(
+                actor,
+                actor_id,
+                item.intent_id.as_deref(),
+                class,
+                Some(&pattern_key),
+            ) {
                 RiskTier::Auto => {}
                 RiskTier::Deny => {
                     let reason = format!(
@@ -3507,6 +3548,7 @@ impl RuntimeBroker {
                     &exec_id,
                     actor,
                     actor_id,
+                    intent_id.as_deref(),
                     spec.enforced_action_class,
                     target.clone(),
                     &args_preview,
@@ -5705,6 +5747,7 @@ impl RuntimeBroker {
             &exec_id,
             actor,
             actor_id,
+            None,
             RiskActionClass::NetworkRead,
             Some(host.clone()),
             &pattern_key,
@@ -6724,47 +6767,58 @@ async fn build_slot_request_headers(
 }
 
 pub(crate) fn detect_binary_response(headers: &BTreeMap<String, String>, bytes: &[u8]) -> bool {
-    if let Some((_, ct)) = headers
+    if bytes.is_empty() {
+        return false;
+    }
+    let ct_lower = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-    {
-        let lower = ct.to_ascii_lowercase();
-        let media = lower.split(';').next().unwrap_or(&lower).trim();
-        if (media.starts_with("image/") && !media.contains("svg"))
-            || media.starts_with("audio/")
-            || media.starts_with("video/")
-            || media.starts_with("font/")
-            || lower.contains("application/pdf")
-            || lower.contains("application/zip")
-            || lower.contains("application/gzip")
-            || lower.contains("application/x-gzip")
-            || lower.contains("application/wasm")
-            || lower.contains("application/x-elf")
-            || lower.contains("application/x-mach-binary")
-        {
-            return true;
-        }
-        if media.starts_with("text/")
-            || lower.contains("json")
-            || lower.contains("xml")
-            || lower.contains("javascript")
-            || lower.contains("html")
-            || lower.contains("svg")
-        {
-            return false;
-        }
-    }
-    // #94 Item 8: Byte-content-first UTF-8 check for `application/octet-stream` and missing/unknown
-    // `Content-Type` so Nginx-served `/.env`, `/think`, `/.git/HEAD`, etc. preserve cleartext.
+        .map(|(_, ct)| ct.to_ascii_lowercase())
+        .unwrap_or_default();
+    let media = ct_lower.split(';').next().unwrap_or(&ct_lower).trim();
+
     let raw_sample = &bytes[..bytes.len().min(8192)];
+    let has_binary_magic = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || (bytes.starts_with(b"BM") && media.starts_with("image/"))
+        || bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
+        || bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(&[0x1F, 0x8B])
+        || bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+        || bytes.starts_with(b"\x00asm")
+        || bytes.starts_with(b"\x7FELF")
+        || (bytes.len() >= 4
+            && matches!(
+                &bytes[..4],
+                [0xFE, 0xED, 0xFA, 0xCE]
+                    | [0xFE, 0xED, 0xFA, 0xCF]
+                    | [0xCE, 0xFA, 0xED, 0xFE]
+                    | [0xCF, 0xFA, 0xED, 0xFE]
+                    | [0xCA, 0xFE, 0xBA, 0xBE]
+            ))
+        || bytes.starts_with(b"SQLite format 3\0")
+        || bytes.starts_with(b"wOFF")
+        || bytes.starts_with(b"wOF2")
+        || bytes.starts_with(b"OTTO")
+        || raw_sample.contains(&0);
+
+    if has_binary_magic {
+        return true;
+    }
+
+    // #100 Item 3: Magic-bytes-first printable UTF-8 check BEFORE trusting `Content-Type`, so
+    // SSRF / error / misconfigured responses served as `image/jpeg`, `application/pdf`, or
+    // `application/octet-stream` preserve full cleartext!
     let sample = raw_sample
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(raw_sample);
     if sample.is_empty() {
         return false;
-    }
-    if sample.contains(&0) {
-        return true;
     }
     let valid_utf8 = match std::str::from_utf8(sample) {
         Ok(_) => true,
@@ -6779,7 +6833,19 @@ pub(crate) fn detect_binary_response(headers: &BTreeMap<String, String>, bytes: 
             .iter()
             .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
             .count();
-        return ctrl_bytes > sample.len() / 50;
+        if ctrl_bytes <= sample.len() / 50 {
+            return false;
+        }
+    }
+
+    if media.starts_with("text/")
+        || ct_lower.contains("json")
+        || ct_lower.contains("xml")
+        || ct_lower.contains("javascript")
+        || ct_lower.contains("html")
+        || ct_lower.contains("svg")
+    {
+        return false;
     }
     true
 }
@@ -8919,7 +8985,11 @@ impl RuntimeBroker {
         anchors
     }
 
-    fn summarize_wire_artifact_for_judge(&self, hash: &str) -> Option<serde_json::Value> {
+    fn summarize_wire_artifact_for_judge(
+        &self,
+        hash: &str,
+        needles: &[String],
+    ) -> Option<serde_json::Value> {
         let st = self.store.read_arc().ok()?;
         let meta = st.artifacts.get(hash)?;
         let mt = meta.media_type.as_str();
@@ -8970,7 +9040,7 @@ impl RuntimeBroker {
                     "response": {
                         "status": val.pointer("/response/status"),
                         "headers": val.pointer("/response/headers"),
-                        "body": val.pointer("/response/body").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 3000)),
+                        "body": val.pointer("/response/body").and_then(|v| v.as_str()).map(|s| slice_evidence_body_with_needles(s, 1600, needles)),
                     }
                 }))
             }
@@ -8978,7 +9048,7 @@ impl RuntimeBroker {
                 "artifact_hash": hash,
                 "media_type": mt,
                 "url": val.get("url"),
-                "rendered_dom": val.get("rendered_dom").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 3000)),
+                "rendered_dom": val.get("rendered_dom").and_then(|v| v.as_str()).map(|s| slice_evidence_body_with_needles(s, 1600, needles)),
             })),
             "application/vnd.holmes.shell+json" => Some(serde_json::json!({
                 "artifact_hash": hash,
@@ -8986,14 +9056,14 @@ impl RuntimeBroker {
                 "command": val.get("command"),
                 "args": val.get("args"),
                 "exit_code": val.get("exit_code"),
-                "stdout": val.get("stdout").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 2400)),
+                "stdout": val.get("stdout").and_then(|v| v.as_str()).map(|s| slice_evidence_body_with_needles(s, 1600, needles)),
                 "stderr": val.get("stderr").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 1000)),
             })),
             _ => None,
         }
     }
 
-    /// Assemble the strictly narrative-blind [`BlindJudgePacket`] (`#88`).
+    /// Assemble the strictly narrative-blind [`BlindJudgePacket`] (`#88` / `#100` Item 2).
     ///
     /// Note: intentionally NEVER reads `finding.title`, `finding.summary`, `finding.impact`,
     /// `finding.remediation`, or `instance.symptom`.
@@ -9006,6 +9076,7 @@ impl RuntimeBroker {
         tier1_summary: &str,
         raw_report: &serde_json::Value,
     ) -> BlindJudgePacket {
+        let needles = extract_verification_needles(target_spec);
         let spec_kind = match target_spec {
             VerificationSpec::HttpReplay { .. } => "http_replay",
             VerificationSpec::HttpSequence { .. } => "http_sequence",
@@ -9021,7 +9092,7 @@ impl RuntimeBroker {
         if let Some(step_arr) = raw_report.get("step_artifacts").and_then(|v| v.as_array()) {
             for h in step_arr.iter().filter_map(|v| v.as_str()) {
                 if seen_hashes.insert(h.to_string())
-                    && let Some(ev) = self.summarize_wire_artifact_for_judge(h)
+                    && let Some(ev) = self.summarize_wire_artifact_for_judge(h, &needles)
                 {
                     tier1_wire_evidence.push(ev);
                 }
@@ -9030,28 +9101,38 @@ impl RuntimeBroker {
         if let Some(h) = raw_report.get("artifact").and_then(|v| v.as_str())
             && !h.is_empty()
             && seen_hashes.insert(h.to_string())
-            && let Some(ev) = self.summarize_wire_artifact_for_judge(h)
+            && let Some(ev) = self.summarize_wire_artifact_for_judge(h, &needles)
         {
             tier1_wire_evidence.push(ev);
         }
 
+        // #100 Item 2: Unconditionally populate up to 4 deduplicated supporting wire artifacts
+        // regardless of `tier1_passed` so multi-endpoint evidence (e.g. `/quiz/search` PII
+        // alongside a `/quiz/sources` `HttpReplay`) is ALWAYS visible to the Blind Judge while
+        // plain-text Worker notes remain strictly excluded!
         let mut original_wire_artifacts = Vec::new();
-        if !tier1_passed {
-            let source_hashes: Vec<&String> =
-                match instance_id.and_then(|iid| finding.instances.iter().find(|i| i.id == iid)) {
-                    Some(inst) => inst.artifact_hashes.iter().collect(),
-                    None => finding.artifact_hashes.iter().collect(),
-                };
-            for h in source_hashes {
-                if original_wire_artifacts.len() >= 4 {
-                    break;
+        let mut source_hashes: Vec<&String> = Vec::new();
+        if let Some(inst) =
+            instance_id.and_then(|iid| finding.instances.iter().find(|i| i.id == iid))
+        {
+            source_hashes.extend(inst.artifact_hashes.iter());
+            for fh in &finding.artifact_hashes {
+                if !inst.artifact_hashes.contains(fh) {
+                    source_hashes.push(fh);
                 }
-                if seen_hashes.contains(h.as_str()) {
-                    continue;
-                }
-                if let Some(ev) = self.summarize_wire_artifact_for_judge(h) {
-                    original_wire_artifacts.push(ev);
-                }
+            }
+        } else {
+            source_hashes.extend(finding.artifact_hashes.iter());
+        }
+        for h in source_hashes {
+            if original_wire_artifacts.len() >= 4 {
+                break;
+            }
+            if !seen_hashes.insert(h.clone()) {
+                continue;
+            }
+            if let Some(ev) = self.summarize_wire_artifact_for_judge(h, &needles) {
+                original_wire_artifacts.push(ev);
             }
         }
 
@@ -9509,4 +9590,191 @@ pub(crate) fn write_ephemeral_mv3_header_extension(
         serde_json::to_vec_pretty(&rules)?,
     )?;
     Ok(ext_dir)
+}
+
+pub(crate) fn extract_verification_needles(target_spec: &VerificationSpec) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_clean = |opt: Option<&str>| {
+        if let Some(s) = opt.map(str::trim).filter(|s| !s.is_empty())
+            && !out.iter().any(|existing: &String| existing == s)
+        {
+            out.push(s.to_string());
+        }
+    };
+    match target_spec {
+        VerificationSpec::HttpReplay {
+            expect_body_contains,
+            expect_header_contains,
+            ..
+        } => {
+            push_clean(expect_body_contains.as_deref());
+            push_clean(expect_header_contains.as_deref());
+        }
+        VerificationSpec::HttpSequence { steps } => {
+            for step in steps {
+                push_clean(step.expect_body_contains.as_deref());
+                push_clean(step.expect_header_contains.as_deref());
+            }
+        }
+        VerificationSpec::CommandPoC {
+            expect_stdout_contains,
+            expect_stderr_contains,
+            ..
+        } => {
+            push_clean(expect_stdout_contains.as_deref());
+            push_clean(expect_stderr_contains.as_deref());
+        }
+        VerificationSpec::BrowserCheck {
+            expect_dom_or_cookie,
+            expect_cookie_contains,
+            expect_dialog_contains,
+            ..
+        } => {
+            push_clean(Some(expect_dom_or_cookie.as_str()));
+            push_clean(expect_cookie_contains.as_deref());
+            push_clean(expect_dialog_contains.as_deref());
+        }
+        VerificationSpec::CrashTrace {
+            expected_signal_or_sanitizer,
+            ..
+        } => {
+            push_clean(Some(expected_signal_or_sanitizer.as_str()));
+        }
+        VerificationSpec::StaticCodeProof { .. } => {}
+    }
+    out
+}
+
+fn floor_utf8_boundary(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn ceil_utf8_boundary(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos < s.len() && !s.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos
+}
+
+fn find_needle_past_offset(
+    haystack: &str,
+    needle: &str,
+    min_offset: usize,
+) -> Option<(usize, usize)> {
+    if needle.is_empty() || min_offset >= haystack.len() {
+        return None;
+    }
+    let start_pos = ceil_utf8_boundary(haystack, min_offset);
+    if start_pos >= haystack.len() {
+        return None;
+    }
+    let sub = &haystack[start_pos..];
+    if let Some(rel) = sub.find(needle) {
+        let abs = start_pos + rel;
+        return Some((abs, abs + needle.len()));
+    }
+    // Case-insensitive fallback with exact byte-offset mapping back to `haystack`.
+    if needle.is_ascii() {
+        let n_bytes = needle.as_bytes();
+        let h_bytes = sub.as_bytes();
+        if n_bytes.len() <= h_bytes.len() {
+            for i in 0..=(h_bytes.len() - n_bytes.len()) {
+                if h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+                    && sub.is_char_boundary(i)
+                    && sub.is_char_boundary(i + n_bytes.len())
+                {
+                    let abs = start_pos + i;
+                    return Some((abs, abs + n_bytes.len()));
+                }
+            }
+        }
+        return None;
+    }
+    let needle_lc = needle.to_lowercase();
+    let mut lc_buf = String::with_capacity(sub.len());
+    let mut lc_to_orig: Vec<(usize, usize)> = Vec::new();
+    for (orig_rel, ch) in sub.char_indices() {
+        let orig_end = orig_rel + ch.len_utf8();
+        for lc_ch in ch.to_lowercase() {
+            let lc_len = lc_ch.len_utf8();
+            lc_buf.push(lc_ch);
+            for _ in 0..lc_len {
+                lc_to_orig.push((orig_rel, orig_end));
+            }
+        }
+    }
+    if let Some(lc_pos) = lc_buf.find(&needle_lc) {
+        let lc_end = lc_pos + needle_lc.len();
+        if lc_end > 0
+            && let (Some(&(orig_s, _)), Some(&(_, orig_e))) =
+                (lc_to_orig.get(lc_pos), lc_to_orig.get(lc_end - 1))
+        {
+            return Some((start_pos + orig_s, start_pos + orig_e));
+        }
+    }
+    None
+}
+
+/// Needle-centered UTF-8 evidence body slicer for the Tier-2 Blind Judge (`#100` Item 2):
+/// - Bodies `<= 3600` bytes are returned verbatim.
+/// - Larger bodies keep the head prefix (`max_head` UTF-8 safe bytes, default `1600`) AND up to
+///   `3` `±900B` match windows for assertion needles occurring past byte `1400` (or a `800B`
+///   `[TAIL]` window when no needle matches past `1400`).
+pub(crate) fn slice_evidence_body_with_needles(
+    s: &str,
+    max_head: usize,
+    needles: &[String],
+) -> String {
+    let total_len = s.len();
+    if total_len <= 3600 {
+        return s.to_string();
+    }
+    let head_end = floor_utf8_boundary(s, max_head);
+    let mut out = String::with_capacity(max_head + 6000);
+    out.push_str(&s[..head_end]);
+
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for needle in needles {
+        if windows.len() >= 3 {
+            break;
+        }
+        let n = needle.trim();
+        if n.is_empty() {
+            continue;
+        }
+        if let Some((m_start, m_end)) = find_needle_past_offset(s, n, 1400) {
+            let win_start = floor_utf8_boundary(s, m_start.saturating_sub(900));
+            let win_end = ceil_utf8_boundary(s, (m_end + 900).min(total_len));
+            if windows
+                .iter()
+                .any(|&(es, ee)| win_start >= es && win_end <= ee)
+            {
+                continue;
+            }
+            windows.push((win_start, win_end));
+        }
+    }
+
+    if !windows.is_empty() {
+        for (win_start, win_end) in windows {
+            out.push_str(&format!(
+                "\n\n--- [MATCH WINDOW @ byte offset {win_start}..{win_end} of {total_len}] ---\n{}",
+                &s[win_start..win_end]
+            ));
+        }
+    } else {
+        let tail_start = floor_utf8_boundary(s, total_len.saturating_sub(800)).max(head_end);
+        if tail_start < total_len {
+            out.push_str(&format!(
+                "\n\n--- [TAIL @ byte offset {tail_start}..{total_len} of {total_len}] ---\n{}",
+                &s[tail_start..]
+            ));
+        }
+    }
+    out
 }

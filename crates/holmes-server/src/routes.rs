@@ -2123,10 +2123,7 @@ pub fn is_policy_denial_trace(v: &Value) -> bool {
 }
 
 impl PersistedTraceStats {
-    fn absorb_line(&mut self, line: &str) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
+    fn absorb_value(&mut self, v: &Value) {
         let kind = v["kind"].as_str().unwrap_or_default();
         let actor_id = v["actor_id"].as_str().unwrap_or("unknown").to_string();
         match kind {
@@ -2154,7 +2151,7 @@ impl PersistedTraceStats {
             "tool_exec" => {
                 self.tool_calls += 1;
                 if v["is_error"].as_bool().unwrap_or(false) {
-                    if is_policy_denial_trace(&v) {
+                    if is_policy_denial_trace(v) {
                         self.policy_denials += 1;
                     } else {
                         self.tool_errors += 1;
@@ -2165,6 +2162,12 @@ impl PersistedTraceStats {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn absorb_line(&mut self, line: &str) {
+        for v in holmes_agent::parse_trace_json_line_lossless(line) {
+            self.absorb_value(&v);
         }
     }
 }
@@ -2201,7 +2204,7 @@ fn read_tail_json_lines(
     }
     let mut out = Vec::new();
     for line in lines_iter.filter(|l| !l.trim().is_empty()) {
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
+        for v in holmes_agent::parse_trace_json_line_lossless(line) {
             out.push(v);
         }
     }

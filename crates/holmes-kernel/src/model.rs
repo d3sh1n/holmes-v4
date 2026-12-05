@@ -1999,6 +1999,18 @@ impl BoundaryPolicy {
             .any(|rule| host_matches_domain_rule(&host_lc, rule))
     }
 
+    /// True when `pattern_key` matches any operator-approved pattern in `self.approved_patterns`.
+    pub fn matches_approved_pattern(&self, pattern_key: &str) -> bool {
+        Self::matches_pattern_set(&self.approved_patterns, pattern_key)
+    }
+
+    /// True when `pattern_key` matches any wildcard pattern in `patterns`.
+    pub fn matches_pattern_set(patterns: &BTreeSet<String>, pattern_key: &str) -> bool {
+        patterns
+            .iter()
+            .any(|pattern| wildcard_matches(pattern, pattern_key))
+    }
+
     /// Resolve effective risk tier for an action class and optional pattern key
     /// (e.g. `POST https://app.test/api/orders`).
     pub fn evaluate_risk(&self, class: RiskActionClass, pattern_key: Option<&str>) -> RiskTier {
@@ -2017,10 +2029,7 @@ impl BoundaryPolicy {
         });
         if base == RiskTier::Approve
             && let Some(key) = pattern_key
-            && self
-                .approved_patterns
-                .iter()
-                .any(|pattern| wildcard_matches(pattern, key))
+            && self.matches_approved_pattern(key)
         {
             return RiskTier::Auto;
         }
@@ -2029,7 +2038,7 @@ impl BoundaryPolicy {
 }
 
 /// Simple `*` glob matching for operator-granted approval patterns.
-pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
+pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {
         return pattern == text;
@@ -2783,6 +2792,8 @@ pub struct ApprovalRequest {
     pub action_class: RiskActionClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pattern_key: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details_artifact_hash: Option<String>,
@@ -2792,6 +2803,21 @@ pub struct ApprovalRequest {
     pub resolved_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_note: Option<String>,
+}
+
+impl ApprovalRequest {
+    /// Canonical pattern key (`<METHOD> <URL>` or command preview) used for wildcard pattern
+    /// matching and live sibling auto-drain (`#100` Item 1). Falls back cleanly on historical
+    /// ledgers where `pattern_key` was omitted.
+    pub fn effective_pattern_key(&self) -> &str {
+        if !self.pattern_key.is_empty() {
+            return &self.pattern_key;
+        }
+        let s = self.summary.trim();
+        s.strip_prefix("verification replay ")
+            .or_else(|| s.strip_prefix("redirect hop "))
+            .unwrap_or(s)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

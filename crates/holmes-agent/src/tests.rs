@@ -54,6 +54,7 @@ impl LlmProvider for ScriptedProvider {
                 text: "Done.".into(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             },
         })
     }
@@ -208,6 +209,7 @@ async fn end_to_end_lead_tool_loop_crystallizes_tool_proposes_finding_and_auto_v
                     input_tokens: 100,
                     output_tokens: 20,
                 },
+                reasoning_exhausted: false,
             }),
             Box::new(|req| {
                 // Pull real artifact_hash returned by shell_exec in turn 1!
@@ -253,6 +255,7 @@ async fn end_to_end_lead_tool_loop_crystallizes_tool_proposes_finding_and_auto_v
                         input_tokens: 150,
                         output_tokens: 30,
                     },
+                    reasoning_exhausted: false,
                 }
             }),
             Box::new(|_| {
@@ -263,6 +266,7 @@ async fn end_to_end_lead_tool_loop_crystallizes_tool_proposes_finding_and_auto_v
                     input_tokens: 200,
                     output_tokens: 40,
                 },
+                reasoning_exhausted: false,
             }
             }),
         ],
@@ -375,6 +379,7 @@ async fn swarm_claims_seeded_intents_and_completes_with_scoped_lens() {
                     }),
                 }],
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }
         })],
     );
@@ -1019,6 +1024,7 @@ async fn tsec_benchmark_runner_enforces_concurrency_scope_vpn_check_and_submits_
                         input_tokens: 60,
                         output_tokens: 15,
                     },
+                    reasoning_exhausted: false,
                 });
             }
 
@@ -1061,6 +1067,7 @@ async fn tsec_benchmark_runner_enforces_concurrency_scope_vpn_check_and_submits_
                     input_tokens: 80,
                     output_tokens: 20,
                 },
+                reasoning_exhausted: false,
             })
         }
     }
@@ -1268,6 +1275,7 @@ async fn lead_recovers_after_turn_budget_exhaustion_and_llm_error_with_multi_fla
                         input_tokens: 10,
                         output_tokens: 5,
                     },
+                    reasoning_exhausted: false,
                 }),
                 1 => Err(AgentError::Provider(
                     "simulated transient upstream error".into(),
@@ -1283,6 +1291,7 @@ async fn lead_recovers_after_turn_budget_exhaustion_and_llm_error_with_multi_fla
                         input_tokens: 15,
                         output_tokens: 5,
                     },
+                    reasoning_exhausted: false,
                 }),
                 _ => Ok(LlmResponse {
                     text: String::new(),
@@ -1295,6 +1304,7 @@ async fn lead_recovers_after_turn_budget_exhaustion_and_llm_error_with_multi_fla
                         input_tokens: 20,
                         output_tokens: 5,
                     },
+                    reasoning_exhausted: false,
                 }),
             }
         }
@@ -1481,6 +1491,7 @@ async fn sliding_compaction_shared_recon_shell_wrap_and_trace_jsonl_work_end_to_
                     input_tokens: 120,
                     output_tokens: 25,
                 },
+                reasoning_exhausted: false,
             }
         })],
     );
@@ -1919,6 +1930,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
                         }),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
             // Simulate reasoning-exhausted empty response -> Lead must retry without corrupting history!
@@ -1928,6 +1940,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
                     text: String::new(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
             Box::new(move |req| {
@@ -1941,6 +1954,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
                     text: "Recovered after empty turn.".into(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
         ],
@@ -1964,6 +1978,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
                 text: "retry succeeded".into(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             })
         }
     }
@@ -2162,6 +2177,7 @@ async fn tsec_retry_adaptive_timeout_rerun_collision_and_large_chat_clipping() {
                 arguments: json!({ "flag": "flag{rerun_ok}" }),
             }],
             usage: TokenUsage::default(),
+            reasoning_exhausted: false,
         })],
     );
     let mut cfg = TsecRunnerConfig::new(
@@ -2545,6 +2561,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
                 text: "Initial coordinator triage complete; Swarm is probing.".into(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }),
             Box::new(|req| {
                 let last_user = req
@@ -2564,6 +2581,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
                     text: "Mapped `/api/v1/orders/1001` behind SSO; please add `user_a` and `user_b` in Auth Credential Vault.".into(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
         ],
@@ -2582,6 +2600,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
                 }),
             }],
             usage: TokenUsage::default(),
+            reasoning_exhausted: false,
         })],
     );
 
@@ -2803,6 +2822,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
                 arguments: json!({}),
             }],
             usage: TokenUsage::default(),
+            reasoning_exhausted: false,
         })],
     );
     let t2_called = Arc::new(AtomicUsize::new(0));
@@ -2815,6 +2835,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
                 text: "Tier-2 General finished deep exploitation cleanly.".into(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }
         })],
     );
@@ -3027,6 +3048,7 @@ async fn workspace_prefix_missing_read_strategist_noise_filter_and_mid_turn_chat
                     arguments: json!({}),
                 }],
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }),
             Box::new(move |req| {
                 let has_live = req.messages.iter().any(|m| {
@@ -3039,6 +3061,7 @@ async fn workspace_prefix_missing_read_strategist_noise_filter_and_mid_turn_chat
                     text: "Acknowledged mid-turn operator instruction.".into(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
         ],
@@ -3205,6 +3228,7 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
                     arguments: json!({}),
                 }],
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }),
             Box::new(|_| LlmResponse {
                 text: String::new(),
@@ -3214,6 +3238,7 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
                     arguments: json!({}),
                 }],
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }),
             Box::new(move |req| {
                 let has_notice = req.messages.iter().any(|m| {
@@ -3233,12 +3258,14 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
                         }),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
             Box::new(|_| LlmResponse {
                 text: "Done.".into(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }),
         ],
     );
@@ -3336,6 +3363,7 @@ async fn pause_queues_steering_and_resume_wakes_lead_immediately() {
                 text: "Resumed and executed queued operator directive.".into(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }
         })],
     );
@@ -3766,6 +3794,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
                     }),
                 }],
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }),
             // Mandatory Settlement Turn 1:
             Box::new(move |req| {
@@ -3838,6 +3867,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
                         },
                     ],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
             // Mandatory Settlement Turn 2: verify `shell_exec` was blocked, output checkpoint summary!
@@ -3860,6 +3890,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
                     text: "Audited /api/v1/debug (1 High finding saved); /api/v1/users JWT replay still pending.".into(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
         ],
@@ -5719,6 +5750,7 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
                         input_tokens: 1200,
                         output_tokens: 450,
                     },
+                    reasoning_exhausted: false,
                 }
             }),
             Box::new(|_| {
@@ -5729,6 +5761,7 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
                     input_tokens: 1400,
                     output_tokens: 120,
                 },
+                reasoning_exhausted: false,
             }
             }),
         ],
@@ -6122,6 +6155,7 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
                         input_tokens: 900,
                         output_tokens: 180,
                     },
+                    reasoning_exhausted: false,
                 }
             }),
             // Batch 2 (remaining 1 finding): polishes `f-unique-08` in 1 single fast-path turn!
@@ -6152,6 +6186,7 @@ async fn curator_vip_semaphore_bypass_pre_dedup_chunked_batches_and_fast_fallbac
                         input_tokens: 500,
                         output_tokens: 140,
                     },
+                    reasoning_exhausted: false,
                 }
             }),
         ],
@@ -6508,6 +6543,7 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
                     }),
                 }],
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             }
         })],
     );
@@ -6805,6 +6841,7 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
                         arguments: json!({ "method": "GET", "url": u1 }),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
             // Turn 2: the operator bans the endpoint while this very worker is mid-intent.
@@ -6826,6 +6863,7 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
                         arguments: json!({ "method": "GET", "url": u2 }),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
             // Turn 3 must never happen.
@@ -7915,6 +7953,7 @@ fn reply(text: &str) -> LlmResponse {
         text: text.into(),
         tool_calls: Vec::new(),
         usage: TokenUsage::default(),
+        reasoning_exhausted: false,
     }
 }
 
@@ -7927,6 +7966,7 @@ fn one_call(id: &str, name: &str, args: Value) -> LlmResponse {
             arguments: args,
         }],
         usage: TokenUsage::default(),
+        reasoning_exhausted: false,
     }
 }
 
@@ -9786,6 +9826,7 @@ async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_ab
                 text: "done".into(),
                 tool_calls: Vec::new(),
                 usage: crate::provider::TokenUsage::default(),
+                reasoning_exhausted: false,
             })
         }
     }
@@ -11368,12 +11409,14 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
                         }),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 });
             }
             Ok(LlmResponse {
                 text: "done".into(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             })
         }
     }
@@ -13499,6 +13542,7 @@ async fn issue_90_worker_prompt_carries_intel_discipline_only_when_enabled() {
                         }),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             })],
         );
@@ -15025,6 +15069,7 @@ async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_orig
                         arguments: json!({}),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }
             }),
             Box::new(move |_| {
@@ -15818,6 +15863,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                             .into(),
                         tool_calls: Vec::new(),
                         usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
                     });
                 }
                 if user_msg.contains("\"tier1_passed\": true") {
@@ -15826,6 +15872,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                             .into(),
                         tool_calls: Vec::new(),
                         usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
                     });
                 }
                 return Ok(LlmResponse {
@@ -15833,6 +15880,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                         .into(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 });
             }
 
@@ -15847,6 +15895,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                         text: "curated".into(),
                         tool_calls: Vec::new(),
                         usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
                     });
                 }
                 let call_no = self.curator_calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -15878,6 +15927,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                             }),
                         }],
                         usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
                     });
                 }
                 if user_msg.contains("f-needs-repair-live") {
@@ -15900,6 +15950,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                             }),
                         }],
                         usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
                     });
                 }
             }
@@ -15923,12 +15974,14 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                             }),
                         }],
                         usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
                     });
                 }
                 return Ok(LlmResponse {
                     text: "done".into(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 });
             }
 
@@ -15936,6 +15989,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                 text: "idle".into(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                reasoning_exhausted: false,
             })
         }
     }
@@ -16342,6 +16396,7 @@ async fn issue_83_agent_untrusted_preview_post_batch_reduction_trace_merge_and_p
                         }),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }),
                 // Turn 2: inspect `http_batch` tool result.
                 Box::new({
@@ -16393,6 +16448,7 @@ async fn issue_83_agent_untrusted_preview_post_batch_reduction_trace_merge_and_p
                                     }),
                                 }],
                                 usage: TokenUsage::default(),
+                                reasoning_exhausted: false,
                             };
                         }
                         // Without preview (`B0`), Worker must read every row's artifact via `fs_read`!
@@ -16411,6 +16467,7 @@ async fn issue_83_agent_untrusted_preview_post_batch_reduction_trace_merge_and_p
                             text: String::new(),
                             tool_calls: reads,
                             usage: TokenUsage::default(),
+                            reasoning_exhausted: false,
                         }
                     }
                 }),
@@ -16423,6 +16480,7 @@ async fn issue_83_agent_untrusted_preview_post_batch_reduction_trace_merge_and_p
                         arguments: json!({ "outcome": "completed", "summary": "done" }),
                     }],
                     usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
                 }),
             ],
         );
@@ -17292,6 +17350,7 @@ async fn issue_99_proactive_deferral_notice_stalled_cve_watchdog_and_lead_sitrep
                 text: "当前阶段进展：已完成主站入口测绘与 SSO 会话校验。".into(),
                 tool_calls: Vec::new(),
                 usage: crate::provider::TokenUsage::default(),
+                reasoning_exhausted: false,
             })
         }
     }
@@ -17346,5 +17405,782 @@ async fn issue_99_proactive_deferral_notice_stalled_cve_watchdog_and_lead_sitrep
     assert_eq!(
         cold_replayed.deferred_directions,
         final_st.deferred_directions
+    );
+}
+
+#[tokio::test]
+async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_streaming_curator_watchdog()
+ {
+    // 1. Parser contract across OpenAI, OpenCode `/responses`, Anthropic, and Gemini:
+    let oai_exhausted = crate::provider::OpenAiCompatibleProvider::parse_response(&json!({
+        "choices": [{
+            "finish_reason": "length",
+            "message": { "content": "", "reasoning_content": "deep internal chain of thought..." }
+        }],
+        "usage": { "prompt_tokens": 100, "completion_tokens": 16384 }
+    }))
+    .unwrap();
+    assert!(oai_exhausted.reasoning_exhausted);
+
+    let resp_exhausted = crate::provider::OpenAiCompatibleProvider::parse_responses_body(&json!({
+        "status": "incomplete",
+        "incomplete_details": { "reason": "max_output_tokens" },
+        "output": [{ "type": "reasoning", "summary": [] }],
+        "usage": { "input_tokens": 50, "output_tokens": 16384 }
+    }))
+    .unwrap();
+    assert!(resp_exhausted.reasoning_exhausted);
+
+    let anth_exhausted = crate::provider::AnthropicProvider::parse_response(&json!({
+        "stop_reason": "max_tokens",
+        "content": [{ "type": "thinking", "thinking": "thinking..." }],
+        "usage": { "input_tokens": 50, "output_tokens": 16384 }
+    }))
+    .unwrap();
+    assert!(anth_exhausted.reasoning_exhausted);
+
+    let gem_exhausted = crate::provider::GeminiProvider::parse_response(&json!({
+        "candidates": [{
+            "finishReason": "MAX_TOKENS",
+            "content": { "parts": [{ "thought": true, "text": "thinking..." }] }
+        }],
+        "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 0, "thoughtsTokenCount": 8192 }
+    }))
+    .unwrap();
+    assert!(gem_exhausted.reasoning_exhausted);
+
+    // 2. Worker normal loop + settlement loop `reasoning_exhausted` empty-turn recovery:
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-100-empty-retry");
+    let store = CaseStore::new(&case_dir);
+    let pol = BoundaryPolicy {
+        max_concurrent_workers: 1,
+        ..Default::default()
+    };
+    store
+        .open_case(
+            "case-100-empty-retry",
+            "Worker & settlement reasoning_exhausted recovery",
+            vec![TargetSpec::HostPort {
+                host: "app.example.test".into(),
+                port: Some(443),
+                protocol: Some("https".into()),
+            }],
+            pol,
+        )
+        .unwrap();
+
+    // Seed two intents: `int-normal` (completes in normal loop after empty turn 1) and
+    // `int-settle` (hits max_worker_turns_per_intent=1, then recovers from empty settlement turn 1!).
+    let seed_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET /leak",
+            br#"{"request":{"method":"GET","url":"https://app.example.test/leak"},"response":{"status":200,"body":"secret=1"}}"#,
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            holmes_kernel::Intent {
+                id: "int-normal".into(),
+                title: "Normal empty-turn recovery test".into(),
+                description: "Test worker_max_tokens doubling on reasoning_exhausted".into(),
+                kind: IntentKind::Explore,
+                priority: 500,
+                status: IntentStatus::Open,
+                ..holmes_kernel::Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            holmes_kernel::Intent {
+                id: "int-settle".into(),
+                title: "Settlement empty-turn recovery test".into(),
+                description: "Test settlement 16384 -> 24576 retry on reasoning_exhausted".into(),
+                kind: IntentKind::Explore,
+                priority: 400,
+                status: IntentStatus::Open,
+                ..holmes_kernel::Intent::default()
+            },
+        )
+        .unwrap();
+
+    struct RecoveryMockProvider {
+        normal_calls: std::sync::Mutex<Vec<Option<u32>>>,
+        settle_calls: std::sync::Mutex<Vec<Option<u32>>>,
+        art_hash: String,
+    }
+    #[async_trait::async_trait]
+    impl crate::provider::LlmProvider for RecoveryMockProvider {
+        fn provider_name(&self) -> &str {
+            "recovery-mock"
+        }
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            let prompt_all = req
+                .messages
+                .iter()
+                .map(|m| match m {
+                    LlmMessage::User { content } => content.as_str(),
+                    _ => "",
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let in_settlement = prompt_all.contains("[MANDATORY SETTLEMENT PHASE");
+            if in_settlement {
+                let mut g = self.settle_calls.lock().unwrap();
+                g.push(req.max_tokens);
+                if g.len() == 1 {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage {
+                            input_tokens: 100,
+                            output_tokens: 16384,
+                        },
+                        reasoning_exhausted: true,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc-complete-settle".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "intent_id": "int-settle",
+                            "outcome": "completed",
+                            "summary": "Settlement completed cleanly after 24576 retry",
+                            "artifact_hashes": [self.art_hash]
+                        }),
+                    }],
+                    usage: TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 64,
+                    },
+                    reasoning_exhausted: false,
+                });
+            }
+            if prompt_all.contains("Execute intent `int-normal`") {
+                let mut g = self.normal_calls.lock().unwrap();
+                g.push(req.max_tokens);
+                if g.len() == 1 {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage {
+                            input_tokens: 100,
+                            output_tokens: 16384,
+                        },
+                        reasoning_exhausted: true,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc-complete-normal".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "intent_id": "int-normal",
+                            "outcome": "completed",
+                            "summary": "Completed after reasoning_exhausted retry",
+                            "artifact_hashes": [self.art_hash]
+                        }),
+                    }],
+                    usage: TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 80,
+                    },
+                    reasoning_exhausted: false,
+                });
+            }
+            if prompt_all.contains("Execute intent `int-settle`") {
+                // Burn the 1 probe turn with a read call so Mandatory Settlement triggers!
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc-probe-1".into(),
+                        name: "fs_list".into(),
+                        arguments: json!({}),
+                    }],
+                    usage: TokenUsage {
+                        input_tokens: 80,
+                        output_tokens: 40,
+                    },
+                    reasoning_exhausted: false,
+                });
+            }
+            Ok(LlmResponse {
+                text: "done".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(256);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let mock = Arc::new(RecoveryMockProvider {
+        normal_calls: std::sync::Mutex::new(Vec::new()),
+        settle_calls: std::sync::Mutex::new(Vec::new()),
+        art_hash: seed_art.hash.clone(),
+    });
+    let prov_dyn: Arc<dyn crate::provider::LlmProvider> = mock.clone();
+    let mut cfg = MissionConfig::with_single_provider(prov_dyn, "glm-5.4");
+    cfg.enable_swarm = true;
+    cfg.enable_strategist = false;
+    cfg.max_worker_turns_per_intent = 1;
+    cfg.auto_verify_findings = false;
+
+    let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+    let wait_dl = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let st = store.read_arc().unwrap();
+        let norm_done = st
+            .intents
+            .get("int-normal")
+            .is_some_and(|i| i.status == IntentStatus::Completed);
+        let settle_done = st
+            .intents
+            .get("int-settle")
+            .is_some_and(|i| i.status == IntentStatus::Completed);
+        if norm_done && settle_done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_dl,
+            "timed out waiting for normal + settlement empty-turn recovery"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+
+    assert_eq!(
+        *mock.normal_calls.lock().unwrap(),
+        vec![Some(16384), Some(32768)],
+        "Worker normal loop must bump max_tokens 16384 -> 32768 on reasoning_exhausted retry"
+    );
+    assert_eq!(
+        *mock.settle_calls.lock().unwrap(),
+        vec![Some(16384), Some(24576)],
+        "Worker settlement loop must start at 16384 and bump to 24576 on reasoning_exhausted retry"
+    );
+
+    // 3. Streaming Curator Idle-Chunk Watchdog: active streaming chunks across multiple ticks
+    //    exceeding a single idle window NEVER get cut early!
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_kernel::Finding {
+                id: "f-cur-stream-100".into(),
+                title: "Draft title".into(),
+                class: holmes_kernel::FindingClass::CloudInfraMisconfig,
+                severity_candidate: holmes_kernel::SeverityCandidate::Low,
+                cwe: None,
+                target: "https://app.example.test/leak".into(),
+                summary: "Draft summary".into(),
+                impact: "Draft impact".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [seed_art.hash.clone()].into(),
+                verification: holmes_kernel::VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: "https://app.example.test/leak".into(),
+                    headers: Default::default(),
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("secret=1".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: Default::default(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: holmes_kernel::FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 1,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
+                base_severity_candidate: None,
+            },
+        )
+        .unwrap();
+
+    struct SlowActiveStreamingCurator;
+    #[async_trait::async_trait]
+    impl crate::provider::LlmProvider for SlowActiveStreamingCurator {
+        fn provider_name(&self) -> &str {
+            "slow-streaming-curator"
+        }
+        async fn complete(&self, _req: ChatRequest) -> crate::Result<LlmResponse> {
+            panic!("Curator must use complete_streaming, not blocking complete()!");
+        }
+        async fn complete_streaming(
+            &self,
+            _req: ChatRequest,
+            on_delta: Option<crate::provider::DeltaCallback>,
+        ) -> crate::Result<LlmResponse> {
+            // Single idle budget is 140ms, total streaming duration is 6 * 55ms = 330ms (> 2x idle budget!),
+            // emitting empty reasoning heartbeats `""` on each tick so the watchdog keeps renewing!
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(55)).await;
+                if let Some(ref cb) = on_delta {
+                    cb("");
+                }
+            }
+            Ok(LlmResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "tc-curate-100".into(),
+                    name: "curate_findings".into(),
+                    arguments: json!({
+                        "patches": [{
+                            "finding_id": "f-cur-stream-100",
+                            "title": "精修后：接口敏感配置泄露",
+                            "summary": "详细根因与响应特征说明",
+                            "impact": "泄露内部密钥",
+                            "remediation": "移除敏感接口返回字段"
+                        }],
+                        "curator_summary": "已完成第1批精修"
+                    }),
+                }],
+                usage: TokenUsage {
+                    input_tokens: 200,
+                    output_tokens: 150,
+                },
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    crate::engine::set_test_stream_watchdog_overrides_ms(140, 3000);
+    let cur_res = crate::engine::run_curator_pass(
+        broker.clone(),
+        Arc::new(SlowActiveStreamingCurator),
+        "glm-5.4".into(),
+        None,
+        None,
+    )
+    .await;
+    crate::engine::set_test_stream_watchdog_overrides_ms(0, 0);
+
+    let cur_summary =
+        cur_res.expect("Active streaming Curator must NOT time out while chunks arrive");
+    assert_eq!(cur_summary.updated_count, 1);
+    assert_eq!(
+        store.read_arc().unwrap().findings["f-cur-stream-100"].title,
+        "精修后：接口敏感配置泄露"
+    );
+}
+
+#[tokio::test]
+async fn issue_100_program_sync_idempotency_set_focus_targets_atomic_trace_and_tool_contracts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let prog_dir = root.join("platform/programs/loreal-prog");
+    std::fs::create_dir_all(&prog_dir).unwrap();
+    // Write legacy mis-classified `Organization { name: "*.example.com" }` + unfocused sibling `uat.example.com`
+    let raw_prog = json!({
+        "id": "loreal-prog",
+        "name": "Example Corp",
+        "description": "",
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+        "targets": {
+            "org:.example.com": {
+                "kind": "organization",
+                "id": "org-example",
+                "name": "*.example.com",
+                "aliases": []
+            },
+            "web:https://uat.example.com": {
+                "kind": "web_origin",
+                "origin": "https://uat.example.com"
+            },
+            "web:https://prod.example.com": {
+                "kind": "web_origin",
+                "origin": "https://prod.example.com"
+            }
+        }
+    });
+    std::fs::write(
+        prog_dir.join("program.json"),
+        serde_json::to_vec_pretty(&raw_prog).unwrap(),
+    )
+    .unwrap();
+
+    let case_dir = root.join("case-100- contracts".replace(' ', ""));
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case_in_program(
+            "case-100-contracts",
+            "ProgramSync idempotency + set_focus_targets + tool contracts",
+            vec![TargetSpec::DomainWildcard {
+                pattern: "*.example.com".into(),
+                exclude_hosts: Vec::new(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+            Some("loreal-prog".into()),
+            Some("Example Corp".into()),
+            Vec::new(),
+        )
+        .unwrap();
+
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(256);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    // 1. First sync imports canonical targets once; second & third syncs produce ZERO `TargetsUpdated` spam!
+    let _ = crate::engine::sync_and_load_program_context_for_test(&broker);
+    let rev_after_first = store.read_arc().unwrap().revision;
+    let _ = crate::engine::sync_and_load_program_context_for_test(&broker);
+    let _ = crate::engine::sync_and_load_program_context_for_test(&broker);
+    assert_eq!(
+        store.read_arc().unwrap().revision,
+        rev_after_first,
+        "repeated ProgramSync must be 100% idempotent with 0 extra ledger events"
+    );
+
+    // 2. Seed `Open` intents on `uat.example.com` and `prod.example.com`, then call `set_focus_targets`!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            holmes_kernel::Intent {
+                id: "int-uat-1".into(),
+                title: "Audit UAT portal".into(),
+                description: "Enumerate UAT endpoints".into(),
+                kind: IntentKind::Explore,
+                target: Some("https://uat.example.com".into()),
+                priority: 90,
+                status: IntentStatus::Open,
+                ..holmes_kernel::Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            holmes_kernel::Intent {
+                id: "int-prod-1".into(),
+                title: "Audit PROD portal".into(),
+                description: "Enumerate PROD endpoints".into(),
+                kind: IntentKind::Explore,
+                target: Some("https://prod.example.com".into()),
+                priority: 80,
+                status: IntentStatus::Open,
+                ..holmes_kernel::Intent::default()
+            },
+        )
+        .unwrap();
+
+    let executor = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let lead_ctx = ToolContext {
+        actor: ActorRole::Lead,
+        actor_id: "lead-1".into(),
+        active_intent_id: None,
+    };
+
+    // Out-of-scope target in `set_focus_targets` MUST be rejected!
+    let bad_focus = executor
+        .execute(
+            &lead_ctx,
+            "set_focus_targets",
+            json!({
+                "targets": ["https://evil-attacker.org"],
+                "reason": "must fail scope check"
+            }),
+        )
+        .await;
+    assert!(bad_focus.is_error);
+
+    let ok_focus = executor
+        .execute(
+            &lead_ctx,
+            "set_focus_targets",
+            json!({
+                "targets": ["prod.example.com"],
+                "reason": "Operator asked to stop testing UAT and focus on prod"
+            }),
+        )
+        .await;
+    assert!(
+        !ok_focus.is_error,
+        "set_focus_targets failed: {}",
+        ok_focus.content
+    );
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.focus_targets, vec!["prod.example.com"]);
+        assert_eq!(st.intents["int-uat-1"].status, IntentStatus::Pruned);
+        assert_eq!(st.intents["int-prod-1"].status, IntentStatus::Open);
+        assert!(
+            !st.deferred_directions.is_empty(),
+            "set_focus_targets must record a DeferredDirection for deferred UAT intents"
+        );
+        let claimable: Vec<&str> = st
+            .next_claimable_intents("worker-1", 10_000, 8)
+            .into_iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(claimable, vec!["int-prod-1"]);
+    }
+
+    // 3. Atomic 16 threads × 50 calls `append_case_trace_to_dir` + legacy `}{` line recovery!
+    let mut handles = Vec::new();
+    for tid in 0..16usize {
+        let dir_clone = case_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let big_pad = "x".repeat(600);
+            for seq in 0..50usize {
+                crate::engine::append_case_trace_to_dir(
+                    &dir_clone,
+                    &json!({
+                        "ts_ms": 1000 + seq as u64,
+                        "kind": "tool_exec",
+                        "actor": "worker",
+                        "actor_id": format!("worker-{tid}"),
+                        "tool_name": "http_request",
+                        "seq": seq,
+                        "pad": big_pad,
+                        "is_error": false
+                    }),
+                    true,
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let raw_trace = std::fs::read_to_string(case_dir.join("logs/trace.jsonl")).unwrap();
+    let phys_lines: Vec<&str> = raw_trace.lines().collect();
+    assert_eq!(phys_lines.len(), 800, "expected 800 atomic lines");
+    for (idx, line) in phys_lines.iter().enumerate() {
+        assert!(
+            !line.contains("}{"),
+            "line #{idx} suffered concatenated `}}{{` interleaving!"
+        );
+        serde_json::from_str::<Value>(line)
+            .unwrap_or_else(|e| panic!("corrupt JSON on line #{idx}: {e}"));
+    }
+
+    // Append a simulated legacy concatenated `}{` line and verify 0 dropped records!
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(case_dir.join("logs/trace.jsonl"))
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"ts_ms":9001,"kind":"tool_exec","actor_id":"legacy-1","tool_name":"fs_read"}}{{"ts_ms":9002,"kind":"tool_exec","actor_id":"legacy-2","tool_name":"http_request"}}"#
+        )
+        .unwrap();
+    }
+    let merged = crate::engine::read_merged_case_trace_lines(&case_dir);
+    assert_eq!(
+        merged.len(),
+        802,
+        "read_merged_case_trace_lines must recover all 802 JSON objects with 0 drops!"
+    );
+    assert_eq!(crate::bench_enterprise::count_tool_calls(&case_dir), 802);
+
+    // 4. Lossless Tool Contracts (#100 Item 7.1 .. 7.4):
+    // 7.1: 6 KB `upsert_intent` `description` spills cleanly to `intents/<id>/brief.md`!
+    let six_kb_desc = format!(
+        "Detailed endpoint audit matrix:\n{}\nFINAL_MARKER_6KB_TAIL",
+        "1234567890abcdef_endpoint_row_detail\n".repeat(180)
+    );
+    assert!(six_kb_desc.len() > 6000);
+    let spill_out = executor
+        .execute(
+            &lead_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-6kb-brief",
+                "title": "6KB brief spill test",
+                "target": "https://prod.example.com",
+                "description": six_kb_desc
+            }),
+        )
+        .await;
+    assert!(
+        !spill_out.is_error,
+        "6KB upsert_intent failed: {}",
+        spill_out.content
+    );
+    let stored_intent = store.read_arc().unwrap().intents["int-6kb-brief"].clone();
+    assert!(stored_intent.description.len() <= holmes_kernel::MAX_TEXT_BYTES);
+    assert!(
+        stored_intent
+            .description
+            .ends_with("[Full brief spilled to intents/int-6kb-brief/brief.md — read via fs_read]")
+    );
+    let brief_disk = broker
+        .fs_read("intents/int-6kb-brief/brief.md", None, None)
+        .unwrap();
+    assert!(brief_disk.contains("FINAL_MARKER_6KB_TAIL"));
+
+    // 7.2 & 7.3: 12-char artifact hash prefix + `artifact:<12char>` across cognition tools & `fs_read("binary:<hash>")`!
+    let wire_meta = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET /app.php/oauth/",
+            br#"{"request":{"method":"GET","url":"https://prod.example.com/app.php/oauth/"},"response":{"status":200,"headers":{"content-type":"application/json"},"body":"{\"debug_routes\":[\"oauth\",\"api\",\"test\"]}"}}"#,
+        )
+        .unwrap();
+    let prefix12 = &wire_meta.hash[..12];
+    let prefixed_art = format!("artifact:{prefix12}");
+
+    let pm_out = executor
+        .execute(
+            &lead_ctx,
+            "upsert_product_model",
+            json!({
+                "id": "pm-100",
+                "target": "https://prod.example.com",
+                "entries": [{
+                    "id": "e-1",
+                    "kind": "operation",
+                    "statement": "OAuth dispatcher",
+                    "basis": "observed",
+                    "artifact_hashes": [prefix12]
+                }]
+            }),
+        )
+        .await;
+    assert!(
+        !pm_out.is_error,
+        "upsert_product_model 12-char prefix failed: {}",
+        pm_out.content
+    );
+
+    let inv_out = executor
+        .execute(
+            &lead_ctx,
+            "upsert_invariant",
+            json!({
+                "id": "inv-100",
+                "product_model_id": "pm-100",
+                "target": "https://prod.example.com",
+                "statement": "Debug routes must require admin auth",
+                "artifact_hashes": [prefixed_art]
+            }),
+        )
+        .await;
+    assert!(
+        !inv_out.is_error,
+        "upsert_invariant artifact:<12char> failed: {}",
+        inv_out.content
+    );
+
+    let hyp_out = executor
+        .execute(
+            &lead_ctx,
+            "upsert_hypothesis",
+            json!({
+                "id": "hyp-100",
+                "target": "https://prod.example.com",
+                "title": "Exposed Symfony debug routes",
+                "mechanism": "Unrestricted app.php front controller",
+                "supporting_artifacts": [prefix12]
+            }),
+        )
+        .await;
+    assert!(
+        !hyp_out.is_error,
+        "upsert_hypothesis 12-char prefix failed: {}",
+        hyp_out.content
+    );
+    assert!(
+        store.read_arc().unwrap().hypotheses["hyp-100"]
+            .supporting_artifacts
+            .contains(&wire_meta.hash)
+    );
+
+    let bin_fallback_out = executor
+        .execute(
+            &lead_ctx,
+            "fs_read",
+            json!({ "path": format!("binary:{}", wire_meta.hash) }),
+        )
+        .await;
+    assert!(
+        !bin_fallback_out.is_error && bin_fallback_out.content.contains("debug_routes"),
+        "fs_read(binary:<artifact_hash>) failed: {}",
+        bin_fallback_out.content
+    );
+
+    // 7.4: `propose_finding` with brace-expanded `target: "https://prod.example.com/app.php/{oauth,api,test}/"`!
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-prod-1".into()),
+    };
+    let prop_out = executor
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "f-brace-100",
+                "title": "Exposed app.php namespace endpoints",
+                "class": "cloud_infra_misconfig",
+                "severity_candidate": "medium",
+                "target": "https://prod.example.com/app.php/{oauth,api,test}/",
+                "summary": "Multiple front-controller sub-namespaces exposed without auth.",
+                "impact": "Debug route disclosure.",
+                "artifact_hashes": [prefix12],
+                "verification": {
+                    "domain": "http_replay",
+                    "method": "GET",
+                    "url": "https://prod.example.com/app.php/oauth/",
+                    "expect_status": 200,
+                    "expect_body_contains": "debug_routes"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !prop_out.is_error,
+        "propose_finding with brace-group target failed: {}",
+        prop_out.content
+    );
+    let stored_f = store.read_arc().unwrap().findings["f-brace-100"].clone();
+    assert_eq!(stored_f.target, "https://prod.example.com/app.php/oauth/");
+    assert_eq!(
+        stored_f.granularity,
+        holmes_kernel::FindingGranularity::NamespacePolicy
+    );
+    assert!(
+        stored_f
+            .summary
+            .contains("https://prod.example.com/app.php/api/")
+    );
+    assert!(
+        stored_f
+            .summary
+            .contains("https://prod.example.com/app.php/test/")
     );
 }

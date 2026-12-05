@@ -121,6 +121,12 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         focus_targets: Vec<String>,
     },
+    FocusTargetsUpdated {
+        #[serde(default)]
+        focus_targets: Vec<String>,
+        #[serde(default)]
+        reason: String,
+    },
     TargetsUpdated {
         add: Vec<TargetSpec>,
         remove_keys: Vec<String>,
@@ -321,6 +327,7 @@ impl Event {
         match self {
             Self::CaseOpened { .. } => "case_opened",
             Self::ProgramLinked { .. } => "program_linked",
+            Self::FocusTargetsUpdated { .. } => "focus_targets_updated",
             Self::TargetsUpdated { .. } => "targets_updated",
             Self::AssetDiscovered { .. } => "asset_discovered",
             Self::AssetDecisionRecorded { .. } => "asset_decision_recorded",

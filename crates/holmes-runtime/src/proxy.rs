@@ -2102,6 +2102,7 @@ async fn authorize_proxy_action(
                 actor_id: "egress-proxy".into(),
                 action_class: class,
                 target,
+                pattern_key: summary.to_string(),
                 summary: summary.to_string(),
                 details_artifact_hash: None,
                 requested_at_ms: now_ms(),

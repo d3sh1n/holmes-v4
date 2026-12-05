@@ -328,20 +328,39 @@ fn sync_and_load_program_context(
 
     // Propagate any new Scope targets added by sibling Cases or at the AssetProgram level
     // into this Case's live authorized Scope — EXCEPT targets explicitly removed or rejected
-    // by the Operator on this Case (`suppressed_target_keys` / `Rejected` assets).
+    // by the Operator on this Case (`suppressed_target_keys` / `Rejected` assets), and respecting
+    // `state.focus_targets` (`#100` Item 5) so focused Cases do not auto-pull unfocused siblings.
     let missing_targets: Vec<TargetSpec> = prog
         .targets
         .iter()
-        .filter(|(k, t)| {
-            !state.targets.contains_key(*k)
-                && !state.suppressed_target_keys.contains(*k)
-                && !state.is_target_excluded(t)
-                && !state.discovered_assets.values().any(|a| {
-                    a.status == holmes_kernel::AssetPromotionStatus::Rejected
-                        && &a.target.canonical_key() == *k
-                })
+        .filter_map(|(k, raw_t)| {
+            let norm_t = raw_t.clone().normalize_user_input();
+            let norm_k = norm_t.canonical_key();
+            let already_present = state.targets.contains_key(&norm_k)
+                || state.targets.contains_key(k)
+                || holmes_kernel::canonical_origin_dedup_key(&norm_t).is_some_and(|dk| {
+                    state.targets.values().any(|ex| {
+                        holmes_kernel::canonical_origin_dedup_key(ex).as_deref() == Some(&dk)
+                    })
+                });
+            let suppressed = state.suppressed_target_keys.contains(&norm_k)
+                || state.suppressed_target_keys.contains(k)
+                || holmes_kernel::canonical_origin_dedup_key(&norm_t)
+                    .is_some_and(|dk| state.suppressed_target_keys.contains(&dk));
+            let rejected = state.discovered_assets.values().any(|a| {
+                a.status == holmes_kernel::AssetPromotionStatus::Rejected && {
+                    let ak = a.target.clone().normalize_user_input().canonical_key();
+                    ak == norm_k || &a.target.canonical_key() == k
+                }
+            });
+            let in_focus = state.is_target_spec_in_focus(&norm_t);
+            (!already_present
+                && !suppressed
+                && !rejected
+                && !state.is_target_excluded(&norm_t)
+                && in_focus)
+                .then_some(norm_t)
         })
-        .map(|(_, t)| t.clone())
         .collect();
     if !missing_targets.is_empty() {
         let _ = broker.store().update_targets(
@@ -420,15 +439,50 @@ pub fn case_trace_generation_paths(case_dir: &std::path::Path) -> [std::path::Pa
     ]
 }
 
-/// Read and concatenate all non-empty lines across `[logs/trace.jsonl.1, logs/trace.1.jsonl, logs/trace.jsonl]`
-/// in chronological order (`#83` v6 Phase 0.2).
+/// Parse a single physical trace JSONL line into one or more JSON objects, seamlessly
+/// recovering legacy concatenated `}{` multi-object lines (`#100` Item 6).
+pub fn parse_trace_json_line_lossless(line: &str) -> Vec<serde_json::Value> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(single) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return vec![single];
+    }
+    serde_json::Deserializer::from_str(trimmed)
+        .into_iter::<serde_json::Value>()
+        .filter_map(std::result::Result::ok)
+        .collect()
+}
+
+/// Read and concatenate all non-empty trace records across `[logs/trace.jsonl.1, logs/trace.1.jsonl, logs/trace.jsonl]`
+/// in chronological order (`#83` v6 Phase 0.2), automatically splitting any legacy concatenated `}{`
+/// multi-object lines into canonical single-object JSON strings (`#100` Item 6).
 pub fn read_merged_case_trace_lines(case_dir: &std::path::Path) -> Vec<String> {
     let mut out = Vec::new();
     for path in case_trace_generation_paths(case_dir) {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             for line in raw.lines() {
-                if !line.trim().is_empty() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
                     out.push(line.to_string());
+                } else {
+                    let recovered = serde_json::Deserializer::from_str(trimmed)
+                        .into_iter::<serde_json::Value>()
+                        .filter_map(std::result::Result::ok)
+                        .collect::<Vec<_>>();
+                    if recovered.is_empty() {
+                        out.push(line.to_string());
+                    } else {
+                        for val in recovered {
+                            if let Ok(encoded) = serde_json::to_string(&val) {
+                                out.push(encoded);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -436,31 +490,41 @@ pub fn read_merged_case_trace_lines(case_dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-fn append_case_trace(broker: &RuntimeBroker, entry: &serde_json::Value) {
-    let ws = broker.store().workspace_dir();
-    let Some(case_dir) = ws.parent() else {
-        return;
-    };
+/// Atomically append one JSON trace line + trailing `\n` in a single `write()` syscall on an
+/// `O_APPEND` file descriptor (`0600` + `O_NOFOLLOW` on Unix) so concurrent Swarm Worker threads
+/// never interleave `}{` payloads (`#100` Item 6).
+pub fn append_case_trace_to_dir(
+    case_dir: &std::path::Path,
+    entry: &serde_json::Value,
+    disable_rotation: bool,
+) {
     let logs_dir = case_dir.join("logs");
     if std::fs::create_dir_all(&logs_dir).is_err() {
         return;
-    };
+    }
     let path = logs_dir.join("trace.jsonl");
-    if !broker.trace_rotation_disabled()
+    if !disable_rotation
         && let Ok(meta) = std::fs::metadata(&path)
         && meta.len() >= MAX_TRACE_JSONL_BYTES
     {
         let rotated = logs_dir.join("trace.1.jsonl");
         let _ = std::fs::rename(&path, rotated);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        && let Ok(line) = serde_json::to_string(entry)
-    {
-        let _ = writeln!(file, "{line}");
+    let Ok(mut line) = serde_json::to_string(entry) else {
+        return;
+    };
+    line.push('\n');
+    if let Ok(mut file) = holmes_kernel::open_private_append_file(&path) {
+        let _ = file.write_all(line.as_bytes());
     }
+}
+
+pub(crate) fn append_case_trace(broker: &RuntimeBroker, entry: &serde_json::Value) {
+    let ws = broker.store().workspace_dir();
+    let Some(case_dir) = ws.parent() else {
+        return;
+    };
+    append_case_trace_to_dir(case_dir, entry, broker.trace_rotation_disabled());
 }
 
 const MAX_LEDGER_CHAT_BYTES: usize = 60_000;
@@ -2478,8 +2542,16 @@ async fn run_swarm_worker(
                 continue;
             }
             let candidates = state.next_claimable_intents(&worker_id, now_ms(), 8);
+            let has_primary_focus_candidate = !state.focus_targets.is_empty()
+                && candidates
+                    .iter()
+                    .any(|c| state.is_intent_in_primary_focus(c));
             let chosen = if config.ablation.lineage_capsule
                 && let Some(ref prev) = sticky_branch
+                && prev
+                    .target
+                    .as_deref()
+                    .is_none_or(|t| state.matches_focus_targets(t))
             {
                 let top_score = candidates
                     .first()
@@ -2488,11 +2560,16 @@ async fn run_swarm_worker(
                 candidates
                     .iter()
                     .copied()
-                    .find(|c| is_sticky_continuation(prev, c))
+                    .find(|c| {
+                        is_sticky_continuation(prev, c)
+                            && (!has_primary_focus_candidate || state.is_intent_in_primary_focus(c))
+                    })
                     .or_else(|| {
                         candidates.iter().copied().find(|c| {
                             prev.target.is_some()
                                 && c.target == prev.target
+                                && (!has_primary_focus_candidate
+                                    || state.is_intent_in_primary_focus(c))
                                 && matches!(
                                     c.kind,
                                     IntentKind::DeepDive
@@ -2780,6 +2857,7 @@ async fn run_swarm_worker(
         let mut settlement_summary: Option<String> = None;
         let mut worker_finished_cleanly = false;
         let mut empty_retries = 0usize;
+        let mut worker_max_tokens: u32 = 16384;
         let mut aborted_by_ban: Option<String> = None;
         // What this attempt does, collected as it goes so context compaction cannot lose
         // it (lineage capsule), plus the in-intent StallGuard counters.
@@ -2787,7 +2865,8 @@ async fn run_swarm_worker(
         let mut attempt_stall = crate::stall_guard::AttemptStall::default();
         let mut stall_break: Option<String> = None;
 
-        for turn in 0..config.max_worker_turns_per_intent {
+        let mut turn = 0usize;
+        while turn < config.max_worker_turns_per_intent {
             if *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
                 stopped_externally_flag = *cancel_rx.borrow();
                 break;
@@ -2852,7 +2931,8 @@ async fn run_swarm_worker(
                 });
             }
 
-            if config.max_worker_turns_per_intent >= 4
+            if empty_retries == 0
+                && config.max_worker_turns_per_intent >= 4
                 && turn + 2 == config.max_worker_turns_per_intent
             {
                 messages.push(LlmMessage::User {
@@ -2873,7 +2953,7 @@ async fn run_swarm_worker(
                     messages: messages.clone(),
                     tools: turn_tools,
                     temperature: Some(0.2),
-                    max_tokens: Some(16384),
+                    max_tokens: Some(worker_max_tokens),
                 })
                 .await
             {
@@ -2938,8 +3018,14 @@ async fn run_swarm_worker(
             if resp.text.trim().is_empty() && resp.tool_calls.is_empty() {
                 if empty_retries < 2 {
                     empty_retries += 1;
+                    worker_max_tokens = worker_max_tokens.saturating_mul(2).min(32768);
+                    let directive = if resp.reasoning_exhausted {
+                        "[SYSTEM] Your previous response exhausted its output/reasoning budget without emitting an action. Keep internal reasoning brief (<= 500 words) and emit your concrete tool call or concise summary immediately."
+                    } else {
+                        "[SYSTEM] Your previous response was empty (reasoning budget likely exhausted). Keep internal reasoning brief (<= 500 words) and emit your concrete tool call or concise summary immediately."
+                    };
                     messages.push(LlmMessage::User {
-                        content: "[SYSTEM] Your previous response was empty (reasoning budget likely exhausted). Emit a concrete tool call or concise summary directly.".into(),
+                        content: directive.into(),
                     });
                     continue;
                 }
@@ -2947,6 +3033,7 @@ async fn run_swarm_worker(
             }
             empty_retries = 0;
             attempt_trace.turns += 1;
+            turn += 1;
 
             messages.push(LlmMessage::Assistant {
                 text: resp.text.clone(),
@@ -3098,7 +3185,10 @@ async fn run_swarm_worker(
                         .unwrap_or_default()
                 ),
             });
-            for settle_turn in 0..2usize {
+            let mut settle_turn = 0usize;
+            let mut settle_empty_retries = 0usize;
+            let mut settle_max_tokens: u32 = 16384;
+            while settle_turn < 2 {
                 if *cancel_rx.borrow() || lease_lost.load(Ordering::SeqCst) {
                     break;
                 }
@@ -3146,7 +3236,7 @@ async fn run_swarm_worker(
                         messages: messages.clone(),
                         tools: settle_tools.clone(),
                         temperature: Some(0.1),
-                        max_tokens: Some(8192),
+                        max_tokens: Some(settle_max_tokens),
                     })
                     .await
                 {
@@ -3209,6 +3299,18 @@ async fn run_swarm_worker(
                         break;
                     }
                 };
+                if resp.text.trim().is_empty() && resp.tool_calls.is_empty() {
+                    if settle_empty_retries < 1 {
+                        settle_empty_retries += 1;
+                        settle_max_tokens = 24576;
+                        messages.push(LlmMessage::User {
+                            content: "[SYSTEM] Your settlement response was empty (reasoning budget exhausted). Keep internal reasoning brief (<= 500 words) and emit your concrete settlement tool calls (`propose_finding` / `fs_write`) or 1-sentence checkpoint summary immediately.".into(),
+                        });
+                        continue;
+                    }
+                    break;
+                }
+                settle_turn += 1;
                 if resp.tool_calls.is_empty() {
                     if !resp.text.trim().is_empty() {
                         settlement_summary = Some(resp.text.clone());
@@ -4439,7 +4541,11 @@ async fn run_async_strategist(
         let mut emitted_graph_mutation = false;
         let mut strat_call_succeeded = false;
         let mut strat_last_err: Option<String> = None;
-        for strat_turn in 0..2usize {
+        let mut strat_turn = 0usize;
+        let mut strat_empty_retries = 0usize;
+        let mut strat_max_tokens: u32 = 16384;
+        let mut strat_commit_prompt_pushed = false;
+        while strat_turn < 2 {
             if *cancel_rx.borrow() {
                 break;
             }
@@ -4451,7 +4557,8 @@ async fn run_async_strategist(
                 executor.definitions_for_context(&ctx, &cur_tools_state, config.ablation);
             if strat_turn >= 1 {
                 turn_tools.retain(|t| t.name != "fs_read");
-                if !emitted_graph_mutation {
+                if !emitted_graph_mutation && !strat_commit_prompt_pushed {
+                    strat_commit_prompt_pushed = true;
                     strat_messages.push(LlmMessage::User {
                         content: "[PLANNING COMMIT TURN — ZERO PROSE, READ TOOLS DISABLED] Immediately emit 1..=3 concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or output a 1-sentence status if zero changes are needed.".into(),
                     });
@@ -4460,16 +4567,24 @@ async fn run_async_strategist(
             yield_to_active_lead(&lead_inflight, &mut cancel_rx).await;
             let call_started = Instant::now();
             let prompt_chars = strategist_system.len() + estimate_history_chars(&strat_messages);
-            let completion_fut = config.models.strong_provider.complete(ChatRequest {
+            let strat_req = ChatRequest {
                 model: config.models.strong_model.clone(),
                 system: strategist_system.clone(),
                 messages: strat_messages.clone(),
                 tools: turn_tools,
                 temperature: Some(0.2),
-                max_tokens: Some(16384),
-            });
-            let resp = match tokio::time::timeout(Duration::from_secs(150), completion_fut).await {
-                Ok(Ok(r)) => {
+                max_tokens: Some(strat_max_tokens),
+            };
+            let resp = match complete_streaming_with_idle_watchdog(
+                config.models.strong_provider.as_ref(),
+                strat_req,
+                effective_stream_idle_timeout(),
+                effective_strategist_max_wall(),
+                false,
+            )
+            .await
+            {
+                Ok(r) => {
                     strat_call_succeeded = true;
                     consecutive_strat_errors = 0;
                     record_and_emit_usage(&broker, &usage, &r.usage);
@@ -4496,30 +4611,7 @@ async fn run_async_strategist(
                     );
                     r
                 }
-                Ok(Err(err)) => {
-                    let err_msg = err.to_string();
-                    append_case_trace(
-                        &broker,
-                        &json!({
-                            "ts_ms": now_ms(),
-                            "kind": "llm_call",
-                            "actor": "strategist",
-                            "actor_id": ctx.actor_id,
-                            "model": config.models.strong_model,
-                            "turn": strat_turn + 1,
-                            "latency_ms": call_started.elapsed().as_millis() as u64,
-                            "prompt_chars": prompt_chars,
-                            "tool_calls": [],
-                            "text_preview": "",
-                            "compacted": false,
-                            "error": err_msg,
-                        }),
-                    );
-                    strat_last_err = Some(err_msg);
-                    break;
-                }
-                Err(_) => {
-                    let err_msg = "strategist LLM call timed out after 150s".to_string();
+                Err(err_msg) => {
                     append_case_trace(
                         &broker,
                         &json!({
@@ -4542,11 +4634,28 @@ async fn run_async_strategist(
                 }
             };
 
+            if resp.text.trim().is_empty() && resp.tool_calls.is_empty() {
+                if strat_empty_retries < 1 {
+                    strat_empty_retries += 1;
+                    strat_max_tokens = 24576;
+                    strat_messages.push(LlmMessage::User {
+                        content: "[SYSTEM] Your previous planning response was empty (internal reasoning budget exhausted). Keep internal reasoning brief (<= 500 words) and emit your concrete planning tool calls or 1-sentence status immediately.".into(),
+                    });
+                    continue;
+                }
+                break;
+            }
+
+            let cur_strat_turn = strat_turn;
+            strat_turn += 1;
+
             if resp.tool_calls.is_empty() {
                 // If Turn 0 exhausted output tokens in internal reasoning (>= 6000 tokens) without
                 // emitting tool calls, continue into Turn 1 (`[PLANNING COMMIT TURN]`) so Strategist
                 // gets a forced commit shot instead of silently dropping the planning cycle!
-                if strat_turn == 0 && resp.usage.output_tokens >= 6000 {
+                if cur_strat_turn == 0
+                    && (resp.usage.output_tokens >= 6000 || resp.reasoning_exhausted)
+                {
                     if !resp.text.trim().is_empty() {
                         strat_messages.push(LlmMessage::Assistant {
                             text: preview_chars(resp.text.trim(), 600),
@@ -5496,8 +5605,109 @@ impl Drop for CuratorJobGuard {
 }
 
 const CURATOR_BATCH_SIZE: usize = 8;
-const CURATOR_VIP_TIMEOUT_SECS: u64 = 90;
-const CURATOR_FAST_FALLBACK_TIMEOUT_SECS: u64 = 75;
+pub(crate) const IDLE_CHUNK_TIMEOUT_SECS: u64 = 75;
+pub(crate) const CURATOR_MAX_WALL_SECS: u64 = 240;
+pub(crate) const STRATEGIST_MAX_WALL_SECS: u64 = 240;
+const CURATOR_FAST_FALLBACK_MAX_WALL_SECS: u64 = 150;
+
+#[cfg(test)]
+static TEST_STREAM_IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_STREAM_MAX_WALL_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_test_stream_watchdog_overrides_ms(idle_ms: u64, max_wall_ms: u64) {
+    TEST_STREAM_IDLE_TIMEOUT_MS.store(idle_ms, Ordering::SeqCst);
+    TEST_STREAM_MAX_WALL_MS.store(max_wall_ms, Ordering::SeqCst);
+}
+
+fn effective_stream_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let v = TEST_STREAM_IDLE_TIMEOUT_MS.load(Ordering::SeqCst);
+        if v > 0 {
+            return Duration::from_millis(v);
+        }
+    }
+    Duration::from_secs(IDLE_CHUNK_TIMEOUT_SECS)
+}
+
+fn effective_curator_max_wall() -> Duration {
+    #[cfg(test)]
+    {
+        let v = TEST_STREAM_MAX_WALL_MS.load(Ordering::SeqCst);
+        if v > 0 {
+            return Duration::from_millis(v);
+        }
+    }
+    Duration::from_secs(CURATOR_MAX_WALL_SECS)
+}
+
+fn effective_strategist_max_wall() -> Duration {
+    #[cfg(test)]
+    {
+        let v = TEST_STREAM_MAX_WALL_MS.load(Ordering::SeqCst);
+        if v > 0 {
+            return Duration::from_millis(v);
+        }
+    }
+    Duration::from_secs(STRATEGIST_MAX_WALL_SECS)
+}
+
+/// Execute `complete_streaming` guarded by an **idle-chunk watchdog** (`deadline_ms` renewed on
+/// every incoming text/reasoning/tool-call `StreamDelta`) bounded by an outer `max_wall` ceiling
+/// (`#100` Item 4). Active reasoning streams (e.g. `glm-5.4` at 95s..140s) are never killed early,
+/// while dead/hung TCP streams still fail fast within `idle_timeout`.
+pub(crate) async fn complete_streaming_with_idle_watchdog(
+    provider: &dyn LlmProvider,
+    req: ChatRequest,
+    idle_timeout: Duration,
+    max_wall: Duration,
+    vip_priority: bool,
+) -> std::result::Result<crate::provider::LlmResponse, String> {
+    let epoch = Instant::now();
+    let idle_ms = idle_timeout.as_millis().max(20) as u64;
+    let deadline_ms = Arc::new(AtomicU64::new(idle_ms));
+    let dl_cb = Arc::clone(&deadline_ms);
+    let delta_cb: DeltaCallback = Arc::new(move |_chunk: &str| {
+        let now_rel = epoch.elapsed().as_millis() as u64;
+        dl_cb.store(now_rel.saturating_add(idle_ms), Ordering::SeqCst);
+    });
+
+    let stream_fut = async {
+        if vip_priority {
+            crate::provider::with_vip_llm_priority(provider.complete_streaming(req, Some(delta_cb)))
+                .await
+        } else {
+            provider.complete_streaming(req, Some(delta_cb)).await
+        }
+    };
+
+    let idle_fut = async {
+        loop {
+            let dl = deadline_ms.load(Ordering::SeqCst);
+            let now_rel = epoch.elapsed().as_millis() as u64;
+            if now_rel >= dl {
+                break;
+            }
+            let sleep_ms = (dl - now_rel).min(200).max(5);
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        }
+    };
+
+    tokio::select! {
+        biased;
+        res = stream_fut => res.map_err(|e| e.to_string()),
+        _ = tokio::time::sleep(max_wall) => Err(format!(
+            "LLM streaming call exceeded outer wall ceiling ({:.1}s)",
+            max_wall.as_secs_f64()
+        )),
+        _ = idle_fut => Err(format!(
+            "LLM streaming call idle-timed out after {:.1}s without chunks",
+            idle_timeout.as_secs_f64()
+        )),
+    }
+}
 
 /// On-demand, isolated-context Finding Triage & SRC Report Curator (`ActorRole::Curator`).
 /// Works cleanly whether the Case is `Active`, `Paused`, or `Stopped` (only auto-triggers
@@ -5807,7 +6017,10 @@ pub(crate) async fn run_curator_pass_scoped(
             ),
         }];
 
-        for turn in 0..3usize {
+        let mut turn = 0usize;
+        let mut curator_empty_retries = 0usize;
+        let mut curator_max_tokens: u32 = 16384;
+        while turn < 3 {
             if is_auto {
                 let still_active = broker
                     .store()
@@ -5832,28 +6045,24 @@ pub(crate) async fn run_curator_pass_scoped(
                 messages: messages.clone(),
                 tools: tools.clone(),
                 temperature: Some(0.2),
-                max_tokens: Some(16384),
+                max_tokens: Some(curator_max_tokens),
             };
 
             let primary_res = {
                 let _vip = VipInflightGuard::new();
-                tokio::time::timeout(
-                    Duration::from_secs(CURATOR_VIP_TIMEOUT_SECS),
-                    crate::provider::with_vip_llm_priority(provider.complete(primary_req)),
+                complete_streaming_with_idle_watchdog(
+                    provider.as_ref(),
+                    primary_req,
+                    effective_stream_idle_timeout(),
+                    effective_curator_max_wall(),
+                    true,
                 )
                 .await
             };
 
             let (resp, used_model) = match primary_res {
-                Ok(Ok(r)) => (r, model.clone()),
-                primary_fail => {
-                    let primary_err_msg = match primary_fail {
-                        Ok(Err(e)) => e.to_string(),
-                        Err(_) => format!(
-                            "Curator primary model `{model}` timed out after {CURATOR_VIP_TIMEOUT_SECS}s"
-                        ),
-                        Ok(Ok(_)) => unreachable!(),
-                    };
+                Ok(r) => (r, model.clone()),
+                Err(primary_err_msg) => {
                     append_case_trace(
                         &broker,
                         &json!({
@@ -5888,27 +6097,23 @@ pub(crate) async fn run_curator_pass_scoped(
                             messages: messages.clone(),
                             tools: tools.clone(),
                             temperature: Some(0.2),
-                            max_tokens: Some(16384),
+                            max_tokens: Some(curator_max_tokens),
                         };
                         let fb_res = {
                             let _vip = VipInflightGuard::new();
-                            tokio::time::timeout(
-                                Duration::from_secs(CURATOR_FAST_FALLBACK_TIMEOUT_SECS),
-                                crate::provider::with_vip_llm_priority(fast_prov.complete(fb_req)),
+                            complete_streaming_with_idle_watchdog(
+                                fast_prov.as_ref(),
+                                fb_req,
+                                effective_stream_idle_timeout(),
+                                Duration::from_secs(CURATOR_FAST_FALLBACK_MAX_WALL_SECS),
+                                true,
                             )
                             .await
                         };
                         match fb_res {
-                            Ok(Ok(r)) => (r, fast_mod.clone()),
-                            Ok(Err(e)) => {
+                            Ok(r) => (r, fast_mod.clone()),
+                            Err(e) => {
                                 batch_errors.push(format!("第 {} 批失败: {e}", batch_idx + 1));
-                                break;
-                            }
-                            Err(_) => {
-                                batch_errors.push(format!(
-                                    "第 {} 批超时（主模型 `{model}` 与备用 `{fast_mod}` 均超时）",
-                                    batch_idx + 1
-                                ));
                                 break;
                             }
                         }
@@ -5955,12 +6160,27 @@ pub(crate) async fn run_curator_pass_scoped(
                 );
             }
 
+            if resp.text.trim().is_empty() && resp.tool_calls.is_empty() {
+                if curator_empty_retries < 1 {
+                    curator_empty_retries += 1;
+                    curator_max_tokens = 24576;
+                    messages.push(LlmMessage::User {
+                        content: "[CURATOR COMMIT RETRY] 上一轮因内部思考过长耗尽预算而未返回工具调用。请保持内部思考简短（<= 300 字），立即直接调用 `curate_findings` 提交本批去重合并与中文精修补丁。".into(),
+                    });
+                    continue;
+                }
+                break;
+            }
+
+            let cur_turn = turn;
+            turn += 1;
+
             if !resp.text.trim().is_empty() {
                 batch_notes.push(resp.text.trim().to_string());
             }
 
             if resp.tool_calls.is_empty() {
-                if turn == 0 && resp.usage.output_tokens >= 3000 {
+                if cur_turn == 0 && (resp.usage.output_tokens >= 3000 || resp.reasoning_exhausted) {
                     messages.push(LlmMessage::User {
                         content: "[CURATOR COMMIT TURN] 请立即直接调用 `curate_findings` 提交本批去重合并与中文精修补丁。".into(),
                     });

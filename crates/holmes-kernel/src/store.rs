@@ -589,6 +589,23 @@ impl CaseStore {
         )
     }
 
+    pub fn update_focus_targets(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        focus_targets: Vec<String>,
+        reason: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::FocusTargetsUpdated {
+                focus_targets,
+                reason: reason.into(),
+            },
+        )
+    }
+
     pub fn update_targets(
         &self,
         expected_revision: u64,
@@ -601,6 +618,28 @@ impl CaseStore {
         } else {
             crate::model::expand_target_specs(add)?
         };
+        let reason = reason.into();
+        {
+            let lock = self.open_lock()?;
+            lock.lock_shared()?;
+            let (state_arc, _) = self.load_cached_unlocked()?;
+            if !state_arc.initialized {
+                return Err(Error::NotInitialized);
+            }
+            if state_arc.revision != expected_revision {
+                return Err(Error::Conflict {
+                    expected: expected_revision,
+                    actual: state_arc.revision,
+                });
+            }
+            let (next_targets, next_suppressed) =
+                state_arc.compute_targets_update(&add, &remove_keys, &reason, false)?;
+            if next_targets == state_arc.targets
+                && next_suppressed == state_arc.suppressed_target_keys
+            {
+                return Ok(state_arc);
+            }
+        }
         self.append_event(
             expected_revision,
             ActorRole::Operator,
@@ -608,7 +647,7 @@ impl CaseStore {
             Event::TargetsUpdated {
                 add,
                 remove_keys,
-                reason: reason.into(),
+                reason,
             },
         )
     }
@@ -624,13 +663,29 @@ impl CaseStore {
         } else {
             crate::model::expand_target_specs(add)?
         };
+        let reason = reason.into();
+        {
+            let lock = self.open_lock()?;
+            lock.lock_shared()?;
+            let (state_arc, _) = self.load_cached_unlocked()?;
+            if !state_arc.initialized {
+                return Err(Error::NotInitialized);
+            }
+            let (next_targets, next_suppressed) =
+                state_arc.compute_targets_update(&add, &remove_keys, &reason, false)?;
+            if next_targets == state_arc.targets
+                && next_suppressed == state_arc.suppressed_target_keys
+            {
+                return Ok(state_arc);
+            }
+        }
         self.append_latest(
             ActorRole::Operator,
             "operator",
             Event::TargetsUpdated {
                 add,
                 remove_keys,
-                reason: reason.into(),
+                reason,
             },
         )
     }

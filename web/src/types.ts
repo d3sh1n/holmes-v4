@@ -285,6 +285,7 @@ export interface ApprovalRequest {
   actor_id: string;
   action_class: string;
   target?: string;
+  pattern_key?: string;
   summary: string;
   requested_at_ms: number;
   status: { state: "pending" } | { state: "resolved"; decision: Record<string, unknown> };
@@ -453,6 +454,7 @@ export interface CaseSnapshot {
     /** Display names the linked program has carried (#90 leak-guard data). */
     program_names?: string[];
     focus_targets?: string[];
+    post_intel_approved_patterns?: string[];
     objective: string;
     revision: number;
     operational_state: string;

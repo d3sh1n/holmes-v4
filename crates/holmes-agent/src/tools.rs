@@ -1033,6 +1033,35 @@ impl ToolExecutor {
             ]);
         }
 
+        if matches!(
+            role,
+            ActorRole::Lead | ActorRole::Operator | ActorRole::Runtime
+        ) {
+            defs.push(ToolDefinition {
+                name: "set_focus_targets".into(),
+                description: "Narrow or re-focus active Swarm scheduling onto specific already-authorized Case target(s) (e.g. when the Operator says 'stop testing UAT, focus on prod.example.com'). Strictly validated against authorized `CaseState.targets` (NEVER expands Scope); records `Event::FocusTargetsUpdated`, prevents `ProgramSync` from pulling unfocused sibling targets, and optionally defers unclaimed out-of-focus `Open` intents with a `DeferredDirection` audit trail. Pass `targets: []` to clear the focus filter.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "targets": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Authorized target hostnames, origins, wildcard subdomains, or canonical target keys to focus on (empty array `[]` clears focus restriction)"
+                        },
+                        "pause_out_of_focus_intents": {
+                            "type": "boolean",
+                            "description": "Automatically prune/defer unclaimed `Open` intents targeting concrete hosts/origins outside `targets` (default `true` when `targets` is non-empty)"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Concise explanation for updating `focus_targets` (e.g. 'Operator directed Swarm to stop UAT and focus exclusively on prod')"
+                        }
+                    },
+                    "required": ["targets", "reason"]
+                }),
+            });
+        }
+
         // Lineage is part of the capsule subsystem: switched off, the schema is exactly
         // what it was before Phase 4.
         if allow_deep_modeling
@@ -3221,6 +3250,32 @@ impl ToolExecutor {
                         }
                     }
                     path.clone()
+                } else if let Some(bin_id) = path.strip_prefix("binary:").map(str::trim) {
+                    // #100 Item 7.3: If `binary:<id>` is NOT a registered `BinaryFile` target ID,
+                    // transparently resolve `<id>` against `cur_state.artifacts` via `resolve_artifact_hashes`
+                    // and read via `artifact:<resolved_hash>` instead of failing with `unknown binary target`!
+                    if let Ok(cur_st) = store.read_arc() {
+                        let is_registered_binary_target = cur_st.targets.values().any(|t| {
+                            matches!(t, TargetSpec::BinaryFile { id, .. } if id == bin_id)
+                        });
+                        if !is_registered_binary_target {
+                            let resolved = resolve_artifact_hashes(
+                                &cur_st,
+                                [bin_id.to_string()].into_iter().collect(),
+                            );
+                            if let Some(h) = resolved.iter().next()
+                                && cur_st.artifacts.contains_key(h)
+                            {
+                                format!("artifact:{h}")
+                            } else {
+                                path.clone()
+                            }
+                        } else {
+                            path.clone()
+                        }
+                    } else {
+                        path.clone()
+                    }
                 } else {
                     path.clone()
                 };
@@ -3238,8 +3293,10 @@ impl ToolExecutor {
                                     ),
                                 );
                             }
-                            if let Some(raw_hash) = path
+                            if let Some(raw_hash) = effective_path
                                 .strip_prefix("artifact:")
+                                .or_else(|| effective_path.strip_prefix("artifacts/"))
+                                .or_else(|| path.strip_prefix("artifact:"))
                                 .or_else(|| path.strip_prefix("artifacts/"))
                             {
                                 let clean_h = raw_hash.trim();
@@ -4171,6 +4228,7 @@ impl ToolExecutor {
             }
 
             "upsert_product_model" => {
+                let cur_state = store.read_arc().unwrap_or_default();
                 let raw_entries = args
                     .get("entries")
                     .and_then(Value::as_array)
@@ -4178,7 +4236,11 @@ impl ToolExecutor {
                     .unwrap_or_default();
                 let mut normalized_entries = Vec::with_capacity(raw_entries.len());
                 for (idx, item) in raw_entries.into_iter().enumerate() {
-                    if let Ok(parsed) = serde_json::from_value::<ProductModelEntry>(item.clone()) {
+                    if let Ok(mut parsed) =
+                        serde_json::from_value::<ProductModelEntry>(item.clone())
+                    {
+                        parsed.artifact_hashes =
+                            resolve_artifact_hashes(&cur_state, parsed.artifact_hashes);
                         normalized_entries.push(parsed);
                         continue;
                     }
@@ -4214,12 +4276,14 @@ impl ToolExecutor {
                     if !patched.contains_key("basis") {
                         patched.insert("basis".into(), json!("observed"));
                     }
-                    let parsed: ProductModelEntry = serde_json::from_value(Value::Object(patched))
-                        .map_err(|e| {
+                    let mut parsed: ProductModelEntry =
+                        serde_json::from_value(Value::Object(patched)).map_err(|e| {
                             format!(
                                 "invalid entries[{idx}]: {e} (required: id, kind in [entity|operation|state_transition|authority_source|trust_boundary|unknown], statement, basis in [observed|inferred|unknown])"
                             )
                         })?;
+                    parsed.artifact_hashes =
+                        resolve_artifact_hashes(&cur_state, parsed.artifact_hashes);
                     normalized_entries.push(parsed);
                 }
                 let pm_id = req_str(&args, "id")?;
@@ -4245,27 +4309,22 @@ impl ToolExecutor {
             }
 
             "upsert_invariant" => {
+                let cur_state = store.read_arc().unwrap_or_default();
                 let inv_id = req_str(&args, "id")?;
                 let pm_id = req_str(&args, "product_model_id")?;
-                let (next_ver, pm_ver) = store
-                    .read_arc()
-                    .ok()
-                    .map(|s| {
-                        let iv = s
-                            .invariants
-                            .get(&inv_id)
-                            .map(|c| c.current_version + 1)
-                            .unwrap_or_else(|| {
-                                args.get("version").and_then(Value::as_u64).unwrap_or(1)
-                            });
-                        let pv = args
-                            .get("product_model_version")
-                            .and_then(Value::as_u64)
-                            .or_else(|| s.product_models.get(&pm_id).map(|c| c.current_version))
-                            .unwrap_or(1);
-                        (iv, pv)
-                    })
-                    .unwrap_or((1, 1));
+                let (next_ver, pm_ver) = {
+                    let iv = cur_state
+                        .invariants
+                        .get(&inv_id)
+                        .map(|c| c.current_version + 1)
+                        .unwrap_or_else(|| args.get("version").and_then(Value::as_u64).unwrap_or(1));
+                    let pv = args
+                        .get("product_model_version")
+                        .and_then(Value::as_u64)
+                        .or_else(|| cur_state.product_models.get(&pm_id).map(|c| c.current_version))
+                        .unwrap_or(1);
+                    (iv, pv)
+                };
                 let inv = Invariant {
                     id: inv_id,
                     target: req_str(&args, "target")?,
@@ -4278,7 +4337,10 @@ impl ToolExecutor {
                     statement: req_str(&args, "statement")?,
                     conditions: opt_str_vec(&args, "conditions"),
                     requirement_source: RequirementSource::InferredExpectation,
-                    artifact_hashes: opt_str_set(&args, "artifact_hashes"),
+                    artifact_hashes: resolve_artifact_hashes(
+                        &cur_state,
+                        opt_str_set(&args, "artifact_hashes"),
+                    ),
                     updated_at_revision: 0,
                 };
                 let state = store
@@ -4291,6 +4353,7 @@ impl ToolExecutor {
             }
 
             "upsert_assumption" => {
+                let cur_state = store.read_arc().unwrap_or_default();
                 let basis = args
                     .get("basis")
                     .cloned()
@@ -4298,25 +4361,19 @@ impl ToolExecutor {
                     .unwrap_or(CognitiveBasis::Inferred);
                 let asm_id = req_str(&args, "id")?;
                 let inv_id = req_str(&args, "invariant_id")?;
-                let (next_ver, inv_ver) = store
-                    .read_arc()
-                    .ok()
-                    .map(|s| {
-                        let av = s
-                            .assumptions
-                            .get(&asm_id)
-                            .map(|c| c.current_version + 1)
-                            .unwrap_or_else(|| {
-                                args.get("version").and_then(Value::as_u64).unwrap_or(1)
-                            });
-                        let iv = args
-                            .get("invariant_version")
-                            .and_then(Value::as_u64)
-                            .or_else(|| s.invariants.get(&inv_id).map(|c| c.current_version))
-                            .unwrap_or(1);
-                        (av, iv)
-                    })
-                    .unwrap_or((1, 1));
+                let (next_ver, inv_ver) = {
+                    let av = cur_state
+                        .assumptions
+                        .get(&asm_id)
+                        .map(|c| c.current_version + 1)
+                        .unwrap_or_else(|| args.get("version").and_then(Value::as_u64).unwrap_or(1));
+                    let iv = args
+                        .get("invariant_version")
+                        .and_then(Value::as_u64)
+                        .or_else(|| cur_state.invariants.get(&inv_id).map(|c| c.current_version))
+                        .unwrap_or(1);
+                    (av, iv)
+                };
                 let asm = ImplementationAssumption {
                     id: asm_id,
                     target: req_str(&args, "target")?,
@@ -4327,7 +4384,10 @@ impl ToolExecutor {
                     },
                     statement: req_str(&args, "statement")?,
                     basis,
-                    artifact_hashes: opt_str_set(&args, "artifact_hashes"),
+                    artifact_hashes: resolve_artifact_hashes(
+                        &cur_state,
+                        opt_str_set(&args, "artifact_hashes"),
+                    ),
                     updated_at_revision: 0,
                 };
                 let state = store
@@ -4340,6 +4400,7 @@ impl ToolExecutor {
             }
 
             "upsert_hypothesis" => {
+                let cur_state = store.read_arc().unwrap_or_default();
                 let status = args
                     .get("status")
                     .cloned()
@@ -4362,8 +4423,14 @@ impl ToolExecutor {
                     ),
                     invariant_ref: opt_ver_ref(&args, "invariant_id", "invariant_version"),
                     assumption_ref: opt_ver_ref(&args, "assumption_id", "assumption_version"),
-                    supporting_artifacts: opt_str_set(&args, "supporting_artifacts"),
-                    contrary_artifacts: opt_str_set(&args, "contrary_artifacts"),
+                    supporting_artifacts: resolve_artifact_hashes(
+                        &cur_state,
+                        opt_str_set(&args, "supporting_artifacts"),
+                    ),
+                    contrary_artifacts: resolve_artifact_hashes(
+                        &cur_state,
+                        opt_str_set(&args, "contrary_artifacts"),
+                    ),
                     updated_at_revision: 0,
                 };
                 let state = store
@@ -4441,7 +4508,9 @@ impl ToolExecutor {
                     .unwrap_or(AssetConfidence::Medium);
                 let source = req_str(&args, "source")?;
                 let attribution_evidence = req_str(&args, "attribution_evidence")?;
-                let artifact_hashes = opt_str_set(&args, "artifact_hashes");
+                let cur_state = store.read_arc().unwrap_or_default();
+                let artifact_hashes =
+                    resolve_artifact_hashes(&cur_state, opt_str_set(&args, "artifact_hashes"));
                 let asset_id = opt_str(&args, "id").unwrap_or_else(|| {
                     format!("asset-{}", &Uuid::new_v4().simple().to_string()[..10])
                 });
@@ -4682,6 +4751,45 @@ impl ToolExecutor {
                 } else {
                     raw_prio
                 };
+                // #100 Item 7.1: Spill > 4KB `Intent.description` losslessly to
+                // `workspace/intents/<sanitized_intent_id>/brief.md` via `broker.fs_write`!
+                let mut description = description;
+                let mut spilled_brief_path: Option<String> = None;
+                let mut spilled_brief_hash: Option<String> = None;
+                if description.len() > holmes_kernel::MAX_TEXT_BYTES {
+                    let intent_ws_rel = self.broker.ensure_intent_workspace(&intent_id);
+                    let brief_rel = format!("{intent_ws_rel}/brief.md");
+                    let meta = self
+                        .broker
+                        .fs_write(ctx.actor, &ctx.actor_id, &brief_rel, description.as_bytes())
+                        .map_err(|e| {
+                            format!(
+                                "failed to spill oversized intent description to '{brief_rel}': {e}"
+                            )
+                        })?;
+                    let suffix =
+                        format!("\n\n[Full brief spilled to {brief_rel} — read via fs_read]");
+                    let max_prefix = holmes_kernel::MAX_TEXT_BYTES.saturating_sub(suffix.len());
+                    let mut cut = max_prefix.min(description.len());
+                    while cut > 0 && !description.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    description = format!("{}{suffix}", description[..cut].trim_end());
+                    spilled_brief_path = Some(brief_rel);
+                    spilled_brief_hash = Some(meta.hash);
+                }
+                let resolved_ev_hashes = if args.get("evidence_artifact_hashes").is_some() {
+                    let raw_ev = opt_str_set(&args, "evidence_artifact_hashes");
+                    match cur_state_opt.as_deref() {
+                        Some(st) => resolve_artifact_hashes(st, raw_ev),
+                        None => raw_ev,
+                    }
+                } else {
+                    existing
+                        .as_ref()
+                        .map(|e| e.evidence_artifact_hashes.clone())
+                        .unwrap_or_default()
+                };
                 let intent = Intent {
                     id: intent_id,
                     title,
@@ -4743,14 +4851,7 @@ impl ToolExecutor {
                     lineage_capsule_hash: existing
                         .as_ref()
                         .and_then(|e| e.lineage_capsule_hash.clone()),
-                    evidence_artifact_hashes: if args.get("evidence_artifact_hashes").is_some() {
-                        opt_str_set(&args, "evidence_artifact_hashes")
-                    } else {
-                        existing
-                            .as_ref()
-                            .map(|e| e.evidence_artifact_hashes.clone())
-                            .unwrap_or_default()
-                    },
+                    evidence_artifact_hashes: resolved_ev_hashes,
                     attempt_count: existing.as_ref().map(|e| e.attempt_count).unwrap_or(0),
                     escalation_tier: args
                         .get("escalation_tier")
@@ -4763,10 +4864,15 @@ impl ToolExecutor {
                 let state = store
                     .upsert_intent(ctx.actor, &ctx.actor_id, intent)
                     .map_err(|e| e.to_string())?;
-                Ok((
-                    json!({ "revision": state.revision, "effective_priority": effective_prio }),
-                    None,
-                ))
+                let mut out_obj =
+                    json!({ "revision": state.revision, "effective_priority": effective_prio });
+                if let Some(p) = spilled_brief_path {
+                    out_obj["spilled_brief_path"] = Value::String(p);
+                }
+                if let Some(h) = spilled_brief_hash {
+                    out_obj["spilled_brief_artifact_hash"] = Value::String(h);
+                }
+                Ok((out_obj, None))
             }
 
             "complete_intent" => {
@@ -5068,6 +5174,8 @@ impl ToolExecutor {
             }
 
             "upsert_gap" => {
+                let cur_state = store.read_arc().unwrap_or_default();
+                let _ = resolve_artifact_hashes(&cur_state, opt_str_set(&args, "artifact_hashes"));
                 let status = args
                     .get("status")
                     .cloned()
@@ -5120,6 +5228,7 @@ impl ToolExecutor {
             }
 
             "record_note" => {
+                let cur_state = store.read_arc().unwrap_or_default();
                 let kind = args
                     .get("kind")
                     .cloned()
@@ -5133,7 +5242,10 @@ impl ToolExecutor {
                     kind,
                     target: opt_str(&args, "target"),
                     content: req_str(&args, "content")?,
-                    artifact_hashes: opt_str_set(&args, "artifact_hashes"),
+                    artifact_hashes: resolve_artifact_hashes(
+                        &cur_state,
+                        opt_str_set(&args, "artifact_hashes"),
+                    ),
                     calibrated_confirmed: None,
                     recorded_at_revision: 0,
                 };
@@ -5176,7 +5288,12 @@ impl ToolExecutor {
                         .unwrap_or_else(|| json!("medium")),
                 )
                 .map_err(|e| format!("invalid severity_candidate: {e}"))?;
-                let target_raw = req_str(&args, "target")?;
+                let target_input = req_str(&args, "target")?;
+                let brace_expansion = expand_brace_url_target(&target_input);
+                let target_raw = brace_expansion
+                    .as_ref()
+                    .map(|(primary, _, _)| primary.clone())
+                    .unwrap_or(target_input);
                 let cur_state = store.read_arc().map_err(|e| e.to_string())?;
                 let raw_hashes = opt_str_set(&args, "artifact_hashes");
                 let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
@@ -5236,8 +5353,34 @@ impl ToolExecutor {
                         (None, Some(k)) if k.starts_with("asset://") => {
                             holmes_kernel::FindingGranularity::SharedAsset
                         }
+                        (None, _)
+                            if brace_expansion
+                                .as_ref()
+                                .and_then(|(_, _, ns)| ns.as_deref())
+                                .is_some() =>
+                        {
+                            holmes_kernel::FindingGranularity::NamespacePolicy
+                        }
                         (None, _) => holmes_kernel::FindingGranularity::EndpointLogic,
                     };
+                let mut raw_summary = req_str(&args, "summary")?;
+                if let Some((_, ref all_routes, ref ns_prefix)) = brace_expansion {
+                    let routes_line = format!(
+                        "\n\n[Brace-expanded routes{}: {}]",
+                        ns_prefix
+                            .as_deref()
+                            .map(|ns| format!(" under namespace {ns}"))
+                            .unwrap_or_default(),
+                        all_routes.join(", ")
+                    );
+                    if !raw_summary.contains(&all_routes[0]) || all_routes.len() > 1 {
+                        let max_base = 4000usize.saturating_sub(routes_line.len());
+                        raw_summary = format!(
+                            "{}{routes_line}",
+                            clip_utf8_bytes(&raw_summary, max_base)
+                        );
+                    }
+                }
                 let mut finding = Finding {
                     id: finding_id.clone(),
                     title: finding_title,
@@ -5245,7 +5388,7 @@ impl ToolExecutor {
                     severity_candidate: severity,
                     cwe: opt_str(&args, "cwe"),
                     target: clip_utf8_bytes(&target_raw, 250),
-                    summary: clip_utf8_bytes(&req_str(&args, "summary")?, 4000),
+                    summary: clip_utf8_bytes(&raw_summary, 4000),
                     impact: clip_utf8_bytes(&req_str(&args, "impact")?, 4000),
                     remediation: opt_str(&args, "remediation").map(|r| clip_utf8_bytes(&r, 4000)),
                     hypothesis_id: opt_str(&args, "hypothesis_id"),
@@ -5593,6 +5736,138 @@ impl ToolExecutor {
             "curate_findings" => {
                 let res = self.execute_curate_findings(ctx, &args)?;
                 Ok((res, None))
+            }
+
+            "set_focus_targets" => {
+                if !matches!(
+                    ctx.actor,
+                    ActorRole::Lead | ActorRole::Operator | ActorRole::Runtime
+                ) {
+                    return Err(
+                        "only Lead or Operator may update Case focus_targets via `set_focus_targets`"
+                            .into(),
+                    );
+                }
+                let reason = clip_utf8_bytes(&req_str(&args, "reason")?, 480);
+                let raw_targets: Vec<String> = args
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "missing array argument 'targets'".to_string())?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                for ft in &raw_targets {
+                    if !cur_state.is_focus_target_within_scope(ft) {
+                        return Err(format!(
+                            "focus target '{ft}' is outside authorized Case Scope (set_focus_targets can ONLY narrow/re-focus within already-authorized Case targets: {:?})",
+                            cur_state.targets.keys().collect::<Vec<_>>()
+                        ));
+                    }
+                }
+
+                let mut state = store
+                    .update_focus_targets(ctx.actor, &ctx.actor_id, raw_targets, &reason)
+                    .map_err(|e| e.to_string())?;
+
+                let pause_out_of_focus = args
+                    .get("pause_out_of_focus_intents")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!state.focus_targets.is_empty());
+
+                let mut deferred_intent_ids = Vec::new();
+                let mut deferred_scopes = BTreeSet::new();
+                if pause_out_of_focus && !state.focus_targets.is_empty() {
+                    let out_of_focus_open: Vec<Intent> = state
+                        .intents
+                        .values()
+                        .filter(|i| {
+                            i.status == IntentStatus::Open && state.is_intent_out_of_focus(i)
+                        })
+                        .cloned()
+                        .collect();
+                    for mut intent in out_of_focus_open {
+                        if let Some(ref t) = intent.target {
+                            deferred_scopes.insert(t.clone());
+                        }
+                        intent.status = IntentStatus::Pruned;
+                        intent.claimed_by = None;
+                        intent.lease_expires_at_ms = None;
+                        intent.prune_reason = Some(clip_utf8_bytes(
+                            &format!(
+                                "Deferred by set_focus_targets ({}): outside active focus [{}]",
+                                reason,
+                                state.focus_targets.join(", ")
+                            ),
+                            480,
+                        ));
+                        if let Ok(next_st) =
+                            store.upsert_intent(ctx.actor, &ctx.actor_id, intent.clone())
+                        {
+                            deferred_intent_ids.push(intent.id);
+                            state = next_st;
+                        }
+                    }
+                }
+
+                let mut recorded_deferral_id: Option<String> = None;
+                if !deferred_intent_ids.is_empty() {
+                    let now = holmes_kernel::unix_millis();
+                    let def_id = format!(
+                        "def-focus-{}",
+                        sanitize_slug_id(&state.focus_targets.join("-"), "scope")
+                    );
+                    let affected_scope = if deferred_scopes.is_empty() {
+                        format!("{} intent(s) outside focus", deferred_intent_ids.len())
+                    } else {
+                        clip_utf8_bytes(
+                            &deferred_scopes.into_iter().collect::<Vec<_>>().join(", "),
+                            480,
+                        )
+                    };
+                    let deferral = holmes_kernel::DeferredDirection {
+                        id: def_id.clone(),
+                        workstream: clip_utf8_bytes(
+                            &format!(
+                                "Out-of-focus target intents (focused onto [{}])",
+                                state.focus_targets.join(", ")
+                            ),
+                            240,
+                        ),
+                        kind: holmes_kernel::DeferralKind::Deprioritized,
+                        reason: reason.clone(),
+                        affected_scope,
+                        related_intent_ids: deferred_intent_ids.clone(),
+                        actor: ctx.actor,
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                        resolved: false,
+                    };
+                    if let Ok(next_st) =
+                        store.record_deferred_direction(ctx.actor, &ctx.actor_id, deferral)
+                    {
+                        recorded_deferral_id = Some(def_id);
+                        state = next_st;
+                    }
+                }
+
+                let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
+                    case_id: state.case_id.clone(),
+                    revision: state.revision,
+                });
+                Ok((
+                    json!({
+                        "revision": state.revision,
+                        "focus_targets": state.focus_targets,
+                        "pause_out_of_focus_intents": pause_out_of_focus,
+                        "deferred_intents": deferred_intent_ids,
+                        "deferral_id": recorded_deferral_id,
+                    }),
+                    None,
+                ))
             }
 
             "defer_direction" => {
@@ -6157,6 +6432,50 @@ fn sanitize_slug_id(raw: &str, fallback_prefix: &str) -> String {
     }
 }
 
+/// Deterministically expand single-level brace-grouped route sets in `propose_finding.target`
+/// (e.g. `https://host/app.php/{oauth,api,test}/` -> primary `https://host/app.php/oauth/`,
+/// full route list, and optional common namespace prefix `/app.php`) (`#100` Item 7.4).
+fn expand_brace_url_target(raw_target: &str) -> Option<(String, Vec<String>, Option<String>)> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.contains("{{") {
+        return None;
+    }
+    let open = trimmed.find('{')?;
+    let rel_close = trimmed[open + 1..].find('}')?;
+    let close = open + 1 + rel_close;
+    let inner = &trimmed[open + 1..close];
+    if !inner.contains(',') {
+        return None;
+    }
+    let prefix = &trimmed[..open];
+    let suffix = &trimmed[close + 1..];
+    if prefix.contains(',') || suffix.contains(',') {
+        return None;
+    }
+    let items: Vec<&str> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(32)
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let expanded: Vec<String> = items
+        .into_iter()
+        .map(|seg| format!("{prefix}{seg}{suffix}"))
+        .collect();
+    let primary = expanded.first()?.clone();
+    if primary.contains(',') || primary.contains(char::is_whitespace) {
+        return None;
+    }
+    let ns_prefix = url::Url::parse(prefix)
+        .ok()
+        .map(|u| u.path().trim_end_matches('/').to_string())
+        .filter(|p| p.starts_with('/') && p.len() > 1);
+    Some((primary, expanded, ns_prefix))
+}
+
 /// Resolve `artifact:<hash>`, `artifacts/<hash>`, or unique >=8-char hex prefixes
 /// (commonly written in `RECON_STATE.md`) against actually registered Case artifacts,
 /// while leaving unknown/ambiguous strings untouched so kernel anti-hallucination checks
@@ -6168,12 +6487,15 @@ fn resolve_artifact_hashes(
     let mapped: BTreeSet<String> = raw_set
         .into_iter()
         .map(|raw| {
-            let stripped = raw
-                .trim()
+            let t = raw.trim();
+            let lc = t.to_ascii_lowercase();
+            let stripped = lc
                 .strip_prefix("artifact:")
-                .or_else(|| raw.trim().strip_prefix("artifacts/"))
-                .unwrap_or(raw.trim())
-                .to_ascii_lowercase();
+                .or_else(|| lc.strip_prefix("artifacts/"))
+                .or_else(|| lc.strip_prefix("blake3:"))
+                .unwrap_or(&lc)
+                .trim()
+                .to_string();
             if stripped.len() == 64 {
                 return stripped;
             }
