@@ -1116,7 +1116,7 @@ async fn issue_101_slice4_worker_propose_to_e3_e4_closed_loop_cursor_restart_and
     let mut cfg1 = MissionConfig::with_single_provider(Arc::clone(&mock_prov), "mock-slice4");
     cfg1.enable_swarm = true;
     cfg1.enable_strategist = false;
-    cfg1.ablation = AblationSwitches::all_on();
+    cfg1.ablation = AblationSwitches::v4_baseline();
 
     // Zero manual `run_background_verification` calls — GraphReactor drives E2 -> E3 -> E4 -> E3!
     let handle1 = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg1)
@@ -1215,7 +1215,7 @@ async fn issue_101_slice4_worker_propose_to_e3_e4_closed_loop_cursor_restart_and
     let mut cfg2 = MissionConfig::with_single_provider(Arc::clone(&mock_prov), "mock-slice4");
     cfg2.enable_swarm = true;
     cfg2.enable_strategist = false;
-    cfg2.ablation = AblationSwitches::all_on();
+    cfg2.ablation = AblationSwitches::v4_baseline();
     let handle2 = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg2)
         .await
         .unwrap();

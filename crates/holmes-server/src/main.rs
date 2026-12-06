@@ -567,6 +567,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         status: GoalStatus::Open,
                         assigned_to: None,
                         priority: (90_i32).saturating_sub((idx as i32) * 10),
+                        created_by_role: Some(holmes_kernel::ActorRole::Operator),
                         updated_at_revision: 0,
                     },
                 );

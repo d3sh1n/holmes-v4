@@ -162,6 +162,7 @@ const DICT = {
   sseLive: { zh: "SSE 实时", en: "SSE LIVE" },
   sseOffline: { zh: "离线重连中", en: "RECONNECTING" },
   phaseCompleted: { zh: "已完测", en: "completed" },
+  phaseNeedsReview: { zh: "待人工复核", en: "Review Needed" },
   phaseBlocked: { zh: "待凭据/审批", en: "blocked" },
   phaseStalled: { zh: "停滞熔断", en: "stalled" },
   phasePaused: { zh: "已暂停", en: "paused" },

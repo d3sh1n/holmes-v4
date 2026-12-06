@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::cognition::{
-    CognitionNote, DeadEnd, Gap, GapStatus, Goal, Hypothesis, HypothesisStatus,
+    CognitionNote, DeadEnd, Gap, GapStatus, Goal, GoalStatus, Hypothesis, HypothesisStatus,
     ImplementationAssumption, Intent, IntentAffinity, IntentKind, IntentStatus, Invariant,
-    NoteKind, Primitive, ProductModel, RequirementSource, StaleReference, VersionedObject,
-    capability_matches,
+    NoteKind, Primitive, ProductModel, RequirementSource, SettlementVerdict, StaleReference,
+    TacticalPhase, VersionedObject, capability_matches,
 };
 use crate::events::{Event, LedgerEntry};
 use crate::mind_palace::EpisodicCard;
@@ -106,6 +106,12 @@ pub struct CaseState {
     /// Count of endpoint observations dropped after reaching node caps.
     #[serde(default, skip_serializing)]
     pub endpoint_nodes_dropped: u64,
+    /// O(1) index of wire/recorded endpoint observations keyed by artifact BLAKE3 hash (`#106`).
+    #[serde(default, skip_serializing)]
+    pub obs_by_artifact: BTreeMap<String, EndpointObservation>,
+    /// O(1) bounded wire observation index keyed by `(origin, path_template, method_upper)` (`#106`).
+    #[serde(default, skip_serializing)]
+    pub method_wire_index: BTreeMap<(String, String, String), Vec<EndpointObservation>>,
 
     // --- External vulnerability intel (#90), folded from `ExecutionRecorded` events ---
     /// Successful `web_search` executions recorded on this Case.
@@ -212,6 +218,8 @@ impl Default for CaseState {
             crystallized_tools: BTreeMap::new(),
             endpoints: BTreeMap::new(),
             endpoint_nodes_dropped: 0,
+            obs_by_artifact: BTreeMap::new(),
+            method_wire_index: BTreeMap::new(),
             web_searches_used: 0,
             web_fetches_used: 0,
             has_ingested_external_intel: false,
@@ -711,6 +719,7 @@ impl CaseState {
                         "runtime"
                     };
                     let classified_obs = self.classify_and_cluster_origin_fault(observation);
+                    self.index_endpoint_observation(&classified_obs, &record.artifact_hashes);
                     self.fold_endpoint_observation(&classified_obs, entry.revision, provenance);
                 }
             }
@@ -731,8 +740,10 @@ impl CaseState {
                 for observation in observations {
                     observation.validate()?;
                 }
+                let empty_hashes = BTreeSet::new();
                 for observation in observations {
                     let classified = self.classify_and_cluster_origin_fault(observation);
+                    self.index_endpoint_observation(&classified, &empty_hashes);
                     self.fold_endpoint_observation(&classified, entry.revision, source);
                 }
             }
@@ -1037,6 +1048,13 @@ impl CaseState {
                 ensure(valid_id(&goal.id), "goal id is invalid")?;
                 ensure(valid_text(&goal.title, 256), "goal title is invalid")?;
                 let mut stored = goal.clone();
+                if stored.created_by_role.is_none() {
+                    stored.created_by_role = self
+                        .goals
+                        .get(&stored.id)
+                        .and_then(|prev| prev.created_by_role)
+                        .or(Some(entry.actor));
+                }
                 stored.updated_at_revision = entry.revision;
                 self.goals.insert(stored.id.clone(), stored);
             }
@@ -1044,6 +1062,13 @@ impl CaseState {
             Event::IntentUpserted { intent } => {
                 intent.validate()?;
                 let mut stored = intent.clone();
+                if let Some(ref area) = stored.risk_area {
+                    stored.risk_area = Some(
+                        crate::model::normalize_risk_area(area)
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| area.trim().to_ascii_lowercase()),
+                    );
+                }
                 stored.updated_at_revision = entry.revision;
                 if stored.status != IntentStatus::Parked {
                     stored.parked_by_guard = false;
@@ -1068,6 +1093,24 @@ impl CaseState {
                     }
                     if stored.escalation_tier == 0 {
                         stored.escalation_tier = prev.escalation_tier;
+                    }
+                    if stored.domain_cell.is_none() {
+                        stored.domain_cell = prev.domain_cell.clone();
+                    }
+                    if stored.risk_area.is_none() {
+                        stored.risk_area = prev.risk_area.clone();
+                    }
+                    if stored.settlement_verdict.is_none() {
+                        stored.settlement_verdict = prev.settlement_verdict.clone();
+                    }
+                    if !stored.fast_settlement_only {
+                        stored.fast_settlement_only = prev.fast_settlement_only;
+                    }
+                    if stored.seam_depth == 0 {
+                        stored.seam_depth = prev.seam_depth;
+                    }
+                    if stored.created_at_ms == 0 {
+                        stored.created_at_ms = prev.created_at_ms;
                     }
                     // Protect active Worker leases (`#42.4`, `#74.1`): a planner (`Lead` / `Strategist`)
                     // reprioritizing an in-flight intent with default `status = Open` must NOT
@@ -1099,6 +1142,25 @@ impl CaseState {
                             _ => {}
                         }
                     }
+                }
+                if stored.created_at_ms == 0 {
+                    stored.created_at_ms = entry.timestamp_ms;
+                }
+                if let Some(ref pid) = stored.parent_intent_id
+                    && let Some(parent) = self.intents.get(pid)
+                {
+                    stored.seam_depth = parent.seam_depth.saturating_add(1);
+                }
+                if !(entry.actor == ActorRole::Operator
+                    && intent.tactical_phase != TacticalPhase::default())
+                {
+                    stored.tactical_phase = self.derive_tactical_phase(&stored);
+                }
+                if !is_replay
+                    && intent.settlement_verdict.is_some()
+                    && let Some(ref verdict) = stored.settlement_verdict
+                {
+                    self.validate_settlement_verdict(entry.actor, &stored, verdict, 8)?;
                 }
                 // Migrate genuine pre-`parked_by_guard` ledgers (`#74.2`) AFTER `outcome_summary`
                 // inheritance, and ONLY when the raw JSON event omitted `"parked_by_guard"`.
@@ -3310,6 +3372,9 @@ impl CaseState {
             reason: clip_utf8_state(&finding.title, MAX_SUMMARY_BYTES),
             artifact_hashes: finding.artifact_hashes.iter().take(8).cloned().collect(),
             finding_id: Some(finding.id.clone()),
+            owner_control_artifact_hash: None,
+            readback_artifact_hash: None,
+            inferred_guard_mechanism: None,
             recorded_by: actor_id.to_string(),
             updated_at_revision: revision,
         };
@@ -3757,7 +3822,121 @@ impl CaseState {
         // 6. Exploration Retry Decay (prevents hammering stalled branches).
         score -= (intent.attempt_count as i64) * 16;
 
+        // 7. Intra-phase Target Sensitivity Bonus (`#106`: Tier-S +25, Tier-A +10, Tier-B +0).
+        let target_lc = intent.target.as_deref().unwrap_or("").to_ascii_lowercase();
+        let cell_lc = intent
+            .domain_cell
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let has_tier_s = [
+            "admin",
+            "role",
+            "permission",
+            "wallet",
+            "transfer",
+            "withdraw",
+            "refund",
+            "pay",
+            "order",
+            "account",
+            "token",
+            "key",
+            "sso",
+            "oauth",
+            "webhook",
+            "upload",
+            "import",
+            "export",
+            "exec",
+            "graphql",
+            "internal",
+        ]
+        .iter()
+        .any(|kw| {
+            title_lc.contains(kw)
+                || desc_lc.contains(kw)
+                || target_lc.contains(kw)
+                || cell_lc.contains(kw)
+        }) || [
+            "管理", "权限", "提现", "转账", "退款", "支付", "订单", "密钥",
+        ]
+        .iter()
+        .any(|kw| {
+            intent.title.contains(kw)
+                || intent.description.contains(kw)
+                || intent.target.as_deref().is_some_and(|t| t.contains(kw))
+                || intent
+                    .domain_cell
+                    .as_deref()
+                    .is_some_and(|c| c.contains(kw))
+        });
+        if has_tier_s {
+            score += 25;
+        } else if [
+            "/api/",
+            "/rpc/",
+            "/rest/",
+            "gateway",
+            "action=",
+            "bizcontent",
+        ]
+        .iter()
+        .any(|kw| {
+            title_lc.contains(kw)
+                || desc_lc.contains(kw)
+                || target_lc.contains(kw)
+                || cell_lc.contains(kw)
+        }) {
+            score += 10;
+        }
+
         score
+    }
+
+    pub fn is_p0_command_or_verified_goal(&self, intent: &Intent) -> bool {
+        intent.priority >= 400
+            || (intent.priority >= 300
+                && intent
+                    .goal_id
+                    .as_deref()
+                    .is_some_and(|gid| self.is_operator_or_lead_goal(gid)))
+    }
+
+    pub fn is_bridged_chain_intent(&self, intent: &Intent) -> bool {
+        intent.id.starts_with("int-autochain-")
+            || (intent.kind == IntentKind::Chain
+                && !intent.source_primitive_ids.is_empty()
+                && intent.source_primitive_ids.iter().all(|pid| {
+                    self.primitives
+                        .get(pid)
+                        .is_some_and(|p| p.verified && !p.invalidated)
+                }))
+    }
+
+    pub fn effective_tactical_phase(&self, intent: &Intent, now_ms: u64) -> TacticalPhase {
+        let derived = self.derive_tactical_phase(intent);
+        let base = if derived == TacticalPhase::Phase2CoreImpact
+            && intent.tactical_phase != TacticalPhase::Phase2CoreImpact
+        {
+            intent.tactical_phase
+        } else {
+            derived
+        };
+        if base == TacticalPhase::Phase3PerimeterHygiene {
+            let created_ms = if intent.created_at_ms > 0 {
+                intent.created_at_ms
+            } else {
+                self.intent_activity_ms
+                    .get(&intent.id)
+                    .map(|(created, _)| *created)
+                    .unwrap_or(0)
+            };
+            if created_ms > 0 && now_ms.saturating_sub(created_ms) >= 900_000 {
+                return TacticalPhase::Phase2CoreImpact;
+            }
+        }
+        base
     }
 
     /// Return highest-scoring DAG-ready claimable intents for `worker_id` (respecting
@@ -3794,6 +3973,12 @@ impl CaseState {
         candidates.sort_by(|a, b| {
             let focus_a = self.is_intent_in_primary_focus(a);
             let focus_b = self.is_intent_in_primary_focus(b);
+            let p0_a = self.is_p0_command_or_verified_goal(a);
+            let p0_b = self.is_p0_command_or_verified_goal(b);
+            let chain_a = self.is_bridged_chain_intent(a);
+            let chain_b = self.is_bridged_chain_intent(b);
+            let phase_a = self.effective_tactical_phase(a, now_ms);
+            let phase_b = self.effective_tactical_phase(b, now_ms);
             let sticky_a =
                 matches!(&a.affinity, IntentAffinity::Sticky { worker_id: w } if w == worker_id);
             let sticky_b =
@@ -3802,6 +3987,9 @@ impl CaseState {
             let score_b = self.intent_search_score(b);
             focus_b
                 .cmp(&focus_a)
+                .then_with(|| p0_b.cmp(&p0_a))
+                .then_with(|| chain_b.cmp(&chain_a))
+                .then_with(|| phase_a.cmp(&phase_b))
                 .then_with(|| sticky_b.cmp(&sticky_a))
                 .then_with(|| score_b.cmp(&score_a))
                 .then_with(|| a.id.cmp(&b.id))
@@ -3830,6 +4018,991 @@ impl CaseState {
             .filter(|d| target.is_none_or(|t| d.target == t))
             .map(|d| d.fingerprint.clone())
             .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // #106 v4.5 Wire Evidence Gates, Settlement Verdicts & Phase Scheduling
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn index_endpoint_observation(
+        &mut self,
+        obs: &EndpointObservation,
+        fallback_hashes: &BTreeSet<String>,
+    ) {
+        if let Some(ref h) = obs.artifact_hash
+            && (obs.on_wire || !self.obs_by_artifact.contains_key(h))
+        {
+            self.obs_by_artifact.insert(h.clone(), obs.clone());
+        }
+        for h in fallback_hashes {
+            self.obs_by_artifact
+                .entry(h.clone())
+                .or_insert_with(|| obs.clone());
+        }
+        if obs.on_wire && obs.method != EndpointCoverageNode::DISCOVERED_METHOD {
+            let norm_origin = normalize_web_origin_url(&obs.origin)
+                .unwrap_or_else(|| obs.origin.trim().to_string());
+            let key = (
+                norm_origin,
+                obs.path_template.clone(),
+                obs.method.trim().to_ascii_uppercase(),
+            );
+            let bucket = self.method_wire_index.entry(key).or_default();
+            if let Some(existing) = bucket.iter_mut().find(|o| {
+                o.role == obs.role
+                    && o.status == obs.status
+                    && o.signal == obs.signal
+                    && o.response_envelope_deny_hint == obs.response_envelope_deny_hint
+            }) {
+                *existing = obs.clone();
+            } else if bucket.len() < 16 {
+                bucket.push(obs.clone());
+            }
+        }
+    }
+
+    pub fn resolve_observation_by_artifact(&self, hash: &str) -> Option<EndpointObservation> {
+        let trimmed = hash.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(obs) = self.obs_by_artifact.get(trimmed) {
+            return Some(obs.clone());
+        }
+        for rec in self.executions.values().rev() {
+            if let Some(ref obs) = rec.endpoint
+                && (obs.artifact_hash.as_deref() == Some(trimmed)
+                    || rec.artifact_hashes.contains(trimmed))
+            {
+                return Some(obs.clone());
+            }
+        }
+        None
+    }
+
+    pub fn is_obs_origin_fault(&self, obs: &EndpointObservation) -> bool {
+        obs.signal == EndpointSignal::Soft500
+            || obs
+                .status
+                .is_some_and(|st| self.matches_origin_fault_baseline(&obs.origin, st, obs.body_len))
+    }
+
+    pub fn is_obs_default_business_success(&self, obs: &EndpointObservation) -> bool {
+        obs.on_wire
+            && obs.status.is_some_and(|s| (200..300).contains(&s))
+            && !matches!(
+                obs.signal,
+                EndpointSignal::Soft404
+                    | EndpointSignal::Soft500
+                    | EndpointSignal::WafBlock
+                    | EndpointSignal::Denied
+                    | EndpointSignal::NeedsApproval
+                    | EndpointSignal::TransportError
+                    | EndpointSignal::Discovered
+            )
+            && !self.is_obs_origin_fault(obs)
+            && !obs.response_envelope_deny_hint
+    }
+
+    pub fn is_obs_default_outer_gate_block(&self, obs: &EndpointObservation) -> bool {
+        !obs.on_wire
+            || obs.status.is_none()
+            || obs
+                .status
+                .is_some_and(|s| s == 401 || s == 429 || (300..400).contains(&s) || s >= 500)
+            || matches!(
+                obs.signal,
+                EndpointSignal::WafBlock
+                    | EndpointSignal::Soft404
+                    | EndpointSignal::Soft500
+                    | EndpointSignal::TransportError
+                    | EndpointSignal::Denied
+                    | EndpointSignal::NeedsApproval
+                    | EndpointSignal::Discovered
+            )
+            || self.is_obs_origin_fault(obs)
+    }
+
+    pub fn has_positive_baseline_for_method(
+        &self,
+        origin: &str,
+        path_template: &str,
+        method: &str,
+    ) -> bool {
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        let m_up = method.trim().to_ascii_uppercase();
+        let key = (norm_origin.clone(), path_template.to_string(), m_up.clone());
+        if let Some(bucket) = self.method_wire_index.get(&key) {
+            return bucket
+                .iter()
+                .any(|obs| self.is_obs_default_business_success(obs));
+        }
+        // Snapshot fallback when transient `method_wire_index` was not populated:
+        for rec in self.executions.values() {
+            if let Some(ref obs) = rec.endpoint {
+                let rec_orig = normalize_web_origin_url(&obs.origin)
+                    .unwrap_or_else(|| obs.origin.trim().to_string());
+                if rec_orig == norm_origin
+                    && obs.path_template == path_template
+                    && obs.method.eq_ignore_ascii_case(&m_up)
+                {
+                    if self.is_obs_default_business_success(obs) {
+                        return true;
+                    }
+                    if obs.on_wire && obs.response_envelope_deny_hint {
+                        return false;
+                    }
+                }
+            }
+        }
+        let ep_key = format!("{norm_origin}{path_template}");
+        self.endpoints.get(&ep_key).is_some_and(|node| {
+            node.methods.get(&m_up).is_some_and(|cov| {
+                cov.vectors.values().any(|vc| {
+                    vc.roles.values().any(|outcome| {
+                        outcome.on_wire
+                            && outcome.status.is_some_and(|s| (200..300).contains(&s))
+                            && !matches!(
+                                outcome.signal,
+                                EndpointSignal::Soft404
+                                    | EndpointSignal::Soft500
+                                    | EndpointSignal::WafBlock
+                                    | EndpointSignal::Denied
+                                    | EndpointSignal::NeedsApproval
+                                    | EndpointSignal::TransportError
+                                    | EndpointSignal::Discovered
+                            )
+                            && !outcome.status.is_some_and(|st| {
+                                self.matches_origin_fault_baseline(
+                                    &norm_origin,
+                                    st,
+                                    outcome.last_body_len,
+                                )
+                            })
+                    })
+                })
+            })
+        })
+    }
+
+    pub fn live_2xx_auth_roles(&self) -> BTreeSet<String> {
+        let mut roles = BTreeSet::new();
+        for bucket in self.method_wire_index.values() {
+            for obs in bucket {
+                if crate::projection::is_authenticated_role_name(&obs.role)
+                    && self.is_obs_default_business_success(obs)
+                {
+                    roles.insert(obs.role.trim().to_ascii_lowercase());
+                }
+            }
+        }
+        if roles.is_empty() && self.method_wire_index.is_empty() {
+            for node in self.endpoints.values() {
+                for (method, cov) in &node.methods {
+                    if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                        continue;
+                    }
+                    for vc in cov.vectors.values() {
+                        for (role, outcome) in &vc.roles {
+                            if crate::projection::is_authenticated_role_name(role)
+                                && outcome.on_wire
+                                && outcome.signal != EndpointSignal::Soft404
+                                && outcome.signal != EndpointSignal::Soft500
+                                && outcome.status.is_some_and(|s| (200..300).contains(&s))
+                            {
+                                roles.insert(role.trim().to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        roles
+    }
+
+    fn verify_idor_bac_parity(
+        &self,
+        owner_obs: &EndpointObservation,
+        guard_obs: &EndpointObservation,
+    ) -> Result<()> {
+        let owner_origin = normalize_web_origin_url(&owner_obs.origin)
+            .unwrap_or_else(|| owner_obs.origin.trim().to_string());
+        let guard_origin = normalize_web_origin_url(&guard_obs.origin)
+            .unwrap_or_else(|| guard_obs.origin.trim().to_string());
+        let guard_method = guard_obs.method.trim().to_ascii_uppercase();
+
+        ensure(
+            !owner_obs.role.eq_ignore_ascii_case(&guard_obs.role),
+            format!(
+                "idor_bac Narrowed requires distinct roles between owner_control ('{}') and guard probe ('{}')",
+                owner_obs.role, guard_obs.role
+            ),
+        )?;
+        ensure(
+            owner_origin == guard_origin
+                && owner_obs.method.eq_ignore_ascii_case(&guard_method)
+                && owner_obs.path_template == guard_obs.path_template,
+            "idor_bac Narrowed requires owner_control and guard probe to share exact (origin, path_template, method)",
+        )?;
+
+        let owner_hdrs_lc: BTreeSet<String> = owner_obs
+            .req_header_names
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
+        let guard_hdrs_lc: BTreeSet<String> = guard_obs
+            .req_header_names
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
+        let is_write_or_body = !owner_obs.req_body_keys.is_empty()
+            || !guard_obs.req_body_keys.is_empty()
+            || matches!(guard_method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+        if is_write_or_body
+            && owner_hdrs_lc.contains("content-type")
+            && !guard_hdrs_lc.contains("content-type")
+        {
+            return Err(Error::Denied(
+                "idor_bac Narrowed rejected: guard probe omitted Content-Type header present on owner control"
+                    .into(),
+            ));
+        }
+
+        let missing_headers: Vec<String> = owner_obs
+            .non_credential_custom_headers()
+            .difference(&guard_hdrs_lc)
+            .cloned()
+            .collect();
+        if !missing_headers.is_empty() {
+            return Err(Error::Denied(format!(
+                "idor_bac Narrowed rejected: guard probe omitted custom/anti-CSRF request headers present on owner control: {:?}. Replay guard probe with matching headers before concluding Narrowed.",
+                missing_headers
+            )));
+        }
+
+        let missing_keys: Vec<String> = owner_obs
+            .req_body_keys
+            .difference(&guard_obs.req_body_keys)
+            .cloned()
+            .collect();
+        if !missing_keys.is_empty() {
+            return Err(Error::Denied(format!(
+                "idor_bac Narrowed rejected: guard probe omitted top-level JSON body keys present on owner control: {:?}. Replay guard probe with matching body keys before concluding Narrowed.",
+                missing_keys
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_settlement_verdict(
+        &self,
+        actor: ActorRole,
+        intent: &Intent,
+        verdict: &SettlementVerdict,
+        max_open_seams: usize,
+    ) -> Result<Vec<(String, String, String)>> {
+        verdict.validate()?;
+        let push_dedup = |out: &mut Vec<(String, String, String)>, obs: &EndpointObservation| {
+            let orig = normalize_web_origin_url(&obs.origin)
+                .unwrap_or_else(|| obs.origin.trim().to_string());
+            let tup = (
+                orig,
+                obs.path_template.clone(),
+                obs.method.trim().to_ascii_uppercase(),
+            );
+            if !out.contains(&tup) {
+                out.push(tup);
+            }
+        };
+
+        match verdict {
+            SettlementVerdict::ReconMapped {
+                surface_artifact_hashes,
+                ..
+            } => {
+                ensure(
+                    intent.kind == IntentKind::Explore,
+                    "ReconMapped verdict is restricted to Explore reconnaissance intents",
+                )?;
+                for h in surface_artifact_hashes {
+                    ensure(
+                        self.artifacts.contains_key(h)
+                            || self.resolve_observation_by_artifact(h).is_some(),
+                        format!("ReconMapped cites unknown surface artifact '{h}'"),
+                    )?;
+                }
+                Ok(Vec::new())
+            }
+
+            SettlementVerdict::Broken {
+                finding_ids,
+                evidence_hashes,
+            } => {
+                for fid in finding_ids {
+                    let f = self.findings.get(fid).ok_or_else(|| {
+                        Error::Denied(format!("Broken verdict cites unknown finding '{fid}'"))
+                    })?;
+                    ensure(
+                        f.status != FindingStatus::Rejected,
+                        format!("Broken verdict cannot cite Rejected finding '{fid}'"),
+                    )?;
+                }
+                let mut resolved_tuples = Vec::new();
+                let mut has_valid_evidence = false;
+                for eh in evidence_hashes {
+                    let obs_opt = self.resolve_observation_by_artifact(eh);
+                    ensure(
+                        self.artifacts.contains_key(eh)
+                            || obs_opt.is_some()
+                            || self.target_measured_artifacts.contains(eh),
+                        format!("Broken verdict cites unknown evidence artifact '{eh}'"),
+                    )?;
+                    if self.artifacts.contains_key(eh)
+                        || self.target_measured_artifacts.contains(eh)
+                        || obs_opt.as_ref().is_some_and(|o| o.on_wire)
+                    {
+                        has_valid_evidence = true;
+                    }
+                    if let Some(obs) = obs_opt {
+                        push_dedup(&mut resolved_tuples, &obs);
+                    }
+                }
+                ensure(
+                    has_valid_evidence,
+                    "Broken verdict requires at least one registered or on-wire evidence artifact",
+                )?;
+                Ok(resolved_tuples)
+            }
+
+            SettlementVerdict::Narrowed {
+                guard_evidence_hashes,
+                owner_control_artifact_hash,
+                canary_artifact_hash,
+                readback_artifact_hash,
+                inferred_guard_mechanism: _,
+                open_seams,
+                ..
+            } => {
+                ensure(
+                    open_seams.len() <= max_open_seams,
+                    "Narrowed open_seams exceeds max_open_seams_per_verdict",
+                )?;
+                let is_idor_bac = intent
+                    .risk_area
+                    .as_deref()
+                    .and_then(crate::model::normalize_risk_area)
+                    == Some("idor_bac");
+
+                let owner_obs = if let Some(oh) = owner_control_artifact_hash {
+                    let obs = self.resolve_observation_by_artifact(oh).ok_or_else(|| {
+                        Error::Denied(format!(
+                            "Narrowed owner_control_artifact_hash '{oh}' does not resolve to an HTTP observation"
+                        ))
+                    })?;
+                    ensure(
+                        self.is_obs_default_business_success(&obs),
+                        format!(
+                            "Narrowed owner_control_artifact_hash '{oh}' must be an on-wire 2xx BusinessSuccess without deny envelope or Soft404/Soft500"
+                        ),
+                    )?;
+                    Some(obs)
+                } else {
+                    None
+                };
+
+                if is_idor_bac && owner_obs.is_none() {
+                    return Err(Error::Denied(
+                        "idor_bac Narrowed requires owner_control_artifact_hash; use GateBlocked if owner role is unavailable"
+                            .into(),
+                    ));
+                }
+
+                let canary_obs = if let Some(ch) = canary_artifact_hash {
+                    let obs = self.resolve_observation_by_artifact(ch).ok_or_else(|| {
+                        Error::Denied(format!(
+                            "Narrowed canary_artifact_hash '{ch}' does not resolve to an HTTP observation"
+                        ))
+                    })?;
+                    ensure(
+                        self.is_obs_default_business_success(&obs),
+                        "Narrowed canary_artifact_hash must resolve to an on-wire 2xx BusinessSuccess observation",
+                    )?;
+                    Some(obs)
+                } else {
+                    None
+                };
+
+                if let Some(rbh) = readback_artifact_hash {
+                    let rb_obs = self.resolve_observation_by_artifact(rbh).ok_or_else(|| {
+                        Error::Denied(format!(
+                            "Narrowed readback_artifact_hash '{rbh}' does not resolve to an HTTP observation"
+                        ))
+                    })?;
+                    ensure(
+                        rb_obs.on_wire,
+                        "Narrowed readback_artifact_hash must resolve to an on-wire observation",
+                    )?;
+                }
+
+                let mut resolved_tuples = Vec::new();
+                for gh in guard_evidence_hashes {
+                    let guard_obs = self.resolve_observation_by_artifact(gh).ok_or_else(|| {
+                        Error::Denied(format!(
+                            "Narrowed guard_evidence_hash '{gh}' does not resolve to an HTTP observation"
+                        ))
+                    })?;
+                    ensure(
+                        guard_obs.on_wire,
+                        format!("Narrowed guard_evidence_hash '{gh}' must be captured on_wire"),
+                    )?;
+                    ensure(
+                        !self.is_obs_default_outer_gate_block(&guard_obs),
+                        format!(
+                            "Narrowed guard_evidence_hash '{gh}' hit an outer gate block (status={:?}, signal={:?}); classify as Opaque instead of Narrowed",
+                            guard_obs.status, guard_obs.signal
+                        ),
+                    )?;
+
+                    if is_idor_bac {
+                        let owner = owner_obs.as_ref().expect("checked above");
+                        self.verify_idor_bac_parity(owner, &guard_obs)?;
+                    }
+
+                    let guard_origin = normalize_web_origin_url(&guard_obs.origin)
+                        .unwrap_or_else(|| guard_obs.origin.trim().to_string());
+                    let guard_method = guard_obs.method.trim().to_ascii_uppercase();
+                    let owner_same_route = owner_obs.as_ref().is_some_and(|oo| {
+                        let oo_orig = normalize_web_origin_url(&oo.origin)
+                            .unwrap_or_else(|| oo.origin.trim().to_string());
+                        oo_orig == guard_origin
+                            && oo.path_template == guard_obs.path_template
+                            && oo.method.eq_ignore_ascii_case(&guard_method)
+                    });
+                    let has_pos_baseline = self.has_positive_baseline_for_method(
+                        &guard_origin,
+                        &guard_obs.path_template,
+                        &guard_method,
+                    );
+                    let canary_same_role_ok = canary_obs.as_ref().is_some_and(|co| {
+                        co.role.eq_ignore_ascii_case(&guard_obs.role)
+                            && self.is_obs_default_business_success(co)
+                    });
+
+                    match guard_obs.status {
+                        Some(405) => {}
+                        Some(403) => {
+                            ensure(
+                                owner_same_route
+                                    || (!is_idor_bac && (has_pos_baseline || canary_same_role_ok)),
+                                "Narrowed 403 rejected: requires owner_control on same route (or positive baseline / same-role canary for non-IDOR) to distinguish BusinessDeny from outer gateway/WAF block; classify as Opaque",
+                            )?;
+                        }
+                        Some(404) => {
+                            let same_concrete_object = owner_obs.as_ref().is_some_and(|oo| {
+                                let oo_orig = normalize_web_origin_url(&oo.origin)
+                                    .unwrap_or_else(|| oo.origin.trim().to_string());
+                                oo_orig == guard_origin
+                                    && oo.method.eq_ignore_ascii_case(&guard_method)
+                                    && oo.path == guard_obs.path
+                                    && oo.vector == guard_obs.vector
+                            });
+                            ensure(
+                                same_concrete_object,
+                                format!(
+                                    "Narrowed 404 rejected: 404 requires owner_control_artifact_hash on the exact same concrete path '{}' and vector '{}' proving the object exists; otherwise classify as Opaque",
+                                    guard_obs.path, guard_obs.vector
+                                ),
+                            )?;
+                        }
+                        Some(400 | 409 | 422) => {
+                            ensure(
+                                owner_same_route || has_pos_baseline,
+                                "Narrowed 400/409/422 rejected: requires owner_control or positive 2xx baseline on same (origin, path_template, method) proving schema/dialect validity; otherwise classify as Opaque",
+                            )?;
+                        }
+                        Some(s)
+                            if (200..300).contains(&s) && guard_obs.response_envelope_deny_hint =>
+                        {
+                            ensure(
+                                owner_same_route || has_pos_baseline,
+                                "Narrowed 2xx deny-envelope rejected: requires paired clean 2xx BusinessSuccess owner_control or positive baseline on same (origin, path_template, method); otherwise classify as Opaque",
+                            )?;
+                        }
+                        Some(s) if (200..300).contains(&s) => {
+                            ensure(
+                                !is_idor_bac,
+                                "idor_bac Narrowed rejected: guard probe returned 2xx without an application deny envelope; verify whether cross-role access succeeded (Broken) instead of marking Narrowed",
+                            )?;
+                        }
+                        other => {
+                            return Err(Error::Denied(format!(
+                                "Narrowed rejected: status {other:?} is Opaque or missing positive control"
+                            )));
+                        }
+                    }
+
+                    push_dedup(&mut resolved_tuples, &guard_obs);
+                }
+                Ok(resolved_tuples)
+            }
+
+            SettlementVerdict::Opaque { raw_hashes, .. } => {
+                let mut resolved_tuples = Vec::new();
+                for rh in raw_hashes {
+                    let obs_opt = self.resolve_observation_by_artifact(rh);
+                    ensure(
+                        self.artifacts.contains_key(rh) || obs_opt.is_some(),
+                        format!("Opaque verdict cites unknown artifact '{rh}'"),
+                    )?;
+                    if let Some(obs) = obs_opt {
+                        push_dedup(&mut resolved_tuples, &obs);
+                    }
+                }
+                Ok(resolved_tuples)
+            }
+
+            SettlementVerdict::GateBlocked {
+                blocker_capability, ..
+            } => {
+                if actor != ActorRole::Operator
+                    && let Some(cap) = blocker_capability
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let consolidated = self.consolidated_host_set();
+                    let satisfied_by_prim = self.primitives.values().any(|p| {
+                        if !p.verified || p.invalidated {
+                            return false;
+                        }
+                        let target_ok = intent.target.as_deref().is_none_or(|it| {
+                            crate::projection::primitive_matches_intent_target(
+                                &p.target,
+                                it,
+                                &self.targets,
+                                &consolidated,
+                            )
+                        });
+                        target_ok
+                            && (p.id.eq_ignore_ascii_case(cap)
+                                || p.id
+                                    .strip_prefix("prim-auth-")
+                                    .is_some_and(|r| r.eq_ignore_ascii_case(cap))
+                                || capability_matches(&p.kind, cap))
+                    });
+                    let live_roles = self.live_2xx_auth_roles();
+                    let satisfied_by_role = live_roles.contains(&cap.to_ascii_lowercase());
+                    ensure(
+                        !satisfied_by_prim && !satisfied_by_role,
+                        "blocker_capability is already satisfied by an available credential",
+                    )?;
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    pub fn validate_dead_end_wire_evidence(
+        &self,
+        artifact_hashes: &BTreeSet<String>,
+    ) -> Vec<(String, String, String, String)> {
+        if artifact_hashes.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for h in artifact_hashes {
+            if let Some(obs) = self.resolve_observation_by_artifact(h)
+                && obs.on_wire
+                && !self.is_obs_default_outer_gate_block(&obs)
+            {
+                let orig = normalize_web_origin_url(&obs.origin)
+                    .unwrap_or_else(|| obs.origin.trim().to_string());
+                let tup = (
+                    orig,
+                    obs.path_template.clone(),
+                    obs.method.trim().to_ascii_uppercase(),
+                    obs.role.clone(),
+                );
+                if !out.contains(&tup) {
+                    out.push(tup);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn validate_risk_coverage_wire_evidence(&self, entry: &RiskCoverageEntry) -> Result<()> {
+        if !matches!(
+            entry.outcome,
+            RiskCoverageOutcome::NoIssueObserved | RiskCoverageOutcome::RuledOut
+        ) {
+            return Ok(());
+        }
+        ensure(
+            !entry.artifact_hashes.is_empty(),
+            "NoIssueObserved and RuledOut require non-empty artifact_hashes",
+        )?;
+        let valid_obs: Vec<EndpointObservation> = entry
+            .artifact_hashes
+            .iter()
+            .filter_map(|h| self.resolve_observation_by_artifact(h))
+            .filter(|obs| obs.on_wire && !self.is_obs_default_outer_gate_block(obs))
+            .collect();
+        ensure(
+            !valid_obs.is_empty(),
+            "NoIssueObserved and RuledOut require at least one on-wire HTTP observation that is not an outer gate block",
+        )?;
+
+        if let Some(ref rbh) = entry.readback_artifact_hash {
+            let rb = self.resolve_observation_by_artifact(rbh).ok_or_else(|| {
+                Error::Denied(
+                    "readback_artifact_hash does not resolve to an HTTP observation".into(),
+                )
+            })?;
+            ensure(
+                rb.on_wire,
+                "readback_artifact_hash must resolve to an on-wire HTTP observation",
+            )?;
+        }
+
+        if crate::model::normalize_risk_area(&entry.risk_area) == Some("idor_bac")
+            && (self.live_2xx_auth_roles().len() >= 2
+                || entry.owner_control_artifact_hash.is_some())
+        {
+            let is_idor_deny = |obs: &EndpointObservation,
+                                owner: &EndpointObservation|
+             -> Result<()> {
+                self.verify_idor_bac_parity(owner, obs)?;
+                match obs.status {
+                    Some(403 | 405 | 400 | 409 | 422) => Ok(()),
+                    Some(404) => {
+                        ensure(
+                            owner.path == obs.path && owner.vector == obs.vector,
+                            "idor_bac 404 evidence requires owner_control on exact same concrete path and vector",
+                        )
+                    }
+                    Some(s) if (200..300).contains(&s) && obs.response_envelope_deny_hint => Ok(()),
+                    _ => Err(Error::Denied(
+                        "idor_bac guard observation must be a BusinessDeny (403/404-same-path/405/4xx or 2xx deny envelope), not clean 2xx"
+                            .into(),
+                    )),
+                }
+            };
+
+            if let Some(ref oh) = entry.owner_control_artifact_hash {
+                let owner_obs = self.resolve_observation_by_artifact(oh).ok_or_else(|| {
+                    Error::Denied(format!(
+                        "owner_control_artifact_hash '{oh}' does not resolve to an HTTP observation"
+                    ))
+                })?;
+                ensure(
+                    self.is_obs_default_business_success(&owner_obs),
+                    "owner_control_artifact_hash must resolve to a 2xx BusinessSuccess observation",
+                )?;
+                let mut last_err = None;
+                let mut matched = false;
+                for g_obs in &valid_obs {
+                    if g_obs.artifact_hash.as_deref() == Some(oh.as_str()) {
+                        continue;
+                    }
+                    match is_idor_deny(g_obs, &owner_obs) {
+                        Ok(()) => {
+                            matched = true;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if !matched {
+                    return Err(last_err.unwrap_or_else(|| {
+                        Error::Denied(
+                            "idor_bac risk coverage requires a cross-role guard observation paired with owner_control_artifact_hash"
+                                .into(),
+                        )
+                    }));
+                }
+            } else {
+                let auth_obs: Vec<&EndpointObservation> = valid_obs
+                    .iter()
+                    .filter(|o| crate::projection::is_authenticated_role_name(&o.role))
+                    .collect();
+                let distinct_roles: BTreeSet<String> = auth_obs
+                    .iter()
+                    .map(|o| o.role.trim().to_ascii_lowercase())
+                    .collect();
+                ensure(
+                    distinct_roles.len() >= 2,
+                    "idor_bac NoIssueObserved/RuledOut requires owner_control_artifact_hash or >=2 distinct authenticated roles in artifact_hashes",
+                )?;
+                let mut last_err = None;
+                let mut matched = false;
+                'outer: for owner_cand in &auth_obs {
+                    if !self.is_obs_default_business_success(owner_cand) {
+                        continue;
+                    }
+                    for guard_cand in &auth_obs {
+                        if owner_cand.role.eq_ignore_ascii_case(&guard_cand.role) {
+                            continue;
+                        }
+                        match is_idor_deny(guard_cand, owner_cand) {
+                            Ok(()) => {
+                                matched = true;
+                                break 'outer;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                }
+                if !matched {
+                    return Err(last_err.unwrap_or_else(|| {
+                        Error::Denied(
+                            "idor_bac risk coverage requires one authenticated BusinessSuccess owner control and one distinct-role BusinessDeny with matching custom headers and JSON body keys"
+                                .into(),
+                        )
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn opaque_pivot_count_for_surface(&self, surface_key: &str) -> u32 {
+        let sk_trimmed = surface_key.trim();
+        if sk_trimmed.is_empty() {
+            return 0;
+        }
+        fn strip_method(raw: &str) -> &str {
+            match raw.split_once(' ') {
+                Some((m, rest))
+                    if matches!(
+                        m.trim().to_ascii_uppercase().as_str(),
+                        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+                    ) =>
+                {
+                    rest.trim()
+                }
+                _ => raw.trim(),
+            }
+        }
+        let sk_clean = strip_method(sk_trimmed);
+        let sk_parsed = if sk_clean.starts_with("http://") || sk_clean.starts_with("https://") {
+            Url::parse(sk_clean).ok().map(|u| {
+                (
+                    normalize_web_origin_url(sk_clean)
+                        .unwrap_or_else(|| u.origin().ascii_serialization()),
+                    endpoint_path_template(u.path()),
+                )
+            })
+        } else {
+            None
+        };
+
+        let obs_matches = |obs: &EndpointObservation| -> bool {
+            let orig = normalize_web_origin_url(&obs.origin)
+                .unwrap_or_else(|| obs.origin.trim().to_string());
+            let full = format!("{orig}{}", obs.path_template);
+            if sk_clean.eq_ignore_ascii_case(&full)
+                || sk_clean.eq_ignore_ascii_case(&obs.path_template)
+                || sk_clean.eq_ignore_ascii_case(&obs.path)
+            {
+                return true;
+            }
+            if let Some((ref po, ref pt)) = sk_parsed {
+                return orig.eq_ignore_ascii_case(po) && &obs.path_template == pt;
+            }
+            false
+        };
+
+        let mut count = 0u32;
+        for intent in self.intents.values() {
+            if !matches!(
+                intent.status,
+                IntentStatus::Completed | IntentStatus::Exhausted | IntentStatus::Merged
+            ) {
+                continue;
+            }
+            let Some(SettlementVerdict::Opaque {
+                blocker,
+                raw_hashes,
+                ..
+            }) = &intent.settlement_verdict
+            else {
+                continue;
+            };
+            if blocker.is_transient() {
+                continue;
+            }
+            let matched = if !raw_hashes.is_empty() {
+                raw_hashes
+                    .iter()
+                    .filter_map(|h| self.resolve_observation_by_artifact(h))
+                    .any(|obs| obs_matches(&obs))
+            } else {
+                intent
+                    .domain_cell
+                    .as_deref()
+                    .or(intent.target.as_deref())
+                    .is_some_and(|t| {
+                        let tc = strip_method(t);
+                        if tc.eq_ignore_ascii_case(sk_clean) {
+                            return true;
+                        }
+                        if (tc.starts_with("http://") || tc.starts_with("https://"))
+                            && let Ok(u) = Url::parse(tc)
+                        {
+                            let orig = normalize_web_origin_url(tc)
+                                .unwrap_or_else(|| u.origin().ascii_serialization());
+                            let pt = endpoint_path_template(u.path());
+                            let full = format!("{orig}{pt}");
+                            return sk_clean.eq_ignore_ascii_case(&full)
+                                || sk_clean.eq_ignore_ascii_case(&pt)
+                                || sk_parsed.as_ref().is_some_and(|(po, ppt)| {
+                                    orig.eq_ignore_ascii_case(po) && &pt == ppt
+                                });
+                        }
+                        false
+                    })
+            };
+            if matched {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    pub fn is_operator_or_lead_goal(&self, goal_id: &str) -> bool {
+        self.goals.get(goal_id).is_some_and(|g| {
+            matches!(g.status, GoalStatus::Open | GoalStatus::InProgress)
+                && matches!(
+                    g.created_by_role,
+                    Some(ActorRole::Operator | ActorRole::Lead)
+                )
+        })
+    }
+
+    pub fn derive_tactical_phase(&self, intent: &Intent) -> TacticalPhase {
+        if intent.id.starts_with("int-seed-recon-") || intent.id.starts_with("int-origin-baseline-")
+        {
+            return TacticalPhase::Phase1ReconAndKeyUnlock;
+        }
+        let norm_area = intent
+            .risk_area
+            .as_deref()
+            .and_then(crate::model::normalize_risk_area);
+        let title_lc = intent.title.to_ascii_lowercase();
+        let desc_lc = intent.description.to_ascii_lowercase();
+        let target_lc = intent.target.as_deref().unwrap_or("").to_ascii_lowercase();
+
+        if norm_area == Some("authn_session") {
+            return TacticalPhase::Phase1ReconAndKeyUnlock;
+        }
+        if norm_area == Some("info_leak")
+            && [
+                ".env",
+                "config",
+                "actuator",
+                "swagger",
+                "openapi",
+                "sourcemap",
+                ".js.map",
+                "bundle",
+                "secret",
+                "key",
+                "crypto",
+                "encrypt",
+                "jwt",
+                "credential",
+                "token",
+            ]
+            .iter()
+            .any(|kw| title_lc.contains(kw) || desc_lc.contains(kw) || target_lc.contains(kw))
+        {
+            return TacticalPhase::Phase1ReconAndKeyUnlock;
+        }
+        if intent.kind == IntentKind::Explore
+            && ["web_surface_probe", "recon", "discover_asset", "subdomain"]
+                .iter()
+                .any(|kw| title_lc.contains(kw) || desc_lc.contains(kw))
+        {
+            return TacticalPhase::Phase1ReconAndKeyUnlock;
+        }
+
+        if norm_area == Some("cors_misconfig") {
+            return TacticalPhase::Phase3PerimeterHygiene;
+        }
+        if norm_area == Some("xss") {
+            let is_reflected = title_lc.contains("reflected")
+                || desc_lc.contains("reflected")
+                || intent.title.contains("反射")
+                || intent.description.contains("反射");
+            let is_stored_or_dom = title_lc.contains("stored")
+                || desc_lc.contains("stored")
+                || intent.title.contains("存储")
+                || intent.description.contains("存储")
+                || title_lc.contains("dom")
+                || desc_lc.contains("dom");
+            if is_reflected && !is_stored_or_dom {
+                return TacticalPhase::Phase3PerimeterHygiene;
+            }
+        }
+        let is_passive_hygiene = [
+            "security header",
+            "response header",
+            "server banner",
+            "csp",
+            "content-security-policy",
+            "hsts",
+            "strict-transport-security",
+            "x-frame-options",
+            "clickjacking",
+            "open redirect",
+            "open-redirect",
+            "open_redirect",
+            "cookie flag",
+            "httponly",
+            "samesite",
+        ]
+        .iter()
+        .any(|kw| title_lc.contains(kw) || desc_lc.contains(kw));
+        let has_core_sink = [
+            "ssrf",
+            "sqli",
+            "sql",
+            "rce",
+            "cmdi",
+            "command",
+            "traversal",
+            "lfi",
+            "idor",
+            "bola",
+            "upload",
+            "deserializ",
+            "ssti",
+            "xxe",
+        ]
+        .iter()
+        .any(|kw| title_lc.contains(kw) || desc_lc.contains(kw));
+        if is_passive_hygiene
+            && !has_core_sink
+            && norm_area.is_none_or(|a| {
+                !matches!(
+                    a,
+                    "ssrf"
+                        | "sqli"
+                        | "cmdi"
+                        | "path_traversal"
+                        | "idor_bac"
+                        | "mass_assignment"
+                        | "business_logic"
+                        | "file_upload"
+                )
+            })
+        {
+            return TacticalPhase::Phase3PerimeterHygiene;
+        }
+
+        TacticalPhase::Phase2CoreImpact
     }
 }
 

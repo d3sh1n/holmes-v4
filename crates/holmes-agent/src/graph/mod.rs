@@ -19,7 +19,7 @@ pub use nodes::{
     record_system_reply, run_curator_pass, run_curator_pass_tracked, try_claim_curator_job,
 };
 #[cfg(test)]
-pub(crate) use nodes::{run_curator_pass_internal, run_tier0_seed};
+pub(crate) use nodes::{run_curator_pass_internal, run_tier0_seed, run_tier0_seed_with_options};
 pub use reactor::{GraphCommand, GraphReactor, GraphReactorInit, LaunchedGraphMission};
 pub use triggers::{
     CompletionGateDecision, LEAD_AUTO_WAKEUP_COOLDOWN, LeadWakeupDecision,
@@ -29,9 +29,10 @@ pub use triggers::{
     evaluate_e0_origin_baseline_seed, evaluate_e1_lead_checkpoint_wakeup,
     evaluate_e2_worker_intent_claim, evaluate_e3_pending_verification,
     evaluate_e4_urgent_micro_curator, evaluate_e5_strategist_schedule,
-    evaluate_e6_drain_auto_curator, evaluate_e7_estate_delta_project, evaluate_e8_completion_gate,
-    finding_has_urgent_needs_repair_with_hint, has_actionable_breakthrough,
-    is_information_scarcity_pivot_ready, max_case_finding_or_instance_rev,
-    should_suppress_strategist_wakeup, should_trigger_auto_curator,
-    total_finding_verification_receipts,
+    evaluate_e5_strategist_wakeup, evaluate_e6_drain_auto_curator,
+    evaluate_e7_estate_delta_project, evaluate_e8_completion_gate,
+    evaluate_e8_completion_gate_with_options, finding_has_urgent_needs_repair_with_hint,
+    has_actionable_breakthrough, is_information_scarcity_pivot_ready,
+    max_case_finding_or_instance_rev, should_suppress_strategist_wakeup,
+    should_trigger_auto_curator, total_finding_verification_receipts,
 };

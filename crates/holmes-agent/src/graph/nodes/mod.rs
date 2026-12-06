@@ -18,10 +18,14 @@ pub use lead::{
     LeadRunOutcome, LeadSession, RESUME_SIGNAL_TOKEN, execute_lead_invocation,
     record_lead_reply_with_sitrep, record_system_reply,
 };
-pub use strategist::{StrategistRunOutcome, execute_strategist_invocation};
+pub use strategist::{
+    StrategistRunOutcome, execute_strategist_invocation, execute_strategist_invocation_with_options,
+};
 pub use tier0::ensure_origin_baseline_intents;
+#[allow(unused_imports)]
 pub(crate) use tier0::{
     clear_stale_sticky_affinities, now_ms, reopen_claimed_intents_for_workers, run_tier0_seed,
+    run_tier0_seed_with_options,
 };
 pub use verifier::{LlmSemanticTruthJudge, execute_verifier_node};
 pub use worker::{WorkerAttemptOutcome, execute_worker_attempt};

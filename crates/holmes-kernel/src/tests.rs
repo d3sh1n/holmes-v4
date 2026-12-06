@@ -812,10 +812,35 @@ fn dual_frequency_blackboard_sticky_affinity_primitive_gap_and_scoped_lens() {
             .claim_intent(state.revision, "int-re-sticky", "worker-web", 60_000)
             .is_err()
     );
-    // Worker-re sees its sticky intent ranked #1 even though priority 50 < 90.
+    // Verified bridged Chain intent (`prim-ssrf` verified=true) preempts Phase2 non-chain work (#106),
+    // while within the same phase/non-chain tier, worker-re sees its sticky intent ranked ahead of
+    // higher-priority stateless pool work (`50` vs `90`).
     let claimable_re = state.next_claimable_intents("worker-re", unix_millis(), 10);
-    assert_eq!(claimable_re[0].id, "int-re-sticky");
-    assert_eq!(claimable_re[1].id, "int-chain");
+    assert_eq!(claimable_re[0].id, "int-chain");
+    assert_eq!(claimable_re[1].id, "int-re-sticky");
+
+    let mut intra_phase = (*state).clone();
+    intra_phase.intents.insert(
+        "int-stateless-dd".into(),
+        Intent {
+            id: "int-stateless-dd".into(),
+            title: "Stateless binary deep dive".into(),
+            description: "Analyze symbols".into(),
+            kind: IntentKind::DeepDive,
+            affinity: IntentAffinity::Stateless,
+            target: Some(bin_target.clone()),
+            priority: 90,
+            status: IntentStatus::Open,
+            ..Intent::default()
+        },
+    );
+    let intra_ranked: Vec<&str> = intra_phase
+        .next_claimable_intents("worker-re", unix_millis(), 10)
+        .into_iter()
+        .filter(|i| i.kind != IntentKind::Chain)
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(intra_ranked, vec!["int-re-sticky", "int-stateless-dd"]);
 
     // Atomic CAS claim prevents double-claim on int-chain.
     let rev = state.revision;
@@ -1991,6 +2016,9 @@ fn ledger_obs(
         intent_id: Some("int-1".into()),
         on_wire,
         observed_at_ms: 1,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
     }
 }
 
@@ -3053,6 +3081,9 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         artifact_hash: None,
                         intent_id: None,
                         observed_at_ms: 10,
+                        req_header_names: BTreeSet::new(),
+                        req_body_keys: BTreeSet::new(),
+                        response_envelope_deny_hint: false,
                     },
                     EndpointObservation {
                         origin: "https://app.acme.test".into(),
@@ -3071,6 +3102,9 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         artifact_hash: None,
                         intent_id: None,
                         observed_at_ms: 11,
+                        req_header_names: BTreeSet::new(),
+                        req_body_keys: BTreeSet::new(),
+                        response_envelope_deny_hint: false,
                     },
                     EndpointObservation {
                         origin: "https://app.acme.test".into(),
@@ -3089,6 +3123,9 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         artifact_hash: None,
                         intent_id: None,
                         observed_at_ms: 12,
+                        req_header_names: BTreeSet::new(),
+                        req_body_keys: BTreeSet::new(),
+                        response_envelope_deny_hint: false,
                     },
                 ],
             },
@@ -3876,6 +3913,9 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         intent_id: Some("int-seed".into()),
         on_wire: false,
         observed_at_ms: 100,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
     };
     store
         .append_latest(
@@ -3917,6 +3957,9 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         intent_id: Some("int-idor".into()),
         on_wire: true,
         observed_at_ms: 200,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
     };
     store
         .append_latest(
@@ -3968,6 +4011,9 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         intent_id: Some("int-idor".into()),
         on_wire: true,
         observed_at_ms: 300,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
     };
     store
         .append_latest(
@@ -4581,6 +4627,9 @@ fn issue_87_object_id_slot_shape_and_cross_origin_coverage_aggregation() {
             intent_id: None,
             on_wire,
             observed_at_ms: 1,
+            req_header_names: BTreeSet::new(),
+            req_body_keys: BTreeSet::new(),
+            response_envelope_deny_hint: false,
         }
     };
     store
@@ -4966,6 +5015,9 @@ fn issue_89_multi_host_discovery_isolation_soft404_guard_and_raw_query_rewrite()
             intent_id: None,
             on_wire,
             observed_at_ms: 1,
+            req_header_names: BTreeSet::new(),
+            req_body_keys: BTreeSet::new(),
+            response_envelope_deny_hint: false,
         }
     };
 
@@ -7224,6 +7276,9 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                         intent_id: None,
                         on_wire: true,
                         observed_at_ms: 20_000,
+                        req_header_names: BTreeSet::new(),
+                        req_body_keys: BTreeSet::new(),
+                        response_envelope_deny_hint: false,
                     }],
                     source: "http_request".into(),
                 },
@@ -7255,6 +7310,9 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                 reason: "tested without target evidence".into(),
                 artifact_hashes: [uncorr_shell_art.hash.clone()].into(),
                 finding_id: None,
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
                 recorded_by: "worker-2".into(),
                 updated_at_revision: 0,
             },
@@ -7273,6 +7331,9 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                 reason: "Health endpoint returns static version JSON with no object IDs".into(),
                 artifact_hashes: [corr_shell_art.hash.clone()].into(),
                 finding_id: None,
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
                 recorded_by: "worker-2".into(),
                 updated_at_revision: 0,
             },
@@ -7533,6 +7594,7 @@ fn issue_83_kernel_evolution_store_unknown_replay_and_legitimate_script_allowlis
                 max_mounted_playbooks: 99,
                 enable_two_stage_settlement: true,
                 model_profiles: profiles,
+                ..EvolutionTuning::default()
             },
         )
         .unwrap();
@@ -8387,5 +8449,1282 @@ fn issue_102_worker_per_intent_taint_scoping_and_elite_bypass_playbooks() {
             c.contains("[TACTICAL PLAYBOOK — UNORTHODOX SEAMS & CHAIN-TO-IMPACT ESCALATION]")
         }),
         "expected 09-unorthodox-seams-and-chaining to mount on 'chain escalate pdf export', got: {mounted_chain:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #106 (v4.5): Kernel Settlement Verdicts, FN1/FN2 Wire Parity Gates,
+// Honest Completion Audit, TacticalPhase Scheduling & Zero-Stale Guard Lens
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn record_wire_http_exchange(
+    store: &CaseStore,
+    exec_id: &str,
+    origin: &str,
+    method: &str,
+    path: &str,
+    role: &str,
+    status: Option<u16>,
+    signal: EndpointSignal,
+    req_headers: &[&str],
+    req_body: Option<&str>,
+    resp_body: &[u8],
+) -> String {
+    let meta = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            format!("{method} {origin}{path} ({exec_id})"),
+            resp_body,
+        )
+        .unwrap();
+    let req_header_names: BTreeSet<String> = req_headers
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    let req_body_keys = EndpointObservation::extract_json_body_keys(req_body);
+    let response_envelope_deny_hint = status.is_some_and(|st| {
+        EndpointObservation::detect_response_envelope_deny_hint(
+            st,
+            Some("application/json"),
+            resp_body,
+        )
+    });
+    let obs = EndpointObservation {
+        method: method.to_ascii_uppercase(),
+        origin: origin.into(),
+        path: path.into(),
+        path_template: endpoint_path_template(path),
+        role: role.into(),
+        vector: endpoint_vector(path, "", req_body),
+        status,
+        signal,
+        content_type: Some("application/json".into()),
+        body_len: resp_body.len() as u64,
+        actor: ActorRole::Worker,
+        execution_id: Some(exec_id.into()),
+        artifact_hash: Some(meta.hash.clone()),
+        intent_id: None,
+        on_wire: status.is_some() && !matches!(signal, EndpointSignal::TransportError),
+        observed_at_ms: 1_000,
+        req_header_names,
+        req_body_keys,
+        response_envelope_deny_hint,
+    };
+    store
+        .record_execution(ExecutionRecord {
+            id: exec_id.into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: "http_request".into(),
+            target: Some(origin.into()),
+            args_preview: format!("{method} {origin}{path}"),
+            status: if status.is_some() {
+                ExecutionStatus::Succeeded
+            } else {
+                ExecutionStatus::Failed
+            },
+            exit_code: status.map(i32::from),
+            artifact_hashes: [meta.hash.clone()].into(),
+            started_at_ms: 1_000,
+            finished_at_ms: Some(1_010),
+            intent_id: None,
+            error: None,
+            endpoint: Some(obs),
+            intel_usage: None,
+        })
+        .unwrap();
+    meta.hash
+}
+
+#[test]
+fn issue_106_fn1_idor_bac_header_and_body_parity_gate() {
+    use crate::{RiskCoverageEntry, RiskCoverageOutcome, SettlementVerdict};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-106-fn1"));
+    let origin = "https://api.acme.test";
+    store
+        .open_case(
+            "case-106-fn1",
+            "FN1 anti-CSRF header & JSON body key parity on idor_bac Narrowed",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let owner_hash = record_wire_http_exchange(
+        &store,
+        "exec-owner-refund",
+        origin,
+        "POST",
+        "/api/v1/orders/1001/refund",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        &["cookie", "content-type", "x-csrf-token", "user-agent"],
+        Some(r#"{"amount":100,"reason":"dup"}"#),
+        br#"{"ok":true,"refund_id":"rf-1"}"#,
+    );
+
+    // 1. Attacker omits `x-csrf-token` -> gets 403 from CSRF middleware, NOT object ownership guard!
+    let guard_missing_csrf = record_wire_http_exchange(
+        &store,
+        "exec-guard-no-csrf",
+        origin,
+        "POST",
+        "/api/v1/orders/1001/refund",
+        "user_b",
+        Some(403),
+        EndpointSignal::AuthWall,
+        &["cookie", "content-type", "user-agent"],
+        Some(r#"{"amount":100,"reason":"dup"}"#),
+        br#"{"error":"CSRF token missing"}"#,
+    );
+
+    let err_csrf = store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-idor-no-csrf".into(),
+                title: "Test cross-tenant refund IDOR".into(),
+                description: "Verify user_b cannot refund user_a order".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                risk_area: Some("idor_bac".into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes: [guard_missing_csrf.clone()].into(),
+                    owner_control_artifact_hash: Some(owner_hash.clone()),
+                    canary_artifact_hash: None,
+                    readback_artifact_hash: None,
+                    charter_ref: None,
+                    inferred_guard_mechanism: "Order ownership check".into(),
+                    open_seams: Vec::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap_err();
+    let msg_csrf = err_csrf.to_string();
+    assert!(
+        msg_csrf.contains("x-csrf-token") && msg_csrf.contains("omitted custom/anti-CSRF"),
+        "Expected explicit missing x-csrf-token parity rejection, got: {msg_csrf}"
+    );
+
+    // 2. Attacker includes `x-csrf-token` but omits `"reason"` JSON body key -> also rejected!
+    let guard_missing_key = record_wire_http_exchange(
+        &store,
+        "exec-guard-no-key",
+        origin,
+        "POST",
+        "/api/v1/orders/1001/refund",
+        "user_b",
+        Some(422),
+        EndpointSignal::ClientError,
+        &["cookie", "content-type", "x-csrf-token", "user-agent"],
+        Some(r#"{"amount":100}"#),
+        br#"{"error":"missing reason"}"#,
+    );
+    let err_key = store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-idor-no-key".into(),
+                title: "Test cross-tenant refund IDOR".into(),
+                description: "Verify user_b cannot refund user_a order".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                risk_area: Some("idor_bac".into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes: [guard_missing_key].into(),
+                    owner_control_artifact_hash: Some(owner_hash.clone()),
+                    canary_artifact_hash: None,
+                    readback_artifact_hash: None,
+                    charter_ref: None,
+                    inferred_guard_mechanism: "Order ownership check".into(),
+                    open_seams: Vec::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err_key.to_string().contains("reason"),
+        "Expected missing body key 'reason' error, got: {err_key}"
+    );
+
+    // 3. Attacker includes matching `x-csrf-token` AND body keys -> accepted cleanly!
+    let guard_matched = record_wire_http_exchange(
+        &store,
+        "exec-guard-matched",
+        origin,
+        "POST",
+        "/api/v1/orders/1001/refund",
+        "user_b",
+        Some(403),
+        EndpointSignal::AuthWall,
+        &["cookie", "content-type", "x-csrf-token", "user-agent"],
+        Some(r#"{"amount":100,"reason":"dup"}"#),
+        br#"{"error":"not order owner"}"#,
+    );
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-idor-matched".into(),
+                title: "Test cross-tenant refund IDOR".into(),
+                description: "Verify user_b cannot refund user_a order".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                risk_area: Some("idor_bac".into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes: [guard_matched.clone()].into(),
+                    owner_control_artifact_hash: Some(owner_hash.clone()),
+                    canary_artifact_hash: None,
+                    readback_artifact_hash: None,
+                    charter_ref: None,
+                    inferred_guard_mechanism:
+                        "Server-side order.owner_id == session.uid check before refund".into(),
+                    open_seams: Vec::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+    assert!(
+        st.validate_risk_coverage_wire_evidence(&RiskCoverageEntry {
+            surface_key: format!("POST {origin}/api/v1/orders/{{id}}/refund"),
+            risk_area: "idor_bac".into(),
+            outcome: RiskCoverageOutcome::NoIssueObserved,
+            reason: "CSRF failed".into(),
+            artifact_hashes: [guard_missing_csrf].into(),
+            owner_control_artifact_hash: Some(owner_hash.clone()),
+            ..RiskCoverageEntry::default()
+        })
+        .is_err()
+    );
+    assert!(
+        st.validate_risk_coverage_wire_evidence(&RiskCoverageEntry {
+            surface_key: format!("POST {origin}/api/v1/orders/{{id}}/refund"),
+            risk_area: "idor_bac".into(),
+            outcome: RiskCoverageOutcome::RuledOut,
+            reason: "Matched CSRF + body keys; 403 ownership check".into(),
+            artifact_hashes: [guard_matched].into(),
+            owner_control_artifact_hash: Some(owner_hash),
+            ..RiskCoverageEntry::default()
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn issue_106_hidden_object_404_requires_exact_same_concrete_path_and_vector() {
+    use crate::SettlementVerdict;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-106-404"));
+    let origin = "https://api.acme.test";
+    store
+        .open_case(
+            "case-106-404",
+            "Hidden-object 404 requires exact same path & vector on owner_control",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let owner_1001 = record_wire_http_exchange(
+        &store,
+        "exec-owner-1001",
+        origin,
+        "GET",
+        "/api/v1/orders/1001",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        &["authorization"],
+        None,
+        br#"{"id":1001,"owner":"user_a"}"#,
+    );
+    let guard_1002 = record_wire_http_exchange(
+        &store,
+        "exec-guard-1002",
+        origin,
+        "GET",
+        "/api/v1/orders/1002",
+        "user_b",
+        Some(404),
+        EndpointSignal::NotFound,
+        &["authorization"],
+        None,
+        br#"{"error":"not found"}"#,
+    );
+
+    // Mismatched concrete object IDs (1001 vs 1002) -> cannot prove 1002 even exists!
+    let mismatch_err = store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-404-mismatch".into(),
+                title: "Order 404 IDOR check".into(),
+                description: "Probe /api/v1/orders/{id}".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                risk_area: Some("idor_bac".into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes: [guard_1002.clone()].into(),
+                    owner_control_artifact_hash: Some(owner_1001),
+                    canary_artifact_hash: None,
+                    readback_artifact_hash: None,
+                    charter_ref: None,
+                    inferred_guard_mechanism: "Scoped tenant query hides foreign orders as 404"
+                        .into(),
+                    open_seams: Vec::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        mismatch_err
+            .to_string()
+            .contains("exact same concrete path"),
+        "Expected exact-path 404 rejection, got: {mismatch_err}"
+    );
+
+    // Owner confirms `/api/v1/orders/1002` returns 200 -> 404 under `user_b` on `/api/v1/orders/1002` is accepted!
+    let owner_1002 = record_wire_http_exchange(
+        &store,
+        "exec-owner-1002",
+        origin,
+        "GET",
+        "/api/v1/orders/1002",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        &["authorization"],
+        None,
+        br#"{"id":1002,"owner":"user_a"}"#,
+    );
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-404-exact".into(),
+                title: "Order 404 IDOR check".into(),
+                description: "Probe /api/v1/orders/{id}".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                risk_area: Some("idor_bac".into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes: [guard_1002].into(),
+                    owner_control_artifact_hash: Some(owner_1002),
+                    canary_artifact_hash: None,
+                    readback_artifact_hash: None,
+                    charter_ref: None,
+                    inferred_guard_mechanism: "Scoped tenant query hides foreign orders as 404"
+                        .into(),
+                    open_seams: Vec::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn issue_106_fn2_response_envelope_deny_hint_and_business_success_gate() {
+    use crate::SettlementVerdict;
+
+    assert!(EndpointObservation::detect_response_envelope_deny_hint(
+        200,
+        Some("application/json"),
+        br#"{"ok":false,"code":100403,"msg":"permission denied"}"#
+    ));
+    assert!(EndpointObservation::detect_response_envelope_deny_hint(
+        200,
+        None,
+        br#"  {"status":"Unauthorized","data":null} "#
+    ));
+    assert!(!EndpointObservation::detect_response_envelope_deny_hint(
+        200,
+        Some("application/json"),
+        br#"{"ok":true,"code":0,"data":{"balance":500}}"#
+    ));
+    assert!(!EndpointObservation::detect_response_envelope_deny_hint(
+        403,
+        Some("application/json"),
+        br#"{"ok":false,"code":100403}"#
+    ));
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-106-fn2"));
+    let origin = "https://rpc.acme.test";
+    store
+        .open_case(
+            "case-106-fn2",
+            "FN2 HTTP 200 JSON deny envelope classification",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let deny_200 = record_wire_http_exchange(
+        &store,
+        "exec-fn2-deny",
+        origin,
+        "POST",
+        "/api/gateway",
+        "user_b",
+        Some(200),
+        EndpointSignal::Allowed,
+        &["cookie", "content-type"],
+        Some(r#"{"wallet_id":"w-1"}"#),
+        br#"{"ok":false,"code":100403,"msg":"no permission"}"#,
+    );
+
+    {
+        let st = store.read_arc().unwrap();
+        let obs = st.resolve_observation_by_artifact(&deny_200).unwrap();
+        assert!(obs.response_envelope_deny_hint);
+        assert!(
+            !st.is_obs_default_business_success(&obs),
+            "HTTP 200 deny envelope must NEVER count as BusinessSuccess!"
+        );
+        assert!(!st.has_positive_baseline_for_method(origin, "/api/gateway", "POST"));
+    }
+
+    // Unpaired 200 deny envelope cannot self-certify Narrowed without a positive baseline!
+    assert!(
+        store
+            .upsert_intent(
+                ActorRole::Worker,
+                "worker-1",
+                Intent {
+                    id: "int-fn2-unpaired".into(),
+                    title: "Gateway RPC authz".into(),
+                    description: "Probe /api/gateway".into(),
+                    kind: IntentKind::DeepDive,
+                    target: Some(origin.into()),
+                    risk_area: Some("business_logic".into()),
+                    status: IntentStatus::Completed,
+                    settlement_verdict: Some(SettlementVerdict::Narrowed {
+                        guard_evidence_hashes: [deny_200.clone()].into(),
+                        owner_control_artifact_hash: None,
+                        canary_artifact_hash: None,
+                        readback_artifact_hash: None,
+                        charter_ref: None,
+                        inferred_guard_mechanism: "Gateway permission check".into(),
+                        open_seams: Vec::new(),
+                    }),
+                    ..Intent::default()
+                },
+            )
+            .is_err()
+    );
+
+    // Record true `200 {"ok":true,"code":0}` positive baseline -> paired `deny_200` is accepted as `BusinessDeny`!
+    let pos_200 = record_wire_http_exchange(
+        &store,
+        "exec-fn2-pos",
+        origin,
+        "POST",
+        "/api/gateway",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        &["cookie", "content-type"],
+        Some(r#"{"wallet_id":"w-1"}"#),
+        br#"{"ok":true,"code":0,"data":{"wallet_id":"w-1"}}"#,
+    );
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-fn2-paired".into(),
+                title: "Gateway RPC IDOR check".into(),
+                description: "Probe /api/gateway cross-wallet".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                risk_area: Some("idor_bac".into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes: [deny_200].into(),
+                    owner_control_artifact_hash: Some(pos_200),
+                    canary_artifact_hash: None,
+                    readback_artifact_hash: None,
+                    charter_ref: None,
+                    inferred_guard_mechanism:
+                        "RPC handler enforces code=100403 when wallet_id != caller wallet".into(),
+                    open_seams: Vec::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn issue_106_completion_audit_write_debt_and_needs_operator_review() {
+    use crate::{
+        COMPLETION_GATE_SETTLED_NOTE_ID, CRITIC_INCONCLUSIVE_NOTE_ID, CaseExecutionPhase,
+        PARTIAL_COMPLETION_GATE_NOTE_ID, SettlementVerdict,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-106-audit"));
+    let origin = "https://app.acme.test";
+    store
+        .open_case(
+            "case-106-audit",
+            "Honest completion gate & evidence-derived write debt clearing",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let disc = |method: &str, path: &str| EndpointObservation {
+        method: method.into(),
+        origin: origin.into(),
+        path: path.into(),
+        path_template: endpoint_path_template(path),
+        role: "none".into(),
+        vector: String::new(),
+        status: None,
+        signal: EndpointSignal::Discovered,
+        content_type: None,
+        body_len: 0,
+        actor: ActorRole::Worker,
+        execution_id: None,
+        artifact_hash: None,
+        intent_id: None,
+        on_wire: false,
+        observed_at_ms: 100,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
+    };
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-1",
+            Event::EndpointsObserved {
+                source: "discovered".into(),
+                observations: vec![
+                    disc("POST", "/api/v1/redir"),
+                    disc("PUT", "/api/v1/unauth"),
+                    disc("PATCH", "/api/v1/waf"),
+                    disc("POST", "/api/v1/soft404"),
+                    disc("POST", "/api/v1/timeout"),
+                    disc("POST", "/api/v1/readonly"),
+                    disc("POST", "/api/v1/orders"),
+                ],
+            },
+        )
+        .unwrap();
+
+    // Outer-gate blocks (`302`, `401`, `WafBlock`, `Soft404`, `TransportError`) MUST NOT clear write debt!
+    let _ = record_wire_http_exchange(
+        &store,
+        "ex-302",
+        origin,
+        "POST",
+        "/api/v1/redir",
+        "anon",
+        Some(302),
+        EndpointSignal::Allowed,
+        &[],
+        None,
+        b"",
+    );
+    let _ = record_wire_http_exchange(
+        &store,
+        "ex-401",
+        origin,
+        "PUT",
+        "/api/v1/unauth",
+        "anon",
+        Some(401),
+        EndpointSignal::AuthWall,
+        &[],
+        None,
+        br#"{"error":"login required"}"#,
+    );
+    let _ = record_wire_http_exchange(
+        &store,
+        "ex-waf",
+        origin,
+        "PATCH",
+        "/api/v1/waf",
+        "user_a",
+        Some(403),
+        EndpointSignal::WafBlock,
+        &["cookie"],
+        None,
+        b"Cloudflare Ray ID blocked",
+    );
+    let _ = record_wire_http_exchange(
+        &store,
+        "ex-soft404",
+        origin,
+        "POST",
+        "/api/v1/soft404",
+        "user_a",
+        Some(200),
+        EndpointSignal::Soft404,
+        &["cookie"],
+        None,
+        b"<html>SPA shell</html>",
+    );
+    let _ = record_wire_http_exchange(
+        &store,
+        "ex-timeout",
+        origin,
+        "POST",
+        "/api/v1/timeout",
+        "user_a",
+        None,
+        EndpointSignal::TransportError,
+        &["cookie"],
+        None,
+        b"",
+    );
+
+    // `405 Method Not Allowed` DOES clear `/api/v1/readonly`, and valid `Narrowed` clears `/api/v1/orders`!
+    let _ = record_wire_http_exchange(
+        &store,
+        "ex-405",
+        origin,
+        "POST",
+        "/api/v1/readonly",
+        "user_a",
+        Some(405),
+        EndpointSignal::ClientError,
+        &["cookie"],
+        None,
+        br#"{"error":"method not allowed"}"#,
+    );
+    let owner_ord = record_wire_http_exchange(
+        &store,
+        "ex-ord-owner",
+        origin,
+        "POST",
+        "/api/v1/orders",
+        "user_a",
+        Some(201),
+        EndpointSignal::Allowed,
+        &["cookie", "content-type"],
+        Some(r#"{"item":"book"}"#),
+        br#"{"id":"ord-1"}"#,
+    );
+    let guard_ord = record_wire_http_exchange(
+        &store,
+        "ex-ord-guard",
+        origin,
+        "POST",
+        "/api/v1/orders",
+        "user_b",
+        Some(403),
+        EndpointSignal::AuthWall,
+        &["cookie", "content-type"],
+        Some(r#"{"item":"book"}"#),
+        br#"{"error":"read-only tenant role"}"#,
+    );
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-orders-settled".into(),
+                title: "Settle POST /api/v1/orders RBAC".into(),
+                description: "Verify write RBAC".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                risk_area: Some("idor_bac".into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes: [guard_ord].into(),
+                    owner_control_artifact_hash: Some(owner_ord),
+                    canary_artifact_hash: None,
+                    readback_artifact_hash: None,
+                    charter_ref: None,
+                    inferred_guard_mechanism: "Viewer role denied POST /api/v1/orders".into(),
+                    open_seams: Vec::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // Even if `COMPLETION_GATE_SETTLED_NOTE_ID` is written, remaining debt forces `NeedsOperatorReview` (NEVER `Completed`!)
+    store
+        .record_note(
+            ActorRole::Lead,
+            "lead-1",
+            CognitionNote {
+                id: COMPLETION_GATE_SETTLED_NOTE_ID.into(),
+                kind: NoteKind::IntentCalibration,
+                target: None,
+                content: "Gate check".into(),
+                artifact_hashes: BTreeSet::new(),
+                calibrated_confirmed: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    let audit = store.read_arc().unwrap().completion_audit();
+    assert_eq!(audit.unprobed_write_endpoints.len(), 5, "{audit:?}");
+    assert!(
+        !audit
+            .unprobed_write_endpoints
+            .iter()
+            .any(|e| e.contains("/readonly") || e.contains("/orders"))
+    );
+    assert!(!audit.is_coverage_satisfied);
+    assert_eq!(
+        audit.phase,
+        CaseExecutionPhase::NeedsOperatorReview,
+        "COMPLETION_GATE_SETTLED_NOTE_ID must NEVER force Completed when write debt remains!"
+    );
+
+    // Also verify `PARTIAL_COMPLETION_GATE_NOTE_ID` + `CRITIC_INCONCLUSIVE_NOTE_ID` behavior on a clean surface:
+    let clean_store = CaseStore::new(temp.path().join("case-106-critic"));
+    clean_store
+        .open_case(
+            "case-106-critic",
+            "Critic inconclusive gate test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    clean_store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-seed-recon-1".into(),
+                title: "Initial surface probe".into(),
+                description: "web_surface_probe".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::ReconMapped {
+                    surface_artifact_hashes: BTreeSet::new(),
+                    summary: "Mapped public landing page with zero write endpoints".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        clean_store.read_arc().unwrap().completion_audit().phase,
+        CaseExecutionPhase::Completed
+    );
+
+    clean_store
+        .record_note(
+            ActorRole::Lead,
+            "critic",
+            CognitionNote {
+                id: CRITIC_INCONCLUSIVE_NOTE_ID.into(),
+                kind: NoteKind::IntentCalibration,
+                target: None,
+                content: "E8 critic timed out before sampling".into(),
+                artifact_hashes: BTreeSet::new(),
+                calibrated_confirmed: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    clean_store
+        .record_note(
+            ActorRole::Lead,
+            "engine",
+            CognitionNote {
+                id: PARTIAL_COMPLETION_GATE_NOTE_ID.into(),
+                kind: NoteKind::IntentCalibration,
+                target: None,
+                content: "Partial completion".into(),
+                artifact_hashes: BTreeSet::new(),
+                calibrated_confirmed: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let critic_audit = clean_store.read_arc().unwrap().completion_audit();
+    assert!(critic_audit.critic_inconclusive);
+    assert!(!critic_audit.is_coverage_satisfied);
+    assert_eq!(critic_audit.phase, CaseExecutionPhase::NeedsOperatorReview);
+}
+
+#[test]
+fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
+    use crate::{Goal, GoalStatus, OpaqueBlockerKind, SettlementVerdict, TacticalPhase};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-106-sched"));
+    let origin = "https://bank.acme.test";
+    store
+        .open_case(
+            "case-106-sched",
+            "TacticalPhase lexicographic scheduler & Goal.created_by_role guard",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // Strategist creates a Goal -> `created_by_role` stamped as `Strategist` (NOT Operator/Lead!).
+    store
+        .upsert_goal(
+            ActorRole::Strategist,
+            "strategist-1",
+            Goal {
+                id: "goal-strat".into(),
+                title: "Check CORS & headers".into(),
+                status: GoalStatus::Open,
+                priority: 350,
+                ..Goal::default()
+            },
+        )
+        .unwrap();
+    // Lead creates a Goal -> `created_by_role` stamped as `Lead` (eligible for P0 at priority >= 300).
+    store
+        .upsert_goal(
+            ActorRole::Lead,
+            "lead-1",
+            Goal {
+                id: "goal-lead".into(),
+                title: "Urgent SSO key audit".into(),
+                status: GoalStatus::InProgress,
+                priority: 350,
+                ..Goal::default()
+            },
+        )
+        .unwrap();
+
+    // Seed Phase3 intent (`priority=300`, linked to Strategist goal) -> MUST NOT preempt Phase2!
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-p3-cors".into(),
+                title: "Audit CORS reflection on public catalog".into(),
+                description: "Check Access-Control-Allow-Origin".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.into()),
+                risk_area: Some("cors_misconfig".into()),
+                priority: 300,
+                goal_id: Some("goal-strat".into()),
+                created_at_ms: 10_000,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // Phase2 core impact intent (`priority=80`, Tier-S wallet transfer bonus)
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-p2-wallet".into(),
+                title: "Test wallet transfer race & IDOR".into(),
+                description: "POST /api/v1/wallet/transfer".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                risk_area: Some("business_logic".into()),
+                priority: 80,
+                created_at_ms: 10_000,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // Phase1 recon / auth unlock intent (`priority=60`)
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-p1-auth".into(),
+                title: "Unlock JWT session minting".into(),
+                description: "Analyze login flow".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.into()),
+                risk_area: Some("authn_session".into()),
+                priority: 60,
+                created_at_ms: 10_000,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // Verified bridged Chain intent (`priority=70`)
+    let art = store
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "prim", b"ok")
+        .unwrap();
+    store
+        .record_primitive(
+            ActorRole::Worker,
+            "w1",
+            Primitive {
+                id: "prim-signer".into(),
+                kind: "request_signer".into(),
+                target: origin.into(),
+                summary: "Extracted HMAC key".into(),
+                artifact_hashes: [art.hash].into(),
+                verified: true,
+                ..Primitive::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-bridged-chain".into(),
+                title: "Chain HMAC signer to internal payout".into(),
+                description: "Forge signed payout request".into(),
+                kind: IntentKind::Chain,
+                target: Some(origin.into()),
+                priority: 70,
+                source_primitive_ids: ["prim-signer".into()].into(),
+                created_at_ms: 10_000,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // P0 Lead-goal intent (`priority=300`, `goal_id = "goal-lead"`, even if hygiene-worded)
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-p0-lead".into(),
+                title: "Check open redirect for OAuth code leak".into(),
+                description: "Lead-directed P0".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                priority: 300,
+                goal_id: Some("goal-lead".into()),
+                created_at_ms: 10_000,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+    assert!(!st.is_operator_or_lead_goal("goal-strat"));
+    assert!(st.is_operator_or_lead_goal("goal-lead"));
+    assert_eq!(
+        st.intents["int-p1-auth"].tactical_phase,
+        TacticalPhase::Phase1ReconAndKeyUnlock
+    );
+    assert_eq!(
+        st.intents["int-p2-wallet"].tactical_phase,
+        TacticalPhase::Phase2CoreImpact
+    );
+    assert_eq!(
+        st.intents["int-p3-cors"].tactical_phase,
+        TacticalPhase::Phase3PerimeterHygiene
+    );
+
+    // At `now_ms = 20_000` (before 15-min aging): `P0 > BridgedChain > Phase1 > Phase2 > Phase3`!
+    let ordered_ids: Vec<&str> = st
+        .next_claimable_intents("worker-1", 20_000, 10)
+        .into_iter()
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(
+        ordered_ids,
+        vec![
+            "int-p0-lead",
+            "int-bridged-chain",
+            "int-p1-auth",
+            "int-p2-wallet",
+            "int-p3-cors",
+        ]
+    );
+
+    // At `now_ms = 920_000` (>= 15 min after `created_at_ms = 10_000`), `int-p3-cors` ages up to
+    // `Phase2CoreImpact`, and with `priority = 300` beats `int-p2-wallet` (`priority = 80`) while
+    // still staying behind `Phase1`!
+    let aged_ids: Vec<&str> = st
+        .next_claimable_intents("worker-1", 920_000, 10)
+        .into_iter()
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(
+        aged_ids,
+        vec![
+            "int-p0-lead",
+            "int-bridged-chain",
+            "int-p1-auth",
+            "int-p3-cors",
+            "int-p2-wallet",
+        ]
+    );
+    drop(st);
+
+    // Also verify `seam_depth` derivation & `opaque_pivot_count_for_surface` (transient vs non-transient):
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-child-seam".into(),
+                parent_intent_id: Some("int-p2-wallet".into()),
+                title: "Follow-up seam".into(),
+                description: "Test negative amount".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(format!("{origin}/api/v1/wallet/transfer")),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Opaque {
+                    blocker: OpaqueBlockerKind::EncryptedPayload,
+                    raw_hashes: BTreeSet::new(),
+                    pivot_plan: "Extract AES key from bundle".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "worker-1",
+            Intent {
+                id: "int-transient-waf".into(),
+                title: "Transient rate limit".into(),
+                description: "Hit 429".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(format!("{origin}/api/v1/wallet/transfer")),
+                status: IntentStatus::Exhausted,
+                settlement_verdict: Some(SettlementVerdict::Opaque {
+                    blocker: OpaqueBlockerKind::WafOrRateLimit,
+                    raw_hashes: BTreeSet::new(),
+                    pivot_plan: "Backoff".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let st2 = store.read_arc().unwrap();
+    assert_eq!(st2.intents["int-child-seam"].seam_depth, 1);
+    assert_eq!(
+        st2.opaque_pivot_count_for_surface(&format!("{origin}/api/v1/wallet/transfer")),
+        1,
+        "Transient WafOrRateLimit must not increment non-transient opaque pivot count"
+    );
+}
+
+#[test]
+fn issue_106_narrowed_verdicts_populate_scoped_lens_without_stale_cascade() {
+    use crate::SettlementVerdict;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-106-lens"));
+    let origin = "https://shop.acme.test";
+    store
+        .open_case(
+            "case-106-lens",
+            "Zero stale-reference cascade across repeated Narrowed settlements",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    store
+        .upsert_product_model(
+            ActorRole::Lead,
+            "lead-1",
+            ProductModel {
+                id: "pm-shop".into(),
+                target: origin.into(),
+                version: 1,
+                entries: vec![ProductModelEntry {
+                    id: "ent-order".into(),
+                    kind: ProductModelEntryKind::Entity,
+                    statement: "Order owned by tenant_id".into(),
+                    basis: CognitiveBasis::Observed,
+                    artifact_hashes: BTreeSet::new(),
+                }],
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_invariant(
+            ActorRole::Lead,
+            "lead-1",
+            Invariant {
+                id: "inv-order".into(),
+                target: origin.into(),
+                version: 1,
+                product_model_ref: VersionedObjectRef {
+                    object_id: "pm-shop".into(),
+                    version: 1,
+                },
+                subjects: vec!["ent-order".into()],
+                statement: "Cross-tenant order mutation is forbidden".into(),
+                conditions: Vec::new(),
+                requirement_source: RequirementSource::ObservableContract,
+                artifact_hashes: BTreeSet::new(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_assumption(
+            ActorRole::Lead,
+            "lead-1",
+            ImplementationAssumption {
+                id: "asm-order".into(),
+                target: origin.into(),
+                version: 1,
+                invariant_ref: VersionedObjectRef {
+                    object_id: "inv-order".into(),
+                    version: 1,
+                },
+                statement: "Middleware binds tenant_id from JWT claims".into(),
+                basis: CognitiveBasis::Inferred,
+                artifact_hashes: BTreeSet::new(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_hypothesis(
+            ActorRole::Worker,
+            "worker-1",
+            Hypothesis {
+                id: "hyp-active".into(),
+                target: origin.into(),
+                title: "Batch export bypasses middleware".into(),
+                mechanism: "Async export worker reads raw tenant_id body param".into(),
+                conditions: Vec::new(),
+                status: HypothesisStatus::Active,
+                competing_hypothesis_ids: BTreeSet::new(),
+                expected_observations: Vec::new(),
+                falsification_conditions: Vec::new(),
+                product_model_ref: Some(VersionedObjectRef {
+                    object_id: "pm-shop".into(),
+                    version: 1,
+                }),
+                invariant_ref: Some(VersionedObjectRef {
+                    object_id: "inv-order".into(),
+                    version: 1,
+                }),
+                assumption_ref: Some(VersionedObjectRef {
+                    object_id: "asm-order".into(),
+                    version: 1,
+                }),
+                supporting_artifacts: BTreeSet::new(),
+                contrary_artifacts: BTreeSet::new(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    for idx in 1..=3 {
+        let h_guard = record_wire_http_exchange(
+            &store,
+            &format!("exec-narrow-{idx}"),
+            origin,
+            "DELETE",
+            &format!("/api/v1/items/{idx}"),
+            "user_b",
+            Some(405),
+            EndpointSignal::ClientError,
+            &["cookie"],
+            None,
+            br#"{"error":"DELETE disabled"}"#,
+        );
+        store
+            .upsert_intent(
+                ActorRole::Worker,
+                "worker-1",
+                Intent {
+                    id: format!("int-narrow-{idx}"),
+                    title: format!("Probe item delete {idx}"),
+                    description: "Check DELETE guard".into(),
+                    kind: IntentKind::DeepDive,
+                    target: Some(origin.into()),
+                    domain_cell: Some(format!("{origin}/api/v1/items/{{id}}#{idx}")),
+                    risk_area: Some("business_logic".into()),
+                    status: IntentStatus::Completed,
+                    settlement_verdict: Some(SettlementVerdict::Narrowed {
+                        guard_evidence_hashes: [h_guard].into(),
+                        owner_control_artifact_hash: None,
+                        canary_artifact_hash: None,
+                        readback_artifact_hash: None,
+                        charter_ref: Some(VersionedObjectRef {
+                            object_id: "inv-order".into(),
+                            version: 1,
+                        }),
+                        inferred_guard_mechanism: format!(
+                            "Router rejects DELETE at gateway layer (probe #{idx})"
+                        ),
+                        open_seams: vec!["Check POST _method=DELETE override".into()],
+                    }),
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let st = store.read_arc().unwrap();
+    assert!(
+        st.stale_references().is_empty(),
+        "Repeated Narrowed verdicts MUST leave stale_references() completely empty!"
+    );
+    assert_eq!(st.assumptions["asm-order"].current_version, 1);
+
+    let lens = st.scoped_lens(origin);
+    assert!(lens.stale_references.is_empty());
+    assert_eq!(lens.verified_guard_mechanisms.len(), 3);
+    assert!(
+        lens.verified_guard_mechanisms
+            .iter()
+            .any(|m| m.contains("Router rejects DELETE at gateway layer"))
     );
 }

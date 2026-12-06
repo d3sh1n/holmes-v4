@@ -61,6 +61,11 @@ pub fn build_strategist_system_prompt(
              capability (`crystallize_tool` / `shell_exec`).",
         );
     }
+    if ablation.tactical_priority {
+        strategist_system.push_str(
+            "\n             (g) Tactical Phase & Priority Discipline: `TacticalPhase` orders `Phase1` (`Phase1ReconAndKeyUnlock`) > `Phase2` (`Phase2CoreImpact`) > `Phase3` (`Phase3PerimeterHygiene`) automatically; tag `domain_cell` and `risk_area` on exploitation intents, and reserve `priority >= 300` strictly for `Operator`/`Lead` `Goal` alignment (`goal_id`), keeping routine Strategist intents within `40..=110`.",
+        );
+    }
     if let Some(extra) = appendix.filter(|s| !s.trim().is_empty()) {
         strategist_system.push_str("\n\n");
         strategist_system.push_str(extra);

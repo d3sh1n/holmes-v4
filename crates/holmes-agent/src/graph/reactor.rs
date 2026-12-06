@@ -21,25 +21,27 @@ use super::nodes::{
     CuratorRunSummary, LeadRunOutcome, LeadSession, LlmSemanticTruthJudge, RESUME_SIGNAL_TOKEN,
     StrategistRunOutcome, WorkerAttemptOutcome, abort_claimed_curator_job,
     clear_stale_sticky_affinities, ensure_origin_baseline_intents, execute_lead_invocation,
-    execute_strategist_invocation, execute_verifier_node, execute_worker_attempt, now_ms,
-    record_system_reply, reopen_claimed_intents_for_workers, run_curator_pass_scoped,
-    run_tier0_seed, try_claim_curator_job,
+    execute_strategist_invocation_with_options, execute_verifier_node, execute_worker_attempt,
+    now_ms, record_system_reply, reopen_claimed_intents_for_workers, run_curator_pass_scoped,
+    run_tier0_seed_with_options, try_claim_curator_job,
 };
 use super::triggers::{
     CompletionGateDecision, LeadWakeupDecision, StrategistDecision, TopologyInflight,
     evaluate_e0_origin_baseline_seed, evaluate_e1_lead_checkpoint_wakeup,
     evaluate_e2_worker_intent_claim, evaluate_e3_pending_verification,
     evaluate_e4_urgent_micro_curator, evaluate_e5_strategist_schedule,
-    evaluate_e6_drain_auto_curator, evaluate_e7_estate_delta_project, evaluate_e8_completion_gate,
-    is_information_scarcity_pivot_ready, max_case_finding_or_instance_rev,
+    evaluate_e6_drain_auto_curator, evaluate_e7_estate_delta_project,
+    evaluate_e8_completion_gate_with_options, is_information_scarcity_pivot_ready,
+    max_case_finding_or_instance_rev,
 };
 use crate::Result;
 use crate::context::{StickyBranchState, operator_chat_cursor, strategist_cognitive_signature};
 use crate::engine::MissionConfig;
 use crate::loop_engine::{InFlightGuard, WORKER_INTENT_LEASE_MS};
+use crate::provider::{ChatRequest, LlmMessage, ToolChoicePolicy};
 use crate::stall_guard::{GuardAction, GuardCache, detect_and_notify_stalled_workstreams};
 use crate::tools::{ToolExecutor, enforce_hygiene_and_operator_bans_on_open_queue};
-use crate::trace::{UsageTracker, append_case_trace};
+use crate::trace::{UsageTracker, append_case_trace, preview_chars};
 
 #[derive(Debug)]
 pub enum GraphCommand {
@@ -72,6 +74,7 @@ enum GraphTaskOutcome {
         res: Result<CuratorRunSummary>,
         mode: CuratorMode,
     },
+    Critic,
     EstateProjected {
         projected_rev: Option<u64>,
     },
@@ -146,6 +149,7 @@ pub struct GraphReactor {
     strategist_error_backoff_until: Option<tokio::time::Instant>,
     pivot_pre_open_intents: Option<BTreeSet<String>>,
     last_completion_gate_op_cursor: usize,
+    last_completion_gate_target_count: usize,
     last_estate_dispatched_rev: u64,
     cached_recon_len: Option<(u64, usize)>,
     cursors_dirty: bool,
@@ -182,7 +186,10 @@ impl GraphReactor {
         if config.enable_proxy {
             let _ = broker.ensure_proxy().await?;
         }
-        run_tier0_seed(&broker)?;
+        run_tier0_seed_with_options(
+            &broker,
+            config.enable_strategist && config.ablation.tactical_priority,
+        )?;
         ensure_origin_baseline_intents(&broker);
         enforce_hygiene_and_operator_bans_on_open_queue(&broker);
 
@@ -319,6 +326,7 @@ impl GraphReactor {
         let init_state = init.broker.store().read_arc().unwrap_or_default();
         let recon_len = Self::stat_recon_len(&init.broker);
         let init_rev = init_state.revision;
+        let init_target_count = init_state.targets.len();
         let cursors = load_or_init_graph_cursors(&logs_dir, &init_state, recon_len);
         let init_completion_op_cursor = cursors.strategist_seen_op_msgs;
         if let Ok(mut g) = init.auto_repair_counts.lock() {
@@ -373,6 +381,7 @@ impl GraphReactor {
             strategist_error_backoff_until: None,
             pivot_pre_open_intents: None,
             last_completion_gate_op_cursor: init_completion_op_cursor,
+            last_completion_gate_target_count: init_target_count,
             last_estate_dispatched_rev: 0,
             cached_recon_len: Some((init_rev, recon_len)),
             cursors_dirty: false,
@@ -760,9 +769,13 @@ impl GraphReactor {
     }
 
     fn reset_completion_gate_cycle(&mut self) {
-        if self.cursors.completion_sweep_runs != 0 || self.cursors.completion_announced_in_cycle {
+        if self.cursors.completion_sweep_runs != 0
+            || self.cursors.completion_announced_in_cycle
+            || self.cursors.e8_critic_rounds_in_cycle != 0
+        {
             self.cursors.completion_sweep_runs = 0;
             self.cursors.completion_announced_in_cycle = false;
+            self.cursors.e8_critic_rounds_in_cycle = 0;
             self.mark_cursors_dirty();
         }
     }
@@ -772,6 +785,16 @@ impl GraphReactor {
         state: &holmes_kernel::CaseState,
         edge: &str,
         pivot_streak: Option<usize>,
+    ) {
+        self.spawn_strategist_node_with_options(state, edge, pivot_streak, false);
+    }
+
+    fn spawn_strategist_node_with_options(
+        &mut self,
+        state: &holmes_kernel::CaseState,
+        edge: &str,
+        pivot_streak: Option<usize>,
+        post_recon_fanout: bool,
     ) {
         self.strategist_cooldown_timer = None;
         self.inflight.strategist_busy = true;
@@ -800,7 +823,7 @@ impl GraphReactor {
         let strat_inf = Arc::clone(&self.strategist_inflight);
         self.spawn_node("strategist-1", async move {
             GraphTaskOutcome::Strategist(
-                execute_strategist_invocation(
+                execute_strategist_invocation_with_options(
                     exec,
                     cfg,
                     cancel,
@@ -809,6 +832,7 @@ impl GraphReactor {
                     strat_inf,
                     true,
                     pivot_streak,
+                    post_recon_fanout,
                 )
                 .await,
             )
@@ -1032,6 +1056,9 @@ impl GraphReactor {
                 }
                 self.flush_cursors_async();
             }
+            GraphTaskOutcome::Critic => {
+                self.inflight.critic_busy = false;
+            }
             NodeCompletion::EstateProjected { projected_rev } => {
                 self.inflight.estate_busy = false;
                 if let Some(rev) = projected_rev {
@@ -1074,6 +1101,10 @@ impl GraphReactor {
         let cur_op_msgs = operator_chat_cursor(&state);
         if cur_op_msgs > self.last_completion_gate_op_cursor {
             self.last_completion_gate_op_cursor = cur_op_msgs;
+            self.reset_completion_gate_cycle();
+        }
+        if state.targets.len() > self.last_completion_gate_target_count {
+            self.last_completion_gate_target_count = state.targets.len();
             self.reset_completion_gate_cycle();
         }
         if cur_op_msgs > self.cursors.strategist_seen_op_msgs {
@@ -1392,6 +1423,28 @@ impl GraphReactor {
             }
         }
 
+        // Coalesced 500ms E5 Strategist wakeup on newly Completed `int-seed-recon-*` intents
+        if self.config.ablation.tactical_priority && self.config.enable_strategist {
+            let mut newly_completed_recon = Vec::new();
+            for i in state.intents.values() {
+                if i.id.starts_with("int-seed-recon-")
+                    && i.status == IntentStatus::Completed
+                    && !self.cursors.recon_seen_completed_ids.contains(&i.id)
+                {
+                    newly_completed_recon.push(i.id.clone());
+                }
+            }
+            if !newly_completed_recon.is_empty() {
+                for id in newly_completed_recon {
+                    self.cursors.recon_seen_completed_ids.insert(id);
+                }
+                self.cursors
+                    .pending_recon_fanout_due_ms
+                    .get_or_insert_with(|| now_ms().saturating_add(500));
+                self.mark_cursors_dirty();
+            }
+        }
+
         // E5: Slow-frequency Async Strategist schedule (defers while Lead is busy)
         if self.config.enable_strategist && !self.inflight.strategist_busy {
             if self.inflight.lead_busy {
@@ -1428,7 +1481,22 @@ impl GraphReactor {
                                 Some(tokio::time::Instant::now() + rem);
                         }
                         Some(StrategistDecision::FireNow) => {
-                            if is_information_scarcity_pivot_ready(&state, &self.cursors) {
+                            let recon_due = self
+                                .cursors
+                                .pending_recon_fanout_due_ms
+                                .is_some_and(|due| now_ms() >= due);
+                            if recon_due {
+                                self.cursors.pending_recon_fanout_due_ms = None;
+                                let post_recon_fanout = !self.cursors.first_recon_fanout_done;
+                                self.cursors.first_recon_fanout_done = true;
+                                self.mark_cursors_dirty();
+                                self.spawn_strategist_node_with_options(
+                                    &state,
+                                    "E5:recon_fanout",
+                                    None,
+                                    post_recon_fanout,
+                                );
+                            } else if is_information_scarcity_pivot_ready(&state, &self.cursors) {
                                 self.spawn_strategist_node(
                                     &state,
                                     "E5:metacognitive_pivot",
@@ -1513,16 +1581,21 @@ impl GraphReactor {
         }
 
         // E8: Coverage-backed Completion Gate (defers while E6 Curator is consolidating findings)
-        if !self.inflight.curator_busy {
+        if !self.inflight.curator_busy && !self.inflight.critic_busy {
             let has_pending_wakeup_timer = self.lead_checkpoint_timer.is_some()
                 || self.strategist_cooldown_timer.is_some()
-                || self.strategist_error_backoff_until.is_some();
+                || self.strategist_error_backoff_until.is_some()
+                || self.cursors.pending_recon_fanout_due_ms.is_some();
             let endpoint_or_risk_ledger_enabled =
                 self.config.ablation.endpoint_ledger || self.config.ablation.risk_coverage_ledger;
-            if let Some(decision) = evaluate_e8_completion_gate(
+            let tuning = self.executor.effective_tuning();
+            if let Some(decision) = evaluate_e8_completion_gate_with_options(
                 &state,
                 self.config.enable_strategist,
                 endpoint_or_risk_ledger_enabled,
+                self.config.ablation.falsification_gate,
+                self.config.ablation.falsification_critic,
+                &tuning,
                 &self.inflight,
                 &self.cursors,
                 has_pending_wakeup_timer,
@@ -1572,6 +1645,28 @@ impl GraphReactor {
                         }
                         self.flush_cursors_async();
                     }
+                    CompletionGateDecision::RunFalsificationCritic { intent_ids } => {
+                        self.cursors.e8_critic_rounds_in_cycle =
+                            self.cursors.e8_critic_rounds_in_cycle.saturating_add(1);
+                        self.inflight.critic_busy = true;
+                        self.emit_dispatch_trace(
+                            "E8:falsification_critic",
+                            "falsification_critic",
+                            state.revision,
+                        );
+                        self.flush_cursors_async();
+                        let broker = self.broker.clone();
+                        let cfg = self.config.clone();
+                        let usage = Arc::clone(&self.usage);
+                        let cancel_rx = self.cancel_rx.clone();
+                        self.spawn_node("falsification-critic", async move {
+                            run_falsification_critic_pass(
+                                broker, cfg, usage, cancel_rx, intent_ids,
+                            )
+                            .await;
+                            GraphTaskOutcome::Critic
+                        });
+                    }
                     CompletionGateDecision::MarkCompleted { summary_banner } => {
                         self.cursors.completion_announced_in_cycle = true;
                         self.emit_dispatch_trace("E8:completed", "completion_gate", state.revision);
@@ -1581,6 +1676,44 @@ impl GraphReactor {
                             target: None,
                             content: "Coverage-backed completion gate satisfied; Case settled."
                                 .into(),
+                            artifact_hashes: Default::default(),
+                            calibrated_confirmed: None,
+                            recorded_at_revision: 0,
+                        };
+                        if let Ok(st) = self.broker.store().record_note(
+                            holmes_kernel::ActorRole::Runtime,
+                            "completion-gate",
+                            note,
+                        ) {
+                            let _ = self.broker.events().send(
+                                holmes_runtime::RuntimeEvent::CaseUpdated {
+                                    case_id: st.case_id.clone(),
+                                    revision: st.revision,
+                                },
+                            );
+                        }
+                        record_system_reply(&self.broker, summary_banner);
+                        if let Ok(post_st) = self.broker.store().read_arc() {
+                            self.cursors.strategist_last_rev = post_st.revision;
+                            self.cursors.strategist_cog_sig =
+                                strategist_cognitive_signature(&post_st);
+                        }
+                        self.flush_cursors_async();
+                    }
+                    CompletionGateDecision::MarkPartialConvergence { summary_banner } => {
+                        self.cursors.completion_announced_in_cycle = true;
+                        self.emit_dispatch_trace(
+                            "E8:partial_convergence",
+                            "completion_gate",
+                            state.revision,
+                        );
+                        let note = holmes_kernel::CognitionNote {
+                            id: holmes_kernel::PARTIAL_COMPLETION_GATE_NOTE_ID.into(),
+                            kind: holmes_kernel::NoteKind::Strategy,
+                            target: None,
+                            content:
+                                "Queue drained with residual coverage gaps, Opaque surfaces, GateBlocked prerequisites, or inconclusive critic audit."
+                                    .into(),
                             artifact_hashes: Default::default(),
                             calibrated_confirmed: None,
                             recorded_at_revision: 0,
@@ -1636,6 +1769,13 @@ impl GraphReactor {
         if let Some(t) = self.strategist_error_backoff_until {
             consider(t);
         }
+        if let Some(due_ms) = self.cursors.pending_recon_fanout_due_ms
+            && !self.inflight.lead_busy
+            && !self.inflight.strategist_busy
+        {
+            let wait_ms = due_ms.saturating_sub(now_ms());
+            consider(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
+        }
         for &until in self.worker_backoff_until.values() {
             consider(until);
         }
@@ -1669,5 +1809,511 @@ impl GraphReactor {
             }
         }
         earliest
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ValidatedCriticRejection {
+    intent_id: String,
+    artifact_hash: String,
+    reason: String,
+    counter_probe: String,
+}
+
+fn middle_preserving_clip_utf8(s: &str, max_bytes: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    if max_bytes < 96 {
+        let mut end = max_bytes;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        return trimmed[..end].to_string();
+    }
+    let slice_budget = max_bytes.saturating_sub(32) / 3;
+    let mut head_end = slice_budget.min(trimmed.len());
+    while head_end > 0 && !trimmed.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mid_center = trimmed.len() / 2;
+    let mut mid_start = mid_center.saturating_sub(slice_budget / 2);
+    while mid_start < trimmed.len() && !trimmed.is_char_boundary(mid_start) {
+        mid_start += 1;
+    }
+    let mut mid_end = (mid_start + slice_budget).min(trimmed.len());
+    while mid_end > mid_start && !trimmed.is_char_boundary(mid_end) {
+        mid_end -= 1;
+    }
+    let mut tail_start = trimmed.len().saturating_sub(slice_budget);
+    while tail_start < trimmed.len() && !trimmed.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!(
+        "{}\n...[HEAD->MID]...\n{}\n...[MID->TAIL]...\n{}",
+        &trimmed[..head_end],
+        &trimmed[mid_start..mid_end],
+        &trimmed[tail_start..]
+    )
+}
+
+fn read_redacted_artifact_snippet(
+    store: &holmes_kernel::CaseStore,
+    hash: &str,
+    max_bytes: usize,
+) -> String {
+    let Ok(bytes) = store.read_artifact(hash) else {
+        return String::new();
+    };
+    let text = if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        val.pointer("/response/body")
+            .or_else(|| val.pointer("/response/body_preview"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let sanitized = holmes_kernel::strip_ansi_and_control_chars(&text);
+    let redacted = holmes_kernel::redact_with_extra_secrets(&sanitized, &[]);
+    middle_preserving_clip_utf8(&redacted, max_bytes)
+}
+
+fn resolve_critic_packet_hash(valid_hashes: &BTreeSet<String>, raw: &str) -> Option<String> {
+    let lc = raw.trim().to_ascii_lowercase();
+    let stripped = lc
+        .strip_prefix("artifact:")
+        .or_else(|| lc.strip_prefix("artifacts/"))
+        .or_else(|| lc.strip_prefix("blake3:"))
+        .unwrap_or(&lc)
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    if valid_hashes.contains(stripped) {
+        return Some(stripped.to_string());
+    }
+    if stripped.len() >= 12
+        && stripped
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        let mut matches = valid_hashes.iter().filter(|h| h.starts_with(stripped));
+        if let Some(first) = matches.next()
+            && matches.next().is_none()
+        {
+            return Some(first.clone());
+        }
+    }
+    None
+}
+
+fn parse_and_validate_critic_response(
+    raw_text: &str,
+    valid_intent_ids: &BTreeSet<String>,
+    valid_packet_hashes: &BTreeSet<String>,
+) -> std::result::Result<Vec<ValidatedCriticRejection>, String> {
+    let trimmed = raw_text.trim();
+    let unfenced = if let Some(after_open) = trimmed.strip_prefix("```") {
+        let body = after_open
+            .find('\n')
+            .map(|idx| &after_open[idx + 1..])
+            .unwrap_or(after_open);
+        body.rsplit_once("```")
+            .map(|(inner, _)| inner.trim())
+            .unwrap_or(body.trim())
+    } else {
+        trimmed
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(unfenced).map_err(|e| format!("unparseable critic JSON: {e}"))?;
+    let arr = val
+        .get("rejections")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "critic JSON must contain array field `rejections`".to_string())?;
+
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let raw_iid = item
+            .get("intent_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("rejection[{idx}] missing non-empty `intent_id`"))?;
+        if !valid_intent_ids.contains(raw_iid) {
+            return Err(format!(
+                "rejection[{idx}] `intent_id` ('{raw_iid}') is not in sampled packet intents"
+            ));
+        }
+        let raw_hash = item
+            .get("artifact_hash")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("rejection[{idx}] missing non-empty `artifact_hash`"))?;
+        let resolved_hash = resolve_critic_packet_hash(valid_packet_hashes, raw_hash)
+            .ok_or_else(|| {
+                format!(
+                    "rejection[{idx}] `artifact_hash` ('{raw_hash}') is not present in the assembled critic packet"
+                )
+            })?;
+        let counter_probe = item
+            .get("counter_probe")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("rejection[{idx}] missing non-empty `counter_probe`"))?
+            .to_string();
+        let reason = item
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(counter_probe.as_str())
+            .to_string();
+        out.push(ValidatedCriticRejection {
+            intent_id: raw_iid.to_string(),
+            artifact_hash: resolved_hash,
+            reason,
+            counter_probe,
+        });
+    }
+    Ok(out)
+}
+
+async fn run_falsification_critic_pass(
+    broker: RuntimeBroker,
+    config: MissionConfig,
+    usage: Arc<UsageTracker>,
+    cancel_rx: watch::Receiver<bool>,
+    intent_ids: Vec<String>,
+) {
+    if *cancel_rx.borrow() || intent_ids.is_empty() {
+        return;
+    }
+    let Ok(state) = broker.store().read_arc() else {
+        return;
+    };
+    let mut valid_intent_ids = BTreeSet::new();
+    let mut valid_packet_hashes = BTreeSet::new();
+    let mut packet_entries = Vec::new();
+
+    for iid in &intent_ids {
+        let Some(intent) = state.intents.get(iid) else {
+            continue;
+        };
+        let Some(ref sv) = intent.settlement_verdict else {
+            continue;
+        };
+        valid_intent_ids.insert(intent.id.clone());
+
+        let mut primary_hashes: Vec<String> = Vec::new();
+        let mut owner_hash_opt: Option<String> = None;
+        let mut readback_hash_opt: Option<String> = None;
+        let verdict_kind_str = match sv {
+            holmes_kernel::SettlementVerdict::Narrowed {
+                guard_evidence_hashes,
+                owner_control_artifact_hash,
+                readback_artifact_hash,
+                ..
+            } => {
+                primary_hashes.extend(guard_evidence_hashes.iter().cloned());
+                owner_hash_opt = owner_control_artifact_hash.clone();
+                readback_hash_opt = readback_artifact_hash.clone();
+                "narrowed"
+            }
+            holmes_kernel::SettlementVerdict::Opaque { raw_hashes, .. } => {
+                primary_hashes.extend(raw_hashes.iter().cloned());
+                "opaque"
+            }
+            holmes_kernel::SettlementVerdict::GateBlocked { .. } => "gate_blocked",
+            _ => continue,
+        };
+        for eh in &intent.evidence_artifact_hashes {
+            if !primary_hashes.contains(eh) {
+                primary_hashes.push(eh.clone());
+            }
+        }
+        primary_hashes.retain(|h| state.artifacts.contains_key(h));
+        if let Some(ref oh) = owner_hash_opt
+            && state.artifacts.contains_key(oh)
+        {
+            valid_packet_hashes.insert(oh.clone());
+        }
+        if let Some(ref rh) = readback_hash_opt
+            && state.artifacts.contains_key(rh)
+        {
+            valid_packet_hashes.insert(rh.clone());
+        }
+        for h in primary_hashes.iter().take(4) {
+            valid_packet_hashes.insert(h.clone());
+        }
+
+        let owner_obs = owner_hash_opt
+            .as_deref()
+            .and_then(|oh| state.resolve_observation_by_artifact(oh));
+        let owner_summary = owner_hash_opt.as_deref().map(|oh| {
+            let snippet = read_redacted_artifact_snippet(broker.store(), oh, 280);
+            match owner_obs.as_ref() {
+                Some(o) => json!({
+                    "artifact_hash": oh,
+                    "method": o.method,
+                    "path": o.path,
+                    "role": o.role,
+                    "status": o.status,
+                    "body_len": o.body_len,
+                    "req_header_names": o.req_header_names,
+                    "req_body_keys": o.req_body_keys,
+                    "response_snippet": snippet,
+                }),
+                None => json!({
+                    "artifact_hash": oh,
+                    "response_snippet": snippet,
+                }),
+            }
+        });
+
+        let mut probes = Vec::new();
+        for ph in primary_hashes.iter().take(4) {
+            let snippet = read_redacted_artifact_snippet(broker.store(), ph, 320);
+            if let Some(p_obs) = state.resolve_observation_by_artifact(ph) {
+                let req_diff = owner_obs.as_ref().map(|o_obs| {
+                    let missing_headers: Vec<&String> = o_obs
+                        .req_header_names
+                        .difference(&p_obs.req_header_names)
+                        .collect();
+                    let extra_headers: Vec<&String> = p_obs
+                        .req_header_names
+                        .difference(&o_obs.req_header_names)
+                        .collect();
+                    let missing_body_keys: Vec<&String> = o_obs
+                        .req_body_keys
+                        .difference(&p_obs.req_body_keys)
+                        .collect();
+                    let extra_body_keys: Vec<&String> = p_obs
+                        .req_body_keys
+                        .difference(&o_obs.req_body_keys)
+                        .collect();
+                    json!({
+                        "missing_req_headers_vs_owner": missing_headers,
+                        "extra_req_headers_vs_owner": extra_headers,
+                        "missing_req_body_keys_vs_owner": missing_body_keys,
+                        "extra_req_body_keys_vs_owner": extra_body_keys,
+                        "owner_status": o_obs.status,
+                        "probe_status": p_obs.status,
+                        "owner_body_len": o_obs.body_len,
+                        "probe_body_len": p_obs.body_len,
+                    })
+                });
+                probes.push(json!({
+                    "artifact_hash": ph,
+                    "method": p_obs.method,
+                    "path": p_obs.path,
+                    "role": p_obs.role,
+                    "status": p_obs.status,
+                    "body_len": p_obs.body_len,
+                    "response_envelope_deny_hint": p_obs.response_envelope_deny_hint,
+                    "req_header_names": p_obs.req_header_names,
+                    "req_body_keys": p_obs.req_body_keys,
+                    "owner_control_diff": req_diff,
+                    "response_snippet": snippet,
+                }));
+            } else {
+                probes.push(json!({
+                    "artifact_hash": ph,
+                    "response_snippet": snippet,
+                }));
+            }
+        }
+
+        let raw_entry = json!({
+            "intent_id": intent.id,
+            "title": preview_chars(&intent.title, 140),
+            "target": intent.target,
+            "risk_area": intent.risk_area,
+            "verdict_kind": verdict_kind_str,
+            "verdict": sv,
+            "owner_control": owner_summary,
+            "readback_artifact_hash": readback_hash_opt,
+            "probes": probes,
+        });
+        let entry_str = serde_json::to_string(&raw_entry).unwrap_or_default();
+        packet_entries.push(middle_preserving_clip_utf8(&entry_str, 8_192));
+    }
+
+    if valid_intent_ids.is_empty() {
+        return;
+    }
+
+    let critic_system = "You are Holmes v4.5 FalsificationCritic auditing settled `Narrowed`, `Opaque`, and `GateBlocked` verdicts against on-wire request/response evidence.\n\
+        Inspect request-side `req_header_names` & `req_body_keys` parity vs `owner_control`, HTTP status codes, response envelope hints, and response snippets.\n\
+        Reject a verdict ONLY when concrete packet evidence shows premature closure (e.g. missing required header/CSRF/body keys on probe vs owner control, outer 401/302/WAF/Soft-404 mislabeled as business guard, or untested obvious bypass seam).\n\
+        Respond ONLY with strict JSON: {\"rejections\": [{\"intent_id\": \"...\", \"artifact_hash\": \"<exact 64-hex hash from packet>\", \"reason\": \"...\", \"counter_probe\": \"<specific follow-up HTTP probe>\"}]} (return {\"rejections\": []} when all verdicts hold)."
+        .to_string();
+    let user_packet = format!(
+        "Audit the following {} settled intent evidence packet(s) and return strict JSON {{\"rejections\": [...]}}:\n\n{}",
+        packet_entries.len(),
+        packet_entries.join("\n\n")
+    );
+
+    let mut messages = vec![LlmMessage::User {
+        content: user_packet,
+    }];
+    let mut validated_rejections: Option<Vec<ValidatedCriticRejection>> = None;
+    let mut last_validation_err = String::new();
+
+    for attempt in 0..2 {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let req = ChatRequest {
+            model: config.models.strong_model.clone(),
+            system: critic_system.clone(),
+            messages: messages.clone(),
+            tools: Vec::new(),
+            tool_choice: ToolChoicePolicy::None,
+            temperature: Some(0.0),
+            max_tokens: Some(2048),
+        };
+        match config.models.strong_provider.complete(req).await {
+            Ok(resp) => {
+                usage.record(&resp.usage);
+                match parse_and_validate_critic_response(
+                    &resp.text,
+                    &valid_intent_ids,
+                    &valid_packet_hashes,
+                ) {
+                    Ok(rejs) => {
+                        validated_rejections = Some(rejs);
+                        break;
+                    }
+                    Err(err_msg) => {
+                        last_validation_err = err_msg.clone();
+                        if attempt == 0 {
+                            messages.push(LlmMessage::Assistant {
+                                text: resp.text,
+                                tool_calls: Vec::new(),
+                            });
+                            let allowed_intents: Vec<&String> = valid_intent_ids.iter().collect();
+                            let allowed_hashes: Vec<&String> = valid_packet_hashes.iter().collect();
+                            messages.push(LlmMessage::User {
+                                content: format!(
+                                    "Validation error: {err_msg}. Retry once and output ONLY valid JSON {{\"rejections\": [...]}} where every item cites a valid `intent_id` from {allowed_intents:?}, a real `artifact_hash` from {allowed_hashes:?}, and a non-empty `counter_probe` (or {{\"rejections\": []}} if no valid rejection applies)."
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                last_validation_err = format!("LLM call failed: {err}");
+                if attempt == 0 {
+                    messages.push(LlmMessage::User {
+                        content: "Retry: output ONLY strict JSON {\"rejections\": [...]}.".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    if *cancel_rx.borrow() {
+        return;
+    }
+
+    match validated_rejections {
+        Some(rejs) => {
+            if rejs.is_empty() {
+                return;
+            }
+            let Ok(cur_st) = broker.store().read_arc() else {
+                return;
+            };
+            let mut next_idx = 1usize;
+            for rej in rejs.into_iter().take(4) {
+                while cur_st
+                    .intents
+                    .contains_key(&format!("int-critic-reprobe-{next_idx}"))
+                {
+                    next_idx += 1;
+                }
+                let reprobe_id = format!("int-critic-reprobe-{next_idx}");
+                next_idx += 1;
+                let parent = cur_st.intents.get(&rej.intent_id);
+                let scope_str = parent
+                    .and_then(|p| p.target.as_deref())
+                    .unwrap_or("in-scope target surface");
+                let desc = format!(
+                    "[Known Facts] FalsificationCritic rejected verdict on `{}` (artifact `{}`): {}. | \
+                     [Single Mandate] Execute counter-probe: {}. | \
+                     [Scope] {}. | \
+                     [Deliverable] Settle via `complete_intent` with a wire-grounded `verdict` (`broken | narrowed | opaque | gate_blocked`).",
+                    rej.intent_id,
+                    rej.artifact_hash,
+                    preview_chars(&rej.reason, 220),
+                    preview_chars(&rej.counter_probe, 260),
+                    preview_chars(scope_str, 96),
+                );
+                let mut reprobe = holmes_kernel::Intent {
+                    id: reprobe_id,
+                    title: preview_chars(
+                        &format!("Critic counter-probe for {}", rej.intent_id),
+                        160,
+                    ),
+                    description: preview_chars(&desc, 900),
+                    kind: holmes_kernel::IntentKind::DeepDive,
+                    target: parent.and_then(|p| p.target.clone()),
+                    domain_cell: parent.and_then(|p| p.domain_cell.clone()),
+                    risk_area: parent.and_then(|p| p.risk_area.clone()),
+                    tactical_phase: parent.map(|p| p.tactical_phase).unwrap_or_default(),
+                    seam_depth: parent.map(|p| p.seam_depth).unwrap_or(0),
+                    parent_intent_id: Some(rej.intent_id),
+                    priority: 135,
+                    status: IntentStatus::Open,
+                    escalation_tier: 2,
+                    evidence_artifact_hashes: [rej.artifact_hash].into_iter().collect(),
+                    ..Default::default()
+                };
+                reprobe.tactical_phase = cur_st.derive_tactical_phase(&reprobe);
+                if let Ok(st) = broker.store().upsert_intent(
+                    holmes_kernel::ActorRole::Runtime,
+                    "falsification-critic",
+                    reprobe,
+                ) {
+                    let _ = broker
+                        .events()
+                        .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                            case_id: st.case_id.clone(),
+                            revision: st.revision,
+                        });
+                }
+            }
+        }
+        None => {
+            let note = holmes_kernel::CognitionNote {
+                id: holmes_kernel::CRITIC_INCONCLUSIVE_NOTE_ID.into(),
+                kind: holmes_kernel::NoteKind::Strategy,
+                target: None,
+                content: preview_chars(
+                    &format!("FalsificationCritic inconclusive after retry: {last_validation_err}"),
+                    480,
+                ),
+                artifact_hashes: Default::default(),
+                calibrated_confirmed: None,
+                recorded_at_revision: 0,
+            };
+            if let Ok(st) = broker.store().record_note(
+                holmes_kernel::ActorRole::Runtime,
+                "falsification-critic",
+                note,
+            ) {
+                let _ = broker
+                    .events()
+                    .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                        case_id: st.case_id.clone(),
+                        revision: st.revision,
+                    });
+            }
+        }
     }
 }

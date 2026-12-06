@@ -47,6 +47,14 @@ pub struct GraphCursors {
     pub pivot_spawned_intent_ids: BTreeSet<String>,
     pub completion_sweep_runs: u8,
     pub completion_announced_in_cycle: bool,
+    #[serde(default)]
+    pub e8_critic_rounds_in_cycle: u8,
+    #[serde(default)]
+    pub recon_seen_completed_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub pending_recon_fanout_due_ms: Option<u64>,
+    #[serde(default)]
+    pub first_recon_fanout_done: bool,
 }
 
 fn read_private_file_to_string(path: &Path) -> Option<String> {

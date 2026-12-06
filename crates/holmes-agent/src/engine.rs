@@ -23,7 +23,10 @@ pub use crate::graph::{
     try_claim_curator_job,
 };
 #[cfg(test)]
-pub(crate) use crate::graph::{run_curator_pass_internal, run_tier0_seed};
+#[allow(unused_imports)]
+pub(crate) use crate::graph::{
+    run_curator_pass_internal, run_tier0_seed, run_tier0_seed_with_options,
+};
 pub use crate::loop_engine::*;
 #[cfg(test)]
 pub(crate) use crate::loop_engine::{
@@ -56,6 +59,9 @@ pub struct AblationSwitches {
     pub web_intel: bool,
     pub risk_coverage_ledger: bool,
     pub traffic_search: bool,
+    pub falsification_gate: bool,
+    pub falsification_critic: bool,
+    pub tactical_priority: bool,
 }
 
 impl AblationSwitches {
@@ -70,6 +76,26 @@ impl AblationSwitches {
             web_intel: true,
             risk_coverage_ledger: true,
             traffic_search: true,
+            falsification_gate: true,
+            falsification_critic: true,
+            tactical_priority: true,
+        }
+    }
+
+    pub fn v4_baseline() -> Self {
+        Self {
+            endpoint_ledger: true,
+            http_batch: true,
+            lineage_capsule: true,
+            stall_guard: true,
+            auto_curator: true,
+            blind_truth_gate: true,
+            web_intel: true,
+            risk_coverage_ledger: true,
+            traffic_search: true,
+            falsification_gate: false,
+            falsification_critic: false,
+            tactical_priority: false,
         }
     }
 
@@ -122,7 +148,7 @@ impl MissionConfig {
             initial_prompt: None,
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
-            ablation: AblationSwitches::all_on(),
+            ablation: AblationSwitches::v4_baseline(),
             web_intel: None,
             disable_trace_rotation: false,
             workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,

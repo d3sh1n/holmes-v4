@@ -45,7 +45,7 @@ pub enum CaseOperationalState {
     Stopped,
 }
 
-/// Fine-grained derived execution & completion posture of a Case (`#105`).
+/// Fine-grained derived execution & completion posture of a Case (`#105`, `#106`).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CaseExecutionPhase {
@@ -53,12 +53,15 @@ pub enum CaseExecutionPhase {
     Active,
     BlockedOnPrerequisites,
     Stalled,
+    NeedsOperatorReview,
     Completed,
     Paused,
     Stopped,
 }
 
 pub const COMPLETION_GATE_SETTLED_NOTE_ID: &str = "sys-completion-gate-settled";
+pub const PARTIAL_COMPLETION_GATE_NOTE_ID: &str = "sys-completion-gate-partial";
+pub const CRITIC_INCONCLUSIVE_NOTE_ID: &str = "sys-critic-inconclusive";
 
 /// First-class multi-domain security research target.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -2240,6 +2243,12 @@ pub struct EndpointObservation {
     /// self-reported it (such evidence is a claim, never proof).
     pub on_wire: bool,
     pub observed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub req_header_names: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub req_body_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub response_envelope_deny_hint: bool,
 }
 
 impl EndpointObservation {
@@ -2258,8 +2267,27 @@ impl EndpointObservation {
             !placeholder
                 || (self.signal == EndpointSignal::Discovered
                     && self.status.is_none()
-                    && !self.on_wire),
+                    && !self.on_wire
+                    && self.req_header_names.is_empty()
+                    && self.req_body_keys.is_empty()
+                    && !self.response_envelope_deny_hint),
             "the '*' method is reserved for discovered-but-unrequested routes",
+        )?;
+        ensure(
+            self.req_header_names.len() <= 64
+                && self
+                    .req_header_names
+                    .iter()
+                    .all(|h| !h.is_empty() && h.len() <= 128),
+            "endpoint observation req_header_names exceeds bounds",
+        )?;
+        ensure(
+            self.req_body_keys.len() <= 64
+                && self
+                    .req_body_keys
+                    .iter()
+                    .all(|k| !k.is_empty() && k.len() <= 128),
+            "endpoint observation req_body_keys exceeds bounds",
         )?;
         ensure(
             self.signal != EndpointSignal::Discovered || (self.status.is_none() && !self.on_wire),
@@ -2300,6 +2328,124 @@ impl EndpointObservation {
             )?;
         }
         Ok(())
+    }
+
+    /// Detect application-level denial envelopes masked inside `2xx` JSON responses (`#106` FN2).
+    pub fn detect_response_envelope_deny_hint(
+        status: u16,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> bool {
+        if !(200..300).contains(&status) {
+            return false;
+        }
+        let clean = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+        let trimmed = clean.trim_ascii();
+        if trimmed.is_empty() || trimmed.len() > 512 * 1024 {
+            return false;
+        }
+        let ct_is_json = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+        if !ct_is_json && !trimmed.starts_with(b"{") {
+            return false;
+        }
+        let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_slice::<serde_json::Value>(trimmed)
+        else {
+            return false;
+        };
+        for bool_key in ["ok", "success", "authorized"] {
+            if map.get(bool_key) == Some(&serde_json::Value::Bool(false)) {
+                return true;
+            }
+        }
+        for code_key in ["code", "errcode", "errCode", "error_code", "status_code"] {
+            if let Some(val) = map.get(code_key) {
+                if let Some(n) = val.as_i64() {
+                    if !matches!(n, 0 | 200 | 201 | 204) {
+                        return true;
+                    }
+                } else if val.is_u64() {
+                    return true;
+                } else if let Some(s) = val.as_str() {
+                    let lc = s.trim().to_ascii_lowercase();
+                    if !matches!(
+                        lc.as_str(),
+                        "0" | "200" | "ok" | "success" | "0000" | "00000"
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(s) = map.get("status").and_then(|v| v.as_str()) {
+            let lc = s.trim().to_ascii_lowercase();
+            if matches!(
+                lc.as_str(),
+                "error" | "fail" | "failed" | "denied" | "forbidden" | "unauthorized"
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Extract up to 32 sorted top-level JSON object keys from a request body (`#106`).
+    pub fn extract_json_body_keys(body: Option<&str>) -> BTreeSet<String> {
+        let Some(raw) = body else {
+            return BTreeSet::new();
+        };
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') || trimmed.len() > 512 * 1024 {
+            return BTreeSet::new();
+        }
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        else {
+            return BTreeSet::new();
+        };
+        let sorted: BTreeSet<String> = map
+            .keys()
+            .filter(|k| !k.is_empty() && k.len() <= 128)
+            .cloned()
+            .collect();
+        sorted.into_iter().take(32).collect()
+    }
+
+    /// Return lowercased custom/anti-CSRF request headers excluding standard transport, browser,
+    /// and primary authentication headers (`#106` FN1 parity gate).
+    pub fn non_credential_custom_headers(&self) -> BTreeSet<String> {
+        self.req_header_names
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|lc| {
+                !lc.is_empty()
+                    && !matches!(
+                        lc.as_str(),
+                        "host"
+                            | "user-agent"
+                            | "accept"
+                            | "accept-encoding"
+                            | "accept-language"
+                            | "connection"
+                            | "content-length"
+                            | "content-type"
+                            | "cache-control"
+                            | "pragma"
+                            | "upgrade-insecure-requests"
+                            | "sec-fetch-dest"
+                            | "sec-fetch-mode"
+                            | "sec-fetch-site"
+                            | "sec-fetch-user"
+                            | "sec-ch-ua"
+                            | "sec-ch-ua-mobile"
+                            | "sec-ch-ua-platform"
+                            | "origin"
+                            | "referer"
+                            | "authorization"
+                            | "cookie"
+                            | "proxy-authorization"
+                    )
+            })
+            .collect()
     }
 }
 
@@ -4938,17 +5084,43 @@ pub const MAX_RISK_COVERAGE_ENTRIES: usize = 2048;
 /// Maximum `ImportedTrafficSummary` entries in a single `Event::TrafficImported`.
 pub const MAX_IMPORTED_TRAFFIC_ENTRIES: usize = 500;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+/// Normalize common risk-area synonyms into canonical Holmes risk-area identifiers (`#106`).
+pub fn normalize_risk_area(raw: &str) -> Option<&'static str> {
+    let lc = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match lc.as_str() {
+        "idor_bac" | "idor" | "bola" | "bac" | "broken_access_control" => Some("idor_bac"),
+        "authn_session"
+        | "authn"
+        | "auth"
+        | "session"
+        | "authentication"
+        | "authentication_bypass" => Some("authn_session"),
+        "sqli" | "sql_injection" | "sql" => Some("sqli"),
+        "xss" | "cross_site_scripting" => Some("xss"),
+        "ssrf" | "server_side_request_forgery" => Some("ssrf"),
+        "cmdi" | "command_injection" | "rce" | "remote_code_execution" => Some("cmdi"),
+        "path_traversal" | "lfi" | "traversal" | "file_read" => Some("path_traversal"),
+        "mass_assignment" | "privilege_escalation" => Some("mass_assignment"),
+        "business_logic" | "business_logic_flaw" | "logic" => Some("business_logic"),
+        "file_upload" | "upload" | "unrestricted_file_upload" => Some("file_upload"),
+        "cors_misconfig" | "cors" => Some("cors_misconfig"),
+        "info_leak" | "sensitive_data_exposure" | "config_leak" => Some("info_leak"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskCoverageOutcome {
     Reported,
+    #[default]
     NoIssueObserved,
     RuledOut,
     NotApplicable,
     NeedsFollowUp,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct RiskCoverageEntry {
     pub surface_key: String,
     pub risk_area: String,
@@ -4959,6 +5131,12 @@ pub struct RiskCoverageEntry {
     pub artifact_hashes: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_control_artifact_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback_artifact_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_guard_mechanism: Option<String>,
     #[serde(default)]
     pub recorded_by: String,
     #[serde(default)]
@@ -5001,6 +5179,24 @@ impl RiskCoverageEntry {
         }
         if let Some(ref fid) = self.finding_id {
             ensure(valid_id(fid), "risk_coverage finding_id is invalid")?;
+        }
+        if let Some(ref oh) = self.owner_control_artifact_hash {
+            ensure(
+                valid_hash(oh),
+                "risk_coverage owner_control_artifact_hash is malformed",
+            )?;
+        }
+        if let Some(ref rh) = self.readback_artifact_hash {
+            ensure(
+                valid_hash(rh),
+                "risk_coverage readback_artifact_hash is malformed",
+            )?;
+        }
+        if let Some(ref igm) = self.inferred_guard_mechanism {
+            ensure(
+                valid_text(igm, MAX_TEXT_BYTES),
+                "risk_coverage inferred_guard_mechanism must be non-empty and <= 4096 bytes",
+            )?;
         }
         Ok(())
     }
@@ -5120,6 +5316,9 @@ impl ImportedTrafficSummary {
             intent_id: None,
             on_wire: false,
             observed_at_ms: timestamp_ms,
+            req_header_names: BTreeSet::new(),
+            req_body_keys: BTreeSet::new(),
+            response_envelope_deny_hint: false,
         }
     }
 }

@@ -1991,6 +1991,7 @@ impl RuntimeBroker {
                         current_method.as_str(),
                         &current_url,
                         req.auth_role.as_deref(),
+                        &current_headers,
                         current_body.as_deref(),
                         req.intent_id.clone(),
                         actor,
@@ -2001,6 +2002,7 @@ impl RuntimeBroker {
                             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                             .map(|(_, v)| v.chars().take(128).collect()),
                         0,
+                        &[],
                         None,
                     ) {
                         let _ = self.store.append_latest(
@@ -2290,7 +2292,8 @@ impl RuntimeBroker {
             &method_upper,
             &parsed,
             req.auth_role.as_deref(),
-            req.body.as_deref(),
+            &current_headers,
+            current_body.as_deref(),
             req.intent_id.clone(),
             actor,
             Some(status_code),
@@ -2301,6 +2304,7 @@ impl RuntimeBroker {
             ),
             content_type,
             body_len as u64,
+            if is_binary { &[] } else { &resp_bytes },
             Some(meta.hash.clone()),
         );
 
@@ -2802,6 +2806,9 @@ impl RuntimeBroker {
                     intent_id: Some(intent_id.to_string()),
                     on_wire: false,
                     observed_at_ms: now_ms(),
+                    req_header_names: BTreeSet::new(),
+                    req_body_keys: BTreeSet::new(),
+                    response_envelope_deny_hint: false,
                 };
                 if observation.validate().is_err() {
                     continue;
@@ -6716,6 +6723,7 @@ impl RuntimeBroker {
             "GET",
             parsed,
             None,
+            sanitized_extra,
             None,
             None,
             actor,
@@ -6727,6 +6735,7 @@ impl RuntimeBroker {
             ),
             content_type,
             total_body_len as u64,
+            if is_binary { &[] } else { &resp_bytes },
             Some(meta.hash.clone()),
         );
         let updated = self.store.record_execution(ExecutionRecord {
@@ -7120,6 +7129,7 @@ fn wire_observation(
     method_upper: &str,
     parsed: &Url,
     auth_role: Option<&str>,
+    req_headers: &BTreeMap<String, String>,
     body: Option<&str>,
     intent_id: Option<String>,
     actor: ActorRole,
@@ -7127,8 +7137,23 @@ fn wire_observation(
     signal: EndpointSignal,
     content_type: Option<String>,
     body_len: u64,
+    resp_body_bytes: &[u8],
     artifact_hash: Option<String>,
 ) -> Option<EndpointObservation> {
+    let req_header_names: BTreeSet<String> = req_headers
+        .keys()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty() && k.len() <= 128)
+        .take(64)
+        .collect();
+    let req_body_keys = EndpointObservation::extract_json_body_keys(body);
+    let response_envelope_deny_hint = status.is_some_and(|st| {
+        EndpointObservation::detect_response_envelope_deny_hint(
+            st,
+            content_type.as_deref(),
+            resp_body_bytes,
+        )
+    });
     let observation = EndpointObservation {
         method: method_upper.to_string(),
         origin: parsed.origin().ascii_serialization(),
@@ -7146,6 +7171,9 @@ fn wire_observation(
         intent_id,
         on_wire: true,
         observed_at_ms: now_ms(),
+        req_header_names,
+        req_body_keys,
+        response_envelope_deny_hint,
     };
     observation.validate().ok()?;
     Some(observation)
@@ -7160,11 +7188,13 @@ fn denied_observation(
     intent_id: Option<String>,
     actor: ActorRole,
 ) -> Option<EndpointObservation> {
+    let empty_headers = BTreeMap::new();
     let mut obs = wire_observation(
         exec_id,
         method_upper,
         parsed,
         auth_role,
+        &empty_headers,
         body,
         intent_id,
         actor,
@@ -7172,6 +7202,7 @@ fn denied_observation(
         EndpointSignal::Denied,
         None,
         0,
+        &[],
         None,
     )?;
     obs.on_wire = false;
@@ -7187,11 +7218,13 @@ fn transport_error_observation(
     intent_id: Option<String>,
     actor: ActorRole,
 ) -> Option<EndpointObservation> {
+    let empty_headers = BTreeMap::new();
     let mut obs = wire_observation(
         exec_id,
         method_upper,
         parsed,
         auth_role,
+        &empty_headers,
         body,
         intent_id,
         actor,
@@ -7199,6 +7232,7 @@ fn transport_error_observation(
         EndpointSignal::TransportError,
         None,
         0,
+        &[],
         None,
     )?;
     obs.on_wire = false;

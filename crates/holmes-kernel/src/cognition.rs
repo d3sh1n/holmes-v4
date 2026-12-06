@@ -13,10 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::model::ActorRole;
 use crate::{
     MAX_ARTIFACT_REFS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure, valid_hash, valid_id,
     valid_text,
 };
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 /// Epistemic source label keeping observed facts distinct from model guesses.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -283,9 +288,10 @@ impl Hypothesis {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalStatus {
+    #[default]
     Open,
     InProgress,
     Completed,
@@ -293,7 +299,7 @@ pub enum GoalStatus {
 }
 
 /// High-level mission sub-goal decomposed by Lead or Strategist.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct Goal {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,7 +312,218 @@ pub struct Goal {
     pub assigned_to: Option<String>,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_role: Option<ActorRole>,
     pub updated_at_revision: u64,
+}
+
+/// Deterministic 3-phase tactical execution ordering (`#106`).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TacticalPhase {
+    Phase1ReconAndKeyUnlock,
+    #[default]
+    Phase2CoreImpact,
+    Phase3PerimeterHygiene,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpaqueBlockerKind {
+    Auth401Expired,
+    Redirect3xxLogin,
+    CsrfOrSignature,
+    WafOrRateLimit,
+    Soft404OrFault,
+    TransportTimeout,
+    EncryptedPayload,
+    BlindAsync,
+    MissingOwnerControl,
+    UnknownDialect,
+}
+
+impl OpaqueBlockerKind {
+    pub fn is_transient(self) -> bool {
+        matches!(self, Self::WafOrRateLimit | Self::TransportTimeout)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SettlementVerdict {
+    ReconMapped {
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        surface_artifact_hashes: BTreeSet<String>,
+        summary: String,
+    },
+    Broken {
+        finding_ids: BTreeSet<String>,
+        evidence_hashes: BTreeSet<String>,
+    },
+    Narrowed {
+        guard_evidence_hashes: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_control_artifact_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canary_artifact_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        readback_artifact_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        charter_ref: Option<VersionedObjectRef>,
+        inferred_guard_mechanism: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        open_seams: Vec<String>,
+    },
+    Opaque {
+        blocker: OpaqueBlockerKind,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        raw_hashes: BTreeSet<String>,
+        pivot_plan: String,
+    },
+    GateBlocked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocker_capability: Option<String>,
+        reason: String,
+    },
+}
+
+impl SettlementVerdict {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::ReconMapped {
+                surface_artifact_hashes,
+                summary,
+            } => {
+                ensure(
+                    valid_text(summary, MAX_TEXT_BYTES),
+                    "ReconMapped verdict summary must be non-empty and <= 4096 bytes",
+                )?;
+                ensure(
+                    surface_artifact_hashes.len() <= MAX_ARTIFACT_REFS,
+                    "ReconMapped surface_artifact_hashes exceed limit",
+                )?;
+                for h in surface_artifact_hashes {
+                    ensure(
+                        valid_hash(h),
+                        "ReconMapped surface_artifact_hash is malformed",
+                    )?;
+                }
+            }
+            Self::Broken {
+                finding_ids,
+                evidence_hashes,
+            } => {
+                ensure(
+                    !finding_ids.is_empty() && finding_ids.len() <= MAX_ARTIFACT_REFS,
+                    "Broken verdict requires 1..=64 finding_ids",
+                )?;
+                for fid in finding_ids {
+                    ensure(valid_id(fid), "Broken verdict finding_id is invalid")?;
+                }
+                ensure(
+                    !evidence_hashes.is_empty() && evidence_hashes.len() <= MAX_ARTIFACT_REFS,
+                    "Broken verdict requires 1..=64 evidence_hashes",
+                )?;
+                for h in evidence_hashes {
+                    ensure(valid_hash(h), "Broken verdict evidence_hash is malformed")?;
+                }
+            }
+            Self::Narrowed {
+                guard_evidence_hashes,
+                owner_control_artifact_hash,
+                canary_artifact_hash,
+                readback_artifact_hash,
+                charter_ref,
+                inferred_guard_mechanism,
+                open_seams,
+            } => {
+                ensure(
+                    !guard_evidence_hashes.is_empty()
+                        && guard_evidence_hashes.len() <= MAX_ARTIFACT_REFS,
+                    "Narrowed verdict requires 1..=64 guard_evidence_hashes",
+                )?;
+                for h in guard_evidence_hashes {
+                    ensure(
+                        valid_hash(h),
+                        "Narrowed verdict guard_evidence_hash is malformed",
+                    )?;
+                }
+                if let Some(h) = owner_control_artifact_hash {
+                    ensure(
+                        valid_hash(h),
+                        "Narrowed verdict owner_control_artifact_hash is malformed",
+                    )?;
+                }
+                if let Some(h) = canary_artifact_hash {
+                    ensure(
+                        valid_hash(h),
+                        "Narrowed verdict canary_artifact_hash is malformed",
+                    )?;
+                }
+                if let Some(h) = readback_artifact_hash {
+                    ensure(
+                        valid_hash(h),
+                        "Narrowed verdict readback_artifact_hash is malformed",
+                    )?;
+                }
+                if let Some(r) = charter_ref {
+                    ensure(
+                        valid_id(&r.object_id) && r.version >= 1,
+                        "Narrowed verdict charter_ref is invalid",
+                    )?;
+                }
+                ensure(
+                    valid_text(inferred_guard_mechanism, MAX_TEXT_BYTES),
+                    "Narrowed verdict requires non-empty inferred_guard_mechanism",
+                )?;
+                ensure(
+                    open_seams.len() <= 8,
+                    "Narrowed verdict open_seams exceeds hard cap of 8",
+                )?;
+                for seam in open_seams {
+                    ensure(
+                        valid_text(seam, MAX_SUMMARY_BYTES),
+                        "Narrowed verdict open_seams entry must be non-empty and <= 512 bytes",
+                    )?;
+                }
+            }
+            Self::Opaque {
+                blocker: _,
+                raw_hashes,
+                pivot_plan,
+            } => {
+                ensure(
+                    raw_hashes.len() <= MAX_ARTIFACT_REFS,
+                    "Opaque verdict raw_hashes exceed limit",
+                )?;
+                for h in raw_hashes {
+                    ensure(valid_hash(h), "Opaque verdict raw_hash is malformed")?;
+                }
+                ensure(
+                    valid_text(pivot_plan, MAX_TEXT_BYTES),
+                    "Opaque verdict requires non-empty pivot_plan",
+                )?;
+            }
+            Self::GateBlocked {
+                blocker_capability,
+                reason,
+            } => {
+                if let Some(cap) = blocker_capability {
+                    ensure(
+                        valid_text(cap, 128),
+                        "GateBlocked blocker_capability must be non-empty and <= 128 bytes",
+                    )?;
+                }
+                ensure(
+                    valid_text(reason, MAX_TEXT_BYTES),
+                    "GateBlocked verdict requires non-empty reason",
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Nature of an exploration / synthesis / verification unit on the shared blackboard.
@@ -412,6 +629,20 @@ pub struct Intent {
     /// Optional Goal ID this Intent was explicitly scheduled to advance (`#91`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_cell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_area: Option<String>,
+    #[serde(default)]
+    pub tactical_phase: TacticalPhase,
+    #[serde(default)]
+    pub seam_depth: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_settlement_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_verdict: Option<SettlementVerdict>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub created_at_ms: u64,
     pub updated_at_revision: u64,
 }
 
@@ -443,6 +674,13 @@ impl Default for Intent {
             escalation_tier: 0,
             parked_by_guard: false,
             goal_id: None,
+            domain_cell: None,
+            risk_area: None,
+            tactical_phase: TacticalPhase::default(),
+            seam_depth: 0,
+            fast_settlement_only: false,
+            settlement_verdict: None,
+            created_at_ms: 0,
             updated_at_revision: 0,
         }
     }
@@ -476,6 +714,29 @@ impl Intent {
         }
         if let Some(hash) = &self.lineage_capsule_hash {
             ensure(valid_hash(hash), "intent lineage_capsule_hash is malformed")?;
+        }
+        if let Some(ref dc) = self.domain_cell {
+            ensure(valid_text(dc, 256), "intent domain_cell is invalid")?;
+        }
+        if let Some(ref ra) = self.risk_area {
+            let area = ra.trim();
+            ensure(
+                !area.is_empty()
+                    && area.len() <= 96
+                    && area.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')
+                    }),
+                "intent risk_area must be 1..=96 ASCII [A-Za-z0-9_.:-] chars",
+            )?;
+        }
+        if let Some(ref verdict) = self.settlement_verdict {
+            verdict.validate()?;
+            if matches!(verdict, SettlementVerdict::ReconMapped { .. }) {
+                ensure(
+                    self.kind == IntentKind::Explore,
+                    "ReconMapped verdict is restricted to Explore reconnaissance intents",
+                )?;
+            }
         }
         Ok(())
     }

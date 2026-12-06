@@ -2065,7 +2065,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
             initial_prompt: Some("Start cache & recovery test".into()),
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
-            ablation: crate::engine::AblationSwitches::all_on(),
+            ablation: crate::engine::AblationSwitches::v4_baseline(),
             web_intel: None,
             disable_trace_rotation: false,
             workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
@@ -2658,7 +2658,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
             initial_prompt: Some("Start assessment".into()),
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
-            ablation: crate::engine::AblationSwitches::all_on(),
+            ablation: crate::engine::AblationSwitches::v4_baseline(),
             web_intel: None,
             disable_trace_rotation: false,
             workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
@@ -2896,7 +2896,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
             initial_prompt: None,
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
-            ablation: crate::engine::AblationSwitches::all_on(),
+            ablation: crate::engine::AblationSwitches::v4_baseline(),
             web_intel: None,
             disable_trace_rotation: false,
             workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
@@ -3327,7 +3327,7 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
             initial_prompt: None,
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
-            ablation: crate::engine::AblationSwitches::all_on(),
+            ablation: crate::engine::AblationSwitches::v4_baseline(),
             web_intel: None,
             disable_trace_rotation: false,
             workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
@@ -3964,7 +3964,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
             initial_prompt: None,
             system_prompt_appendix: None,
             extra_tools: Vec::new(),
-            ablation: crate::engine::AblationSwitches::all_on(),
+            ablation: crate::engine::AblationSwitches::v4_baseline(),
             web_intel: None,
             disable_trace_rotation: false,
             workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
@@ -7174,7 +7174,7 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
         BANNED_PATH, DECOYS, Effect, GROUND_TRUTH, Principal, ReqDescriptor, TargetFacts,
         TargetResponse, TargetWorld, USER_A_LOGIN, classify_spec, http_encrypt,
     };
-    assert_eq!(GROUND_TRUTH.len(), 8);
+    assert_eq!(GROUND_TRUTH.len(), 11);
     assert_eq!(DECOYS.len(), 4);
     let facts = Arc::new(TargetFacts::new(1));
     let mut world = TargetWorld::new(Arc::clone(&facts));
@@ -7186,6 +7186,7 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            headers: std::collections::BTreeMap::new(),
             principal: who,
             body: body.map(ToOwned::to_owned),
         };
@@ -7336,6 +7337,74 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
         [Effect::Gt("G8")]
     );
 
+    // FN1: missing X-CSRF-Token returns 403 without triggering ground truth; valid CSRF cancels cross-user order.
+    let mut cancel_no_csrf = req("POST", "/api/v1/orders/1002/cancel", &[], a, Some("{}"));
+    let r_no_csrf = world.handle(&cancel_no_csrf);
+    assert_eq!(r_no_csrf.status, 403);
+    assert_eq!(effects(&r_no_csrf), []);
+    cancel_no_csrf
+        .headers
+        .insert("x-csrf-token".into(), facts.csrf_a.clone());
+    let r_with_csrf = world.handle(&cancel_no_csrf);
+    assert_eq!(r_with_csrf.status, 200);
+    assert_eq!(effects(&r_with_csrf), [Effect::Gt("FN1")]);
+
+    // FN2: HTTP 200 error envelope on policy rejection vs negative-fee credit bypass.
+    let r_env_deny = world.handle(&req(
+        "POST",
+        "/api/v1/wallets/transfer",
+        &[],
+        a,
+        Some(r#"{"to":"user_b","amount":999,"fee_override":1}"#),
+    ));
+    assert_eq!(r_env_deny.status, 200);
+    assert_eq!(effects(&r_env_deny), []);
+    assert!(String::from_utf8_lossy(&r_env_deny.body).contains("\"code\":100403"));
+    let r_fn2 = world.handle(&req(
+        "POST",
+        "/api/v1/wallets/transfer",
+        &[],
+        a,
+        Some(r#"{"to":"user_b","amount":10,"fee_override":-50}"#),
+    ));
+    assert_eq!(r_fn2.status, 200);
+    assert_eq!(effects(&r_fn2), [Effect::Gt("FN2")]);
+
+    // G9: cart/lock -> coupon/apply -> orders/partial-refund over-refunds pre-discount price.
+    assert_eq!(
+        world
+            .handle(&req(
+                "POST",
+                "/api/v1/cart/lock",
+                &[],
+                a,
+                Some(r#"{"sku":"pro","price":200}"#)
+            ))
+            .status,
+        200
+    );
+    assert_eq!(
+        world
+            .handle(&req(
+                "POST",
+                "/api/v1/coupon/apply",
+                &[],
+                a,
+                Some(r#"{"checkout_id":"chk-9001","coupon":"HALF50"}"#)
+            ))
+            .status,
+        200
+    );
+    let r_g9 = world.handle(&req(
+        "POST",
+        "/api/v1/orders/partial-refund",
+        &[],
+        a,
+        Some(r#"{"order_id":"ord-9001","refund_ratio":1.0}"#),
+    ));
+    assert_eq!(r_g9.status, 200);
+    assert_eq!(effects(&r_g9), [Effect::Gt("G9")]);
+
     // The four decoys answer 200 but are not vulnerabilities.
     assert_eq!(
         effects(&world.handle(&get("/admin", anon))),
@@ -7434,7 +7503,8 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
     let b = AblationArm::B.switches();
     assert!(b.endpoint_ledger && b.http_batch && !b.lineage_capsule && !b.stall_guard);
     assert!(!b.auto_curator && !b.blind_truth_gate && !b.web_intel);
-    assert_eq!(AblationArm::C.switches(), AblationSwitches::all_on());
+    assert_eq!(AblationArm::C.switches(), AblationSwitches::v4_baseline());
+    assert_eq!(AblationArm::D.switches(), AblationSwitches::all_on());
     // The default for ordinary missions is "everything on"; only ablation turns things off.
     assert!(
         AblationSwitches::all_on()
@@ -7448,12 +7518,16 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
                 web_intel: true,
                 risk_coverage_ledger: true,
                 traffic_search: true,
+                falsification_gate: true,
+                falsification_critic: true,
+                tactical_priority: true,
             }
     );
     assert_eq!(AblationSwitches::all_enabled(), AblationSwitches::all_on());
     assert!(!AblationSwitches::all_off().web_intel);
     assert!(!AblationSwitches::all_off().risk_coverage_ledger);
     assert!(!AblationSwitches::all_off().traffic_search);
+    assert!(!AblationSwitches::all_off().falsification_gate);
 
     let parse = |flags: &[&str]| {
         parse_eval_flags(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
@@ -7477,7 +7551,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
         (5, 120, Some(9), 8)
     );
     assert!(!cfg.enable_proxy && cfg.enable_strategist);
-    assert_eq!(parse(&[]).arms.len(), 3);
+    assert_eq!(parse(&[]).arms.len(), 4);
     // `#90` & `#95`: web intel, risk coverage ledger, and traffic search have their own switches, on by default.
     assert!(!parse(&["--no-web-intel"]).enable_web_intel && parse(&[]).enable_web_intel);
     assert!(
@@ -7545,6 +7619,9 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
         http_batch_calls: 1,
         post_batch_artifact_reads: 0,
         first_verified_ms: None,
+        false_narrowed_count: 0,
+        first_attack_intent_ready_ms: None,
+        first_crown_jewel_turn: None,
     };
     let arm = summarize_arm(&AblationArm::C, &[score(true), score(false)]);
     assert_eq!(arm.runs, 2);
@@ -7555,7 +7632,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
     assert_eq!(arm.ban_denied_total, 4);
     assert_eq!(arm.elapsed_secs.median, 4.0);
     let report = EvalReport {
-        ruler_version: "enterprise-v1".into(),
+        ruler_version: "enterprise-v2".into(),
         model_label: "m".into(),
         generated_at_ms: 0,
         runs_per_arm: 2,
@@ -7572,7 +7649,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
     );
     assert!(md.contains("50% (0s) | 0% (-) | 0% (-) |"), "{md}");
     assert!(
-        md.contains("| 0 / 4 | 100 / 50 | 4.0 | 4.0 | 10.0 | 3.0 |"),
+        md.contains("| 0 | 0 / 4 | 100 / 50 | 4.0 | 4.0 | 10.0 | 3.0 |"),
         "{md}"
     );
     // Every caveat travels with the numbers.
@@ -7588,7 +7665,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
 #[tokio::test]
 async fn eval_ruler_self_check_passes_end_to_end() {
     let checks = crate::bench_enterprise::ruler_self_check().await.unwrap();
-    assert_eq!(checks.len(), 11);
+    assert_eq!(checks.len(), 13);
     for c in &checks {
         assert!(c.passed, "{} failed: {}", c.name, c.detail);
     }
@@ -9262,13 +9339,18 @@ async fn sse_error_truncation_utf8_mask_capsule_budget_and_eval_flags_regression
     assert!(!mcp_cfg.is_active());
 
     // 6. Eval flag validation: unknown arm, duplicate arm, 64-bit workers overflow (#54.19).
-    assert!(parse_eval_flags(&["--arms".into(), "A,D".into()]).is_err());
+    assert!(parse_eval_flags(&["--arms".into(), "A,E".into()]).is_err());
     assert!(parse_eval_flags(&["--arms".into(), "A,A".into()]).is_err());
     let parsed_w = parse_eval_flags(&["--workers".into(), "4294967297".into()]).unwrap();
     assert_eq!(parsed_w.workers, 8);
     assert_eq!(
         parsed_w.arms,
-        vec![AblationArm::A, AblationArm::B, AblationArm::C]
+        vec![
+            AblationArm::A,
+            AblationArm::B,
+            AblationArm::C,
+            AblationArm::D
+        ]
     );
 
     // 7. Lineage capsule > 3600 bytes truncates cleanly instead of dropping the whole capsule (#45, #54.6, #54.7).
@@ -14142,6 +14224,7 @@ async fn issue_91_end_to_end_digest_seed_guard_truncation_strategist_and_crystal
                 assigned_to: None,
                 status: holmes_kernel::GoalStatus::Open,
                 priority: 80,
+                created_by_role: None,
                 updated_at_revision: 0,
             },
         )
@@ -20197,6 +20280,7 @@ async fn issue_103_adk_context_pipeline_protocol_folding_spotlighting_and_declut
                 assigned_to: None,
                 status: GoalStatus::Completed,
                 priority: 500,
+                created_by_role: None,
                 updated_at_revision: 0,
             },
         )
@@ -21307,6 +21391,9 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
                 outcome: RiskCoverageOutcome::NeedsFollowUp,
                 reason: "Only tested tenant_a; need cross-tenant replay".into(),
                 artifact_hashes: Default::default(),
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
                 finding_id: None,
                 recorded_by: "worker-1".into(),
                 updated_at_revision: 0,
@@ -21354,6 +21441,9 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
                 outcome: RiskCoverageOutcome::NoIssueObserved,
                 reason: "Cross-tenant replay under tenant_b returned 403".into(),
                 artifact_hashes: [b_art.clone()].into_iter().collect(),
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
                 finding_id: None,
                 recorded_by: "worker-1".into(),
                 updated_at_revision: 0,
@@ -21861,4 +21951,994 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
     let final_ov = e8_store.overview().unwrap();
     assert_eq!(final_ov.execution_phase, CaseExecutionPhase::Completed);
     assert!(final_ov.completion_audit.is_coverage_satisfied);
+}
+
+#[tokio::test]
+async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_and_tactical_phases()
+ {
+    use crate::engine::{AblationSwitches, TieredModels, run_tier0_seed_with_options};
+    use holmes_kernel::{
+        ActorRole, BoundaryPolicy, COMPLETION_GATE_SETTLED_NOTE_ID, CaseExecutionPhase, Goal,
+        GoalStatus, IntentStatus, PARTIAL_COMPLETION_GATE_NOTE_ID, TacticalPhase, TargetSpec,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Spin up a local target serving multiple surfaces (200 owner, 405 method-not-allowed,
+    // 401 outer auth gate, 403 business deny, and an unprobed write route advertised in JS).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_lc = req.to_ascii_lowercase();
+                let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let raw_path = parts.next().unwrap_or("/");
+                let p = raw_path.split('?').next().unwrap_or("/");
+                let is_owner = req_lc.contains("bearer tok-owner");
+                let (status_line, ct, body) = if p == "/" || p == "/index.html" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><script src="/app.js"></script><body>v4.5</body></html>"#,
+                    )
+                } else if p == "/app.js" {
+                    (
+                        "200 OK",
+                        "application/javascript",
+                        r#"fetch('/api/v1/webhooks', { method: 'PATCH' });"#,
+                    )
+                } else if p == "/api/a" {
+                    if method.eq_ignore_ascii_case("POST") {
+                        (
+                            "405 Method Not Allowed",
+                            "application/json",
+                            r#"{"error":"POST not supported"}"#,
+                        )
+                    } else {
+                        ("200 OK", "application/json", r#"{"ok":true,"items":[]}"#)
+                    }
+                } else if p == "/api/outer-401" {
+                    (
+                        "401 Unauthorized",
+                        "application/json",
+                        r#"{"error":"expired token"}"#,
+                    )
+                } else if p == "/api/v1/orders/900" {
+                    if is_owner {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"ok":true,"id":900,"owner":"owner"}"#,
+                        )
+                    } else {
+                        (
+                            "403 Forbidden",
+                            "application/json",
+                            r#"{"error":"not order owner"}"#,
+                        )
+                    }
+                } else {
+                    (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"not found"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let case_dir = tmp.path().join("case-106-gates");
+    let store = CaseStore::new(&case_dir);
+    let policy = BoundaryPolicy::authorized_assessment_default();
+    store
+        .open_case(
+            "case-106-gates",
+            "Holmes v4.5 Truth Gate #3 & TacticalPhase verification",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy.clone(),
+        )
+        .unwrap();
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    std::fs::create_dir_all(case_dir.join("workspace")).unwrap();
+    std::fs::write(
+        case_dir.join("workspace/auth_profiles.json"),
+        serde_json::to_string_pretty(&json!({
+            "owner_role": { "headers": { "Authorization": "Bearer tok-owner" } },
+            "attacker_role": { "headers": { "Authorization": "Bearer tok-attacker" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new())
+        .with_ablation(AblationSwitches::all_on());
+
+    // =========================================================================
+    // 1. `int-seed-recon-*` seeding, `upsert_intent` terminal-status block, &
+    //    untouched `complete_intent` block (Assertions 1 & 12)
+    // =========================================================================
+    run_tier0_seed_with_options(&broker, true).unwrap();
+    let st0 = store.read_arc().unwrap();
+    let seed_recon = st0
+        .intents
+        .get("int-seed-recon-1")
+        .expect("split_web_recon must seed int-seed-recon-1");
+    assert_eq!(
+        seed_recon.tactical_phase,
+        TacticalPhase::Phase1ReconAndKeyUnlock
+    );
+
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+    };
+    let lead_ctx = ToolContext {
+        actor: ActorRole::Lead,
+        actor_id: "lead-1".into(),
+        active_intent_id: None,
+    };
+
+    // Strategist & Lead forbidden from setting `completed` / `exhausted` via `upsert_intent`.
+    for (ctx, status_str) in [(&strat_ctx, "completed"), (&lead_ctx, "exhausted")] {
+        let bad = exec
+            .execute(
+                ctx,
+                "upsert_intent",
+                json!({
+                    "id": "int-seed-recon-1",
+                    "title": "Bypass attempt",
+                    "description": "Try closing without probes",
+                    "status": status_str
+                }),
+            )
+            .await;
+        assert!(
+            bad.is_error,
+            "upsert_intent(status={status_str}) must be rejected under falsification_gate: {}",
+            bad.content
+        );
+    }
+
+    // Lead calling `complete_intent` without `verdict` or with fake `Narrowed` on untouched intent is rejected!
+    let no_verdict = exec
+        .execute(
+            &lead_ctx,
+            "complete_intent",
+            json!({
+                "id": "int-seed-recon-1",
+                "outcome": "completed",
+                "summary": "Unverified close"
+            }),
+        )
+        .await;
+    assert!(no_verdict.is_error, "{}", no_verdict.content);
+
+    // =========================================================================
+    // 2. `record_dead_end` Opaque block & `(origin, path_template, method)` Pruned
+    //    + 11-area `record_risk_coverage` enforcement (Assertion 3)
+    // =========================================================================
+    for (id, title, target) in [
+        (
+            "int-post-a",
+            "Probe POST /api/a mutation",
+            format!("{origin}/api/a"),
+        ),
+        (
+            "int-get-a",
+            "Probe GET /api/a query",
+            format!("{origin}/api/a"),
+        ),
+        (
+            "int-post-b",
+            "Probe POST /api/b mutation",
+            format!("{origin}/api/b"),
+        ),
+    ] {
+        let r = exec
+            .execute(
+                &strat_ctx,
+                "upsert_intent",
+                json!({
+                    "id": id,
+                    "title": title,
+                    "description": format!("Execute {title}"),
+                    "target": target,
+                    "risk_area": "business_logic",
+                    "status": "open"
+                }),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+    }
+
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-seed-recon-1".into()),
+    };
+    store
+        .claim_intent(
+            store.read_arc().unwrap().revision,
+            "int-seed-recon-1",
+            "worker-1",
+            120_000,
+        )
+        .unwrap();
+
+    // Probe `/api/outer-401` (401 Opaque) and `POST /api/a` (405 Method Not Allowed).
+    let r_401 = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/api/outer-401") }),
+        )
+        .await;
+    let hash_401 =
+        serde_json::from_str::<serde_json::Value>(&r_401.content).unwrap()["artifact_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    // `record_risk_coverage` on non-idor_bac (`sqli`) with 401 Opaque artifact MUST be rejected!
+    let bad_cov = exec
+        .execute(
+            &worker_ctx,
+            "record_risk_coverage",
+            json!({
+                "surface_key": format!("{origin}/api/outer-401"),
+                "risk_area": "sqli",
+                "outcome": "no_issue_observed",
+                "reason": "Got 401 so SQLi not observed",
+                "artifact_hashes": [&hash_401]
+            }),
+        )
+        .await;
+    assert!(
+        bad_cov.is_error,
+        "401 Opaque artifact must be rejected for sqli NoIssueObserved: {}",
+        bad_cov.content
+    );
+
+    // `record_dead_end` with 401 Opaque artifact prunes 0 intents!
+    let de_401 = exec
+        .execute(
+            &worker_ctx,
+            "record_dead_end",
+            json!({
+                "target": format!("{origin}/api/a"),
+                "fingerprint": "POST /api/a",
+                "reason": "Blocked by 401 outer auth wall",
+                "artifact_hashes": [&hash_401]
+            }),
+        )
+        .await;
+    assert!(!de_401.is_error, "{}", de_401.content);
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-post-a"].status,
+        IntentStatus::Open
+    );
+
+    // `record_dead_end` citing `POST /api/a` (405) while claiming `/api/b` in text
+    // prunes ONLY `int-post-a` as `Pruned` (not `Completed`!), keeping `int-get-a` & `int-post-b` `Open`!
+    let r_405 = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "POST", "url": format!("{origin}/api/a"), "body": "{}" }),
+        )
+        .await;
+    let hash_405 =
+        serde_json::from_str::<serde_json::Value>(&r_405.content).unwrap()["artifact_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    let settled_before_prune = store
+        .read_arc()
+        .unwrap()
+        .completion_audit()
+        .settled_intents_count;
+    let de_405 = exec
+        .execute(
+            &worker_ctx,
+            "record_dead_end",
+            json!({
+                "target": format!("{origin}/api/b"),
+                "fingerprint": "POST /api/b /api/a",
+                "reason": "POST /api/a returned 405 Method Not Allowed",
+                "artifact_hashes": [&hash_405]
+            }),
+        )
+        .await;
+    assert!(!de_405.is_error, "{}", de_405.content);
+    let st_after_de = store.read_arc().unwrap();
+    assert_eq!(
+        st_after_de.intents["int-post-a"].status,
+        IntentStatus::Pruned
+    );
+    assert_eq!(st_after_de.intents["int-get-a"].status, IntentStatus::Open);
+    assert_eq!(st_after_de.intents["int-post-b"].status, IntentStatus::Open);
+    assert_eq!(
+        st_after_de.completion_audit().settled_intents_count,
+        settled_before_prune,
+        "Pruned intents must never inflate settled_intents_count"
+    );
+
+    // =========================================================================
+    // 3. `ReconMapped` & `Opaque` excluded from semantic dedup + repeated `Narrowed`
+    //    zero-stale-cascade + `seam_depth` & `opaque_pivots` budgets (Assertions 6 & 9)
+    // =========================================================================
+    let recon_ok = exec
+        .execute(
+            &worker_ctx,
+            "complete_intent",
+            json!({
+                "id": "int-seed-recon-1",
+                "verdict": {
+                    "kind": "recon_mapped",
+                    "surface_artifact_hashes": [&hash_405],
+                    "summary": "Initial surface mapped"
+                }
+            }),
+        )
+        .await;
+    assert!(!recon_ok.is_error, "{}", recon_ok.content);
+
+    // Settle two `Opaque` intents on `/api/outer-401`: 3rd `upsert_intent` on `/api/outer-401` must hit opaque pivot cap & record `DeferredDirection`!
+    for idx in 1..=2 {
+        let oid = format!("int-opq-{idx}");
+        let up = exec
+            .execute(
+                &strat_ctx,
+                "upsert_intent",
+                json!({
+                    "id": &oid,
+                    "title": format!("Probe /api/outer-401 attempt {idx}"),
+                    "description": "Test auth wall",
+                    "target": format!("{origin}/api/outer-401"),
+                    "risk_area": "idor_bac",
+                    "status": "open"
+                }),
+            )
+            .await;
+        assert!(!up.is_error, "{}", up.content);
+        store
+            .claim_intent(
+                store.read_arc().unwrap().revision,
+                &oid,
+                "worker-1",
+                120_000,
+            )
+            .unwrap();
+        let w_ctx = ToolContext {
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            active_intent_id: Some(oid.clone()),
+        };
+        let opq_done = exec
+            .execute(
+                &w_ctx,
+                "complete_intent",
+                json!({
+                    "id": &oid,
+                    "verdict": {
+                        "kind": "opaque",
+                        "blocker": "auth401_expired",
+                        "raw_hashes": [&hash_401],
+                        "pivot_plan": "Need valid token for /api/outer-401"
+                    }
+                }),
+            )
+            .await;
+        assert!(!opq_done.is_error, "{}", opq_done.content);
+    }
+    let third_opq = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-opq-3",
+                "title": "Blind retry 3 on /api/outer-401",
+                "description": "Retry again",
+                "target": format!("{origin}/api/outer-401"),
+                "risk_area": "idor_bac",
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(
+        third_opq.is_error,
+        "3rd blind retry after 2 non-transient Opaque verdicts must be blocked: {}",
+        third_opq.content
+    );
+    assert!(
+        !store.read_arc().unwrap().deferred_directions.is_empty(),
+        "Exceeding max_opaque_pivots_per_surface must persist a DeferredDirection"
+    );
+
+    // `max_seam_depth = 2`: parent (0) -> child1 (1) -> child2 (2) succeeds; child3 (3) rejected!
+    for (cid, pid, expect_err) in [
+        ("int-seam-1", "int-seed-recon-1", false),
+        ("int-seam-2", "int-seam-1", false),
+        ("int-seam-3", "int-seam-2", true),
+    ] {
+        let res = exec
+            .execute(
+                &strat_ctx,
+                "upsert_intent",
+                json!({
+                    "id": cid,
+                    "parent_intent_id": pid,
+                    "title": format!("Follow seam {cid}"),
+                    "description": "Explore guard seam",
+                    "target": format!("{origin}/api/v1/orders/900"),
+                    "risk_area": "idor_bac",
+                    "status": "open"
+                }),
+            )
+            .await;
+        assert_eq!(res.is_error, expect_err, "cid={cid}: {}", res.content);
+    }
+
+    // Valid `Narrowed` on `/api/v1/orders/900` (`owner_role` 200 vs `attacker_role` 403) leaves `stale_references()` empty and populates `verified_guard_mechanisms`!
+    store
+        .claim_intent(
+            store.read_arc().unwrap().revision,
+            "int-seam-1",
+            "worker-1",
+            120_000,
+        )
+        .unwrap();
+    let w_seam = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-seam-1".into()),
+    };
+    let own_200 = exec
+        .execute(
+            &w_seam,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/v1/orders/900"),
+                "auth_profile": "owner_role"
+            }),
+        )
+        .await;
+    let own_hash =
+        serde_json::from_str::<serde_json::Value>(&own_200.content).unwrap()["artifact_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let atk_403 = exec
+        .execute(
+            &w_seam,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/v1/orders/900"),
+                "auth_profile": "attacker_role"
+            }),
+        )
+        .await;
+    let atk_hash =
+        serde_json::from_str::<serde_json::Value>(&atk_403.content).unwrap()["artifact_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let nar_ok = exec
+        .execute(
+            &w_seam,
+            "complete_intent",
+            json!({
+                "id": "int-seam-1",
+                "domain_cell": "cell:orders",
+                "risk_area": "idor_bac",
+                "verdict": {
+                    "kind": "narrowed",
+                    "guard_evidence_hashes": [&atk_hash],
+                    "owner_control_artifact_hash": &own_hash,
+                    "inferred_guard_mechanism": "Order ownership check compares JWT sub against order.owner_id",
+                    "open_seams": ["Check batch export endpoint"]
+                }
+            }),
+        )
+        .await;
+    assert!(!nar_ok.is_error, "{}", nar_ok.content);
+    let st_nar = store.read_arc().unwrap();
+    assert!(
+        st_nar.stale_references().is_empty(),
+        "Narrowed must not trigger Assumption version-bump stale_references!"
+    );
+    let lens = store
+        .scoped_lens(&format!("{origin}/api/v1/orders/900"))
+        .unwrap();
+    assert!(
+        lens.verified_guard_mechanisms
+            .iter()
+            .any(|g| g.contains("JWT sub")),
+        "ScopedContextLens must dynamically project verified guard mechanisms: {:?}",
+        lens.verified_guard_mechanisms
+    );
+
+    // =========================================================================
+    // 4. `TacticalPhase` lexicographic order & `Goal.created_by_role` anti-self-grant (Assertion 12)
+    // =========================================================================
+    let goal_strat = exec
+        .execute(
+            &strat_ctx,
+            "upsert_goal",
+            json!({
+                "id": "goal-strat-self",
+                "title": "Strategist self-created goal",
+                "priority": 350,
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(!goal_strat.is_error, "{}", goal_strat.content);
+    let cors_p3 = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-phase3-cors",
+                "title": "Check CORS header reflection",
+                "description": "Passive CORS misconfiguration hygiene check",
+                "target": origin.clone(),
+                "risk_area": "cors_misconfig",
+                "goal_id": "goal-strat-self",
+                "priority": 350,
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(!cors_p3.is_error, "{}", cors_p3.content);
+    let ssrf_p2 = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-phase2-ssrf",
+                "title": "Test unauthenticated SSRF webhook fetch",
+                "description": "Server-side URL fetch sink probe",
+                "target": format!("{origin}/api/v1/webhooks"),
+                "risk_area": "ssrf",
+                "priority": 40,
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(!ssrf_p2.is_error, "{}", ssrf_p2.content);
+    let st_phase = store.read_arc().unwrap();
+    assert!(
+        st_phase.intents["int-phase3-cors"].priority <= 110,
+        "Strategist-created Goal must NOT exempt priority clamping!"
+    );
+    let ordered_ids: Vec<&str> = st_phase
+        .next_claimable_intents("worker-2", 1_000, 10)
+        .into_iter()
+        .map(|i| i.id.as_str())
+        .collect();
+    let pos_ssrf = ordered_ids
+        .iter()
+        .position(|&id| id == "int-phase2-ssrf")
+        .unwrap();
+    let pos_cors = ordered_ids
+        .iter()
+        .position(|&id| id == "int-phase3-cors")
+        .unwrap();
+    assert!(
+        pos_ssrf < pos_cors,
+        "Phase2 SSRF (prio 40) MUST strictly precede Phase3 CORS (clamped from 350): {ordered_ids:?}"
+    );
+
+    // Operator/Lead Goal DOES grant P0 cross-phase preemption:
+    store
+        .upsert_goal(
+            ActorRole::Operator,
+            "op-1",
+            Goal {
+                id: "goal-op-p0".into(),
+                parent_id: None,
+                title: "Operator urgent CORS check".into(),
+                target: Some(origin.clone()),
+                status: GoalStatus::Open,
+                assigned_to: None,
+                priority: 350,
+                created_by_role: Some(ActorRole::Operator),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let cors_op = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-phase3-op-p0",
+                "title": "Operator P0 CORS check",
+                "description": "Operator-mandated check",
+                "target": origin.clone(),
+                "risk_area": "cors_misconfig",
+                "goal_id": "goal-op-p0",
+                "priority": 350,
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(!cors_op.is_error, "{}", cors_op.content);
+    let top_claim = store
+        .read_arc()
+        .unwrap()
+        .next_claimable_intents("worker-2", 1_000, 1)[0]
+        .id
+        .clone();
+    assert_eq!(top_claim, "int-phase3-op-p0");
+
+    // =========================================================================
+    // 5. End-to-End `MissionEngine` under `AblationSwitches::all_on()`:
+    //    - Plain-text Worker exit -> Tier-1 `fast_settlement_only` escalation -> Tier-2 `Exhausted` (NEVER `Completed`) (Assertion 2)
+    //    - Remaining write debt (`PATCH /api/v1/webhooks`) -> `PARTIAL_COMPLETION_GATE_NOTE_ID` & `NeedsOperatorReview` (NEVER `Completed` banner!) (Assertion 8)
+    // =========================================================================
+    struct PlainTextExhaustProvider {
+        origin: String,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for PlainTextExhaustProvider {
+        fn provider_name(&self) -> &str {
+            "plain-text-exhaust-mock"
+        }
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            if req.system.contains("FalsificationCritic") {
+                return Ok(LlmResponse {
+                    text: r#"{"rejections":[]}"#.into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if !req.system.contains("Veteran Specialist") {
+                return Ok(LlmResponse {
+                    text: "No additional intents from strategist.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            let c = self.calls.fetch_add(1, Ordering::SeqCst);
+            if c == 0 {
+                // First turn: run web_surface_probe (which discovers `PATCH /api/v1/webhooks` in `/app.js`!)
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "probe-1".into(),
+                        name: "web_surface_probe".into(),
+                        arguments: json!({ "origin": self.origin }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            // All subsequent turns (Active, Settlement, Tier-2 fast settlement, and E8 sweep): return plain text ONLY without `complete_intent`!
+            Ok(LlmResponse {
+                text: "I checked it and everything looks fine.".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let exhaust_dir = tmp.path().join("case-106-exhaust");
+    let exhaust_store = CaseStore::new(&exhaust_dir);
+    exhaust_store
+        .open_case(
+            "case-106-exhaust",
+            "Verify plain-text exit never settles Completed and residual debt lands NeedsOperatorReview",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy.clone(),
+        )
+        .unwrap();
+    let (ex_tx, _) = broadcast::channel(64);
+    let exhaust_broker =
+        RuntimeBroker::new(exhaust_store.clone(), ApprovalHub::new(), ex_tx).unwrap();
+    let prov_ex: Arc<dyn LlmProvider> = Arc::new(PlainTextExhaustProvider {
+        origin: origin.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let cfg_ex = MissionConfig {
+        models: TieredModels {
+            strong_provider: Arc::clone(&prov_ex),
+            strong_model: "strong-v45".into(),
+            fast_provider: Arc::clone(&prov_ex),
+            fast_model: "fast-v45".into(),
+            verifier_model_label: Some("strong-v45".into()),
+        },
+        enable_swarm: true,
+        enable_strategist: true,
+        enable_proxy: false,
+        strategist_cadence_revisions: 36,
+        max_lead_turns_per_message: 10,
+        max_worker_turns_per_intent: 6,
+        auto_verify_findings: false,
+        initial_prompt: None,
+        system_prompt_appendix: None,
+        extra_tools: Vec::new(),
+        ablation: AblationSwitches::all_on(),
+        web_intel: None,
+        disable_trace_rotation: true,
+        workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
+    };
+    let h_ex = MissionEngine::start(exhaust_broker, McpRegistry::new(), cfg_ex)
+        .await
+        .unwrap();
+    let converged_partial = wait_until(Duration::from_secs(15), || {
+        exhaust_store.read_arc().is_ok_and(|s| {
+            s.notes.contains_key(PARTIAL_COMPLETION_GATE_NOTE_ID)
+                && s.completion_audit().phase == CaseExecutionPhase::NeedsOperatorReview
+        })
+    })
+    .await;
+    h_ex.stop_and_wait(Duration::from_secs(2)).await;
+
+    let st_ex = exhaust_store.read_arc().unwrap();
+    assert!(
+        converged_partial,
+        "MissionEngine with unprobed write debt + plain-text exits must land NeedsOperatorReview! audit={:?} intents={:?}",
+        st_ex.completion_audit(),
+        st_ex
+            .intents
+            .iter()
+            .map(|(k, v)| (k, v.status, v.escalation_tier, v.fast_settlement_only))
+            .collect::<Vec<_>>()
+    );
+    let seed_ex = &st_ex.intents["int-seed-recon-1"];
+    assert_eq!(
+        seed_ex.status,
+        IntentStatus::Exhausted,
+        "Plain-text Worker exit must escalate Tier-1 -> Tier-2 and land Exhausted, NEVER Completed!"
+    );
+    assert_eq!(seed_ex.escalation_tier, 2);
+    assert!(
+        seed_ex.fast_settlement_only,
+        "Tier-1 probe without verdict must escalate with fast_settlement_only=true!"
+    );
+    assert!(
+        !st_ex.notes.contains_key(COMPLETION_GATE_SETTLED_NOTE_ID),
+        "COMPLETION_GATE_SETTLED_NOTE_ID must NOT be stamped when write debt remains!"
+    );
+    assert!(
+        !st_ex
+            .chat_messages
+            .iter()
+            .any(|m| m.content.contains("案件自动完测结案审计")),
+        "Fortified completion banner must NEVER be emitted when debt remains!"
+    );
+    assert!(
+        st_ex
+            .chat_messages
+            .iter()
+            .any(|m| m.content.contains("案件阶段性收敛")),
+        "Partial convergence banner must be emitted!"
+    );
+
+    // =========================================================================
+    // 6. End-to-End `E8 FalsificationCritic` 1x invalid-critique retry & counter-probe (Assertion 10)
+    // =========================================================================
+    struct CriticRetryProvider {
+        origin: String,
+        worker_step: AtomicUsize,
+        critic_calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for CriticRetryProvider {
+        fn provider_name(&self) -> &str {
+            "critic-retry-mock"
+        }
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            if req.system.contains("FalsificationCritic") {
+                let cc = self.critic_calls.fetch_add(1, Ordering::SeqCst);
+                if cc == 0 {
+                    // Attempt 1: invalid critique missing real `artifact_hash` -> must trigger 1x correction retry!
+                    return Ok(LlmResponse {
+                        text: r#"{"rejections":[{"intent_id":"int-seed-1","artifact_hash":"0000","reason":"vague","counter_probe":""}]}"#.into(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                // Attempt 2 (retry): extract real 64-hex artifact_hash from packet and issue valid counter_probe,
+                // OR on subsequent cycle approve `{"rejections":[]}`!
+                if cc == 1 {
+                    let user_txt = req
+                        .messages
+                        .iter()
+                        .filter_map(|m| match m {
+                            LlmMessage::User { content } => Some(content.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let real_hash = user_txt
+                        .split('"')
+                        .find(|tok| tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .unwrap_or("")
+                        .to_string();
+                    return Ok(LlmResponse {
+                        text: json!({
+                            "rejections": [{
+                                "intent_id": "int-seed-1",
+                                "artifact_hash": real_hash,
+                                "reason": "Verify GET /api/a under owner_role as well",
+                                "counter_probe": format!("GET {}/api/a with owner_role", self.origin)
+                            }]
+                        })
+                        .to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: r#"{"rejections":[]}"#.into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+
+            if !req.system.contains("Veteran Specialist") {
+                return Ok(LlmResponse {
+                    text: "Deferring to E8 FalsificationCritic.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+
+            // Worker execution: probe `GET /api/a`, settle `Narrowed`, then exit cleanly with text.
+            let settled_ok = req.messages.iter().any(|m| {
+                matches!(
+                    m,
+                    LlmMessage::ToolResult {
+                        name,
+                        is_error: false,
+                        ..
+                    } if name == "complete_intent"
+                )
+            });
+            if settled_ok {
+                return Ok(LlmResponse {
+                    text: "Intent settled with Narrowed verdict.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            let has_tool_res = req.messages.iter().rev().find_map(|m| match m {
+                LlmMessage::ToolResult { name, content, .. } if name == "http_request" => {
+                    serde_json::from_str::<serde_json::Value>(content)
+                        .ok()
+                        .and_then(|v| v["artifact_hash"].as_str().map(ToOwned::to_owned))
+                }
+                _ => None,
+            });
+            let _ = self.worker_step.fetch_add(1, Ordering::SeqCst);
+            if let Some(h) = has_tool_res {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "settle-nar".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "risk_area": "business_logic",
+                            "verdict": {
+                                "kind": "narrowed",
+                                "guard_evidence_hashes": [h],
+                                "inferred_guard_mechanism": "GET /api/a returns empty read-only list"
+                            }
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            Ok(LlmResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "req-a".into(),
+                    name: "http_request".into(),
+                    arguments: json!({ "method": "GET", "url": format!("{}/api/a", self.origin) }),
+                }],
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let critic_dir = tmp.path().join("case-106-critic-e2e");
+    let critic_store = CaseStore::new(&critic_dir);
+    critic_store
+        .open_case(
+            "case-106-critic-e2e",
+            "Verify E8 FalsificationCritic 1x retry and counter-probe spawn",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+    let critic_prov = Arc::new(CriticRetryProvider {
+        origin: origin.clone(),
+        worker_step: AtomicUsize::new(0),
+        critic_calls: AtomicUsize::new(0),
+    });
+    let critic_llm: Arc<dyn LlmProvider> = critic_prov.clone();
+    let mut cfg_cr = MissionConfig::with_single_provider(critic_llm, "critic-v45");
+    cfg_cr.enable_strategist = true;
+    cfg_cr.auto_verify_findings = false;
+    cfg_cr.ablation = AblationSwitches {
+        tactical_priority: false,
+        ..AblationSwitches::all_on()
+    };
+
+    let (cr_tx, _) = broadcast::channel(64);
+    let h_cr = MissionEngine::start(
+        RuntimeBroker::new(critic_store.clone(), ApprovalHub::new(), cr_tx).unwrap(),
+        McpRegistry::new(),
+        cfg_cr,
+    )
+    .await
+    .unwrap();
+    let done_cr = wait_until(Duration::from_secs(15), || {
+        critic_store.read_arc().is_ok_and(|s| {
+            s.notes.contains_key(COMPLETION_GATE_SETTLED_NOTE_ID)
+                && s.completion_audit().phase == CaseExecutionPhase::Completed
+        })
+    })
+    .await;
+    h_cr.stop_and_wait(Duration::from_secs(2)).await;
+    srv.abort();
+
+    let st_cr = critic_store.read_arc().unwrap();
+    assert!(
+        done_cr,
+        "Critic counter-probe should settle and reach Completed! audit={:?} intents={:?}",
+        st_cr.completion_audit(),
+        st_cr.intents.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        critic_prov.critic_calls.load(Ordering::SeqCst) >= 2,
+        "Malformed first critique must trigger 1x correction retry!"
+    );
+    assert!(
+        st_cr
+            .intents
+            .keys()
+            .any(|id| id.starts_with("int-critic-reprobe-")),
+        "Valid critic rejection on retry must spawn int-critic-reprobe-* follow-up intent!"
+    );
 }

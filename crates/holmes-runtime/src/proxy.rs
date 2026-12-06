@@ -2150,6 +2150,9 @@ fn proxy_observation(
         intent_id: None,
         on_wire,
         observed_at_ms: now_ms(),
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
     };
     observation.validate().ok()?;
     Some(observation)

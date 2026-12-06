@@ -1529,41 +1529,49 @@ export function CaseWorkbench({
               const badgeClass =
                 effPhase === "completed" || effPhase === "active"
                   ? "b-green"
-                  : effPhase === "blocked_on_prerequisites" || effPhase === "paused"
+                  : effPhase === "blocked_on_prerequisites" ||
+                      effPhase === "needs_operator_review" ||
+                      effPhase === "paused"
                     ? "b-amber"
                     : "b-red";
               const badgeLabel =
                 effPhase === "completed"
                   ? t(lang, "phaseCompleted")
-                  : effPhase === "blocked_on_prerequisites"
-                    ? t(lang, "phaseBlocked")
-                    : effPhase === "stalled"
-                      ? t(lang, "phaseStalled")
-                      : effPhase === "paused"
-                        ? t(lang, "phasePaused")
-                        : effPhase === "stopped"
-                          ? t(lang, "phaseStopped")
-                          : snap.mission_running
-                            ? t(lang, "phaseActive")
-                            : t(lang, "phaseReady");
+                  : effPhase === "needs_operator_review"
+                    ? t(lang, "phaseNeedsReview")
+                    : effPhase === "blocked_on_prerequisites"
+                      ? t(lang, "phaseBlocked")
+                      : effPhase === "stalled"
+                        ? t(lang, "phaseStalled")
+                        : effPhase === "paused"
+                          ? t(lang, "phasePaused")
+                          : effPhase === "stopped"
+                            ? t(lang, "phaseStopped")
+                            : snap.mission_running
+                              ? t(lang, "phaseActive")
+                              : t(lang, "phaseReady");
               const badgeTitle =
                 effPhase === "completed"
                   ? lang === "zh"
                     ? `完测结项 · 已结项 Intent: ${audit?.settled_intents_count ?? 0} · 漏洞(已验证/总计): ${snap.overview.findings_verified}/${snap.overview.findings_total} · 覆盖门禁: ${audit?.is_coverage_satisfied !== false ? "已满足" : "未满足"}`
                     : `Completed · Settled intents: ${audit?.settled_intents_count ?? 0} · Findings (verified/total): ${snap.overview.findings_verified}/${snap.overview.findings_total} · Coverage gate: ${audit?.is_coverage_satisfied !== false ? "satisfied" : "incomplete"}`
-                  : effPhase === "blocked_on_prerequisites"
+                  : effPhase === "needs_operator_review"
                     ? lang === "zh"
-                      ? `前置阻塞 · 挂起 Intent: ${audit?.parked_intents_count ?? 0} · 待审批: ${snap.overview.pending_approvals_count}`
-                      : `Blocked on prerequisites · Parked intents: ${audit?.parked_intents_count ?? 0} · Pending approvals: ${snap.overview.pending_approvals_count}`
-                    : effPhase === "stalled"
+                      ? `阶段性收敛(待人工复核) · 已结项 Intent: ${audit?.settled_intents_count ?? 0} · 不透明受阻面: ${audit?.opaque_surfaces?.length ?? 0} · 前置受阻: ${audit?.gate_blocked_intents?.length ?? 0} · 审计存疑: ${audit?.critic_inconclusive ? "是" : "否"}`
+                      : `Needs Operator Review · Settled intents: ${audit?.settled_intents_count ?? 0} · Opaque surfaces: ${audit?.opaque_surfaces?.length ?? 0} · Gate-blocked: ${audit?.gate_blocked_intents?.length ?? 0} · Critic inconclusive: ${audit?.critic_inconclusive ? "yes" : "no"}`
+                    : effPhase === "blocked_on_prerequisites"
                       ? lang === "zh"
-                        ? `停滞熔断 · StallGuard 泊车 Intent: ${audit?.guard_parked_intents_count ?? 0}`
-                        : `StallGuard tripped · Guard-parked intents: ${audit?.guard_parked_intents_count ?? 0}`
-                      : audit
+                        ? `前置阻塞 · 挂起 Intent: ${audit?.parked_intents_count ?? 0} · 前置受阻: ${audit?.gate_blocked_intents?.length ?? 0} · 待审批: ${snap.overview.pending_approvals_count}`
+                        : `Blocked on prerequisites · Parked intents: ${audit?.parked_intents_count ?? 0} · Gate-blocked: ${audit?.gate_blocked_intents?.length ?? 0} · Pending approvals: ${snap.overview.pending_approvals_count}`
+                      : effPhase === "stalled"
                         ? lang === "zh"
-                          ? `阶段: ${effPhase} · 已结项 Intent: ${audit.settled_intents_count} · 活跃 Intent: ${audit.active_or_claimed_intents}`
-                          : `Phase: ${effPhase} · Settled intents: ${audit.settled_intents_count} · Active intents: ${audit.active_or_claimed_intents}`
-                        : effPhase;
+                          ? `停滞熔断 · StallGuard 泊车 Intent: ${audit?.guard_parked_intents_count ?? 0}`
+                          : `StallGuard tripped · Guard-parked intents: ${audit?.guard_parked_intents_count ?? 0}`
+                        : audit
+                          ? lang === "zh"
+                            ? `阶段: ${effPhase} · 已结项 Intent: ${audit.settled_intents_count} · 活跃 Intent: ${audit.active_or_claimed_intents}`
+                            : `Phase: ${effPhase} · Settled intents: ${audit.settled_intents_count} · Active intents: ${audit.active_or_claimed_intents}`
+                          : effPhase;
               return (
                 <span
                   className={`badge ${badgeClass}`}
@@ -1576,6 +1584,9 @@ export function CaseWorkbench({
                 >
                   {effPhase === "completed" && (
                     <IconCheck size={11} style={{ marginRight: 3, verticalAlign: "-1px" }} />
+                  )}
+                  {effPhase === "needs_operator_review" && (
+                    <IconAlertTriangle size={11} style={{ marginRight: 3, verticalAlign: "-1px" }} />
                   )}
                   {badgeLabel}
                 </span>

@@ -41,6 +41,7 @@ struct StrategistTurnHooks {
     fallback_state: Arc<CaseState>,
     turn_budget: usize,
     metacognitive_pivot_streak: Option<usize>,
+    post_recon_fanout: bool,
     pivot_directive_pushed: bool,
     current_turn_index: usize,
     emitted_graph_mutation: bool,
@@ -62,17 +63,23 @@ impl TurnHooks for StrategistTurnHooks {
         bt: &mut BeforeTurnContext,
         messages: &mut Vec<LlmMessage>,
     ) -> BeforeTurnFlow {
-        if bt.phase == LoopPhase::Active
-            && bt.turn_index == 0
-            && !self.pivot_directive_pushed
-            && let Some(streak) = self.metacognitive_pivot_streak
-        {
-            self.pivot_directive_pushed = true;
-            if let Some(LlmMessage::User { content }) = messages.first_mut() {
-                content.push_str(&build_metacognitive_pivot_directive(
-                    &self.control_nonce,
-                    streak,
-                ));
+        if bt.phase == LoopPhase::Active && bt.turn_index == 0 && !self.pivot_directive_pushed {
+            if let Some(streak) = self.metacognitive_pivot_streak {
+                self.pivot_directive_pushed = true;
+                if let Some(LlmMessage::User { content }) = messages.first_mut() {
+                    content.push_str(&build_metacognitive_pivot_directive(
+                        &self.control_nonce,
+                        streak,
+                    ));
+                }
+            } else if self.post_recon_fanout {
+                self.pivot_directive_pushed = true;
+                if let Some(LlmMessage::User { content }) = messages.first_mut() {
+                    content.push_str(&format!(
+                        "\n\n[HOLMES-CTRL:{}] [POST-RECON TACTICAL FANOUT] Initial rapid recon seed(s) have mapped the target surface and auth contracts. Emit up to `6` concise prioritized `upsert_intent` calls across Phase 1 (auth/key/signing prerequisite unlocks) and Phase 2 (core authorization, IDOR/BAC, business-logic, SSRF, and injection impact) with explicit `domain_cell` and `risk_area` tags where applicable (`description <= 480 chars` each).",
+                        self.control_nonce
+                    ));
+                }
             }
         }
         BeforeTurnFlow::Continue
@@ -109,8 +116,9 @@ impl TurnHooks for StrategistTurnHooks {
                     self.control_nonce
                 )
             } else {
+                let cap = if self.post_recon_fanout { 6 } else { 3 };
                 format!(
-                    "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..=3 concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or return a 1-sentence status if no changes are needed.",
+                    "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..={cap} concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or return a 1-sentence status if no changes are needed.",
                     self.control_nonce
                 )
             };
@@ -197,12 +205,38 @@ fn build_metacognitive_pivot_directive(nonce: &str, streak: usize) -> String {
 pub async fn execute_strategist_invocation(
     executor: ToolExecutor,
     config: MissionConfig,
+    cancel_rx: watch::Receiver<bool>,
+    usage: Arc<UsageTracker>,
+    lead_inflight: Arc<AtomicUsize>,
+    strategist_inflight: Arc<AtomicUsize>,
+    pre_acquired_inflight: bool,
+    metacognitive_pivot_streak: Option<usize>,
+) -> StrategistRunOutcome {
+    execute_strategist_invocation_with_options(
+        executor,
+        config,
+        cancel_rx,
+        usage,
+        lead_inflight,
+        strategist_inflight,
+        pre_acquired_inflight,
+        metacognitive_pivot_streak,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_strategist_invocation_with_options(
+    executor: ToolExecutor,
+    config: MissionConfig,
     mut cancel_rx: watch::Receiver<bool>,
     usage: Arc<UsageTracker>,
     lead_inflight: Arc<AtomicUsize>,
     strategist_inflight: Arc<AtomicUsize>,
     pre_acquired_inflight: bool,
     metacognitive_pivot_streak: Option<usize>,
+    post_recon_fanout: bool,
 ) -> StrategistRunOutcome {
     let _strat_guard = if pre_acquired_inflight {
         InFlightGuard::from_acquired(strategist_inflight)
@@ -290,6 +324,7 @@ pub async fn execute_strategist_invocation(
         fallback_state: Arc::clone(&state),
         turn_budget,
         metacognitive_pivot_streak,
+        post_recon_fanout,
         pivot_directive_pushed: false,
         current_turn_index: 0,
         emitted_graph_mutation: false,

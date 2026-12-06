@@ -1283,6 +1283,7 @@ async fn create_case(
             status: GoalStatus::Open,
             assigned_to: None,
             priority: g.priority,
+            created_by_role: Some(ActorRole::Operator),
             updated_at_revision: 0,
         };
         let _ = store.upsert_goal(ActorRole::Operator, "operator", goal);
@@ -3219,6 +3220,7 @@ async fn upsert_case_goal(
         status: req.status,
         assigned_to: req.assigned_to.filter(|s| !s.trim().is_empty()),
         priority: req.priority,
+        created_by_role: Some(ActorRole::Operator),
         updated_at_revision: 0,
     };
     let updated = broker

@@ -35,6 +35,36 @@ pub const DEFAULT_MAX_MOUNTED_PLAYBOOKS: usize = 6;
 pub const MIN_MOUNTED_PLAYBOOKS: usize = 1;
 pub const MAX_MOUNTED_PLAYBOOKS: usize = 6;
 
+pub const DEFAULT_MAX_OPEN_SEAMS_PER_VERDICT: usize = 3;
+pub const DEFAULT_MAX_SEAM_DEPTH: u8 = 2;
+pub const DEFAULT_MAX_OPAQUE_PIVOTS_PER_SURFACE: u32 = 2;
+pub const DEFAULT_RECON_SEED_TURN_BUDGET: usize = 6;
+pub const DEFAULT_PHASE3_MAX_WAIT_SECS: u64 = 900;
+pub const DEFAULT_MAX_E8_CRITIC_ROUNDS: u8 = 1;
+pub const DEFAULT_MAX_CRITIC_SAMPLES: usize = 12;
+
+fn default_max_open_seams_per_verdict() -> usize {
+    DEFAULT_MAX_OPEN_SEAMS_PER_VERDICT
+}
+fn default_max_seam_depth() -> u8 {
+    DEFAULT_MAX_SEAM_DEPTH
+}
+fn default_max_opaque_pivots_per_surface() -> u32 {
+    DEFAULT_MAX_OPAQUE_PIVOTS_PER_SURFACE
+}
+fn default_recon_seed_turn_budget() -> usize {
+    DEFAULT_RECON_SEED_TURN_BUDGET
+}
+fn default_phase3_max_wait_secs() -> u64 {
+    DEFAULT_PHASE3_MAX_WAIT_SECS
+}
+fn default_max_e8_critic_rounds() -> u8 {
+    DEFAULT_MAX_E8_CRITIC_ROUNDS
+}
+fn default_max_critic_samples() -> usize {
+    DEFAULT_MAX_CRITIC_SAMPLES
+}
+
 pub const GENESIS_EVOLUTION_AUDIT_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -157,6 +187,20 @@ pub struct EvolutionTuning {
     pub http_batch_preview_bytes: usize,
     pub max_mounted_playbooks: usize,
     pub enable_two_stage_settlement: bool,
+    #[serde(default = "default_max_open_seams_per_verdict")]
+    pub max_open_seams_per_verdict: usize,
+    #[serde(default = "default_max_seam_depth")]
+    pub max_seam_depth: u8,
+    #[serde(default = "default_max_opaque_pivots_per_surface")]
+    pub max_opaque_pivots_per_surface: u32,
+    #[serde(default = "default_recon_seed_turn_budget")]
+    pub recon_seed_turn_budget: usize,
+    #[serde(default = "default_phase3_max_wait_secs")]
+    pub phase3_max_wait_secs: u64,
+    #[serde(default = "default_max_e8_critic_rounds")]
+    pub max_e8_critic_rounds: u8,
+    #[serde(default = "default_max_critic_samples")]
+    pub max_critic_samples: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_profiles: BTreeMap<String, TuningOverrides>,
 }
@@ -168,12 +212,64 @@ impl Default for EvolutionTuning {
             http_batch_preview_bytes: DEFAULT_HTTP_BATCH_PREVIEW_BYTES,
             max_mounted_playbooks: DEFAULT_MAX_MOUNTED_PLAYBOOKS,
             enable_two_stage_settlement: true,
+            max_open_seams_per_verdict: DEFAULT_MAX_OPEN_SEAMS_PER_VERDICT,
+            max_seam_depth: DEFAULT_MAX_SEAM_DEPTH,
+            max_opaque_pivots_per_surface: DEFAULT_MAX_OPAQUE_PIVOTS_PER_SURFACE,
+            recon_seed_turn_budget: DEFAULT_RECON_SEED_TURN_BUDGET,
+            phase3_max_wait_secs: DEFAULT_PHASE3_MAX_WAIT_SECS,
+            max_e8_critic_rounds: DEFAULT_MAX_E8_CRITIC_ROUNDS,
+            max_critic_samples: DEFAULT_MAX_CRITIC_SAMPLES,
             model_profiles: BTreeMap::new(),
         }
     }
 }
 
 impl EvolutionTuning {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            (MIN_MAX_TOOL_OUTPUT_CHARS..=MAX_MAX_TOOL_OUTPUT_CHARS)
+                .contains(&self.max_tool_output_chars),
+            "max_tool_output_chars must be in 2000..=64000",
+        )?;
+        ensure(
+            self.http_batch_preview_bytes <= MAX_HTTP_BATCH_PREVIEW_BYTES,
+            "http_batch_preview_bytes must be <= 1024",
+        )?;
+        ensure(
+            (MIN_MOUNTED_PLAYBOOKS..=MAX_MOUNTED_PLAYBOOKS).contains(&self.max_mounted_playbooks),
+            "max_mounted_playbooks must be in 1..=6",
+        )?;
+        ensure(
+            (1..=8).contains(&self.max_open_seams_per_verdict),
+            "max_open_seams_per_verdict must be in 1..=8",
+        )?;
+        ensure(
+            (1..=6).contains(&self.max_seam_depth),
+            "max_seam_depth must be in 1..=6",
+        )?;
+        ensure(
+            (1..=8).contains(&self.max_opaque_pivots_per_surface),
+            "max_opaque_pivots_per_surface must be in 1..=8",
+        )?;
+        ensure(
+            (2..=20).contains(&self.recon_seed_turn_budget),
+            "recon_seed_turn_budget must be in 2..=20",
+        )?;
+        ensure(
+            (30..=86_400).contains(&self.phase3_max_wait_secs),
+            "phase3_max_wait_secs must be in 30..=86400",
+        )?;
+        ensure(
+            self.max_e8_critic_rounds <= 4,
+            "max_e8_critic_rounds must be in 0..=4",
+        )?;
+        ensure(
+            (1..=32).contains(&self.max_critic_samples),
+            "max_critic_samples must be in 1..=32",
+        )?;
+        Ok(())
+    }
+
     pub fn clamped(&self) -> Self {
         let mut profiles = BTreeMap::new();
         for (k, v) in &self.model_profiles {
@@ -193,6 +289,13 @@ impl EvolutionTuning {
                 .max_mounted_playbooks
                 .clamp(MIN_MOUNTED_PLAYBOOKS, MAX_MOUNTED_PLAYBOOKS),
             enable_two_stage_settlement: self.enable_two_stage_settlement,
+            max_open_seams_per_verdict: self.max_open_seams_per_verdict.clamp(1, 8),
+            max_seam_depth: self.max_seam_depth.clamp(1, 6),
+            max_opaque_pivots_per_surface: self.max_opaque_pivots_per_surface.clamp(1, 8),
+            recon_seed_turn_budget: self.recon_seed_turn_budget.clamp(2, 20),
+            phase3_max_wait_secs: self.phase3_max_wait_secs.clamp(30, 86_400),
+            max_e8_critic_rounds: self.max_e8_critic_rounds.clamp(0, 4),
+            max_critic_samples: self.max_critic_samples.clamp(1, 32),
             model_profiles: profiles,
         }
     }
@@ -224,6 +327,13 @@ impl EvolutionTuning {
             enable_two_stage_settlement: ov
                 .enable_two_stage_settlement
                 .unwrap_or(base.enable_two_stage_settlement),
+            max_open_seams_per_verdict: base.max_open_seams_per_verdict,
+            max_seam_depth: base.max_seam_depth,
+            max_opaque_pivots_per_surface: base.max_opaque_pivots_per_surface,
+            recon_seed_turn_budget: base.recon_seed_turn_budget,
+            phase3_max_wait_secs: base.phase3_max_wait_secs,
+            max_e8_critic_rounds: base.max_e8_critic_rounds,
+            max_critic_samples: base.max_critic_samples,
             model_profiles: base.model_profiles,
         }
     }

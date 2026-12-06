@@ -15,7 +15,9 @@ use crate::context::digest::{
 };
 use crate::engine::AblationSwitches;
 use crate::prompts::strategist::build_strategist_system_prompt;
-use crate::prompts::worker::{WORKER_WEB_INTEL_EXEC_GATE_NOTE, build_worker_static_system_prompt};
+use crate::prompts::worker::{
+    WORKER_WEB_INTEL_EXEC_GATE_NOTE, build_worker_static_system_prompt_with_switches,
+};
 use crate::provider::LlmMessage;
 use crate::trace::preview_chars;
 
@@ -55,8 +57,19 @@ impl ContextCompiler {
         params: WorkerCompileParams<'_>,
     ) -> CompiledWorkerContext {
         let lens_target = params.intent.target.as_deref().unwrap_or("*");
-        let lens_json = serde_json::to_string(&state_r.scoped_lens(lens_target))
-            .unwrap_or_else(|_| "{}".into());
+        let scoped_lens = state_r.scoped_lens(lens_target);
+        let verified_guards_block = if scoped_lens.verified_guard_mechanisms.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = scoped_lens
+                .verified_guard_mechanisms
+                .iter()
+                .take(12)
+                .map(|g| format!("- {g}"))
+                .collect();
+            format!("\n\n[VERIFIED CELL GUARD MECHANISMS]\n{}", items.join("\n"))
+        };
+        let lens_json = serde_json::to_string(&scoped_lens).unwrap_or_else(|_| "{}".into());
 
         let worker_seeds: Vec<String> = params
             .intent
@@ -94,9 +107,10 @@ impl ContextCompiler {
             Some(&params.intent.id),
         );
 
-        let system = build_worker_static_system_prompt(
+        let system = build_worker_static_system_prompt_with_switches(
             params.ablation.http_batch,
             intel_available,
+            params.ablation.falsification_gate,
             params.appendix.filter(|s| !s.trim().is_empty()),
         );
 
@@ -158,6 +172,9 @@ impl ContextCompiler {
             let mut out = header_block.clone();
             out.push_str("\n\nFocused ScopedContextLens:\n");
             out.push_str(lens_s);
+            if !verified_guards_block.is_empty() {
+                out.push_str(&verified_guards_block);
+            }
             if !lineage_s.is_empty() {
                 out.push_str(
                     "\n\n[LINEAGE CAPSULE — what earlier attempts on this line already did; do not repeat it]\n",

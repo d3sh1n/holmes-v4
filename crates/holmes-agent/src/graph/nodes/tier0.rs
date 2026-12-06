@@ -103,7 +103,15 @@ pub(crate) fn clear_stale_sticky_affinities(broker: &RuntimeBroker, active_worke
 
 /// Tier 0 deterministic pre-pass: inspects declared targets with 0 LLM tokens
 /// and seeds initial `Explore` intents if the blackboard is currently empty.
+#[allow(dead_code)]
 pub(crate) fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
+    run_tier0_seed_with_options(broker, false)
+}
+
+pub(crate) fn run_tier0_seed_with_options(
+    broker: &RuntimeBroker,
+    split_web_recon: bool,
+) -> Result<()> {
     let state = broker.store().read_arc()?;
     if !state.intents.is_empty() {
         return Ok(());
@@ -244,15 +252,27 @@ pub(crate) fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
                     .filter(|s| !s.is_empty())
                     .map(|v| format!(" (notes: {})", v.chars().take(180).collect::<String>()))
                     .unwrap_or_default();
-                (
-                    format!("Full-spectrum Web & API surface audit for {origin}"),
-                    format!(
-                        "[Known Facts] Authorized web origin `{origin}`{note_hint}. | \
-                         [Single Mandate] Run `web_surface_probe` on `{origin}` first to establish Soft-404 baseline, fingerprint WAF/stack, check `.js.map` SourceMap exposure, and extract frontend JS API routes and client secrets/crypto; then test pre-auth and `auth_profiles.json` surfaces across config leaks, auth/session flaws, CORS/open-redirect, access control, and injection/XSS/SSRF. | \
-                         [Scope] Origin `{origin}` (for origin-wide config/middleware/build issues, consolidate with `granularity=\"origin_config\"` and `root_cause_key=\"origin://{origin}#<slug>\"`). | \
-                         [Deliverable] Call `propose_finding` for each reproducible High/Medium/Low/Info security defect confirmed (persisting confirmed pre-auth findings before parking on missing credentials) and update `RECON_STATE.md`."
-                    ),
-                )
+                if split_web_recon {
+                    (
+                        format!("Rapid surface & auth contract mapping for {origin}"),
+                        format!(
+                            "[Known Facts] Authorized web origin `{origin}`{note_hint}. | \
+                             [Single Mandate] Run `web_surface_probe` on `{origin}` to establish Soft-404 baseline, fingerprint WAF/stack, inspect `.js.map` / JS bundles, and harvest concrete API routes, auth/session flows, and CSRF/signing contracts within the rapid recon budget. | \
+                             [Scope] Origin `{origin}` rapid reconnaissance and auth/route contract mapping. | \
+                             [Deliverable] Persist verified credentials/capabilities via `save_auth_profile` / `record_primitive`, append concise route & contract bullets to `RECON_STATE.md`, and finish via `complete_intent(verdict={{\"kind\":\"recon_mapped\",\"summary\":\"...\"}})` so Strategist fans out phase-ordered exploitation intents."
+                        ),
+                    )
+                } else {
+                    (
+                        format!("Full-spectrum Web & API surface audit for {origin}"),
+                        format!(
+                            "[Known Facts] Authorized web origin `{origin}`{note_hint}. | \
+                             [Single Mandate] Run `web_surface_probe` on `{origin}` first to establish Soft-404 baseline, fingerprint WAF/stack, check `.js.map` SourceMap exposure, and extract frontend JS API routes and client secrets/crypto; then test pre-auth and `auth_profiles.json` surfaces across config leaks, auth/session flaws, CORS/open-redirect, access control, and injection/XSS/SSRF. | \
+                             [Scope] Origin `{origin}` (for origin-wide config/middleware/build issues, consolidate with `granularity=\"origin_config\"` and `root_cause_key=\"origin://{origin}#<slug>\"`). | \
+                             [Deliverable] Call `propose_finding` for each reproducible High/Medium/Low/Info security defect confirmed (persisting confirmed pre-auth findings before parking on missing credentials) and update `RECON_STATE.md`."
+                        ),
+                    )
+                }
             }
             TargetSpec::Cidr { cidr, .. } => (
                 format!("Discover active services in {cidr}"),
@@ -309,16 +329,28 @@ pub(crate) fn run_tier0_seed(broker: &RuntimeBroker) -> Result<()> {
             TargetSpec::DomainWildcard { .. } => 75,
             _ => 60,
         };
+        let is_web_recon_seed = split_web_recon && matches!(&target, TargetSpec::WebOrigin { .. });
+        let seed_id = if is_web_recon_seed {
+            format!("int-seed-recon-{next_idx}")
+        } else {
+            format!("int-seed-{next_idx}")
+        };
+        let tactical_phase = if is_web_recon_seed {
+            holmes_kernel::TacticalPhase::Phase1ReconAndKeyUnlock
+        } else {
+            holmes_kernel::TacticalPhase::default()
+        };
         let _ = broker.store().upsert_intent(
             ActorRole::Runtime,
             "tier0-seeder",
             Intent {
-                id: format!("int-seed-{next_idx}"),
+                id: seed_id,
                 title,
                 description: desc,
                 kind: IntentKind::Explore,
                 affinity: IntentAffinity::Stateless,
                 target: Some(key),
+                tactical_phase,
                 priority: seed_priority,
                 status: IntentStatus::Open,
                 ..Intent::default()

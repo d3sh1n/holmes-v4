@@ -28,6 +28,7 @@ pub struct TopologyInflight {
     pub lead_busy: bool,
     pub strategist_busy: bool,
     pub curator_busy: bool,
+    pub critic_busy: bool,
     pub estate_busy: bool,
     pub busy_workers: BTreeSet<String>,
     pub active_verifiers: BTreeSet<String>,
@@ -38,6 +39,7 @@ impl TopologyInflight {
         !self.lead_busy
             && !self.strategist_busy
             && !self.curator_busy
+            && !self.critic_busy
             && self.busy_workers.is_empty()
             && self.active_verifiers.is_empty()
     }
@@ -82,8 +84,12 @@ pub enum CompletionGateDecision {
         title: String,
         description: String,
     },
-    /// All active work, verifications, and coverage sweeps have settled; mark Case completed.
+    /// Stratified `FalsificationCritic` audit over settled `Narrowed | Opaque | GateBlocked` verdicts.
+    RunFalsificationCritic { intent_ids: Vec<String> },
+    /// All active work, verifications, critic checks, and coverage sweeps have settled; mark Case completed.
     MarkCompleted { summary_banner: String },
+    /// Queue drained with residual coverage debt, `Opaque` surfaces, `GateBlocked` prerequisites, or `critic_inconclusive`.
+    MarkPartialConvergence { summary_banner: String },
 }
 
 /// Pure gating helper for Strategist queue backpressure & StallGuard quiescence (`#91` Item 7).
@@ -668,6 +674,14 @@ pub fn evaluate_e5_strategist_schedule(
     {
         return None;
     }
+    if let Some(due_ms) = cursors.pending_recon_fanout_due_ms {
+        if now_ms >= due_ms {
+            return Some(StrategistDecision::FireNow);
+        }
+        return Some(StrategistDecision::WaitCooldown(Duration::from_millis(
+            (due_ms - now_ms).max(10),
+        )));
+    }
     if is_information_scarcity_pivot_ready(state, cursors) {
         return Some(StrategistDecision::FireNow);
     }
@@ -831,12 +845,86 @@ fn extract_first_audit_origin(entry: &str) -> Option<String> {
     None
 }
 
+pub use evaluate_e5_strategist_schedule as evaluate_e5_strategist_wakeup;
+
+fn sample_falsification_critic_intents(state: &CaseState, max_samples: usize) -> Vec<String> {
+    if max_samples == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u8, std::cmp::Reverse<u64>, String)> = state
+        .intents
+        .values()
+        .filter(|i| {
+            matches!(
+                i.status,
+                IntentStatus::Completed | IntentStatus::Exhausted | IntentStatus::Parked
+            )
+        })
+        .filter_map(|i| {
+            let sv = i.settlement_verdict.as_ref()?;
+            let tier = match sv {
+                holmes_kernel::SettlementVerdict::Narrowed { .. } => {
+                    let high_risk = i.risk_area.as_deref().is_some_and(|ra| {
+                        matches!(
+                            ra,
+                            "idor_bac" | "business_logic" | "authn_session" | "ssrf" | "sqli"
+                        )
+                    });
+                    if high_risk { 0 } else { 1 }
+                }
+                holmes_kernel::SettlementVerdict::Opaque { raw_hashes, .. } => {
+                    if !raw_hashes.is_empty() || !i.evidence_artifact_hashes.is_empty() {
+                        2
+                    } else {
+                        3
+                    }
+                }
+                holmes_kernel::SettlementVerdict::GateBlocked { .. } => 4,
+                holmes_kernel::SettlementVerdict::ReconMapped { .. }
+                | holmes_kernel::SettlementVerdict::Broken { .. } => return None,
+            };
+            Some((tier, std::cmp::Reverse(i.updated_at_revision), i.id.clone()))
+        })
+        .collect();
+    ranked.sort();
+    ranked
+        .into_iter()
+        .take(max_samples)
+        .map(|(_, _, id)| id)
+        .collect()
+}
+
 /// `E8 (CompletionGate)`: pure coverage-backed completion gate evaluated once all active actors,
-/// verifications, approvals, and wakeup timers have settled (`#105`).
+/// verifications, approvals, and wakeup timers have settled (`#105`, `#106`).
 pub fn evaluate_e8_completion_gate(
     state: &CaseState,
     enable_strategist: bool,
     endpoint_or_risk_ledger_enabled: bool,
+    inflight: &TopologyInflight,
+    cursors: &GraphCursors,
+    has_pending_wakeup_timer: bool,
+) -> Option<CompletionGateDecision> {
+    evaluate_e8_completion_gate_with_options(
+        state,
+        enable_strategist,
+        endpoint_or_risk_ledger_enabled,
+        false,
+        false,
+        &holmes_kernel::EvolutionTuning::default(),
+        inflight,
+        cursors,
+        has_pending_wakeup_timer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_e8_completion_gate_with_options(
+    state: &CaseState,
+    enable_strategist: bool,
+    endpoint_or_risk_ledger_enabled: bool,
+    falsification_gate: bool,
+    falsification_critic: bool,
+    tuning: &holmes_kernel::EvolutionTuning,
     inflight: &TopologyInflight,
     cursors: &GraphCursors,
     has_pending_wakeup_timer: bool,
@@ -851,9 +939,8 @@ pub fn evaluate_e8_completion_gate(
     }
 
     let audit = state.completion_audit();
-    if audit.settled_intents_count == 0
-        || audit.active_or_claimed_intents != 0
-        || audit.parked_intents_count != 0
+    let v45_honest_gate = falsification_gate || falsification_critic;
+    if audit.active_or_claimed_intents != 0
         || audit.guard_parked_intents_count != 0
         || audit.pending_verifications_count != 0
         || state.pending_approvals_count() != 0
@@ -861,10 +948,32 @@ pub fn evaluate_e8_completion_gate(
     {
         return None;
     }
+    if !v45_honest_gate {
+        if audit.settled_intents_count == 0 || audit.parked_intents_count != 0 {
+            return None;
+        }
+    } else if audit.settled_intents_count == 0
+        && audit.gate_blocked_intents.is_empty()
+        && audit.parked_intents_count == 0
+    {
+        return None;
+    }
+
+    let has_sweepable_gaps = !v45_honest_gate
+        || !audit.unprobed_write_endpoints.is_empty()
+        || !audit.single_role_auth_gaps.is_empty()
+        || !audit.open_risk_follow_ups.is_empty()
+        || audit.unprobed_read_endpoints_count > 0
+        || (state.endpoints.is_empty()
+            && audit.settled_intents_count > 0
+            && audit.opaque_surfaces.is_empty()
+            && audit.gate_blocked_intents.is_empty());
 
     if !audit.is_coverage_satisfied
         && endpoint_or_risk_ledger_enabled
         && cursors.completion_sweep_runs == 0
+        && audit.settled_intents_count > 0
+        && has_sweepable_gaps
     {
         let target = audit
             .unprobed_write_endpoints
@@ -934,11 +1043,16 @@ pub fn evaluate_e8_completion_gate(
             .as_deref()
             .map(|t| clip_utf8_bytes(t, 64))
             .unwrap_or_else(|| "in-scope targets".into());
+        let deliverable = if falsification_gate {
+            "Propose reproducible flaws via `propose_finding`, close risk cells via `record_risk_coverage`, update `RECON_STATE.md`, and settle via `complete_intent` with a structured `verdict` (`narrowed | broken | opaque | gate_blocked`) grounded in on-wire `artifact_hashes`."
+        } else {
+            "Propose reproducible flaws via `propose_finding`, close risk cells via `record_risk_coverage`, and update `RECON_STATE.md`."
+        };
         let raw_desc = format!(
             "[Known Facts & Tool/Session] {facts_clipped}. | \
              [Single Mandate] Exercise remaining discovered write endpoints (within non-destructive read/validation bounds), run cross-role `auth_diff_probe` on single-role authenticated routes, and resolve `needs_follow_up` risk cells (`record_risk_coverage`). | \
              [Scope] {scope_label}. | \
-             [Deliverable] Propose reproducible flaws via `propose_finding`, close risk cells via `record_risk_coverage`, and update `RECON_STATE.md`."
+             [Deliverable] {deliverable}"
         );
         let description = clip_utf8_bytes(&raw_desc, 900);
         return Some(CompletionGateDecision::SeedCoverageSweep {
@@ -946,6 +1060,80 @@ pub fn evaluate_e8_completion_gate(
             title: "Final coverage-gate verification sweep".into(),
             description,
         });
+    }
+
+    if falsification_critic && cursors.e8_critic_rounds_in_cycle < tuning.max_e8_critic_rounds {
+        let sampled_ids = sample_falsification_critic_intents(state, tuning.max_critic_samples);
+        if !sampled_ids.is_empty() {
+            return Some(CompletionGateDecision::RunFalsificationCritic {
+                intent_ids: sampled_ids,
+            });
+        }
+    }
+
+    if v45_honest_gate {
+        if audit.is_coverage_satisfied
+            && !audit.critic_inconclusive
+            && audit.opaque_surfaces.is_empty()
+            && audit.gate_blocked_intents.is_empty()
+            && audit.parked_intents_count == 0
+        {
+            if !cursors.completion_announced_in_cycle {
+                let active_findings_count = state
+                    .findings
+                    .values()
+                    .filter(|f| f.status != FindingStatus::Rejected)
+                    .count();
+                let verified_findings_count = state
+                    .findings
+                    .values()
+                    .filter(|f| matches!(f.status, FindingStatus::Verified | FindingStatus::Signed))
+                    .count();
+                let summary_banner = format!(
+                    "✅ **[案件自动完测结案审计]** 所有活跃任务与独立复现已收敛结案：已收敛意图 `{}` 项 | 已追踪端点 `{}` 处 | 风险覆盖矩阵 `{}` 格 | 有效漏洞 `{}` 个（已验证/签发 `{}` 个）| 未闭环目标 `{}` 项。",
+                    audit.settled_intents_count,
+                    state.endpoints.len(),
+                    state.risk_coverage.len(),
+                    active_findings_count,
+                    verified_findings_count,
+                    audit.unclosed_goals_count,
+                );
+                return Some(CompletionGateDecision::MarkCompleted { summary_banner });
+            }
+        } else {
+            let max_intent_updated_rev = state
+                .intents
+                .values()
+                .map(|i| i.updated_at_revision)
+                .max()
+                .unwrap_or(0);
+            let partial_note_stale_or_missing = match state
+                .notes
+                .get(holmes_kernel::PARTIAL_COMPLETION_GATE_NOTE_ID)
+            {
+                None => true,
+                Some(note) => note.recorded_at_revision < max_intent_updated_rev,
+            };
+            if !cursors.completion_announced_in_cycle && partial_note_stale_or_missing {
+                let header =
+                    if audit.phase == holmes_kernel::CaseExecutionPhase::BlockedOnPrerequisites {
+                        "⏸️ **[案件阶段性收敛 · 外部前置受阻]**"
+                    } else {
+                        "⚠️ **[案件阶段性收敛 · 待人工复核]**"
+                    };
+                let summary_banner = format!(
+                    "{header} 活跃队列已排空，但仍存在未闭环盲区或外部受阻项，未标记为完测结案：未测写端点(`unprobed_write_endpoints`) `{}` 处 | 单角色鉴权缺口(`single_role_auth_gaps`) `{}` 处 | 待跟进风险格(`open_risk_follow_ups`) `{}` 格 | 不透明受阻面(`opaque_surfaces`) `{}` 处 | 前置受阻意图(`gate_blocked_intents`) `{}` 项 | 审计存疑(`critic_inconclusive`) `{}`。",
+                    audit.unprobed_write_endpoints.len(),
+                    audit.single_role_auth_gaps.len(),
+                    audit.open_risk_follow_ups.len(),
+                    audit.opaque_surfaces.len(),
+                    audit.gate_blocked_intents.len(),
+                    audit.critic_inconclusive,
+                );
+                return Some(CompletionGateDecision::MarkPartialConvergence { summary_banner });
+            }
+        }
+        return None;
     }
 
     if !cursors.completion_announced_in_cycle {

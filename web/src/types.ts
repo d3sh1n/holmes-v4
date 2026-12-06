@@ -147,6 +147,7 @@ export type CaseExecutionPhase =
   | "active"
   | "blocked_on_prerequisites"
   | "stalled"
+  | "needs_operator_review"
   | "completed"
   | "paused"
   | "stopped";
@@ -162,6 +163,9 @@ export interface CaseCompletionAudit {
   unprobed_read_endpoints_count: number;
   single_role_auth_gaps?: string[];
   open_risk_follow_ups?: string[];
+  opaque_surfaces?: string[];
+  gate_blocked_intents?: string[];
+  critic_inconclusive?: boolean;
   pending_verifications_count: number;
   is_coverage_satisfied: boolean;
 }

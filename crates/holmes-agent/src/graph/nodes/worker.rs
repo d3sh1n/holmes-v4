@@ -299,7 +299,19 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                     tool_calls: Vec::new(),
                 });
                 self.final_worker_text = resp.text.trim().to_string();
-                self.worker_finished_cleanly = true;
+                let still_claimed_by_self = self
+                    .broker
+                    .store()
+                    .read_arc()
+                    .ok()
+                    .and_then(|st| st.intents.get(&self.intent.id).cloned())
+                    .is_some_and(|ci| {
+                        ci.status == IntentStatus::Claimed
+                            && ci.claimed_by.as_deref() == Some(self.ctx.actor_id.as_str())
+                    });
+                if !self.ablation.falsification_gate || !still_claimed_by_self {
+                    self.worker_finished_cleanly = true;
+                }
             }
             LoopPhase::Settlement => {
                 if !resp.text.trim().is_empty() {
@@ -479,8 +491,18 @@ impl TurnHooks for WorkerTurnHooks<'_> {
             .as_deref()
             .map(|reason| format!("[STALLGUARD] Probing was stopped early: {reason}\n"))
             .unwrap_or_default();
-        messages.push(LlmMessage::User {
-            content: format!(
+        let settlement_content = if self.ablation.falsification_gate {
+            format!(
+                "[HOLMES-CTRL:{}] {}[MANDATORY SETTLEMENT PHASE — execution and network tools disabled]\n\
+                 Active probing has ended for this attempt. Use the settlement write-back tools (`propose_finding`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `record_risk_coverage`, `upsert_hypothesis`, `record_cognition_note`, `fs_write`, `fs_read`, `complete_intent`) to persist verified results:\n\
+                 1. Call `propose_finding` for each reproducible security defect confirmed so far that is not yet logged.\n\
+                 2. Call `discover_asset`, `record_primitive`, `upsert_hypothesis`, or `record_cognition_note` for verified assets, capabilities, hypotheses, or behavioral notes.\n\
+                 3. Append concise `[OBSERVED]`, `[INFERRED]`, or `[LEAD-FOR-PLANNER]` takeaways to `RECON_STATE.md` (`mode=\"append\"`).\n\
+                 4. Settle your intent via `complete_intent` with a valid 5-state `verdict` (`kind` = `recon_mapped | broken | narrowed | opaque | gate_blocked`) grounded in on-wire `artifact_hashes` (if `complete_intent` returns an error on turn 1, repair the cited hashes or switch `verdict.kind` to `opaque` / `gate_blocked` on turn 2).",
+                self.control_nonce, stall_prefix
+            )
+        } else {
+            format!(
                 "[HOLMES-CTRL:{}] {}[MANDATORY SETTLEMENT PHASE — execution and network tools disabled]\n\
                  Active probing has ended for this attempt. Use the settlement write-back tools (`propose_finding`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `record_risk_coverage`, `fs_write`, `fs_read`, `complete_intent`) to persist verified results:\n\
                  1. Call `propose_finding` for each reproducible security defect confirmed so far that is not yet logged.\n\
@@ -488,7 +510,10 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                  3. Append concise `[OBSERVED]`, `[INFERRED]`, or `[LEAD-FOR-PLANNER]` takeaways to `RECON_STATE.md` (`mode=\"append\"`).\n\
                  4. Call `complete_intent` if verification for this intent is finished; otherwise return a 1-sentence checkpoint summary of coverage and remaining work.",
                 self.control_nonce, stall_prefix
-            ),
+            )
+        };
+        messages.push(LlmMessage::User {
+            content: settlement_content,
         });
         true
     }
@@ -627,6 +652,15 @@ pub async fn execute_worker_attempt(
         stall_break: None,
         control_nonce: String::new(),
     };
+    let active_turn_budget = if intent.fast_settlement_only {
+        2
+    } else if intent.id.starts_with("int-seed-recon-") {
+        config
+            .max_worker_turns_per_intent
+            .min(frozen_evo.tuning.recon_seed_turn_budget.max(1))
+    } else {
+        config.max_worker_turns_per_intent
+    };
     let runner_cfg = TurnRunnerConfig {
         broker: broker.clone(),
         usage: Some(usage),
@@ -642,7 +676,7 @@ pub async fn execute_worker_attempt(
         max_tool_output_chars: worker_tuning.max_tool_output_chars,
         batch_cancel_error_json: "{\"error\":\"skipped: mission stopped or lease lost\"}",
         active_phase: PhaseSpec {
-            initial_turn_budget: config.max_worker_turns_per_intent,
+            initial_turn_budget: active_turn_budget,
             temperature: Some(0.2),
             token_policy: TokenEscalationPolicy::worker_active(),
             rate_limit_retry: None,
@@ -651,8 +685,8 @@ pub async fn execute_worker_attempt(
             enable_sliding_compaction: true,
             user_delta_cb: None,
         },
-        settlement_phase: worker_tuning
-            .enable_two_stage_settlement
+        settlement_phase: (worker_tuning.enable_two_stage_settlement
+            || config.ablation.falsification_gate)
             .then(|| SettlementSpec {
                 turn_budget: 2,
                 temperature: Some(0.1),
@@ -823,75 +857,145 @@ pub async fn execute_worker_attempt(
         && cur_int.status == IntentStatus::Claimed
         && cur_int.claimed_by.as_deref() == Some(worker_id.as_str())
     {
-        let mut probe_next = cur_int.clone();
-        let planned_status =
-            if !worker_finished_cleanly && !use_strong && cur_int.escalation_tier < 2 {
+        let executed_any_tool_in_run = !attempt_trace.is_empty();
+        if config.ablation.falsification_gate {
+            let mut probe_next = cur_int.clone();
+            let planned_status = if !use_strong && cur_int.escalation_tier < 2 {
                 IntentStatus::Open
-            } else if !worker_finished_cleanly {
+            } else {
                 IntentStatus::Exhausted
-            } else {
-                IntentStatus::Completed
             };
-        attach_capsule(
-            &mut probe_next,
-            planned_status,
-            settlement_summary.as_deref(),
-        );
-        let cap_hash = probe_next.lineage_capsule_hash.clone();
-        let settle_sum_cl = settlement_summary.clone();
-        let final_txt_cl = final_worker_text.clone();
-        let worker_id_cl = worker_id.clone();
-        let budget_turns = config.max_worker_turns_per_intent;
-        let _ = settle_with_cas(Box::new(move |ci| {
-            let mut next = ci.clone();
-            next.claimed_by = None;
-            next.lease_expires_at_ms = None;
-            next.parked_by_guard = false;
-            if !worker_finished_cleanly && !use_strong && ci.escalation_tier < 2 {
-                next.status = IntentStatus::Open;
-                next.attempt_count = ci.attempt_count.saturating_add(1);
-                next.escalation_tier = 2;
-                let checkpoint = settle_sum_cl
-                    .as_deref()
-                    .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                    .map(|l| preview_chars(l.trim(), 180));
-                next.outcome_summary = Some(match checkpoint {
-                    Some(cp) => format!(
-                        "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget ({cp}); escalated to Tier-2 General model."
-                    ),
-                    None => format!(
-                        "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget while actively probing; escalated to Tier-2 General model for continuation."
-                    ),
-                });
-            } else if !worker_finished_cleanly {
-                next.status = IntentStatus::Exhausted;
-                next.attempt_count = ci.attempt_count.saturating_add(1);
-                let checkpoint = settle_sum_cl
-                    .as_deref()
-                    .or_else(|| (!final_txt_cl.trim().is_empty()).then_some(final_txt_cl.as_str()))
-                    .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                    .map(|l| preview_chars(l.trim(), 240));
-                next.outcome_summary = Some(match checkpoint {
-                    Some(cp) => format!("[EXHAUSTED after {budget_turns} turns] {cp}"),
-                    None => format!(
-                        "Exhausted {budget_turns}-turn worker budget before completion; inspect RECON_STATE.md & artifacts and dispatch continuation intent."
-                    ),
-                });
-            } else {
-                next.status = IntentStatus::Completed;
-                if next.outcome_summary.is_none() && !final_txt_cl.is_empty() {
-                    let first_line = final_txt_cl
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or(&final_txt_cl);
-                    next.outcome_summary = Some(preview_chars(first_line.trim(), 280));
+            attach_capsule(
+                &mut probe_next,
+                planned_status,
+                settlement_summary.as_deref(),
+            );
+            let cap_hash = probe_next.lineage_capsule_hash.clone();
+            let settle_sum_cl = settlement_summary.clone();
+            let final_txt_cl = final_worker_text.clone();
+            let worker_id_cl = worker_id.clone();
+            let budget_turns = active_turn_budget;
+            let _ = settle_with_cas(Box::new(move |ci| {
+                let mut next = ci.clone();
+                next.claimed_by = None;
+                next.lease_expires_at_ms = None;
+                next.parked_by_guard = false;
+                if !use_strong && ci.escalation_tier < 2 {
+                    next.status = IntentStatus::Open;
+                    next.attempt_count = ci.attempt_count.saturating_add(1);
+                    next.escalation_tier = 2;
+                    next.fast_settlement_only = executed_any_tool_in_run;
+                    let checkpoint = settle_sum_cl
+                        .as_deref()
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(|l| preview_chars(l.trim(), 180));
+                    next.outcome_summary = Some(match checkpoint {
+                        Some(cp) => format!(
+                            "Tier-1 worker `{worker_id_cl}` exited without valid SettlementVerdict after {budget_turns}-turn budget ({cp}); escalated to Tier-2 specialist."
+                        ),
+                        None => format!(
+                            "Tier-1 worker `{worker_id_cl}` exited without valid SettlementVerdict; escalated to Tier-2 specialist."
+                        ),
+                    });
+                } else {
+                    next.status = IntentStatus::Exhausted;
+                    next.attempt_count = ci.attempt_count.saturating_add(1);
+                    next.fast_settlement_only = false;
+                    let checkpoint = settle_sum_cl
+                        .as_deref()
+                        .or_else(|| {
+                            (!final_txt_cl.trim().is_empty()).then_some(final_txt_cl.as_str())
+                        })
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(|l| preview_chars(l.trim(), 240));
+                    next.outcome_summary = Some(match checkpoint {
+                        Some(cp) => format!(
+                            "[EXHAUSTED after {budget_turns} turns without valid SettlementVerdict] {cp}"
+                        ),
+                        None => {
+                            "Worker exited without valid SettlementVerdict under falsification_gate"
+                                .into()
+                        }
+                    });
                 }
-            }
-            if cap_hash.is_some() {
-                next.lineage_capsule_hash = cap_hash.clone();
-            }
-            next
-        }));
+                if cap_hash.is_some() {
+                    next.lineage_capsule_hash = cap_hash.clone();
+                }
+                next
+            }));
+        } else {
+            let mut probe_next = cur_int.clone();
+            let planned_status =
+                if !worker_finished_cleanly && !use_strong && cur_int.escalation_tier < 2 {
+                    IntentStatus::Open
+                } else if !worker_finished_cleanly {
+                    IntentStatus::Exhausted
+                } else {
+                    IntentStatus::Completed
+                };
+            attach_capsule(
+                &mut probe_next,
+                planned_status,
+                settlement_summary.as_deref(),
+            );
+            let cap_hash = probe_next.lineage_capsule_hash.clone();
+            let settle_sum_cl = settlement_summary.clone();
+            let final_txt_cl = final_worker_text.clone();
+            let worker_id_cl = worker_id.clone();
+            let budget_turns = active_turn_budget;
+            let _ = settle_with_cas(Box::new(move |ci| {
+                let mut next = ci.clone();
+                next.claimed_by = None;
+                next.lease_expires_at_ms = None;
+                next.parked_by_guard = false;
+                if !worker_finished_cleanly && !use_strong && ci.escalation_tier < 2 {
+                    next.status = IntentStatus::Open;
+                    next.attempt_count = ci.attempt_count.saturating_add(1);
+                    next.escalation_tier = 2;
+                    let checkpoint = settle_sum_cl
+                        .as_deref()
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(|l| preview_chars(l.trim(), 180));
+                    next.outcome_summary = Some(match checkpoint {
+                        Some(cp) => format!(
+                            "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget ({cp}); escalated to Tier-2 General model."
+                        ),
+                        None => format!(
+                            "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget while actively probing; escalated to Tier-2 General model for continuation."
+                        ),
+                    });
+                } else if !worker_finished_cleanly {
+                    next.status = IntentStatus::Exhausted;
+                    next.attempt_count = ci.attempt_count.saturating_add(1);
+                    let checkpoint = settle_sum_cl
+                        .as_deref()
+                        .or_else(|| {
+                            (!final_txt_cl.trim().is_empty()).then_some(final_txt_cl.as_str())
+                        })
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(|l| preview_chars(l.trim(), 240));
+                    next.outcome_summary = Some(match checkpoint {
+                        Some(cp) => format!("[EXHAUSTED after {budget_turns} turns] {cp}"),
+                        None => format!(
+                            "Exhausted {budget_turns}-turn worker budget before completion; inspect RECON_STATE.md & artifacts and dispatch continuation intent."
+                        ),
+                    });
+                } else {
+                    next.status = IntentStatus::Completed;
+                    if next.outcome_summary.is_none() && !final_txt_cl.is_empty() {
+                        let first_line = final_txt_cl
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or(&final_txt_cl);
+                        next.outcome_summary = Some(preview_chars(first_line.trim(), 280));
+                    }
+                }
+                if cap_hash.is_some() {
+                    next.lineage_capsule_hash = cap_hash.clone();
+                }
+                next
+            }));
+        }
     }
 
     if config.ablation.lineage_capsule && !attempt_trace.is_empty() {
