@@ -11,6 +11,7 @@ import {
   type AssetProgramOverview,
   type AuthProfileEntry,
   type BoundaryPolicy,
+  type CaseExecutionPhase,
   type CaseOverview,
   type CaseSnapshot,
   type CaseTraceReport,
@@ -1521,17 +1522,65 @@ export function CaseWorkbench({
 
           <div className="wb-telemetry-group">
             <span className="badge mono">r{snap.overview.revision}</span>
-            <span
-              className={`badge ${
-                snap.overview.operational_state === "active"
+            {(() => {
+              const effPhase: CaseExecutionPhase =
+                snap.overview.execution_phase ?? snap.overview.operational_state;
+              const audit = snap.overview.completion_audit;
+              const badgeClass =
+                effPhase === "completed" || effPhase === "active"
                   ? "b-green"
-                  : snap.overview.operational_state === "paused"
+                  : effPhase === "blocked_on_prerequisites" || effPhase === "paused"
                     ? "b-amber"
-                    : "b-red"
-              }`}
-            >
-              {snap.overview.operational_state}
-            </span>
+                    : "b-red";
+              const badgeLabel =
+                effPhase === "completed"
+                  ? t(lang, "phaseCompleted")
+                  : effPhase === "blocked_on_prerequisites"
+                    ? t(lang, "phaseBlocked")
+                    : effPhase === "stalled"
+                      ? t(lang, "phaseStalled")
+                      : effPhase === "paused"
+                        ? t(lang, "phasePaused")
+                        : effPhase === "stopped"
+                          ? t(lang, "phaseStopped")
+                          : snap.mission_running
+                            ? t(lang, "phaseActive")
+                            : t(lang, "phaseReady");
+              const badgeTitle =
+                effPhase === "completed"
+                  ? lang === "zh"
+                    ? `完测结项 · 已结项 Intent: ${audit?.settled_intents_count ?? 0} · 漏洞(已验证/总计): ${snap.overview.findings_verified}/${snap.overview.findings_total} · 覆盖门禁: ${audit?.is_coverage_satisfied !== false ? "已满足" : "未满足"}`
+                    : `Completed · Settled intents: ${audit?.settled_intents_count ?? 0} · Findings (verified/total): ${snap.overview.findings_verified}/${snap.overview.findings_total} · Coverage gate: ${audit?.is_coverage_satisfied !== false ? "satisfied" : "incomplete"}`
+                  : effPhase === "blocked_on_prerequisites"
+                    ? lang === "zh"
+                      ? `前置阻塞 · 挂起 Intent: ${audit?.parked_intents_count ?? 0} · 待审批: ${snap.overview.pending_approvals_count}`
+                      : `Blocked on prerequisites · Parked intents: ${audit?.parked_intents_count ?? 0} · Pending approvals: ${snap.overview.pending_approvals_count}`
+                    : effPhase === "stalled"
+                      ? lang === "zh"
+                        ? `停滞熔断 · StallGuard 泊车 Intent: ${audit?.guard_parked_intents_count ?? 0}`
+                        : `StallGuard tripped · Guard-parked intents: ${audit?.guard_parked_intents_count ?? 0}`
+                      : audit
+                        ? lang === "zh"
+                          ? `阶段: ${effPhase} · 已结项 Intent: ${audit.settled_intents_count} · 活跃 Intent: ${audit.active_or_claimed_intents}`
+                          : `Phase: ${effPhase} · Settled intents: ${audit.settled_intents_count} · Active intents: ${audit.active_or_claimed_intents}`
+                        : effPhase;
+              return (
+                <span
+                  className={`badge ${badgeClass}`}
+                  style={
+                    effPhase === "completed"
+                      ? { fontWeight: 600, boxShadow: "0 0 0 1px var(--sem-emerald-border)" }
+                      : undefined
+                  }
+                  title={badgeTitle}
+                >
+                  {effPhase === "completed" && (
+                    <IconCheck size={11} style={{ marginRight: 3, verticalAlign: "-1px" }} />
+                  )}
+                  {badgeLabel}
+                </span>
+              );
+            })()}
             {(tokenUsage.llm_calls > 0 || snap.mission_running) && (() => {
               const cachedIn = tokenUsage.cached_input_tokens ?? 0;
               const cachePct =

@@ -143,6 +143,29 @@ export interface EventRecordView {
   artifact_hashes?: string[];
 }
 
+export type CaseExecutionPhase =
+  | "active"
+  | "blocked_on_prerequisites"
+  | "stalled"
+  | "completed"
+  | "paused"
+  | "stopped";
+
+export interface CaseCompletionAudit {
+  phase: CaseExecutionPhase;
+  settled_intents_count: number;
+  active_or_claimed_intents: number;
+  parked_intents_count: number;
+  guard_parked_intents_count: number;
+  unclosed_goals_count: number;
+  unprobed_write_endpoints?: string[];
+  unprobed_read_endpoints_count: number;
+  single_role_auth_gaps?: string[];
+  open_risk_follow_ups?: string[];
+  pending_verifications_count: number;
+  is_coverage_satisfied: boolean;
+}
+
 export interface CaseOverview {
   case_id: string;
   program_id?: string;
@@ -151,6 +174,8 @@ export interface CaseOverview {
   revision: number;
   head_hash: string;
   operational_state: "active" | "paused" | "stopped";
+  execution_phase?: CaseExecutionPhase;
+  completion_audit?: CaseCompletionAudit;
   sandbox: SandboxMode;
   target_keys: string[];
   target_labels?: string[];

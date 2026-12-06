@@ -4678,6 +4678,14 @@ impl ToolExecutor {
                     .unwrap_or(IntentAffinity::Stateless);
                 let resolved_target = opt_str(&args, "target")
                     .or_else(|| existing.as_ref().and_then(|e| e.target.clone()));
+                let resolved_source_primitive_ids = if args.get("source_primitive_ids").is_some() {
+                    opt_str_set(&args, "source_primitive_ids")
+                } else {
+                    existing
+                        .as_ref()
+                        .map(|e| e.source_primitive_ids.clone())
+                        .unwrap_or_default()
+                };
 
                 let text_mutated = existing.is_none()
                     || args.get("title").is_some()
@@ -4689,6 +4697,20 @@ impl ToolExecutor {
                             detect_census_or_retest_churn_intent(&intent_id, &title, &description)
                     {
                         return Err(reason);
+                    }
+                    if let Some(ref st) = cur_state_opt
+                        && let Some(dup_reason) = detect_semantic_duplicate_intent(
+                            st,
+                            ctx.actor,
+                            &intent_id,
+                            kind,
+                            resolved_target.as_deref(),
+                            &title,
+                            &description,
+                            &resolved_source_primitive_ids,
+                        )
+                    {
+                        return Err(dup_reason);
                     }
                     if ctx.actor != ActorRole::Operator
                         && let Some(ref st) = cur_state_opt
@@ -4859,14 +4881,7 @@ impl ToolExecutor {
                             .map(|e| e.required_capabilities.clone())
                             .unwrap_or_default()
                     },
-                    source_primitive_ids: if args.get("source_primitive_ids").is_some() {
-                        opt_str_set(&args, "source_primitive_ids")
-                    } else {
-                        existing
-                            .as_ref()
-                            .map(|e| e.source_primitive_ids.clone())
-                            .unwrap_or_default()
-                    },
+                    source_primitive_ids: resolved_source_primitive_ids,
                     fills_gap_ids: if args.get("fills_gap_ids").is_some() {
                         opt_str_set(&args, "fills_gap_ids")
                     } else {
@@ -8208,6 +8223,142 @@ fn detect_census_or_retest_churn_intent(id: &str, title: &str, desc: &str) -> Op
             "Rejected by Anti-Census Gate (One-Proof-Per-Root-Cause): once a vulnerability class/endpoint is proven with a reproducible sample, do NOT schedule statistical census, population counting, or offline set-join tasks. Pivot to untested endpoints, deeper exploitation chains, or unmet Operator Goals!"
                 .into(),
         );
+    }
+    None
+}
+
+fn intent_semantic_tokens(title: &str, description: &str) -> BTreeSet<String> {
+    const BOILERPLATE: &[&str] = &[
+        "known",
+        "facts",
+        "tool",
+        "session",
+        "tool/session",
+        "single",
+        "mandate",
+        "scope",
+        "deliverable",
+        "verify",
+        "test",
+        "probe",
+        "check",
+        "endpoint",
+        "endpoints",
+        "target",
+        "intent",
+        "artifact",
+        "propose_finding",
+        "hypothesis",
+    ];
+    let combined = format!("{title} {description}").to_lowercase();
+    let mut out = BTreeSet::new();
+    for raw in combined.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '|' | ',' | ';' | '(' | ')' | '[' | ']' | '\'' | '"' | '`'
+            )
+    }) {
+        let tok = raw
+            .trim_start_matches([':', '.', '!', '?', '#', '-', '='])
+            .trim_end_matches([':', '.', '!', '?', '#', '-', '=', '/']);
+        if tok.is_empty() || BOILERPLATE.contains(&tok) {
+            continue;
+        }
+        if !tok.chars().any(|c| c.is_alphanumeric()) {
+            continue;
+        }
+        let is_route_path = tok.starts_with('/') && tok.len() >= 2;
+        if is_route_path || tok.len() >= 4 {
+            out.insert(tok.to_string());
+        }
+    }
+    out
+}
+
+fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.union(b).count();
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn detect_semantic_duplicate_intent(
+    state: &CaseState,
+    actor: ActorRole,
+    intent_id: &str,
+    kind: IntentKind,
+    target: Option<&str>,
+    title: &str,
+    description: &str,
+    source_primitive_ids: &BTreeSet<String>,
+) -> Option<String> {
+    if actor != ActorRole::Strategist || state.intents.contains_key(intent_id) {
+        return None;
+    }
+    let cand_tokens = intent_semantic_tokens(title, description);
+    if cand_tokens.len() < 3 {
+        return None;
+    }
+    let normalize_target = |raw_opt: Option<&str>| -> String {
+        let raw = raw_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*");
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "*".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    let cand_tgt = normalize_target(target);
+
+    let mut settled_dups = 0usize;
+    let mut sample_settled_id = String::new();
+    for ex in state.intents.values() {
+        if normalize_target(ex.target.as_deref()) != cand_tgt {
+            continue;
+        }
+        if ex.source_primitive_ids != *source_primitive_ids {
+            continue;
+        }
+        let ex_tokens = intent_semantic_tokens(&ex.title, &ex.description);
+        if ex_tokens.is_empty() {
+            continue;
+        }
+        let sim = jaccard_similarity(&cand_tokens, &ex_tokens);
+        if sim < 0.72 {
+            continue;
+        }
+        match ex.status {
+            IntentStatus::Open | IntentStatus::Claimed if ex.kind == kind => {
+                return Some(format!(
+                    "Semantic duplicate intent blocked: active intent '{}' ({:?}) already covers this target surface with identical capabilities.",
+                    ex.id, ex.status
+                ));
+            }
+            IntentStatus::Completed | IntentStatus::Exhausted => {
+                if settled_dups == 0 {
+                    sample_settled_id = ex.id.clone();
+                }
+                settled_dups += 1;
+            }
+            _ => {}
+        }
+    }
+    if settled_dups >= 2 {
+        return Some(format!(
+            "Diminishing-returns churn guard: >= 2 prior settled intents (e.g. '{}') already tested this exact surface without new source_primitive_ids; pivot to a distinct attack surface or new hypothesis.",
+            sample_settled_id
+        ));
     }
     None
 }

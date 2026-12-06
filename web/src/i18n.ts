@@ -161,6 +161,13 @@ const DICT = {
   // Workbench Header & Controls
   sseLive: { zh: "SSE 实时", en: "SSE LIVE" },
   sseOffline: { zh: "离线重连中", en: "RECONNECTING" },
+  phaseCompleted: { zh: "已完测", en: "completed" },
+  phaseBlocked: { zh: "待凭据/审批", en: "blocked" },
+  phaseStalled: { zh: "停滞熔断", en: "stalled" },
+  phasePaused: { zh: "已暂停", en: "paused" },
+  phaseStopped: { zh: "已停止", en: "stopped" },
+  phaseActive: { zh: "运行中", en: "active" },
+  phaseReady: { zh: "就绪", en: "ready" },
   startMission: { zh: "启动任务", en: "Start Mission" },
   stopMission: { zh: "停止任务", en: "Stop Mission" },
   pauseCase: { zh: "暂停", en: "Pause" },

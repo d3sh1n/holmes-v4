@@ -1,4 +1,4 @@
-//! Declarative Event-Driven Execution Graph (`GraphReactor` + `E0..E7` Triggers + `GraphCursors`) (`#101` Slice 3..6).
+//! Declarative Event-Driven Execution Graph (`GraphReactor` + `E0..E8` Triggers + `GraphCursors`) (`#101` Slice 3..6, `#105`).
 
 pub mod cursors;
 pub mod nodes;
@@ -22,15 +22,16 @@ pub use nodes::{
 pub(crate) use nodes::{run_curator_pass_internal, run_tier0_seed};
 pub use reactor::{GraphCommand, GraphReactor, GraphReactorInit, LaunchedGraphMission};
 pub use triggers::{
-    LEAD_AUTO_WAKEUP_COOLDOWN, LeadWakeupDecision, MAX_AUTO_CURATOR_RUNS_PER_MISSION,
-    MAX_AUTO_REPAIRS_PER_FINDING, MAX_CONCURRENT_VERIFIERS, StrategistDecision, TopologyInflight,
-    UrgentCuratorPlan, UrgentCuratorTargets, VerifierTarget, check_autonomous_lead_wakeup,
-    collect_urgent_micro_curator_targets, evaluate_e0_origin_baseline_seed,
-    evaluate_e1_lead_checkpoint_wakeup, evaluate_e2_worker_intent_claim,
-    evaluate_e3_pending_verification, evaluate_e4_urgent_micro_curator,
-    evaluate_e5_strategist_schedule, evaluate_e6_drain_auto_curator,
-    evaluate_e7_estate_delta_project, finding_has_urgent_needs_repair_with_hint,
-    has_actionable_breakthrough, is_information_scarcity_pivot_ready,
-    max_case_finding_or_instance_rev, should_suppress_strategist_wakeup,
-    should_trigger_auto_curator, total_finding_verification_receipts,
+    CompletionGateDecision, LEAD_AUTO_WAKEUP_COOLDOWN, LeadWakeupDecision,
+    MAX_AUTO_CURATOR_RUNS_PER_MISSION, MAX_AUTO_REPAIRS_PER_FINDING, MAX_CONCURRENT_VERIFIERS,
+    StrategistDecision, TopologyInflight, UrgentCuratorPlan, UrgentCuratorTargets, VerifierTarget,
+    check_autonomous_lead_wakeup, collect_urgent_micro_curator_targets,
+    evaluate_e0_origin_baseline_seed, evaluate_e1_lead_checkpoint_wakeup,
+    evaluate_e2_worker_intent_claim, evaluate_e3_pending_verification,
+    evaluate_e4_urgent_micro_curator, evaluate_e5_strategist_schedule,
+    evaluate_e6_drain_auto_curator, evaluate_e7_estate_delta_project, evaluate_e8_completion_gate,
+    finding_has_urgent_needs_repair_with_hint, has_actionable_breakthrough,
+    is_information_scarcity_pivot_ready, max_case_finding_or_instance_rev,
+    should_suppress_strategist_wakeup, should_trigger_auto_curator,
+    total_finding_verification_receipts,
 };

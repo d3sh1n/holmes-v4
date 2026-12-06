@@ -45,6 +45,21 @@ pub enum CaseOperationalState {
     Stopped,
 }
 
+/// Fine-grained derived execution & completion posture of a Case (`#105`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseExecutionPhase {
+    #[default]
+    Active,
+    BlockedOnPrerequisites,
+    Stalled,
+    Completed,
+    Paused,
+    Stopped,
+}
+
+pub const COMPLETION_GATE_SETTLED_NOTE_ID: &str = "sys-completion-gate-settled";
+
 /// First-class multi-domain security research target.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]

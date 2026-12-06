@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use holmes_kernel::{
     ActorRole, CaseOperationalState, CaseState, CaseStore, ChatMessage, ChatRole, DeferralKind,
-    DeferredDirection, EndpointSignal, Event, EventQuery, Intent, IntentStatus, sanitize_slug,
-    unix_millis,
+    DeferredDirection, EndpointRoleOutcome, EndpointSignal, Event, EventQuery, HypothesisStatus,
+    Intent, IntentStatus, sanitize_slug, unix_millis,
 };
 use holmes_runtime::{RuntimeBroker, RuntimeEvent};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,9 @@ pub const SCRIPT_ERROR_LIMIT: u32 = 3;
 pub const NO_INFO_LIMIT: u32 = 6;
 /// Settled attempts in a row with zero yield before the queue is parked.
 pub const TRIP_ATTEMPTS: usize = 3;
+/// Settled attempts in a row with only micro-drip (`<= 1` static/404 endpoint, zero non-404
+/// role outcomes, and zero security findings/primitives/supported hypotheses) before parking.
+pub const DIMINISHING_RETURNS_ATTEMPTS: usize = 6;
 /// An attempt with fewer probes than this is not evidence of a stall either way.
 pub const MIN_PROBES_PER_ATTEMPT: usize = 3;
 /// Prefix of the `outcome_summary` that marks an intent parked by the guard.
@@ -413,6 +416,45 @@ struct Verdict {
     release: Option<String>,
     should_trip: bool,
     streak: usize,
+    low_value_streak: usize,
+}
+
+/// True when an endpoint role outcome represents a genuine on-wire backend response rather
+/// than policy/transport failure, WAF/SPA Soft-404/Soft-500 noise, or a calibrated uniform
+/// `OriginFaultSignature` error shell (`#105`).
+pub fn is_meaningful_endpoint_outcome(
+    state: &CaseState,
+    origin: &str,
+    outcome: &EndpointRoleOutcome,
+) -> bool {
+    if !outcome.on_wire
+        || matches!(
+            outcome.signal,
+            EndpointSignal::Denied
+                | EndpointSignal::Discovered
+                | EndpointSignal::Soft404
+                | EndpointSignal::WafBlock
+                | EndpointSignal::Soft500
+                | EndpointSignal::TransportError
+        )
+    {
+        return false;
+    }
+    if let Some(status) = outcome.status {
+        let trimmed = origin.trim().trim_end_matches('/');
+        let sigs = state
+            .origin_fault_baselines
+            .get(origin)
+            .or_else(|| state.origin_fault_baselines.get(trimmed));
+        if sigs.is_some_and(|list| {
+            list.iter().any(|sig| {
+                sig.status == status && sig.body_len.abs_diff(outcome.last_body_len) <= 32
+            })
+        }) {
+            return false;
+        }
+    }
+    true
 }
 
 fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
@@ -463,6 +505,7 @@ fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
             release,
             should_trip: false,
             streak: 0,
+            low_value_streak: 0,
         };
     }
     // Attempts settle when a `Claimed` intent is upserted with any other status.
@@ -511,7 +554,30 @@ fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
                 .push(execution.started_at_ms);
         }
     }
+    let has_supported_hyp_with_artifacts = state.hypotheses.values().any(|hyp| {
+        hyp.status == HypothesisStatus::Supported && !hyp.supporting_artifacts.is_empty()
+    });
+    let mut artifact_rev_by_hash: HashMap<String, u64> = HashMap::new();
+    if has_supported_hyp_with_artifacts
+        && let Ok(art_page) = store.query_events(&EventQuery {
+            event_types: Some(["artifact_registered".to_string()].into_iter().collect()),
+            newest_first: true,
+            limit: 500,
+            ..EventQuery::default()
+        })
+    {
+        for ev in art_page.events {
+            artifact_rev_by_hash
+                .entry(ev.subject_id)
+                .and_modify(|rev| *rev = (*rev).min(ev.revision))
+                .or_insert(ev.revision);
+        }
+    }
+
     let mut streak = 0usize;
+    let mut low_value_streak = 0usize;
+    let mut streak_active = true;
+    let mut low_value_active = true;
     for attempt in attempts.iter().rev() {
         if attempt.settle_rev <= release_rev {
             break;
@@ -533,41 +599,97 @@ fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
         }
         let in_window =
             |revision: u64| revision > attempt.claim_rev && revision <= attempt.settle_rev;
-        let newly_exercised_roles: usize = state
+        let mut newly_exercised_roles = 0usize;
+        let mut non_404_meaningful_roles = 0usize;
+        for node in state.endpoints.values() {
+            for (method, coverage) in &node.methods {
+                if method == holmes_kernel::EndpointCoverageNode::DISCOVERED_METHOD {
+                    continue;
+                }
+                for vc in coverage.vectors.values() {
+                    for outcome in vc.roles.values() {
+                        if is_meaningful_endpoint_outcome(state, &node.origin, outcome)
+                            && in_window(outcome.first_seen_revision)
+                        {
+                            newly_exercised_roles += 1;
+                            if outcome.status != Some(404) {
+                                non_404_meaningful_roles += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let new_meaningful_endpoints = state
             .endpoints
             .values()
-            .flat_map(|node| node.methods.iter())
-            .filter(|(method, _)| *method != holmes_kernel::EndpointCoverageNode::DISCOVERED_METHOD)
-            .flat_map(|(_, coverage)| coverage.vectors.values())
-            .flat_map(|vc| vc.roles.values())
-            .filter(|outcome| {
-                !matches!(
-                    outcome.signal,
-                    EndpointSignal::Denied | EndpointSignal::Discovered
-                ) && in_window(outcome.first_seen_revision)
+            .filter(|node| {
+                in_window(node.first_seen_revision)
+                    && node
+                        .methods
+                        .iter()
+                        .filter(|(method, _)| {
+                            *method != holmes_kernel::EndpointCoverageNode::DISCOVERED_METHOD
+                        })
+                        .flat_map(|(_, coverage)| coverage.vectors.values())
+                        .flat_map(|vc| vc.roles.values())
+                        .any(|outcome| is_meaningful_endpoint_outcome(state, &node.origin, outcome))
             })
             .count();
-        let yield_count = state
+        let findings_in_window = state
             .findings
             .values()
             .filter(|finding| in_window(finding.proposed_at_revision))
-            .count()
-            + state
-                .primitives
-                .values()
-                .filter(|primitive| in_window(primitive.recorded_at_revision))
-                .count()
-            + state
-                .endpoints
-                .values()
-                .filter(|node| in_window(node.first_seen_revision))
-                .count()
-            + newly_exercised_roles;
-        if yield_count > 0 {
-            break;
+            .count();
+        let primitives_in_window = state
+            .primitives
+            .values()
+            .filter(|primitive| !primitive.invalidated && in_window(primitive.recorded_at_revision))
+            .count();
+        let supported_hypotheses_in_window = state
+            .hypotheses
+            .values()
+            .filter(|hyp| {
+                hyp.status == HypothesisStatus::Supported
+                    && if hyp.supporting_artifacts.is_empty() {
+                        in_window(hyp.updated_at_revision)
+                    } else {
+                        hyp.supporting_artifacts.iter().any(|hash| {
+                            if let Some(&rev) = artifact_rev_by_hash.get(hash) {
+                                in_window(rev)
+                            } else {
+                                state.artifacts.get(hash).is_some_and(|meta| {
+                                    meta.captured_at_ms >= attempt.claim_ts
+                                        && meta.captured_at_ms <= attempt.settle_ts
+                                })
+                            }
+                        })
+                    }
+            })
+            .count();
+        let security_progress =
+            findings_in_window + primitives_in_window + supported_hypotheses_in_window;
+        let yield_count = security_progress + new_meaningful_endpoints + newly_exercised_roles;
+        if streak_active {
+            if yield_count > 0 {
+                streak_active = false;
+            } else {
+                streak += 1;
+            }
         }
-        streak += 1;
-        if streak >= TRIP_ATTEMPTS {
+        if low_value_active {
+            if security_progress == 0
+                && non_404_meaningful_roles == 0
+                && new_meaningful_endpoints <= 1
+            {
+                low_value_streak += 1;
+            } else {
+                low_value_active = false;
+            }
+        }
+        let streak_done = !streak_active || streak >= TRIP_ATTEMPTS;
+        let low_value_done = !low_value_active || low_value_streak >= DIMINISHING_RETURNS_ATTEMPTS;
+        if streak_done && low_value_done {
             break;
         }
     }
@@ -575,8 +697,9 @@ fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
         tripped: false,
         missing_trip_notice: false,
         release: None,
-        should_trip: streak >= TRIP_ATTEMPTS,
+        should_trip: streak >= TRIP_ATTEMPTS || low_value_streak >= DIMINISHING_RETURNS_ATTEMPTS,
         streak,
+        low_value_streak,
     }
 }
 
@@ -724,19 +847,37 @@ fn release_parked_intents(broker: &RuntimeBroker, state: &CaseState) -> usize {
         .count()
 }
 
-fn stall_reason(streak: usize) -> String {
-    format!(
-        "the last {streak} settled worker attempts made real probes yet produced no new endpoint, primitive, or finding."
-    )
+fn stall_reason(streak: usize, low_value_streak: usize) -> String {
+    if streak >= TRIP_ATTEMPTS {
+        format!(
+            "the last {streak} settled worker attempts made real probes yet produced no new endpoint, primitive, or finding."
+        )
+    } else {
+        format!(
+            "the last {low_value_streak} settled worker attempts showed diminishing returns (only static/404 micro-drip and zero new findings, primitives, supported hypotheses, or non-404 outcomes)."
+        )
+    }
 }
 
-/// Pure pre-trip inspection (`#102` Slice 4): returns `Some(streak)` when `evaluate`
-/// finds `!verdict.tripped && verdict.should_trip`, WITHOUT mutating the ledger or
-/// parking ready intents yet so `GraphReactor` can run one `E5-Meta` Metacognitive Pivot first.
+/// Pure pre-trip inspection (`#102` Slice 4 / `#105`): returns `Some(streak)` when `evaluate`
+/// finds `!verdict.tripped` and either `verdict.should_trip` or `low_value_streak + 1 == DIMINISHING_RETURNS_ATTEMPTS`,
+/// WITHOUT mutating the ledger or parking ready intents yet so `GraphReactor` can run one
+/// `E5-Meta` Metacognitive Pivot first.
 pub fn pre_trip_stall_streak(broker: &RuntimeBroker) -> Option<usize> {
     let state = broker.store().read_arc().ok()?;
     let verdict = evaluate(&state, broker.store());
-    (!verdict.tripped && verdict.should_trip).then_some(verdict.streak)
+    if verdict.tripped {
+        return None;
+    }
+    if verdict.streak >= TRIP_ATTEMPTS {
+        Some(verdict.streak)
+    } else if verdict.low_value_streak >= DIMINISHING_RETURNS_ATTEMPTS
+        || verdict.low_value_streak + 1 == DIMINISHING_RETURNS_ATTEMPTS
+    {
+        Some(verdict.low_value_streak)
+    } else {
+        None
+    }
 }
 
 /// Called by a worker that has a ready intent to claim. `Tripped` means: do not claim.
@@ -799,9 +940,10 @@ pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> Gua
         Verdict {
             should_trip: true,
             streak,
+            low_value_streak,
             ..
         } => {
-            let reason = stall_reason(streak);
+            let reason = stall_reason(streak, low_value_streak);
             let parked_ids = park_ready_intents(broker, &state, &reason);
             let parked = parked_ids.len();
             record_stall_guard_deferral(broker, &parked_ids, &reason, false);

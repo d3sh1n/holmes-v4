@@ -21123,3 +21123,742 @@ async fn issue_104_cognition_loop_split_brain_verifier_cap_worker_escalate_and_s
         2
     );
 }
+
+#[tokio::test]
+async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic_dedup() {
+    use holmes_kernel::{
+        COMPLETION_GATE_SETTLED_NOTE_ID, CaseExecutionPhase, CaseOperationalState,
+        EndpointRoleOutcome, EndpointSignal, Event, Primitive, RiskCoverageEntry,
+        RiskCoverageOutcome,
+    };
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    let tgt_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let is_tenant_a = req.contains("Bearer tok_tenant_a");
+                let (status, ct, body) = match (method, path) {
+                    ("GET", "/") => (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><head><script src="/app.js"></script></head><body>portal</body></html>"#,
+                    ),
+                    ("GET", "/app.js") => (
+                        "200 OK",
+                        "application/javascript",
+                        r#"export async function updateWebhook(cfg) { await fetch("/api/v1/webhooks", { method: "PATCH", body: JSON.stringify(cfg) }); return fetch("/api/v1/webhooks", { method: "DELETE" }); }"#,
+                    ),
+                    ("PATCH", "/api/v1/webhooks") | ("DELETE", "/api/v1/webhooks") => (
+                        "403 Forbidden",
+                        "application/json",
+                        r#"{"error":"admin role required"}"#,
+                    ),
+                    ("GET", "/api/v1/orders") if is_tenant_a => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"orders":[{"id":"ord-1","owner":"tenant_a"}]}"#,
+                    ),
+                    ("GET", "/api/v1/orders") => (
+                        "403 Forbidden",
+                        "application/json",
+                        r#"{"error":"cross-tenant access denied"}"#,
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"route_not_found"}"#,
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // =========================================================================
+    // 1. Kernel `CaseCompletionAudit` & `CaseOverview.execution_phase` transitions
+    // =========================================================================
+    let audit_dir = temp.path().join("case-105-audit");
+    let audit_store = CaseStore::new(&audit_dir);
+    audit_store
+        .open_case(
+            "case-105-audit",
+            "Verify CaseExecutionPhase and coverage-backed CaseCompletionAudit",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (audit_tx, _) = broadcast::channel(64);
+    let audit_broker =
+        RuntimeBroker::new(audit_store.clone(), ApprovalHub::new(), audit_tx).unwrap();
+    let audit_exec = ToolExecutor::new(audit_broker.clone(), McpRegistry::new());
+
+    audit_store
+        .upsert_intent(
+            ActorRole::Runtime,
+            "seed",
+            Intent {
+                id: "int-seed-1".into(),
+                title: "Initial portal recon".into(),
+                description: "Map target portal routes".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.clone()),
+                priority: 80,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let ov0 = audit_store.overview().unwrap();
+    assert_eq!(ov0.execution_phase, CaseExecutionPhase::Active);
+    assert!(!ov0.completion_audit.is_coverage_satisfied);
+
+    // Park `int-seed-1` (non-guard) -> `BlockedOnPrerequisites`
+    let mut seed_parked = audit_store.read_arc().unwrap().intents["int-seed-1"].clone();
+    seed_parked.status = IntentStatus::Parked;
+    seed_parked.parked_by_guard = false;
+    audit_store
+        .upsert_intent(ActorRole::Strategist, "strat-1", seed_parked.clone())
+        .unwrap();
+    assert_eq!(
+        audit_store.overview().unwrap().execution_phase,
+        CaseExecutionPhase::BlockedOnPrerequisites
+    );
+
+    // Guard-park `int-seed-1` -> `Stalled`
+    seed_parked.parked_by_guard = true;
+    audit_store
+        .upsert_intent(ActorRole::Runtime, "stall-guard", seed_parked.clone())
+        .unwrap();
+    assert_eq!(
+        audit_store.overview().unwrap().execution_phase,
+        CaseExecutionPhase::Stalled
+    );
+
+    // Complete `int-seed-1`, register 2 verified `auth_session` primitives, probe `/api/v1/orders`
+    // under only 1 role (`tenant_a`), and leave a `NeedsFollowUp` risk cell -> still `Active`!
+    seed_parked.status = IntentStatus::Completed;
+    seed_parked.parked_by_guard = false;
+    audit_store
+        .upsert_intent(ActorRole::Worker, "worker-1", seed_parked)
+        .unwrap();
+    let op_ctx = ToolContext {
+        actor: ActorRole::Operator,
+        actor_id: "op-1".into(),
+        active_intent_id: None,
+    };
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: None,
+    };
+    for (role, tok) in [("tenant_a", "tok_tenant_a"), ("tenant_b", "tok_tenant_b")] {
+        let res = audit_exec
+            .execute(
+                &op_ctx,
+                "save_auth_profile",
+                json!({
+                    "role": role,
+                    "header_name": "Authorization",
+                    "header_value": format!("Bearer {tok}"),
+                    "origin": origin
+                }),
+            )
+            .await;
+        assert!(!res.is_error, "save_auth_profile failed: {}", res.content);
+    }
+    let _ = audit_exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/v1/orders"),
+                "auth_profile": "tenant_a"
+            }),
+        )
+        .await;
+    audit_store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "worker-1",
+            RiskCoverageEntry {
+                surface_key: format!("{origin}/api/v1/orders"),
+                risk_area: "idor_bac".into(),
+                outcome: RiskCoverageOutcome::NeedsFollowUp,
+                reason: "Only tested tenant_a; need cross-tenant replay".into(),
+                artifact_hashes: Default::default(),
+                finding_id: None,
+                recorded_by: "worker-1".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    let ov_gap = audit_store.overview().unwrap();
+    assert!(
+        !ov_gap.completion_audit.is_coverage_satisfied,
+        "Single-role auth gap + NeedsFollowUp risk cell must block completion: {:?}",
+        ov_gap.completion_audit
+    );
+    assert!(
+        !ov_gap.completion_audit.single_role_auth_gaps.is_empty(),
+        "Expected single_role_auth_gaps to flag GET {origin}/api/v1/orders: {:?}",
+        ov_gap.completion_audit
+    );
+    assert_eq!(ov_gap.completion_audit.open_risk_follow_ups.len(), 1);
+    assert_eq!(ov_gap.execution_phase, CaseExecutionPhase::Active);
+
+    // Exercise `tenant_b` and settle `idor_bac` risk cell -> transitions cleanly to `Completed`!
+    let b_res = audit_exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/v1/orders"),
+                "auth_profile": "tenant_b"
+            }),
+        )
+        .await;
+    let b_art = serde_json::from_str::<serde_json::Value>(&b_res.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    audit_store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "worker-1",
+            RiskCoverageEntry {
+                surface_key: format!("{origin}/api/v1/orders"),
+                risk_area: "idor_bac".into(),
+                outcome: RiskCoverageOutcome::NoIssueObserved,
+                reason: "Cross-tenant replay under tenant_b returned 403".into(),
+                artifact_hashes: [b_art.clone()].into_iter().collect(),
+                finding_id: None,
+                recorded_by: "worker-1".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let ov_done = audit_store.overview().unwrap();
+    assert!(
+        ov_done.completion_audit.is_coverage_satisfied,
+        "Audit should now be satisfied: {:?}",
+        ov_done.completion_audit
+    );
+    assert_eq!(ov_done.execution_phase, CaseExecutionPhase::Completed);
+    assert_eq!(ov_done.operational_state, CaseOperationalState::Active);
+
+    audit_store
+        .append_latest(
+            ActorRole::Operator,
+            "op-1",
+            Event::CasePaused {
+                reason: "coffee".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        audit_store.overview().unwrap().execution_phase,
+        CaseExecutionPhase::Paused
+    );
+    audit_store
+        .append_latest(
+            ActorRole::Operator,
+            "op-1",
+            Event::CaseResumed {
+                reason: "back".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        audit_store.overview().unwrap().execution_phase,
+        CaseExecutionPhase::Completed
+    );
+
+    // =========================================================================
+    // 2. Semantic `Intent` deduplication & settled-churn guard in `upsert_intent`
+    // =========================================================================
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+    };
+    let first_intent = audit_exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-invoices-1",
+                "title": "Audit /api/v2/billing/invoices tenant export filter",
+                "description": "[Known Facts & Tool/Session] tenant_a active. | [Single Mandate] Test /api/v2/billing/invoices export filter parameter manipulation. | [Scope] /api/v2/billing/invoices. | [Deliverable] Finding or safe note.",
+                "kind": "explore",
+                "target": origin,
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(
+        !first_intent.is_error,
+        "First strategist intent should succeed: {}",
+        first_intent.content
+    );
+
+    let active_dup = audit_exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-invoices-dup-active",
+                "title": "Test tenant export filter on /api/v2/billing/invoices",
+                "description": "[Known Facts & Tool/Session] tenant_a active. | [Single Mandate] Probe parameter manipulation on /api/v2/billing/invoices tenant export filter. | [Scope] /api/v2/billing/invoices. | [Deliverable] Finding or safe note.",
+                "kind": "explore",
+                "target": origin,
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(
+        active_dup.is_error
+            && active_dup
+                .content
+                .contains("Semantic duplicate intent blocked"),
+        "Active semantic duplicate must be rejected: {}",
+        active_dup.content
+    );
+
+    // Settle two intents on `/api/v2/billing/invoices` without new primitives -> 3rd attempt blocked!
+    let mut inv1 = audit_store.read_arc().unwrap().intents["int-strat-invoices-1"].clone();
+    inv1.status = IntentStatus::Completed;
+    audit_store
+        .upsert_intent(ActorRole::Worker, "worker-1", inv1.clone())
+        .unwrap();
+    let mut inv2 = inv1;
+    inv2.id = "int-strat-invoices-2".into();
+    inv2.status = IntentStatus::Exhausted;
+    audit_store
+        .upsert_intent(ActorRole::Worker, "worker-2", inv2)
+        .unwrap();
+
+    let settled_churn = audit_exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-invoices-3",
+                "title": "Re-audit /api/v2/billing/invoices tenant export filter",
+                "description": "[Known Facts & Tool/Session] tenant_a active. | [Single Mandate] Test /api/v2/billing/invoices export filter parameter manipulation. | [Scope] /api/v2/billing/invoices. | [Deliverable] Finding or safe note.",
+                "kind": "deep_dive",
+                "target": origin,
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(
+        settled_churn.is_error
+            && settled_churn
+                .content
+                .contains("Diminishing-returns churn guard"),
+        "3rd identical-surface intent without new capabilities must be blocked: {}",
+        settled_churn.content
+    );
+
+    // Unlocking a new primitive (`source_primitive_ids`) legitimizes re-testing the same surface!
+    audit_store
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            Primitive {
+                id: "prim-billing-auditor".into(),
+                kind: "auth_session".into(),
+                target: origin.clone(),
+                summary: "Elevated billing auditor session".into(),
+                artifact_hashes: [b_art].into_iter().collect(),
+                verified: true,
+                ..Primitive::default()
+            },
+        )
+        .unwrap();
+    let unlocked_retest = audit_exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-invoices-retest-with-prim",
+                "title": "Re-audit /api/v2/billing/invoices tenant export filter",
+                "description": "[Known Facts & Tool/Session] prim-billing-auditor unlocked. | [Single Mandate] Test /api/v2/billing/invoices export filter parameter manipulation. | [Scope] /api/v2/billing/invoices. | [Deliverable] Finding or safe note.",
+                "kind": "chain",
+                "target": origin,
+                "source_primitive_ids": ["prim-billing-auditor"],
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(
+        !unlocked_retest.is_error,
+        "Intent backed by a newly unlocked source_primitive_id must be allowed: {}",
+        unlocked_retest.content
+    );
+
+    // =========================================================================
+    // 3. `StallGuard` noise filtering & `DIMINISHING_RETURNS_ATTEMPTS = 6` breaker
+    // =========================================================================
+    let drip_dir = temp.path().join("case-105-drip");
+    let drip_store = CaseStore::new(&drip_dir);
+    drip_store
+        .open_case(
+            "case-105-drip",
+            "Verify Soft404/OriginFaultSignature noise filtering and diminishing-returns breaker",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    drip_store
+        .calibrate_origin_baseline(
+            ActorRole::Worker,
+            "worker-1",
+            &origin,
+            502,
+            512,
+            Some("gateway_err".into()),
+            Some("uniform reverse-proxy 502 page".into()),
+        )
+        .unwrap();
+    {
+        let st = drip_store.read_arc().unwrap();
+        let soft404_out = EndpointRoleOutcome {
+            status: Some(200),
+            signal: EndpointSignal::Soft404,
+            request_count: 1,
+            on_wire: true,
+            last_body_len: 1200,
+            same_outcome_streak: 0,
+            first_seen_revision: 1,
+            last_seen_revision: 1,
+            last_seen_at_ms: 0,
+            artifact_hash: None,
+        };
+        assert!(
+            !crate::stall_guard::is_meaningful_endpoint_outcome(&st, &origin, &soft404_out),
+            "Soft404 must not count as meaningful endpoint progress"
+        );
+        let calibrated_fault_out = EndpointRoleOutcome {
+            status: Some(502),
+            signal: EndpointSignal::ServerError,
+            request_count: 1,
+            on_wire: true,
+            last_body_len: 520,
+            same_outcome_streak: 0,
+            first_seen_revision: 1,
+            last_seen_revision: 1,
+            last_seen_at_ms: 0,
+            artifact_hash: None,
+        };
+        assert!(
+            !crate::stall_guard::is_meaningful_endpoint_outcome(
+                &st,
+                &origin,
+                &calibrated_fault_out
+            ),
+            "Calibrated uniform OriginFaultSignature must not count as meaningful progress"
+        );
+    }
+
+    let (drip_tx, _) = broadcast::channel(128);
+    let drip_broker = RuntimeBroker::new(drip_store.clone(), ApprovalHub::new(), drip_tx).unwrap();
+    let drip_exec = ToolExecutor::new(drip_broker.clone(), McpRegistry::new());
+    // Warm two baseline 404 endpoints outside any intent so each subsequent attempt adds only 1 new 404 path.
+    for warm in ["/warm-404-a", "/warm-404-b"] {
+        let _ = drip_exec
+            .execute(
+                &ToolContext {
+                    actor: ActorRole::Worker,
+                    actor_id: "warmup".into(),
+                    active_intent_id: None,
+                },
+                "http_request",
+                json!({ "method": "GET", "url": format!("{origin}{warm}") }),
+            )
+            .await;
+    }
+    // Run 6 micro-drip 404 attempts + 1 open victim intent to be parked.
+    for idx in 1..=7 {
+        drip_store
+            .upsert_intent(
+                ActorRole::Strategist,
+                "strat-1",
+                Intent {
+                    id: format!("int-drip-{idx}"),
+                    title: format!("Micro-drip crawl {idx}"),
+                    description: "Probe unreferenced routes".into(),
+                    kind: IntentKind::Explore,
+                    target: Some(origin.clone()),
+                    priority: 50,
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+    for idx in 1..=6 {
+        let intent_id = format!("int-drip-{idx}");
+        let rev = drip_store.current_revision();
+        let claimed_st = drip_store
+            .claim_intent(rev, &intent_id, "worker-1", 60_000)
+            .unwrap();
+        assert_eq!(claimed_st.intents[&intent_id].status, IntentStatus::Claimed);
+        let ctx = ToolContext {
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            active_intent_id: Some(intent_id.clone()),
+        };
+        for path in [
+            "/warm-404-a".to_string(),
+            "/warm-404-b".to_string(),
+            format!("/drip-unique-{idx}"),
+        ] {
+            let _ = drip_exec
+                .execute(
+                    &ctx,
+                    "http_request",
+                    json!({ "method": "GET", "url": format!("{origin}{path}") }),
+                )
+                .await;
+        }
+        let mut done_i = drip_store.read_arc().unwrap().intents[&intent_id].clone();
+        done_i.status = IntentStatus::Completed;
+        done_i.claimed_by = None;
+        done_i.lease_expires_at_ms = None;
+        drip_store
+            .upsert_intent(ActorRole::Worker, "worker-1", done_i)
+            .unwrap();
+        if idx == 5 {
+            assert_eq!(
+                crate::stall_guard::pre_trip_stall_streak(&drip_broker),
+                Some(5),
+                "At 5 consecutive low-value 404 drip attempts, pre_trip_stall_streak must surface Some(5) for E5-Meta!"
+            );
+        }
+    }
+    let mut guard_cache = crate::stall_guard::GuardCache::default();
+    let verdict = crate::stall_guard::guard_before_claim(&drip_broker, &mut guard_cache);
+    assert_eq!(
+        verdict,
+        crate::stall_guard::GuardAction::Tripped,
+        "6 consecutive 1-endpoint-404 drip attempts with zero security progress must trip StallGuard!"
+    );
+    assert!(crate::stall_guard::is_guard_parked(
+        &drip_store.read_arc().unwrap().intents["int-drip-7"]
+    ));
+    assert_eq!(
+        drip_store.overview().unwrap().execution_phase,
+        CaseExecutionPhase::Stalled
+    );
+
+    // =========================================================================
+    // 4. End-to-End `MissionEngine` `E8:coverage_sweep` -> `E8:completed` gate
+    // =========================================================================
+    let e8_dir = temp.path().join("case-105-e8");
+    let e8_store = CaseStore::new(&e8_dir);
+    e8_store
+        .open_case(
+            "case-105-e8",
+            "Verify E8 coverage sweep of unprobed DELETE endpoint and automatic Case completion banner",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (e8_tx, _) = broadcast::channel(128);
+    let e8_broker = RuntimeBroker::new(e8_store.clone(), ApprovalHub::new(), e8_tx).unwrap();
+
+    struct E8CoverageProvider {
+        origin: String,
+        seed_turns: AtomicUsize,
+        sweep_turns: AtomicUsize,
+        saw_sweep_intent: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for E8CoverageProvider {
+        fn provider_name(&self) -> &str {
+            "mock-105-e8"
+        }
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            // Strategist (`E5:metacognitive_pivot`): finish cleanly without spawning duplicate intents.
+            if !req.system.contains("Veteran Specialist") {
+                return Ok(LlmResponse {
+                    text: "Surface clean; deferring final verification to completion gate.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            let first_user = req
+                .messages
+                .first()
+                .and_then(|m| match m {
+                    LlmMessage::User { content } => Some(content.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            let is_sweep = first_user.contains("int-completion-sweep-1")
+                || first_user.contains("Final coverage-gate verification sweep");
+            if !is_sweep {
+                let step = self.seed_turns.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "seed-probe".into(),
+                            name: "web_surface_probe".into(),
+                            arguments: json!({ "origin": self.origin }),
+                        }],
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                if step == 1 {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "seed-done".into(),
+                            name: "complete_intent".into(),
+                            arguments: json!({
+                                "outcome": "completed",
+                                "summary": "Harvested SPA JS routes; initial recon done"
+                            }),
+                        }],
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: "Initial seed done.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+
+            self.saw_sweep_intent.store(true, Ordering::SeqCst);
+            let step = self.sweep_turns.fetch_add(1, Ordering::SeqCst);
+            if step == 0 {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "sweep-patch".into(),
+                        name: "http_request".into(),
+                        arguments: json!({
+                            "method": "PATCH",
+                            "url": format!("{}/api/v1/webhooks", self.origin),
+                            "body": r#"{"enabled":false}"#
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if step == 1 {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "sweep-done".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "outcome": "completed",
+                            "summary": "Verified PATCH /api/v1/webhooks enforces 403 Forbidden"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            Ok(LlmResponse {
+                text: "Coverage sweep settled.".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let e8_prov = Arc::new(E8CoverageProvider {
+        origin: origin.clone(),
+        seed_turns: AtomicUsize::new(0),
+        sweep_turns: AtomicUsize::new(0),
+        saw_sweep_intent: AtomicBool::new(false),
+    });
+    let mut cfg = MissionConfig::with_single_provider(
+        Arc::clone(&e8_prov) as Arc<dyn LlmProvider>,
+        "mock-105-model",
+    );
+    cfg.enable_swarm = true;
+    cfg.enable_strategist = true;
+    cfg.max_worker_turns_per_intent = 8;
+
+    let handle = MissionEngine::start(e8_broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+    let settled = wait_until(Duration::from_secs(15), || {
+        e8_store.read_arc().is_ok_and(|s| {
+            s.notes.contains_key(COMPLETION_GATE_SETTLED_NOTE_ID)
+                && s.completion_audit().phase == CaseExecutionPhase::Completed
+        })
+    })
+    .await;
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+    tgt_srv.abort();
+
+    assert!(
+        settled,
+        "MissionEngine did not reach E8 Completed gate! overview={:?}",
+        e8_store.overview()
+    );
+    assert!(
+        e8_prov.saw_sweep_intent.load(Ordering::SeqCst),
+        "E8 must seed `int-completion-sweep-1` when `PATCH /api/v1/webhooks` was discovered in JS but never probed on-wire!"
+    );
+    let final_st = e8_store.read_arc().unwrap();
+    let sweep_intent = final_st
+        .intents
+        .get("int-completion-sweep-1")
+        .expect("int-completion-sweep-1 must exist in ledger");
+    assert_eq!(sweep_intent.status, IntentStatus::Completed);
+    assert_eq!(sweep_intent.escalation_tier, 2);
+    assert!(
+        final_st
+            .chat_messages
+            .iter()
+            .any(|m| m.content.contains("案件自动完测结案审计")),
+        "E8:completed must emit the Chinese Case completion audit banner in chat_messages!"
+    );
+    let final_ov = e8_store.overview().unwrap();
+    assert_eq!(final_ov.execution_phase, CaseExecutionPhase::Completed);
+    assert!(final_ov.completion_audit.is_coverage_satisfied);
+}

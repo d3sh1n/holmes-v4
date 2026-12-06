@@ -2930,7 +2930,10 @@ pub async fn run_one(
                 i.status == IntentStatus::Claimed
                     || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
             })
-            && last_change.elapsed() >= Duration::from_secs(20);
+            && (last_change.elapsed() >= Duration::from_secs(20)
+                || (state.completion_audit().phase
+                    == holmes_kernel::CaseExecutionPhase::Completed
+                    && last_change.elapsed() >= Duration::from_secs(3)));
         let proposed_at = finding_proposed_at_ms(&store, run_t0_ms);
         let probe = score_run(&ScoreInput {
             arm: &arm.slug(),

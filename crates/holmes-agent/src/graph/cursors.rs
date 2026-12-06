@@ -45,6 +45,8 @@ pub struct GraphCursors {
     pub pivot_triggered_by_stall_streak: bool,
     pub last_metacognitive_pivot_rev: u64,
     pub pivot_spawned_intent_ids: BTreeSet<String>,
+    pub completion_sweep_runs: u8,
+    pub completion_announced_in_cycle: bool,
 }
 
 fn read_private_file_to_string(path: &Path) -> Option<String> {

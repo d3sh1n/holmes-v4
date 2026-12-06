@@ -12,15 +12,18 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::cognition::{
-    CognitionNote, DeadEnd, Gap, GapStatus, Goal, Hypothesis, HypothesisStatus,
+    CognitionNote, DeadEnd, Gap, GapStatus, Goal, GoalStatus, Hypothesis, HypothesisStatus,
     ImplementationAssumption, Intent, IntentStatus, Invariant, NoteKind, Primitive, ProductModel,
     StaleReference,
 };
 use crate::events::{Event, LedgerEntry};
 use crate::model::{
     ActorRole, ApprovalStatus, CaseOperationalState, CrystallizedTool, DiscoveredAsset,
-    EndpointCoverageNode, FindingStatus, SandboxMode, TargetSpec, host_matches_domain_rule,
+    EndpointCoverageNode, EndpointMethodCoverage, EndpointSignal, FindingStatus,
+    RiskCoverageOutcome, SandboxMode, TargetSpec, endpoint_path_template, host_matches_domain_rule,
+    is_static_asset_path, is_synthetic_role, normalize_web_origin_url,
 };
+pub use crate::model::{COMPLETION_GATE_SETTLED_NOTE_ID, CaseExecutionPhase};
 use crate::state::CaseState;
 
 const MAX_EVENT_QUERY_LIMIT: usize = 500;
@@ -729,6 +732,26 @@ pub(crate) fn run_event_query(
     }
 }
 
+/// Deterministic zero-token Case completion & coverage gate audit (`#105`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CaseCompletionAudit {
+    pub phase: CaseExecutionPhase,
+    pub settled_intents_count: usize,
+    pub active_or_claimed_intents: usize,
+    pub parked_intents_count: usize,
+    pub guard_parked_intents_count: usize,
+    pub unclosed_goals_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprobed_write_endpoints: Vec<String>,
+    pub unprobed_read_endpoints_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single_role_auth_gaps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_risk_follow_ups: Vec<String>,
+    pub pending_verifications_count: usize,
+    pub is_coverage_satisfied: bool,
+}
+
 /// Single-call summary for multi-Case Web dashboards, tables, and live SSE pulses.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CaseOverview {
@@ -741,6 +764,10 @@ pub struct CaseOverview {
     pub revision: u64,
     pub head_hash: String,
     pub operational_state: CaseOperationalState,
+    #[serde(default)]
+    pub execution_phase: CaseExecutionPhase,
+    #[serde(default)]
+    pub completion_audit: CaseCompletionAudit,
     pub sandbox: SandboxMode,
     pub target_keys: Vec<String>,
     #[serde(default)]
@@ -792,6 +819,8 @@ pub(crate) fn build_case_overview(
         .values()
         .filter(|g| g.status == GapStatus::Open)
         .count();
+    let completion_audit = state.completion_audit();
+    let execution_phase = completion_audit.phase;
     CaseOverview {
         case_id: state.case_id.clone(),
         program_id: state.program_id.clone(),
@@ -800,6 +829,8 @@ pub(crate) fn build_case_overview(
         revision: state.revision,
         head_hash: state.head_hash.clone(),
         operational_state: state.operational_state,
+        execution_phase,
+        completion_audit,
         sandbox: state.policy.sandbox.clone(),
         target_keys: state.targets.keys().cloned().collect(),
         target_labels: state
@@ -2085,6 +2116,458 @@ impl CaseState {
 
         lines.join("\n")
     }
+
+    fn eligible_endpoint_origin<'a>(&self, node: &'a EndpointCoverageNode) -> Option<&'a str> {
+        if self.matches_focus_targets(&node.origin) {
+            return self
+                .policy
+                .denied_by(&node.origin, &node.path_template)
+                .is_none()
+                .then_some(node.origin.as_str());
+        }
+        node.origins.iter().map(String::as_str).find(|orig| {
+            self.matches_focus_targets(orig)
+                && self.policy.denied_by(orig, &node.path_template).is_none()
+        })
+    }
+
+    fn surface_has_settled_idor_bac(
+        &self,
+        node: &EndpointCoverageNode,
+        origin: &str,
+        method: &str,
+    ) -> bool {
+        let path_template = &node.path_template;
+        let full_endpoint = format!("{origin}{path_template}");
+        let method_full = format!("{method} {full_endpoint}");
+        let method_path = format!("{method} {path_template}");
+
+        for entry in self.risk_coverage.values() {
+            if !matches!(
+                entry.outcome,
+                RiskCoverageOutcome::Reported
+                    | RiskCoverageOutcome::RuledOut
+                    | RiskCoverageOutcome::NoIssueObserved
+            ) {
+                continue;
+            }
+            let area_lc = entry
+                .risk_area
+                .trim()
+                .to_ascii_lowercase()
+                .replace('-', "_");
+            if !matches!(
+                area_lc.as_str(),
+                "idor_bac" | "idor" | "bola" | "bac" | "broken_access_control"
+            ) {
+                continue;
+            }
+            let sk = entry.surface_key.trim();
+            if sk.eq_ignore_ascii_case(&full_endpoint)
+                || sk.eq_ignore_ascii_case(&method_full)
+                || sk.eq_ignore_ascii_case(path_template)
+                || sk.eq_ignore_ascii_case(&method_path)
+            {
+                return true;
+            }
+            let (sk_method, sk_url) = match sk.split_once(' ') {
+                Some((m, rest))
+                    if rest.trim_start().starts_with("http://")
+                        || rest.trim_start().starts_with("https://") =>
+                {
+                    (Some(m.trim()), rest.trim())
+                }
+                _ => (None, sk),
+            };
+            if sk_method.is_some_and(|m| !m.eq_ignore_ascii_case(method)) {
+                continue;
+            }
+            if (sk_url.starts_with("http://") || sk_url.starts_with("https://"))
+                && let Ok(parsed) = Url::parse(sk_url)
+                && let Some(norm_orig) = normalize_web_origin_url(sk_url)
+            {
+                let origin_matches = norm_orig.eq_ignore_ascii_case(origin)
+                    || node
+                        .origins
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(&norm_orig));
+                if origin_matches && endpoint_path_template(parsed.path()) == *path_template {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_write_method_auto_permitted(
+        &self,
+        method_upper: &str,
+        origin: &str,
+        path_template: &str,
+    ) -> bool {
+        if self.policy.ignore_risk_approvals {
+            return true;
+        }
+        let class = if method_upper == "DELETE" {
+            crate::model::RiskActionClass::ExploitDelivery
+        } else {
+            crate::model::RiskActionClass::NetworkWrite
+        };
+        if self.policy.risk_rules.get(&class) == Some(&crate::model::RiskTier::Auto) {
+            return true;
+        }
+        let candidate = format!("{method_upper} {origin}{path_template}");
+        self.policy.approved_patterns.iter().any(|pat| {
+            if let Some(prefix) = pat.trim().strip_suffix('*') {
+                candidate.starts_with(prefix)
+            } else {
+                candidate.eq_ignore_ascii_case(pat.trim())
+            }
+        })
+    }
+
+    fn is_risk_surface_eligible(&self, surface_key: &str) -> bool {
+        let sk = surface_key.trim();
+        let url_part = match sk.split_once(' ') {
+            Some((_, rest))
+                if rest.trim_start().starts_with("http://")
+                    || rest.trim_start().starts_with("https://") =>
+            {
+                Some(rest.trim())
+            }
+            _ if sk.starts_with("http://") || sk.starts_with("https://") => Some(sk),
+            _ => None,
+        };
+        if let Some(u_str) = url_part
+            && let Ok(parsed) = Url::parse(u_str)
+        {
+            let orig = parsed.origin().ascii_serialization();
+            return self.matches_focus_targets(&orig)
+                && self.policy.denied_by(&orig, parsed.path()).is_none();
+        }
+        if sk.starts_with('/') {
+            return self.policy.denied_by("", sk).is_none();
+        }
+        true
+    }
+
+    /// Deterministic zero-token Case completion & coverage gate audit (`#105`).
+    pub fn completion_audit(&self) -> CaseCompletionAudit {
+        let mut settled_intents_count = 0usize;
+        let mut active_or_claimed_intents = 0usize;
+        let mut dag_blocked_open = 0usize;
+        let mut guard_parked_intents_count = 0usize;
+        let mut regular_parked_count = 0usize;
+        let mut max_intent_updated_rev = 0u64;
+
+        for intent in self.intents.values() {
+            max_intent_updated_rev = max_intent_updated_rev.max(intent.updated_at_revision);
+            match intent.status {
+                IntentStatus::Completed | IntentStatus::Exhausted => {
+                    settled_intents_count += 1;
+                }
+                IntentStatus::Claimed => {
+                    active_or_claimed_intents += 1;
+                }
+                IntentStatus::Open => {
+                    if !self.is_intent_out_of_focus(intent) {
+                        if self.is_intent_dag_ready(intent) {
+                            active_or_claimed_intents += 1;
+                        } else {
+                            dag_blocked_open += 1;
+                        }
+                    }
+                }
+                IntentStatus::Parked => {
+                    if intent.parked_by_guard {
+                        guard_parked_intents_count += 1;
+                    } else {
+                        regular_parked_count += 1;
+                    }
+                }
+                IntentStatus::Pruned | IntentStatus::Merged => {}
+            }
+        }
+        let parked_intents_count = regular_parked_count + dag_blocked_open;
+
+        let unclosed_goals_count = self
+            .goals
+            .values()
+            .filter(|g| matches!(g.status, GoalStatus::Open | GoalStatus::InProgress))
+            .count();
+
+        let pending_verifications_count: usize = self
+            .findings
+            .values()
+            .filter(|f| f.status != FindingStatus::Rejected)
+            .map(|f| {
+                usize::from(f.needs_verification_for_current_spec().is_some())
+                    + f.instances_needing_verification().len()
+            })
+            .sum();
+
+        let effective_nodes = self.effective_endpoint_nodes(None);
+        let verified_auth_prims = self
+            .primitives
+            .values()
+            .filter(|p| !p.invalidated && p.verified && p.kind.eq_ignore_ascii_case("auth_session"))
+            .count();
+        let mut live_2xx_auth_roles: BTreeSet<String> = BTreeSet::new();
+        if verified_auth_prims < 2 {
+            for node in &effective_nodes {
+                if self.eligible_endpoint_origin(node).is_none() {
+                    continue;
+                }
+                for (method, cov) in &node.methods {
+                    if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                        continue;
+                    }
+                    for vc in cov.vectors.values() {
+                        for (role, outcome) in &vc.roles {
+                            if is_authenticated_role(role)
+                                && outcome.on_wire
+                                && outcome.signal != EndpointSignal::Soft404
+                                && outcome.status.is_some_and(|s| (200..300).contains(&s))
+                            {
+                                live_2xx_auth_roles.insert(role.trim().to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let has_multi_role_capability = verified_auth_prims >= 2 || live_2xx_auth_roles.len() >= 2;
+
+        let mut unprobed_write_endpoints = Vec::new();
+        let mut unprobed_read_endpoints_count = 0usize;
+        let mut single_role_auth_gaps = Vec::new();
+
+        for node in &effective_nodes {
+            let Some(origin) = self.eligible_endpoint_origin(node) else {
+                continue;
+            };
+
+            let mut had_unprobed_write = false;
+            for method in node.methods.keys() {
+                let m_up = method.trim().to_ascii_uppercase();
+                if matches!(m_up.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+                    && self.is_write_method_auto_permitted(&m_up, origin, &node.path_template)
+                    && !method_probed_on_wire(node, method)
+                {
+                    had_unprobed_write = true;
+                    let formatted = format!("{m_up} {origin}{}", node.path_template);
+                    if unprobed_write_endpoints.len() < 12
+                        && !unprobed_write_endpoints.contains(&formatted)
+                    {
+                        unprobed_write_endpoints.push(formatted);
+                    }
+                }
+            }
+
+            if !had_unprobed_write && node.unprobed() {
+                unprobed_read_endpoints_count += 1;
+            }
+
+            if has_multi_role_capability && single_role_auth_gaps.len() < 8 {
+                for (method, cov) in &node.methods {
+                    if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                        continue;
+                    }
+                    let m_up = method.trim().to_ascii_uppercase();
+                    if !looks_like_api_or_data_route(&node.path_template, &m_up, cov) {
+                        continue;
+                    }
+                    let mut auth_2xx_roles: BTreeSet<&str> = BTreeSet::new();
+                    let mut auth_tried_roles: BTreeSet<&str> = BTreeSet::new();
+                    for vc in cov.vectors.values() {
+                        for (role, outcome) in &vc.roles {
+                            if !is_authenticated_role(role) || !outcome.on_wire {
+                                continue;
+                            }
+                            if !matches!(
+                                outcome.signal,
+                                EndpointSignal::Denied
+                                    | EndpointSignal::NeedsApproval
+                                    | EndpointSignal::TransportError
+                                    | EndpointSignal::Discovered
+                            ) {
+                                auth_tried_roles.insert(role.as_str());
+                                if outcome.signal != EndpointSignal::Soft404
+                                    && outcome.status.is_some_and(|s| (200..300).contains(&s))
+                                {
+                                    auth_2xx_roles.insert(role.as_str());
+                                }
+                            }
+                        }
+                    }
+                    if auth_2xx_roles.len() == 1
+                        && auth_tried_roles.len() == 1
+                        && !self.surface_has_settled_idor_bac(node, origin, &m_up)
+                    {
+                        let formatted = format!("{m_up} {origin}{}", node.path_template);
+                        if single_role_auth_gaps.len() < 8
+                            && !single_role_auth_gaps.contains(&formatted)
+                        {
+                            single_role_auth_gaps.push(formatted);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut open_risk_follow_ups = Vec::new();
+        for entry in self.risk_coverage.values() {
+            if entry.outcome == RiskCoverageOutcome::NeedsFollowUp
+                && self.is_risk_surface_eligible(&entry.surface_key)
+            {
+                let formatted = format!("{}#{}", entry.surface_key.trim(), entry.risk_area.trim());
+                if open_risk_follow_ups.len() < 8 && !open_risk_follow_ups.contains(&formatted) {
+                    open_risk_follow_ups.push(formatted);
+                }
+            }
+        }
+
+        let is_coverage_satisfied = settled_intents_count > 0
+            && active_or_claimed_intents == 0
+            && parked_intents_count == 0
+            && guard_parked_intents_count == 0
+            && unprobed_write_endpoints.is_empty()
+            && single_role_auth_gaps.is_empty()
+            && open_risk_follow_ups.is_empty();
+
+        let phase = match self.operational_state {
+            CaseOperationalState::Stopped => CaseExecutionPhase::Stopped,
+            CaseOperationalState::Paused => CaseExecutionPhase::Paused,
+            CaseOperationalState::Active => {
+                if guard_parked_intents_count > 0 {
+                    CaseExecutionPhase::Stalled
+                } else if active_or_claimed_intents > 0 {
+                    CaseExecutionPhase::Active
+                } else if parked_intents_count > 0 || self.pending_approvals_count() > 0 {
+                    CaseExecutionPhase::BlockedOnPrerequisites
+                } else if settled_intents_count > 0
+                    && (is_coverage_satisfied
+                        || self
+                            .notes
+                            .get(COMPLETION_GATE_SETTLED_NOTE_ID)
+                            .is_some_and(|n| n.recorded_at_revision >= max_intent_updated_rev))
+                {
+                    CaseExecutionPhase::Completed
+                } else if settled_intents_count == 0
+                    && self.gaps.values().any(|g| g.status == GapStatus::Open)
+                {
+                    CaseExecutionPhase::BlockedOnPrerequisites
+                } else {
+                    CaseExecutionPhase::Active
+                }
+            }
+        };
+
+        CaseCompletionAudit {
+            phase,
+            settled_intents_count,
+            active_or_claimed_intents,
+            parked_intents_count,
+            guard_parked_intents_count,
+            unclosed_goals_count,
+            unprobed_write_endpoints,
+            unprobed_read_endpoints_count,
+            single_role_auth_gaps,
+            open_risk_follow_ups,
+            pending_verifications_count,
+            is_coverage_satisfied,
+        }
+    }
+}
+
+fn method_probed_on_wire(node: &EndpointCoverageNode, method: &str) -> bool {
+    if method == EndpointCoverageNode::DISCOVERED_METHOD {
+        return false;
+    }
+    node.methods.iter().any(|(m, cov)| {
+        m.eq_ignore_ascii_case(method)
+            && cov.vectors.values().any(|vc| {
+                vc.roles.values().any(|outcome| {
+                    outcome.on_wire
+                        && !matches!(
+                            outcome.signal,
+                            EndpointSignal::Denied
+                                | EndpointSignal::NeedsApproval
+                                | EndpointSignal::Discovered
+                        )
+                })
+            })
+    })
+}
+
+fn is_authenticated_role(role: &str) -> bool {
+    let lc = role.trim().to_ascii_lowercase();
+    !lc.is_empty()
+        && !is_synthetic_role(&lc)
+        && !matches!(
+            lc.as_str(),
+            "anon" | "anonymous" | "unauth" | "unauthenticated"
+        )
+}
+
+fn looks_like_api_or_data_route(
+    path_template: &str,
+    method: &str,
+    cov: &EndpointMethodCoverage,
+) -> bool {
+    if is_static_asset_path(path_template) {
+        return false;
+    }
+    let lc = path_template.to_ascii_lowercase();
+    if lc.starts_with("/.well-known/")
+        || lc.ends_with("/openapi.json")
+        || lc.ends_with("/swagger.json")
+        || lc == "/robots.txt"
+        || lc == "/favicon.ico"
+    {
+        return false;
+    }
+    let has_id_slot = path_template.contains("{id}")
+        || path_template.contains("{uuid}")
+        || path_template.contains("/{");
+    if !has_id_slot {
+        let last_seg = lc.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        if matches!(
+            last_seg,
+            "login" | "logout" | "signin" | "signout" | "health" | "healthz" | "readyz" | "ping"
+        ) {
+            return false;
+        }
+    }
+    has_id_slot
+        || cov.vectors.keys().any(|v| !v.is_empty())
+        || matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+        || lc == "/api"
+        || lc.starts_with("/api/")
+        || lc.contains("/api/")
+        || lc == "/graphql"
+        || lc.starts_with("/graphql/")
+        || lc.ends_with("/graphql")
+        || lc.starts_with("/rest/")
+        || lc.contains("/rest/")
+        || lc.starts_with("/rpc/")
+        || lc.contains("/rpc/")
+        || lc.starts_with("/trpc/")
+        || lc.contains("/trpc/")
+        || lc.starts_with("/odata/")
+        || lc.contains("/odata/")
+        || lc == "/admin"
+        || lc.starts_with("/admin/")
+        || lc.contains("/admin/")
+        || lc == "/internal"
+        || lc.starts_with("/internal/")
+        || lc.contains("/internal/")
+        || lc.ends_with(".json")
+        || lc.ends_with(".xml")
+        || lc.split('/').any(|seg| {
+            seg.strip_prefix('v')
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// Filter parameters for `CaseState::endpoint_coverage_view`.

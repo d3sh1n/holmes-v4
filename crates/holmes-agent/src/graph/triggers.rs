@@ -1,4 +1,4 @@
-//! Pure declarative `E0..E7` edge trigger predicates for `GraphReactor` (`#101` Slice 3 & Slice 6).
+//! Pure declarative `E0..E8` edge trigger predicates for `GraphReactor` (`#101` Slice 3 & Slice 6, `#105`).
 //!
 //! Zero LLM calls, zero I/O, deterministic functions over `&CaseState`, `&TopologyInflight`,
 //! and `&GraphCursors`.
@@ -71,6 +71,19 @@ pub enum StrategistDecision {
     IdleAdvanceRev(u64),
     WaitCooldown(Duration),
     FireNow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompletionGateDecision {
+    /// Coverage audit found concrete unprobed write planes, multi-role auth diff gaps, or
+    /// `needs_follow_up` 2D risk cells before allowing the Case to settle.
+    SeedCoverageSweep {
+        target: Option<String>,
+        title: String,
+        description: String,
+    },
+    /// All active work, verifications, and coverage sweeps have settled; mark Case completed.
+    MarkCompleted { summary_banner: String },
 }
 
 /// Pure gating helper for Strategist queue backpressure & StallGuard quiescence (`#91` Item 7).
@@ -786,4 +799,177 @@ pub fn evaluate_e7_estate_delta_project(
     }
     let prog_id = state.program_id.as_ref().filter(|s| !s.trim().is_empty())?;
     (state.revision > cursors.last_estate_projected_rev).then(|| (prog_id.clone(), state.revision))
+}
+
+fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+fn extract_first_audit_origin(entry: &str) -> Option<String> {
+    if let Some(orig) = holmes_kernel::extract_target_web_origins(entry)
+        .into_iter()
+        .next()
+    {
+        return Some(orig);
+    }
+    for tok in entry.split([' ', '\t', ',', ';', '|', '(', ')', '[', ']', '`', '\'', '"']) {
+        let cleaned = tok.trim();
+        if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
+            && let Some(orig) = holmes_kernel::normalize_web_origin_url(cleaned)
+        {
+            return Some(orig);
+        }
+    }
+    None
+}
+
+/// `E8 (CompletionGate)`: pure coverage-backed completion gate evaluated once all active actors,
+/// verifications, approvals, and wakeup timers have settled (`#105`).
+pub fn evaluate_e8_completion_gate(
+    state: &CaseState,
+    enable_strategist: bool,
+    endpoint_or_risk_ledger_enabled: bool,
+    inflight: &TopologyInflight,
+    cursors: &GraphCursors,
+    has_pending_wakeup_timer: bool,
+) -> Option<CompletionGateDecision> {
+    if !enable_strategist
+        || state.operational_state != CaseOperationalState::Active
+        || !inflight.all_idle()
+        || inflight.estate_busy
+        || has_pending_wakeup_timer
+    {
+        return None;
+    }
+
+    let audit = state.completion_audit();
+    if audit.settled_intents_count == 0
+        || audit.active_or_claimed_intents != 0
+        || audit.parked_intents_count != 0
+        || audit.guard_parked_intents_count != 0
+        || audit.pending_verifications_count != 0
+        || state.pending_approvals_count() != 0
+        || !evaluate_e3_pending_verification(state, true, inflight, cursors).is_empty()
+    {
+        return None;
+    }
+
+    if !audit.is_coverage_satisfied
+        && endpoint_or_risk_ledger_enabled
+        && cursors.completion_sweep_runs == 0
+    {
+        let target = audit
+            .unprobed_write_endpoints
+            .iter()
+            .chain(audit.single_role_auth_gaps.iter())
+            .chain(audit.open_risk_follow_ups.iter())
+            .find_map(|s| extract_first_audit_origin(s))
+            .filter(|orig| state.focus_targets.is_empty() || state.matches_focus_targets(orig))
+            .or_else(|| state.focus_targets.first().cloned())
+            .or_else(|| state.targets.keys().next().cloned());
+
+        let mut facts_parts = Vec::new();
+        if !audit.unprobed_write_endpoints.is_empty() {
+            let items: Vec<String> = audit
+                .unprobed_write_endpoints
+                .iter()
+                .take(6)
+                .map(|s| clip_utf8_bytes(s, 96))
+                .collect();
+            facts_parts.push(format!(
+                "unprobed_write({}): [{}]",
+                audit.unprobed_write_endpoints.len(),
+                items.join(", ")
+            ));
+        }
+        if !audit.single_role_auth_gaps.is_empty() {
+            let items: Vec<String> = audit
+                .single_role_auth_gaps
+                .iter()
+                .take(4)
+                .map(|s| clip_utf8_bytes(s, 96))
+                .collect();
+            facts_parts.push(format!(
+                "single_role_auth_gaps({}): [{}]",
+                audit.single_role_auth_gaps.len(),
+                items.join(", ")
+            ));
+        }
+        if !audit.open_risk_follow_ups.is_empty() {
+            let items: Vec<String> = audit
+                .open_risk_follow_ups
+                .iter()
+                .take(4)
+                .map(|s| clip_utf8_bytes(s, 96))
+                .collect();
+            facts_parts.push(format!(
+                "open_risk_follow_ups({}): [{}]",
+                audit.open_risk_follow_ups.len(),
+                items.join(", ")
+            ));
+        }
+        let raw_facts = if facts_parts.is_empty() {
+            format!(
+                "Coverage gate gaps remain (endpoints={}, unprobed_read={}, risk_cells={}); inspect RECON_STATE.md & auth_profiles.json",
+                state.endpoints.len(),
+                audit.unprobed_read_endpoints_count,
+                state.risk_coverage.len(),
+            )
+        } else {
+            format!(
+                "{}; inspect RECON_STATE.md & auth_profiles.json",
+                facts_parts.join("; ")
+            )
+        };
+        let facts_clipped = clip_utf8_bytes(&raw_facts, 400);
+        let scope_label = target
+            .as_deref()
+            .map(|t| clip_utf8_bytes(t, 64))
+            .unwrap_or_else(|| "in-scope targets".into());
+        let raw_desc = format!(
+            "[Known Facts & Tool/Session] {facts_clipped}. | \
+             [Single Mandate] Exercise remaining discovered write endpoints (within non-destructive read/validation bounds), run cross-role `auth_diff_probe` on single-role authenticated routes, and resolve `needs_follow_up` risk cells (`record_risk_coverage`). | \
+             [Scope] {scope_label}. | \
+             [Deliverable] Propose reproducible flaws via `propose_finding`, close risk cells via `record_risk_coverage`, and update `RECON_STATE.md`."
+        );
+        let description = clip_utf8_bytes(&raw_desc, 900);
+        return Some(CompletionGateDecision::SeedCoverageSweep {
+            target,
+            title: "Final coverage-gate verification sweep".into(),
+            description,
+        });
+    }
+
+    if !cursors.completion_announced_in_cycle {
+        let active_findings_count = state
+            .findings
+            .values()
+            .filter(|f| f.status != FindingStatus::Rejected)
+            .count();
+        let verified_findings_count = state
+            .findings
+            .values()
+            .filter(|f| matches!(f.status, FindingStatus::Verified | FindingStatus::Signed))
+            .count();
+        let summary_banner = format!(
+            "✅ **[案件自动完测结案审计]** 所有活跃任务与独立复现已收敛结案：已收敛意图 `{}` 项 | 已追踪端点 `{}` 处 | 风险覆盖矩阵 `{}` 格 | 有效漏洞 `{}` 个（已验证/签发 `{}` 个）| 未闭环目标 `{}` 项。",
+            audit.settled_intents_count,
+            state.endpoints.len(),
+            state.risk_coverage.len(),
+            active_findings_count,
+            verified_findings_count,
+            audit.unclosed_goals_count,
+        );
+        return Some(CompletionGateDecision::MarkCompleted { summary_banner });
+    }
+
+    None
 }

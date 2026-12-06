@@ -26,12 +26,12 @@ use super::nodes::{
     run_tier0_seed, try_claim_curator_job,
 };
 use super::triggers::{
-    LeadWakeupDecision, StrategistDecision, TopologyInflight, evaluate_e0_origin_baseline_seed,
-    evaluate_e1_lead_checkpoint_wakeup, evaluate_e2_worker_intent_claim,
-    evaluate_e3_pending_verification, evaluate_e4_urgent_micro_curator,
-    evaluate_e5_strategist_schedule, evaluate_e6_drain_auto_curator,
-    evaluate_e7_estate_delta_project, is_information_scarcity_pivot_ready,
-    max_case_finding_or_instance_rev,
+    CompletionGateDecision, LeadWakeupDecision, StrategistDecision, TopologyInflight,
+    evaluate_e0_origin_baseline_seed, evaluate_e1_lead_checkpoint_wakeup,
+    evaluate_e2_worker_intent_claim, evaluate_e3_pending_verification,
+    evaluate_e4_urgent_micro_curator, evaluate_e5_strategist_schedule,
+    evaluate_e6_drain_auto_curator, evaluate_e7_estate_delta_project, evaluate_e8_completion_gate,
+    is_information_scarcity_pivot_ready, max_case_finding_or_instance_rev,
 };
 use crate::Result;
 use crate::context::{StickyBranchState, operator_chat_cursor, strategist_cognitive_signature};
@@ -145,6 +145,7 @@ pub struct GraphReactor {
     strategist_cooldown_timer: Option<tokio::time::Instant>,
     strategist_error_backoff_until: Option<tokio::time::Instant>,
     pivot_pre_open_intents: Option<BTreeSet<String>>,
+    last_completion_gate_op_cursor: usize,
     last_estate_dispatched_rev: u64,
     cached_recon_len: Option<(u64, usize)>,
     cursors_dirty: bool,
@@ -319,6 +320,7 @@ impl GraphReactor {
         let recon_len = Self::stat_recon_len(&init.broker);
         let init_rev = init_state.revision;
         let cursors = load_or_init_graph_cursors(&logs_dir, &init_state, recon_len);
+        let init_completion_op_cursor = cursors.strategist_seen_op_msgs;
         if let Ok(mut g) = init.auto_repair_counts.lock() {
             *g = cursors.auto_repair_counts.clone();
         }
@@ -370,6 +372,7 @@ impl GraphReactor {
             strategist_cooldown_timer: None,
             strategist_error_backoff_until: None,
             pivot_pre_open_intents: None,
+            last_completion_gate_op_cursor: init_completion_op_cursor,
             last_estate_dispatched_rev: 0,
             cached_recon_len: Some((init_rev, recon_len)),
             cursors_dirty: false,
@@ -651,6 +654,12 @@ impl GraphReactor {
         let cur_rev = self.broker.store().current_revision();
         match cmd {
             GraphCommand::SendChat(content) | GraphCommand::DispatchUnrecorded(content) => {
+                if let Ok(st) = self.broker.store().read_arc() {
+                    self.last_completion_gate_op_cursor = self
+                        .last_completion_gate_op_cursor
+                        .max(operator_chat_cursor(&st));
+                }
+                self.reset_completion_gate_cycle();
                 if content == RESUME_SIGNAL_TOKEN {
                     self.resume_pending.store(false, Ordering::SeqCst);
                 }
@@ -663,6 +672,12 @@ impl GraphReactor {
                 }
             }
             GraphCommand::NotifyResumed => {
+                if let Ok(st) = self.broker.store().read_arc() {
+                    self.last_completion_gate_op_cursor = self
+                        .last_completion_gate_op_cursor
+                        .max(operator_chat_cursor(&st));
+                }
+                self.reset_completion_gate_cycle();
                 self.resume_pending.store(false, Ordering::SeqCst);
                 if self.lead_session.is_some() {
                     self.dispatch_lead(
@@ -676,6 +691,12 @@ impl GraphReactor {
                 }
             }
             GraphCommand::Steer(steer) => {
+                if let Ok(st) = self.broker.store().read_arc() {
+                    self.last_completion_gate_op_cursor = self
+                        .last_completion_gate_op_cursor
+                        .max(operator_chat_cursor(&st));
+                }
+                self.reset_completion_gate_cycle();
                 if self.lead_session.is_some() {
                     self.lead_inflight.fetch_add(1, Ordering::SeqCst);
                     self.dispatch_lead(
@@ -735,6 +756,14 @@ impl GraphReactor {
             self.cursors.pivot_triggered_by_stall_streak = false;
             self.cursors.pivot_spawned_intent_ids.clear();
             self.flush_cursors_async();
+        }
+    }
+
+    fn reset_completion_gate_cycle(&mut self) {
+        if self.cursors.completion_sweep_runs != 0 || self.cursors.completion_announced_in_cycle {
+            self.cursors.completion_sweep_runs = 0;
+            self.cursors.completion_announced_in_cycle = false;
+            self.mark_cursors_dirty();
         }
     }
 
@@ -951,6 +980,8 @@ impl GraphReactor {
                     self.cursors.strategist_last_goal_rev = out.post_rev;
                     self.cursors.strategist_last_prim_count = out.post_prim_count;
                     self.cursors.strategist_seen_op_msgs = out.post_op_msgs;
+                    self.last_completion_gate_op_cursor =
+                        self.last_completion_gate_op_cursor.max(out.post_op_msgs);
                     self.cursors.strategist_cog_sig = out.post_cog_sig;
                     self.cursors.strategist_recon_len = out.post_recon_len;
                     self.last_strategist_run_at = Instant::now();
@@ -1039,8 +1070,13 @@ impl GraphReactor {
             }
         }
 
-        // Reset per-cycle Metacognitive Pivot budget on new Operator directive or post-pivot breakthrough
-        if operator_chat_cursor(&state) > self.cursors.strategist_seen_op_msgs {
+        // Reset per-cycle Metacognitive Pivot & Completion Gate budgets on new Operator directive or post-pivot breakthrough
+        let cur_op_msgs = operator_chat_cursor(&state);
+        if cur_op_msgs > self.last_completion_gate_op_cursor {
+            self.last_completion_gate_op_cursor = cur_op_msgs;
+            self.reset_completion_gate_cycle();
+        }
+        if cur_op_msgs > self.cursors.strategist_seen_op_msgs {
             self.reset_metacognitive_pivot_cycle();
         } else if self.cursors.metacognitive_pivot_used_in_cycle && !self.inflight.strategist_busy {
             let new_prim_or_finding = state
@@ -1083,7 +1119,12 @@ impl GraphReactor {
                 let Ok(mut cur_st) = self.broker.store().read_arc() else {
                     break;
                 };
-                if operator_chat_cursor(&cur_st) > self.cursors.strategist_seen_op_msgs {
+                let loop_op_msgs = operator_chat_cursor(&cur_st);
+                if loop_op_msgs > self.last_completion_gate_op_cursor {
+                    self.last_completion_gate_op_cursor = loop_op_msgs;
+                    self.reset_completion_gate_cycle();
+                }
+                if loop_op_msgs > self.cursors.strategist_seen_op_msgs {
                     self.reset_metacognitive_pivot_cycle();
                 }
                 let mut claim = evaluate_e2_worker_intent_claim(
@@ -1468,6 +1509,103 @@ impl GraphReactor {
                     "E6",
                     state.revision,
                 );
+            }
+        }
+
+        // E8: Coverage-backed Completion Gate (defers while E6 Curator is consolidating findings)
+        if !self.inflight.curator_busy {
+            let has_pending_wakeup_timer = self.lead_checkpoint_timer.is_some()
+                || self.strategist_cooldown_timer.is_some()
+                || self.strategist_error_backoff_until.is_some();
+            let endpoint_or_risk_ledger_enabled =
+                self.config.ablation.endpoint_ledger || self.config.ablation.risk_coverage_ledger;
+            if let Some(decision) = evaluate_e8_completion_gate(
+                &state,
+                self.config.enable_strategist,
+                endpoint_or_risk_ledger_enabled,
+                &self.inflight,
+                &self.cursors,
+                has_pending_wakeup_timer,
+            ) {
+                match decision {
+                    CompletionGateDecision::SeedCoverageSweep {
+                        target,
+                        title,
+                        description,
+                    } => {
+                        self.cursors.completion_sweep_runs =
+                            self.cursors.completion_sweep_runs.saturating_add(1);
+                        let mut sweep_idx = usize::from(self.cursors.completion_sweep_runs);
+                        while state
+                            .intents
+                            .contains_key(&format!("int-completion-sweep-{sweep_idx}"))
+                        {
+                            sweep_idx += 1;
+                        }
+                        self.emit_dispatch_trace(
+                            "E8:coverage_sweep",
+                            "completion_gate",
+                            state.revision,
+                        );
+                        let intent = holmes_kernel::Intent {
+                            id: format!("int-completion-sweep-{sweep_idx}"),
+                            title,
+                            description,
+                            kind: holmes_kernel::IntentKind::DeepDive,
+                            target,
+                            priority: 120,
+                            status: IntentStatus::Open,
+                            escalation_tier: 2,
+                            ..Default::default()
+                        };
+                        if let Ok(st) = self.broker.store().upsert_intent(
+                            holmes_kernel::ActorRole::Runtime,
+                            "completion-gate",
+                            intent,
+                        ) {
+                            let _ = self.broker.events().send(
+                                holmes_runtime::RuntimeEvent::CaseUpdated {
+                                    case_id: st.case_id.clone(),
+                                    revision: st.revision,
+                                },
+                            );
+                        }
+                        self.flush_cursors_async();
+                    }
+                    CompletionGateDecision::MarkCompleted { summary_banner } => {
+                        self.cursors.completion_announced_in_cycle = true;
+                        self.emit_dispatch_trace("E8:completed", "completion_gate", state.revision);
+                        let note = holmes_kernel::CognitionNote {
+                            id: holmes_kernel::COMPLETION_GATE_SETTLED_NOTE_ID.into(),
+                            kind: holmes_kernel::NoteKind::Strategy,
+                            target: None,
+                            content: "Coverage-backed completion gate satisfied; Case settled."
+                                .into(),
+                            artifact_hashes: Default::default(),
+                            calibrated_confirmed: None,
+                            recorded_at_revision: 0,
+                        };
+                        if let Ok(st) = self.broker.store().record_note(
+                            holmes_kernel::ActorRole::Runtime,
+                            "completion-gate",
+                            note,
+                        ) {
+                            let _ = self.broker.events().send(
+                                holmes_runtime::RuntimeEvent::CaseUpdated {
+                                    case_id: st.case_id.clone(),
+                                    revision: st.revision,
+                                },
+                            );
+                        }
+                        record_system_reply(&self.broker, summary_banner);
+                        if let Ok(post_st) = self.broker.store().read_arc() {
+                            self.cursors.strategist_last_rev = post_st.revision;
+                            self.cursors.strategist_cog_sig =
+                                strategist_cognitive_signature(&post_st);
+                        }
+                        self.flush_cursors_async();
+                    }
+                }
             }
         }
 
