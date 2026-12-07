@@ -1,0 +1,654 @@
+//! Comprehensive native research toolset + MCP tool dispatch for `holmes-agent`.
+//!
+//! Every side-effecting tool executes through `RuntimeBroker` so Scope, Risk
+//! Gate #1 approvals, and immutable BLAKE3 artifact capture are guaranteed
+//! automatically without forcing the LLM to fill ceremony forms.
+
+mod browser_auth;
+mod cognition;
+mod findings;
+mod network;
+mod policy_intel;
+mod schemas;
+mod web_surface;
+mod workspace_exec;
+
+pub use browser_auth::is_native_browser_tool;
+pub use cognition::{build_risk_coverage_summary_json, detect_semantic_duplicate_intent};
+pub use policy_intel::{enforce_hygiene_and_operator_bans_on_open_queue, sync_operator_ban_rules};
+
+pub(crate) use findings::{
+    auto_merge_duplicate_findings_in_ledger, build_compact_findings_batch_json,
+};
+pub(crate) use policy_intel::{
+    extract_operator_directives_and_bans, operator_ban_reason_for_intent,
+};
+#[cfg(test)]
+pub(crate) use web_surface::{discover_dynamic_frontend_chunks, extract_api_base_prefixes};
+
+use crate::mcp::McpRegistry;
+use crate::provider::ToolDefinition;
+use crate::web_intel::WebIntelBackend;
+use async_trait::async_trait;
+use holmes_kernel::{ActorRole, VersionedObjectRef};
+use holmes_runtime::RuntimeBroker;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Curated 13-tool offensive SPA + JS hook + HuntProxy subset exposed from embedded `chrome-hook`
+/// to keep per-turn LLM tool schemas lean (~70% smaller than all 35 raw browser tools),
+/// while `execute_mcp` still allows invoking any `chrome-hook` tool on demand.
+pub const CURATED_CHROME_HOOK_TOOLS: &[&str] = &[
+    "browser_launch",
+    "browser_open_real",
+    "browser_attach",
+    "browser_navigate",
+    "browser_snapshot_actions",
+    "browser_action",
+    "browser_eval",
+    "browser_cookies_set",
+    "browser_sitemap",
+    "browser_network_dump",
+    "browser_replay",
+    "browser_request_dual",
+    "browser_close",
+];
+
+#[derive(Clone, Debug)]
+pub struct ToolContext {
+    pub actor: ActorRole,
+    pub actor_id: String,
+    pub active_intent_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolExecutionOutput {
+    pub content: String,
+    pub is_error: bool,
+    /// Set when `propose_finding` succeeded so the engine can trigger Independent Verifier.
+    pub proposed_finding_id: Option<String>,
+}
+
+/// Optional mission-scoped custom tool extension (used e.g. by external
+/// benchmark runners without polluting core security research toolsets).
+#[async_trait]
+pub trait ExtraToolHandler: Send + Sync {
+    fn definition(&self) -> ToolDefinition;
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolExecutionOutput;
+}
+
+#[derive(Clone)]
+pub struct ToolExecutor {
+    pub(super) broker: RuntimeBroker,
+    pub(super) mcp: McpRegistry,
+    pub(super) extra_tools: Vec<Arc<dyn ExtraToolHandler>>,
+    /// Which Phase 4 subsystems this mission may use. A switched-off tool is absent
+    /// from the toolset AND refused at execution time, so an ablation arm cannot reach
+    /// it from memory.
+    pub(super) ablation: crate::engine::AblationSwitches,
+    /// Server-side search backend for `web_search` (`#90`). `None` means the key-free
+    /// OSV / GitHub Advisories / NVD channel; the Case policy gates the tool either way.
+    pub(super) web_intel: Option<Arc<dyn WebIntelBackend>>,
+    /// When `true` inside `run_curator_pass_internal`, `execute_curate_findings` returns
+    /// `reverify_queued` without spawning immediate verifiers so the pass dispatches stamped
+    /// `verifier_model_label` verifiers once at pass end.
+    pub(super) defer_curator_reverify: bool,
+    /// When `true` inside `MissionEngine::start`, `GraphReactor` `E3` dispatches verifiers
+    /// reactively via `subscribe_revision()`, suppressing detached `tokio::spawn` in `tools.rs`.
+    pub(super) reactor_managed_verifiers: bool,
+    /// Frozen per-mission `EvolutionSnapshot` (`#83`: tuning, playbooks, and global operators).
+    pub(super) evolution_snapshot: Option<Arc<holmes_kernel::EvolutionSnapshot>>,
+}
+
+pub const CANONICAL_RISK_AREAS: &[&str] = &[
+    "idor_bac",
+    "authn_session",
+    "sqli",
+    "xss",
+    "ssrf",
+    "cmdi",
+    "path_traversal",
+    "mass_assignment",
+    "business_logic",
+    "file_upload",
+    "cors_misconfig",
+    "info_leak",
+];
+
+impl ToolExecutor {
+    pub fn new(broker: RuntimeBroker, mcp: McpRegistry) -> Self {
+        Self {
+            broker,
+            mcp,
+            extra_tools: Vec::new(),
+            ablation: crate::engine::AblationSwitches::v4_baseline(),
+            web_intel: None,
+            defer_curator_reverify: false,
+            reactor_managed_verifiers: false,
+            evolution_snapshot: None,
+        }
+    }
+
+    pub fn with_evolution_snapshot(
+        mut self,
+        snapshot: Option<Arc<holmes_kernel::EvolutionSnapshot>>,
+    ) -> Self {
+        self.evolution_snapshot = snapshot;
+        self
+    }
+
+    pub fn frozen_evolution_snapshot(&self) -> Option<&Arc<holmes_kernel::EvolutionSnapshot>> {
+        self.evolution_snapshot.as_ref()
+    }
+
+    pub fn effective_evolution_snapshot(&self) -> holmes_kernel::EvolutionSnapshot {
+        if let Some(ref snap) = self.evolution_snapshot {
+            return (**snap).clone();
+        }
+        self.broker
+            .evolution_store()
+            .and_then(|es| es.load_snapshot().ok())
+            .unwrap_or_else(holmes_kernel::EvolutionSnapshot::default_seeded)
+    }
+
+    pub fn effective_tuning(&self) -> holmes_kernel::EvolutionTuning {
+        self.effective_evolution_snapshot().tuning
+    }
+
+    pub fn with_deferred_curator_reverify(mut self, defer: bool) -> Self {
+        self.defer_curator_reverify = defer;
+        self
+    }
+
+    pub fn with_reactor_managed_verifiers(mut self, managed: bool) -> Self {
+        self.reactor_managed_verifiers = managed;
+        self
+    }
+
+    pub fn with_extra_tools(mut self, extra_tools: Vec<Arc<dyn ExtraToolHandler>>) -> Self {
+        self.extra_tools = extra_tools;
+        self
+    }
+
+    pub fn with_ablation(mut self, ablation: crate::engine::AblationSwitches) -> Self {
+        self.ablation = ablation;
+        self
+    }
+
+    /// Give `web_search` a provider-backed search channel (`#90`).
+    pub fn with_web_intel(mut self, backend: Option<Arc<dyn WebIntelBackend>>) -> Self {
+        self.web_intel = backend;
+        self
+    }
+
+    pub fn broker(&self) -> &RuntimeBroker {
+        &self.broker
+    }
+
+    pub fn mcp(&self) -> &McpRegistry {
+        &self.mcp
+    }
+
+    /// Execution-layer role permission matrix (enforced fail-closed before MCP, extra tools, or native dispatch).
+    pub fn is_tool_permitted_for_role(&self, role: ActorRole, tool_name: &str) -> bool {
+        if matches!(role, ActorRole::Operator | ActorRole::Runtime) {
+            return true;
+        }
+        if tool_name.starts_with("mcp__") {
+            return matches!(
+                role,
+                ActorRole::Lead | ActorRole::Worker | ActorRole::Verifier
+            );
+        }
+        if self
+            .extra_tools
+            .iter()
+            .any(|extra| extra.definition().name == tool_name)
+        {
+            return matches!(role, ActorRole::Lead | ActorRole::Worker);
+        }
+        match role {
+            ActorRole::Curator => {
+                matches!(
+                    tool_name,
+                    "list_findings_detail"
+                        | "fs_read"
+                        | "curate_findings"
+                        | "calibrate_origin_baseline"
+                        | "record_risk_coverage"
+                )
+            }
+            ActorRole::Strategist => matches!(
+                tool_name,
+                "fs_read"
+                    | "read_endpoint_coverage"
+                    | "dns_lookup"
+                    | "calibrate_origin_baseline"
+                    | "record_risk_coverage"
+                    | "search_traffic"
+                    | "discover_asset"
+                    | "record_primitive"
+                    | "invalidate_primitive"
+                    | "record_dead_end"
+                    | "record_cognition_note"
+                    | "upsert_intent"
+                    | "upsert_goal"
+                    | "upsert_gap"
+                    | "upsert_product_model"
+                    | "upsert_invariant"
+                    | "upsert_hypothesis"
+                    | "defer_direction"
+                    | "search_mind_palace"
+                    | "query_estate_graph"
+                    | "web_search"
+                    | "web_fetch"
+            ),
+            ActorRole::Worker => {
+                matches!(
+                    tool_name,
+                    "web_surface_probe"
+                        | "http_request"
+                        | "http_batch"
+                        | "auth_diff_probe"
+                        | "browser_render"
+                        | "oob_probe"
+                        | "dns_lookup"
+                        | "calibrate_origin_baseline"
+                        | "record_risk_coverage"
+                        | "search_traffic"
+                        | "shell_exec"
+                        | "fs_read"
+                        | "fs_write"
+                        | "fs_list"
+                        | "fs_search"
+                        | "crystallize_tool"
+                        | "run_crystallized_tool"
+                        | "run_global_operator"
+                        | "nominate_global_operator"
+                        | "read_endpoint_coverage"
+                        | "discover_asset"
+                        | "complete_intent"
+                        | "record_primitive"
+                        | "invalidate_primitive"
+                        | "record_dead_end"
+                        | "record_cognition_note"
+                        | "upsert_hypothesis"
+                        | "save_auth_profile"
+                        | "search_mind_palace"
+                        | "query_estate_graph"
+                        | "propose_finding"
+                        | "web_search"
+                        | "web_fetch"
+                ) || is_native_browser_tool(tool_name)
+            }
+            ActorRole::Verifier => matches!(
+                tool_name,
+                "http_request"
+                    | "http_batch"
+                    | "browser_render"
+                    | "shell_exec"
+                    | "fs_read"
+                    | "fs_list"
+                    | "fs_search"
+                    | "run_crystallized_tool"
+                    | "run_global_operator"
+            ),
+            ActorRole::Lead => true,
+            ActorRole::Operator | ActorRole::Runtime => true,
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        ctx: &ToolContext,
+        tool_name: &str,
+        args: Value,
+    ) -> ToolExecutionOutput {
+        // Surface malformed/truncated LLM JSON arguments clearly instead of misreporting missing fields.
+        if let Some(raw_bad) = args.get("__malformed_json_args").and_then(Value::as_str) {
+            let parse_err = args
+                .get("__parse_error")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid JSON");
+            let hit_max_tokens = args
+                .get("__truncated_by_max_tokens")
+                .and_then(Value::as_bool)
+                == Some(true);
+            let err_msg = if hit_max_tokens {
+                format!(
+                    "Malformed or truncated JSON arguments for tool '{tool_name}' because generation hit the `max_tokens` output limit (`finish_reason=\"length\"`: {parse_err}). 因输出超限被截断，请勿原样重发超大参数：请拆小 `http_batch`，或先用 `fs_write` 将脚本落盘（一次性运行直接传 `fs_write(..., run_now_args=[...])`，通用工具再用 `crystallize_tool(source_path=...)` 注册）。"
+                )
+            } else {
+                format!(
+                    "Malformed or truncated JSON arguments for tool '{tool_name}': {parse_err}. Re-invoke with valid JSON arguments."
+                )
+            };
+            return ToolExecutionOutput {
+                content: json!({
+                    "error": err_msg,
+                    "truncated_by_max_tokens": hit_max_tokens,
+                    "raw_arguments_preview": raw_bad,
+                })
+                .to_string(),
+                is_error: true,
+                proposed_finding_id: None,
+            };
+        }
+
+        // Enforce strict per-role permission matrix BEFORE MCP, extra_tools, or native dispatch.
+        if !self.is_tool_permitted_for_role(ctx.actor, tool_name) {
+            let msg = if ctx.actor == ActorRole::Worker && tool_name == "upsert_intent" {
+                "Single-Planner Authority: Workers cannot spawn or mutate Intents via `upsert_intent`. Finish your current Intent and append `[LEAD-FOR-PLANNER] <1-line clue>` to `RECON_STATE.md` (`mode=\"append\"`) so Strategist/Lead schedules follow-up work!".to_string()
+            } else {
+                format!(
+                    "Role permission denied: actor `{:?}` is not permitted to invoke tool `{tool_name}`.",
+                    ctx.actor
+                )
+            };
+            return ToolExecutionOutput {
+                content: json!({ "error": msg }).to_string(),
+                is_error: true,
+                proposed_finding_id: None,
+            };
+        }
+
+        // External MCP bridge (`mcp__<server>__<tool>`).
+        if let Some(rest) = tool_name.strip_prefix("mcp__")
+            && let Some((server, remote_tool)) = rest.split_once("__")
+        {
+            return self.execute_mcp(ctx, server, remote_tool, args).await;
+        }
+
+        // Optional mission-scoped extra tools (e.g., benchmark runners).
+        for extra in &self.extra_tools {
+            if extra.definition().name == tool_name {
+                return extra.execute(ctx, args).await;
+            }
+        }
+
+        match self.execute_native(ctx, tool_name, args).await {
+            Ok((val, proposed_id)) => {
+                let rendered =
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                let content = if tool_name == "http_batch" {
+                    crate::engine::fold_tool_output(
+                        &rendered,
+                        self.effective_tuning().max_tool_output_chars,
+                    )
+                } else {
+                    rendered
+                };
+                ToolExecutionOutput {
+                    content,
+                    is_error: false,
+                    proposed_finding_id: proposed_id,
+                }
+            }
+            Err(err) => ToolExecutionOutput {
+                content: json!({ "error": err }).to_string(),
+                is_error: true,
+                proposed_finding_id: None,
+            },
+        }
+    }
+
+    async fn execute_native(
+        &self,
+        ctx: &ToolContext,
+        tool_name: &str,
+        args: Value,
+    ) -> std::result::Result<(Value, Option<String>), String> {
+        match tool_name {
+            "http_batch" if !self.ablation.http_batch => {
+                Err("http_batch is switched off for this mission".into())
+            }
+            "read_endpoint_coverage" if !self.ablation.endpoint_ledger => {
+                Err("read_endpoint_coverage is switched off for this mission".into())
+            }
+            "record_risk_coverage" if !self.ablation.risk_coverage_ledger => {
+                Err("record_risk_coverage is switched off for this mission".into())
+            }
+            "search_traffic" if !self.ablation.traffic_search => {
+                Err("search_traffic is switched off for this mission".into())
+            }
+            "web_search" | "web_fetch" if !self.ablation.web_intel => Err(format!(
+                "{tool_name} is switched off for this mission (ablation: --no-web-intel)"
+            )),
+            "web_search" | "web_fetch" if !self.web_intel_enabled() => Err(
+                "web_intel is disabled by Case policy; ask the Operator to enable BoundaryPolicy.web_intel first"
+                    .into(),
+            ),
+            "web_search" => return self.execute_web_search(ctx, args).await,
+            name if is_native_browser_tool(name) => {
+                let val = self.execute_native_browser_tool(ctx, name, args).await?;
+                Ok((val, None))
+            }
+            "web_fetch" => return self.execute_web_fetch(ctx, args).await,
+
+            "dns_lookup"
+            | "calibrate_origin_baseline"
+            | "search_traffic"
+            | "http_batch"
+            | "read_endpoint_coverage"
+            | "auth_diff_probe"
+            | "oob_probe"
+            | "http_request" => self.execute_network_tool(ctx, tool_name, args).await,
+
+            "browser_render" | "save_auth_profile" => {
+                self.execute_browser_or_auth_tool(ctx, tool_name, args).await
+            }
+
+            "shell_exec"
+            | "fs_read"
+            | "fs_write"
+            | "fs_list"
+            | "fs_search"
+            | "crystallize_tool"
+            | "run_crystallized_tool"
+            | "run_global_operator"
+            | "nominate_global_operator"
+            | "read_blackboard"
+            | "read_scoped_lens" => self.execute_workspace_tool(ctx, tool_name, args).await,
+
+            "web_surface_probe" => {
+                let res = web_surface::execute_web_surface_probe(&self.broker, ctx, &args).await?;
+                Ok((res, None))
+            }
+
+            "record_risk_coverage"
+            | "upsert_product_model"
+            | "upsert_invariant"
+            | "upsert_assumption"
+            | "upsert_hypothesis"
+            | "upsert_goal"
+            | "discover_asset"
+            | "upsert_intent"
+            | "complete_intent"
+            | "record_primitive"
+            | "invalidate_primitive"
+            | "upsert_gap"
+            | "record_dead_end"
+            | "record_cognition_note"
+            | "record_note"
+            | "set_focus_targets"
+            | "defer_direction" => self.execute_cognition_tool(ctx, tool_name, args).await,
+
+            "propose_finding" | "list_findings_detail" | "curate_findings" => {
+                self.execute_finding_tool(ctx, tool_name, args).await
+            }
+
+            "search_mind_palace" | "query_estate_graph" => {
+                self.execute_intel_graph_tool(ctx, tool_name, args)
+            }
+
+            other => Err(format!("unknown tool '{other}'")),
+        }
+    }
+}
+
+pub(super) fn req_str(args: &Value, key: &str) -> std::result::Result<String, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("missing string argument '{key}'"))
+}
+
+pub(super) fn opt_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub(super) fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn opt_str_set(args: &Value, key: &str) -> BTreeSet<String> {
+    opt_str_vec(args, key).into_iter().collect()
+}
+
+pub(super) fn opt_ver_ref(args: &Value, id_key: &str, ver_key: &str) -> Option<VersionedObjectRef> {
+    let id = opt_str(args, id_key)?;
+    let ver = args.get(ver_key).and_then(Value::as_u64).unwrap_or(1);
+    Some(VersionedObjectRef {
+        object_id: id,
+        version: ver,
+    })
+}
+
+pub(super) fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+pub(super) fn sanitize_slug_id(raw: &str, fallback_prefix: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(96)
+        .collect();
+    if clean.is_empty() {
+        format!(
+            "{fallback_prefix}-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        )
+    } else {
+        clean
+    }
+}
+
+/// Resolve `artifact:<hash>`, `artifacts/<hash>`, or unique >=8-char hex prefixes
+/// (commonly written in `RECON_STATE.md`) against actually registered Case artifacts,
+/// while leaving unknown/ambiguous strings untouched so kernel anti-hallucination checks
+/// remain strictly fail-closed.
+pub(super) fn resolve_artifact_hashes(
+    state: &holmes_kernel::CaseState,
+    raw_set: BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mapped: BTreeSet<String> = raw_set
+        .into_iter()
+        .map(|raw| {
+            let t = raw.trim();
+            let lc = t.to_ascii_lowercase();
+            let stripped = lc
+                .strip_prefix("artifact:")
+                .or_else(|| lc.strip_prefix("artifacts/"))
+                .or_else(|| lc.strip_prefix("blake3:"))
+                .unwrap_or(&lc)
+                .trim()
+                .to_string();
+            if stripped.len() == 64 {
+                return stripped;
+            }
+            if (8..64).contains(&stripped.len())
+                && stripped
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                let mut matches = state.artifacts.keys().filter(|k| k.starts_with(&stripped));
+                if let Some(first) = matches.next()
+                    && matches.next().is_none()
+                {
+                    return first.clone();
+                }
+            }
+            stripped
+        })
+        .collect();
+    let registered_only: BTreeSet<String> = mapped
+        .iter()
+        .filter(|h| state.artifacts.contains_key(*h))
+        .cloned()
+        .collect();
+    if registered_only.is_empty() {
+        mapped
+    } else {
+        registered_only
+    }
+}
+
+pub(super) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(super) fn resolve_single_artifact_hash(state: &holmes_kernel::CaseState, raw: &str) -> String {
+    let lc = raw.trim().to_ascii_lowercase();
+    let stripped = lc
+        .strip_prefix("artifact:")
+        .or_else(|| lc.strip_prefix("artifacts/"))
+        .or_else(|| lc.strip_prefix("blake3:"))
+        .unwrap_or(&lc)
+        .trim()
+        .to_string();
+    if stripped.len() == 64 {
+        return stripped;
+    }
+    if (8..64).contains(&stripped.len())
+        && stripped
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        let mut matches = state.artifacts.keys().filter(|k| k.starts_with(&stripped));
+        if let Some(first) = matches.next()
+            && matches.next().is_none()
+        {
+            return first.clone();
+        }
+    }
+    stripped
+}

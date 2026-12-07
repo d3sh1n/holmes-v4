@@ -1,0 +1,1541 @@
+//! Tool ABI contracts and JSON Schema definitions per actor role and mission context.
+
+use super::browser_auth::is_native_browser_tool;
+use super::{CURATED_CHROME_HOOK_TOOLS, ToolContext, ToolExecutor};
+use crate::provider::ToolDefinition;
+use crate::web_intel::{web_fetch_definition, web_search_definition};
+use holmes_kernel::{ActorRole, CaseState};
+use holmes_runtime::MAX_HTTP_BATCH_ITEMS;
+use serde_json::{Value, json};
+
+impl ToolExecutor {
+    /// ARTEX-style Mandatory Settlement Phase toolset: physically strips ALL execution & network
+    /// probing tools (`shell_exec`, `http_request`, `web_surface_probe`, etc.) when a Worker hits
+    /// its turn budget, leaving ONLY write-back tools so identified findings/facts/assets are
+    /// guaranteed to be persisted rather than lost to truncation!
+    pub async fn settlement_definitions_for_worker(&self) -> Vec<ToolDefinition> {
+        self.definitions_for(ActorRole::Worker)
+            .await
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.name.as_str(),
+                    "propose_finding"
+                        | "record_primitive"
+                        | "invalidate_primitive"
+                        | "discover_asset"
+                        | "record_dead_end"
+                        | "calibrate_origin_baseline"
+                        | "record_risk_coverage"
+                        | "upsert_hypothesis"
+                        | "record_cognition_note"
+                        | "fs_write"
+                        | "fs_read"
+                        | "complete_intent"
+                )
+            })
+            .collect()
+    }
+
+    /// CyberStrikeAI `Supervisor` / ARTEX `Planner` hard-isolated toolset for `Lead` when
+    /// `enable_swarm == true`: physically strips all direct network/shell/browser execution tools
+    /// (`shell_exec`, `http_request`, `web_surface_probe`, `auth_diff_probe`, `mcp__chrome-hook__*`,
+    /// `fs_write`, `fs_list`, `fs_search`, `crystallize_tool`) so `Lead` NEVER burns 40 turns doing
+    /// local file archaeology or single-threaded scanning, and instead dispatches high-priority
+    /// `upsert_intent` tasks + replies to the Operator in 1–3 turns!
+    pub async fn definitions_for_swarm_supervisor(&self) -> Vec<ToolDefinition> {
+        let _ = self.mcp.all_tools().await;
+        let state = self.broker.store().read_arc().unwrap_or_default();
+        let ctx = ToolContext {
+            actor: ActorRole::Lead,
+            actor_id: "lead-1".into(),
+            active_intent_id: None,
+        };
+        self.definitions_for_swarm_supervisor_context(&ctx, &state, self.ablation)
+    }
+
+    pub fn definitions_for_swarm_supervisor_context(
+        &self,
+        ctx: &ToolContext,
+        state: &CaseState,
+        switches: crate::engine::AblationSwitches,
+    ) -> Vec<ToolDefinition> {
+        let mut defs = self
+            .definitions_for_context(ctx, state, switches)
+            .into_iter()
+            .filter(|d| {
+                !matches!(
+                    d.name.as_str(),
+                    "web_surface_probe"
+                        | "http_request"
+                        | "http_batch"
+                        | "auth_diff_probe"
+                        | "browser_render"
+                        | "oob_probe"
+                        | "dns_lookup"
+                        | "shell_exec"
+                        | "fs_write"
+                        | "fs_list"
+                        | "fs_search"
+                        | "crystallize_tool"
+                        | "run_crystallized_tool"
+                        | "run_global_operator"
+                        | "nominate_global_operator"
+                ) && !is_native_browser_tool(&d.name)
+                    && !d.name.starts_with("mcp__")
+            })
+            .collect::<Vec<_>>();
+        for d in &mut defs {
+            if d.name == "fs_read" {
+                d.description = "Read `RECON_STATE.md`, `auth_profiles.json`, or `artifact:<blake3_hash>` for concise supervisor status framing; delegate bundle or JSON dump analysis to Workers via `upsert_intent`.".into();
+            }
+        }
+        defs
+    }
+
+    /// Return role-appropriate, de-academicized veteran tool definitions:
+    /// - `Worker`: slimmed high-signal execution + veteran Web/IDOR recon (`web_surface_probe`,
+    ///   `auth_diff_probe`, `http_request` w/ `auth_profile`, `save_auth_profile`) + 4 core write-back
+    ///   actions (`complete_intent`, `record_primitive`, `discover_asset`, `record_dead_end` — NO `upsert_intent`!).
+    /// - `Lead`: execution (Solo mode) or pure Supervisor orchestration (`definitions_for_swarm_supervisor`).
+    /// - `Strategist`: read-only `fs_read` + Attack Graph planning/pruning/chaining.
+    pub async fn definitions_for(&self, role: ActorRole) -> Vec<ToolDefinition> {
+        let _ = self.mcp.all_tools().await;
+        let state = self.broker.store().read_arc().unwrap_or_default();
+        let ctx = ToolContext {
+            actor: role,
+            actor_id: String::new(),
+            active_intent_id: None,
+        };
+        self.definitions_for_context(&ctx, &state, self.ablation)
+    }
+
+    /// Per-turn dynamic tool capability projection (`#94` Item 1): filters out ghost execution
+    /// tools (`shell_exec`, `crystallize_tool`, `run_crystallized_tool`, and external `mcp__*`
+    /// except `browser_close`) whenever `(actor_id, active_intent_id)` is gated by external intel,
+    /// while respecting `AblationSwitches` (`risk_coverage_ledger`, `traffic_search`, etc.).
+    pub fn definitions_for_context(
+        &self,
+        ctx: &ToolContext,
+        state: &CaseState,
+        switches: crate::engine::AblationSwitches,
+    ) -> Vec<ToolDefinition> {
+        let role = ctx.actor;
+        if role == ActorRole::Curator {
+            let mut cdefs = curator_tool_definitions();
+            cdefs.push(calibrate_origin_baseline_tool_def());
+            if switches.risk_coverage_ledger {
+                cdefs.push(record_risk_coverage_tool_def());
+            }
+            return cdefs;
+        }
+        let mut defs = Vec::new();
+        let allow_exec = matches!(
+            role,
+            ActorRole::Lead | ActorRole::Worker | ActorRole::Verifier
+        );
+        let allow_readonly_fs = matches!(role, ActorRole::Strategist);
+        let allow_propose = matches!(role, ActorRole::Lead | ActorRole::Worker);
+        let allow_deep_modeling = matches!(role, ActorRole::Lead | ActorRole::Strategist);
+        let has_mind_palace = state.mind_palace_directory.is_some();
+
+        if allow_exec {
+            defs.extend([
+                ToolDefinition {
+                    name: "web_surface_probe".into(),
+                    description: "1-call Web/SPA surface triage: establishes a Soft-404 baseline, fingerprints WAF/CDN/SSO, checks SourceMaps, resolves 2-hop dynamic JS chunks, and extracts HTTP methods, API prefixes, payload keys, hosts, auth headers, and leaked secrets.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "origin": { "type": "string", "description": "Target web origin or URL (e.g. 'https://portal.example.com')" },
+                            "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json" },
+                            "max_scripts": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max entry JS bundles from root HTML to inspect (default 6)" },
+                            "max_dynamic_chunks": { "type": "integer", "minimum": 0, "maximum": 24, "description": "Max 2nd-hop lazy-loaded SPA chunks to inspect (default 12)" },
+                            "check_cors": { "type": "boolean", "description": "Send a gated Origin reflection probe to characterize origin-wide CORS policy" }
+                        },
+                        "required": ["origin"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "http_request".into(),
+                    description: "Send a gated HTTP/HTTPS request via `RuntimeBroker` with optional `auth_profile` injection (`'none'` for unauthenticated control), `waf_warning`, and `soft_404_hint` classification.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "method": { "type": "string" },
+                            "url": { "type": "string" },
+                            "auth_profile": { "type": "string", "description": "Profile role from workspace/auth_profiles.json (e.g. 'user_a', 'user_b', or 'none')" },
+                            "headers": { "type": "object" },
+                            "body": { "type": "string", "description": "Request body string (serialized JSON for JSON payloads)" },
+                            "follow_redirects": { "type": "boolean", "description": "Follow up to 5 in-scope 3xx redirects (default false)" },
+                            "session_slot": { "type": "string", "description": "Named session slot persisting Set-Cookie jars across requests" },
+                            "force": { "type": "boolean", "description": "Bypass byte-exact 401/403/404/405 repeat cache when re-testing after an out-of-band state change (default false)" }
+                        },
+                        "required": ["method", "url"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "auth_diff_probe".into(),
+                    description: "Replay an HTTP request across multiple `auth_profiles.json` roles (plus `'none'`) and return a side-by-side status, length, Soft-404, and snippet differential matrix with `artifact_hashes`.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "method": { "type": "string" },
+                            "url": { "type": "string" },
+                            "profiles": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Profile names to compare (defaults to ['none', ...all roles in auth_profiles.json])"
+                            },
+                            "headers": { "type": "object" },
+                            "body": { "type": "string", "description": "Optional serialized request body string" }
+                        },
+                        "required": ["method", "url"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "browser_render".into(),
+                    description: "Render a dynamic Web/SPA page via headless Chromium and return post-JS DOM preview, extracted `/api/...` routes, and `artifact_hash`.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string", "description": "In-scope http/https URL to render" },
+                            "wait_ms": { "type": "integer", "minimum": 500, "maximum": 12000, "description": "JS virtual time budget in ms (default 3500)" }
+                        },
+                        "required": ["url"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "oob_probe".into(),
+                    description: "Out-of-Band callback verifier: `start_local` opens a Case HTTP listener (`callback_url` + `token`, auto-recording `ssrf_pivot` on hit); `poll_local` reads hits; `poll_external` queries approved OOB endpoints.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["start_local", "poll_local", "poll_external"] },
+                            "token": { "type": "string", "description": "Token from `start_local` (for `poll_local`)" },
+                            "allow_lan": { "type": "boolean", "description": "Bind `0.0.0.0:0` instead of `127.0.0.1:0` (default false)" },
+                            "poll_url": { "type": "string", "description": "External OOB polling URL for `poll_external`" }
+                        },
+                        "required": ["action"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "shell_exec".into(),
+                    description: "Execute a command or script inside the Case sandbox with automatic EgressProxy env wiring and immutable artifact capture.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" },
+                            "args": { "type": "array", "items": { "type": "string" } },
+                            "cwd": { "type": "string", "description": "Optional relative subdir inside workspace/" },
+                            "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 },
+                            "action_class": { "type": "string", "enum": ["local_analysis", "network_read", "network_write", "exploit_delivery", "credential_use"] },
+                            "target": { "type": "string" },
+                            "session_slot": { "type": "string" }
+                        },
+                        "required": ["command"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "fs_read".into(),
+                    description: "Read a workspace file, mounted repo file (`repo:<id>/path`), or captured artifact (`artifact:<blake3_hash>`), with optional 1-based line bounds.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer", "minimum": 1 },
+                            "end_line": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["path"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "fs_write".into(),
+                    description: "Write or append a workspace file, script, or note (`mode=\"append\"` for concise `RECON_STATE.md` bullets). Pass `run_now_args` to write and run a task-local `.py`/`.sh`/`.js` probe in one step.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" },
+                            "mode": { "type": "string", "enum": ["overwrite", "append"], "description": "Default 'overwrite'; use 'append' for RECON_STATE.md" },
+                            "run_now_args": { "type": "array", "items": { "type": "string" }, "description": "CLI args to execute the written `.py`/`.sh`/`.js` script immediately inside your Intent workspace" },
+                            "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 }
+                        },
+                        "required": ["path", "content"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "fs_list".into(),
+                    description: "List files in the Case workspace or inside a mounted repo (`repo:<id>`).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" }
+                        }
+                    }),
+                },
+                ToolDefinition {
+                    name: "fs_search".into(),
+                    description: "Regex search across the Case workspace or a mounted repo (`repo:<id>`).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "pattern": { "type": "string" },
+                            "scope": { "type": "string" },
+                            "max_hits": { "type": "integer", "minimum": 1, "maximum": 200 }
+                        },
+                        "required": ["pattern"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "crystallize_tool".into(),
+                    description: "Register a reusable cross-Intent tool (e.g. custom signer, protocol client, surface mapper) under `workspace/tools/` (up to 2 per Intent). Pass `source_path` to promote an existing workspace script, or `run_now_args` to execute immediately.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Lowercase tool slug (e.g. 'kk-route-enum')" },
+                            "name": { "type": "string" },
+                            "description": { "type": "string" },
+                            "target": { "type": "string" },
+                            "entrypoint": { "type": "string", "description": "Filename under workspace/tools/ (e.g. 'kk_route_enum.py')" },
+                            "script": { "type": "string", "description": "Inline Python/Bash/Node script source (optional when `source_path` is set)" },
+                            "source_path": { "type": "string", "description": "Workspace-relative script path to promote instead of inline `script`" },
+                            "usage": { "type": "string" },
+                            "run_now_args": { "type": "array", "items": { "type": "string" }, "description": "Optional CLI arguments to execute the registered tool immediately" },
+                            "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 }
+                        },
+                        "required": ["id", "name", "description", "entrypoint", "usage"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "run_crystallized_tool".into(),
+                    description: "Run a registered `crystallize_tool` by `id` with CLI `args`, returning output and `artifact_hash`.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Registered crystallized tool ID" },
+                            "args": { "type": "array", "items": { "type": "string" } },
+                            "stdin": { "type": "string" },
+                            "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 },
+                            "action_class": { "type": "string", "enum": ["local_analysis", "network_read", "network_write", "credential_use"] }
+                        },
+                        "required": ["id"]
+                    }),
+                },
+            ]);
+            let evo_snap = self.effective_evolution_snapshot();
+            if evo_snap.has_enabled_global_operators() {
+                defs.push(ToolDefinition {
+                    name: "run_global_operator".into(),
+                    description: "Execute an Operator-audited read-only global operator (`operators/`) by `id` with CLI `args` inside the Case sandbox.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Enabled global operator ID listed under [GLOBAL REUSABLE OPERATORS]" },
+                            "args": { "type": "array", "items": { "type": "string" }, "description": "CLI arguments passed after `-` / `--`" },
+                            "target": { "type": "string" },
+                            "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 }
+                        },
+                        "required": ["id"]
+                    }),
+                });
+            }
+            if allow_propose && self.broker.evolution_store().is_some() {
+                defs.push(ToolDefinition {
+                    name: "nominate_global_operator".into(),
+                    description: "Nominate a single-file read-only (`local_analysis` or `network_read`) Python/Bash helper into `operators/nominations.jsonl` for manual Operator review.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Proposed lowercase operator slug (e.g. 'oidc-wellknown-audit')" },
+                            "language": { "type": "string", "enum": ["python", "bash"] },
+                            "action_class": { "type": "string", "enum": ["local_analysis", "network_read"] },
+                            "rationale": { "type": "string", "description": "Why this read-only operator compounds across Cases" },
+                            "script": { "type": "string", "description": "Self-contained single-file read-only script source" },
+                            "source_path": { "type": "string", "description": "Optional workspace-relative script path to nominate" }
+                        },
+                        "required": ["id", "language", "rationale"]
+                    }),
+                });
+            }
+        } else if allow_readonly_fs {
+            // Keep Strategist's read surface surgical (`artifact:<hash>` / small notes).
+            defs.push(ToolDefinition {
+                name: "fs_read".into(),
+                description: "Read a specific `artifact:<blake3_hash>` or small workspace note when raw evidence beyond the Case Digest is needed.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer", "minimum": 1 },
+                        "end_line": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["path"]
+                }),
+            });
+        }
+
+        // Phase 4 subsystems, each behind its ablation switch.
+        if allow_exec && switches.http_batch {
+            defs.push(http_batch_tool_def());
+        }
+        // `#90` / `#102`: web intel needs the mission switch AND the Operator's Case-level opt-in.
+        if switches.web_intel
+            && matches!(
+                role,
+                ActorRole::Lead | ActorRole::Strategist | ActorRole::Worker
+            )
+            && state.policy.web_intel.enabled
+        {
+            defs.push(web_search_definition());
+            defs.push(web_fetch_definition());
+        }
+        if switches.endpoint_ledger
+            && matches!(
+                role,
+                ActorRole::Lead | ActorRole::Worker | ActorRole::Strategist
+            )
+        {
+            defs.push(endpoint_coverage_tool_def());
+        }
+        if matches!(
+            role,
+            ActorRole::Lead | ActorRole::Strategist | ActorRole::Worker
+        ) {
+            defs.push(dns_lookup_tool_def());
+            defs.push(calibrate_origin_baseline_tool_def());
+            if switches.risk_coverage_ledger {
+                defs.push(record_risk_coverage_tool_def());
+            }
+            if switches.traffic_search {
+                defs.push(search_traffic_tool_def());
+            }
+        }
+
+        // Core Field Attack-Graph Actions (lean field kit; Strategist plans via upsert_intent, never complete_intent).
+        if matches!(
+            role,
+            ActorRole::Lead | ActorRole::Worker | ActorRole::Strategist
+        ) {
+            defs.push(ToolDefinition {
+                name: "discover_asset".into(),
+                description: "Record an OSINT-discovered network asset (web_origin, domain_wildcard, host_port, or cidr) tied to a declared Organization/Wildcard target. High-confidence assets auto-promote into active Case Scope.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Optional lowercase slug ID (auto-generated if omitted)" },
+                        "source_target_key": { "type": "string", "description": "Originating target key (e.g. 'org:acme-src' or '*.acme.com')" },
+                        "kind": { "type": "string", "enum": ["web_origin", "domain_wildcard", "host_port", "cidr"] },
+                        "value": { "type": "string", "description": "Asset value (e.g. 'https://portal.acme.com', '*.acme.cn', 'api.acme.com:8443', or '203.0.113.0/24')" },
+                        "exclude_hosts": { "type": "array", "items": { "type": "string" } },
+                        "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+                        "source": { "type": "string", "description": "OSINT source (e.g. 'crt.sh', 'dns_cname', 'rdap', 'js_bundle')" },
+                        "attribution_evidence": { "type": "string", "description": "Concrete attribution proof linking this asset to the declared company/target" },
+                        "artifact_hashes": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["source_target_key", "value", "confidence", "source", "attribution_evidence"]
+                }),
+            });
+            if matches!(role, ActorRole::Lead | ActorRole::Worker) {
+                let complete_required = if switches.falsification_gate {
+                    json!(["verdict"])
+                } else {
+                    json!(["outcome", "summary"])
+                };
+                defs.push(ToolDefinition {
+                    name: "complete_intent".into(),
+                    description: "Finish, park, or escalate an Intent with structured settlement evidence (`verdict` with `kind` in `recon_mapped | broken | narrowed | opaque | gate_blocked`, or legacy `outcome` + `summary` when falsification_gate is disabled).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "intent_id": { "type": "string", "description": "Defaults to your active Intent ID if omitted" },
+                            "outcome": { "type": "string", "enum": ["completed", "parked", "dead_end", "escalate"] },
+                            "summary": { "type": "string", "description": "1-sentence takeaway of discovered routes, behavior, blocker, or Tier-2 handoff checkpoint" },
+                            "blocker_capability": { "type": "string", "description": "Missing capability tag when parked/gate_blocked (e.g. 'auth_session', 'ssrf_pivot', 'request_signer')" },
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" } },
+                            "domain_cell": { "type": "string", "description": "Optional business domain cell identifier" },
+                            "risk_area": {
+                                "type": "string",
+                                "enum": [
+                                    "idor_bac", "authn_session", "sqli", "xss", "ssrf", "cmdi",
+                                    "path_traversal", "mass_assignment", "business_logic", "cors_misconfig", "info_leak"
+                                ]
+                            },
+                            "verdict": {
+                                "type": "object",
+                                "description": "Structured 5-state falsification verdict (`recon_mapped | broken | narrowed | opaque | gate_blocked`)",
+                                "properties": {
+                                    "kind": {
+                                        "type": "string",
+                                        "enum": ["recon_mapped", "broken", "narrowed", "opaque", "gate_blocked"]
+                                    },
+                                    "summary": { "type": "string" },
+                                    "surface_artifact_hashes": { "type": "array", "items": { "type": "string" } },
+                                    "finding_ids": { "type": "array", "items": { "type": "string" } },
+                                    "evidence_hashes": { "type": "array", "items": { "type": "string" } },
+                                    "inferred_guard_mechanism": { "type": "string" },
+                                    "open_seams": { "type": "array", "items": { "type": "string" } },
+                                    "guard_evidence_hashes": { "type": "array", "items": { "type": "string" } },
+                                    "owner_control_artifact_hash": { "type": "string" },
+                                    "canary_artifact_hash": { "type": "string" },
+                                    "readback_artifact_hash": { "type": "string" },
+                                    "blocker": {
+                                        "type": "string",
+                                        "enum": [
+                                            "auth_401_expired", "redirect_3xx_login", "csrf_or_signature",
+                                            "waf_or_rate_limit", "soft_404_or_fault", "transport_timeout",
+                                            "encrypted_payload", "blind_async", "missing_owner_control", "unknown_dialect"
+                                        ]
+                                    },
+                                    "pivot_plan": { "type": "string" },
+                                    "raw_hashes": { "type": "array", "items": { "type": "string" } },
+                                    "blocker_capability": { "type": "string" },
+                                    "reason": { "type": "string" },
+                                    "domain_cell": { "type": "string" },
+                                    "risk_area": { "type": "string" }
+                                },
+                                "required": ["kind"]
+                            }
+                        },
+                        "required": complete_required
+                    }),
+                });
+            }
+            defs.extend([
+                ToolDefinition {
+                    name: "record_primitive".into(),
+                    description: "Record an acquired capability Primitive (e.g. `auth_session`, `ssrf_pivot`, `file_read`, `request_signer`, `sql_injection`) citing `artifact_hashes`; bridges matching Gaps and wakes Parked Intents.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Lowercase slug ID (e.g. 'prim-ssrf-1')" },
+                            "kind": { "type": "string" },
+                            "target": { "type": "string" },
+                            "summary": { "type": "string" },
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" } },
+                            "reusable_tool_id": { "type": "string" },
+                            "verified": { "type": "boolean" }
+                        },
+                        "required": ["id", "kind", "target", "summary", "artifact_hashes"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "invalidate_primitive".into(),
+                    description: "Revoke a falsified capability Primitive citing `artifact_hashes`, unbridging dependent Gaps and pruning unstarted auto-chain intents.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "primitive_id": { "type": "string", "description": "ID of the primitive to revoke (e.g. 'auto-prim-auth-58-34-165-76')" },
+                            "reason": { "type": "string", "description": "Concrete falsification reason" },
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "BLAKE3 artifact hash(es) proving the primitive is invalid" }
+                        },
+                        "required": ["primitive_id", "reason", "artifact_hashes"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "record_dead_end".into(),
+                    description: "Record a verified negative-feedback DeadEnd fingerprint (auto-pruning matching Open intents) once differential checks across methods, Content-Types, headers, encodings, or roles confirm a static or non-exploitable surface.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "fingerprint": { "type": "string" },
+                            "target": { "type": "string" },
+                            "reason": { "type": "string" },
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["fingerprint", "target", "reason"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "record_cognition_note".into(),
+                    description: "Persist a structured cognition note (`strategy`, `modeling`, or `learning`) on the Case ledger (e.g. parser/gateway models, assumption audits, or protocol quirks) grounded in `artifact_hashes`.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Optional lowercase slug ID (auto-generated if omitted)" },
+                            "kind": { "type": "string", "enum": ["strategy", "modeling", "learning"], "description": "Note category (`modeling` by default)" },
+                            "target": { "type": "string", "description": "Optional target origin, endpoint, or component" },
+                            "content": { "type": "string", "description": "Concise analytical observation, assumption audit, or behavioral model" },
+                            "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "Optional BLAKE3 artifact hashes (64-hex or >=12-hex prefix)" }
+                        },
+                        "required": ["content"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "upsert_hypothesis".into(),
+                    description: "Record or update a concrete exploit or mechanism Hypothesis with expected observations, falsification conditions, and supporting/contrary artifact hashes.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "target": { "type": "string" },
+                            "title": { "type": "string" },
+                            "mechanism": { "type": "string" },
+                            "status": { "type": "string", "enum": ["open", "active", "supported", "refuted", "parked", "dead_end"] },
+                            "competing_hypothesis_ids": { "type": "array", "items": { "type": "string" } },
+                            "expected_observations": { "type": "array", "items": { "type": "string" } },
+                            "falsification_conditions": { "type": "array", "items": { "type": "string" } },
+                            "supporting_artifacts": { "type": "array", "items": { "type": "string" } },
+                            "contrary_artifacts": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["id", "target", "title", "mechanism"]
+                    }),
+                },
+            ]);
+        }
+
+        if allow_propose {
+            defs.push(ToolDefinition {
+                name: "save_auth_profile".into(),
+                description: "Save or update an authenticated role (`user_a`, `user_b`, `admin`, etc.) in the Case Credential Vault, pin `allowed_origins`, sync redacted metadata to `workspace/auth_profiles.json`, and register an `auth_session` Primitive (`verified=true` with `proof_artifact_hash`).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "role": { "type": "string", "description": "Role/profile identifier (e.g. 'user_a', 'user_b', 'store_op_a')" },
+                        "header_name": { "type": "string", "description": "Primary auth header name (e.g. 'Cookie' or 'Authorization')" },
+                        "header_value": { "type": "string", "description": "Primary auth header value (e.g. 'SESSION=...' or 'Bearer eyJ...')" },
+                        "headers": { "type": "object", "description": "Optional additional headers required alongside the session" },
+                        "allowed_origins": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Origin-Pinning allowlist of Web Origins permitted to receive this profile"
+                        },
+                        "origin": { "type": "string", "description": "Single Web Origin alias when `allowed_origins` is omitted" },
+                        "username": { "type": "string", "description": "Optional login username/account/email" },
+                        "secret": { "type": "string", "description": "Optional login password/secret stored in the out-of-workspace vault" },
+                        "login_url": { "type": "string", "description": "Optional login endpoint URL" },
+                        "role_tier": { "type": "string", "enum": ["anon", "user", "admin", "cross_tenant"], "description": "Optional privilege tier" },
+                        "proof_artifact_hash": { "type": "string", "description": "BLAKE3 artifact hash of a live authenticated HTTP exchange proving this session works" },
+                        "notes": { "type": "string", "description": "Optional principal/userId/tenantId note for multi-account IDOR tracking" }
+                    },
+                    "required": ["role"]
+                }),
+            });
+        }
+
+        // High-level orchestration & architecture tools ONLY for Lead / Strategist (kept off Workers!).
+        if role == ActorRole::Lead {
+            defs.push(ToolDefinition {
+                name: "read_blackboard".into(),
+                description: "Read the global cognitive blackboard (ProductModels, Invariants, Hypotheses, Primitives, Gaps, Intents, DeadEnds).".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            });
+        }
+        if allow_deep_modeling {
+            defs.extend([
+                ToolDefinition {
+                    name: "upsert_intent".into(),
+                    description: "Create, reprioritize, park, merge, prune, or chain an Intent on the Attack Graph (`title`/`description` optional on updates; Lead Open intents auto-boost to `priority >= 400`). Format `description` as `[Known Facts & Tool/Session] | [Single Mandate] | [Scope] | [Deliverable]`.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "title": { "type": "string" },
+                            "description": { "type": "string" },
+                            "kind": { "type": "string", "enum": ["explore", "deep_dive", "chain", "probe_synthesis", "verify"] },
+                            "target": { "type": "string" },
+                            "goal_id": { "type": "string", "description": "Optional Goal ID that this Intent advances (e.g. 'goal-1')" },
+                            "priority": { "type": "integer" },
+                            "status": { "type": "string", "enum": ["open", "claimed", "parked", "exhausted", "completed", "pruned", "merged"] },
+                            "depends_on_intent_ids": { "type": "array", "items": { "type": "string" } },
+                            "required_capabilities": { "type": "array", "items": { "type": "string" } },
+                            "source_primitive_ids": { "type": "array", "items": { "type": "string" } },
+                            "fills_gap_ids": { "type": "array", "items": { "type": "string" } },
+                            "escalation_tier": { "type": "integer", "minimum": 0, "maximum": 2 },
+                            "outcome_summary": { "type": "string" },
+                            "merged_into": { "type": "string" },
+                            "prune_reason": { "type": "string" },
+                            "delta": {
+                                "type": "string",
+                                "enum": [
+                                    "initial",
+                                    "new_role",
+                                    "new_primitive",
+                                    "new_mechanism",
+                                    "state_change",
+                                    "transient",
+                                    "operator",
+                                    "verification"
+                                ],
+                                "description": "Optional explicit re-test change reason when revisiting a previously covered surface"
+                            },
+                            "delta_reason": { "type": "string", "description": "Optional rationale or mechanism key for `delta`" }
+                        },
+                        "required": ["id"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "upsert_goal".into(),
+                    description: "Create or update a high-level investigation Goal (`title` is optional when updating an existing goal's `status`).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "parent_id": { "type": "string" },
+                            "title": { "type": "string" },
+                            "target": { "type": "string" },
+                            "assigned_to": { "type": "string" },
+                            "status": { "type": "string", "enum": ["open", "in_progress", "completed", "abandoned"] },
+                            "priority": { "type": "integer" }
+                        },
+                        "required": ["id"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "upsert_gap".into(),
+                    description: "Record or update a backward target Gap naming the missing capability needed to reach a high-value target.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "target": { "type": "string" },
+                            "target_invariant_id": { "type": "string" },
+                            "description": { "type": "string" },
+                            "required_capability": { "type": "string" },
+                            "status": { "type": "string", "enum": ["open", "bridged", "closed"] },
+                            "bridged_by_primitive_ids": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["id", "target", "description", "required_capability"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "upsert_product_model".into(),
+                    description: "Optional: record or update a high-level business-logic ProductModel for complex multi-step workflows (version auto-increments on update).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "target": { "type": "string" },
+                            "version": { "type": "integer", "minimum": 1 },
+                            "entries": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "kind": { "type": "string", "enum": ["entity", "operation", "state_transition", "authority_source", "trust_boundary", "unknown"] },
+                                        "statement": { "type": "string" },
+                                        "basis": { "type": "string", "enum": ["observed", "inferred", "unknown"] },
+                                        "artifact_hashes": { "type": "array", "items": { "type": "string" } }
+                                    },
+                                    "required": ["id", "kind", "statement", "basis"]
+                                }
+                            }
+                        },
+                        "required": ["id", "target", "entries"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "upsert_invariant".into(),
+                    description: "Optional: record a critical business-logic Invariant (e.g. tenant isolation, payment state order) worth targeted testing.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "target": { "type": "string" },
+                            "version": { "type": "integer", "minimum": 1 },
+                            "product_model_id": { "type": "string" },
+                            "product_model_version": { "type": "integer", "minimum": 1 },
+                            "subjects": { "type": "array", "items": { "type": "string" } },
+                            "statement": { "type": "string" },
+                            "conditions": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["id", "target", "product_model_id", "statement"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "defer_direction".into(),
+                    description: "Record and notify the Operator when deprioritizing, deferring, or pausing an in-scope testing direction (`Event::DirectionDeferred`).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Optional stable slug ID (e.g. 'def-primary-cve')" },
+                            "workstream": { "type": "string", "description": "Name of the deprioritized/deferred testing direction" },
+                            "kind": {
+                                "type": "string",
+                                "enum": ["deprioritized", "deferred", "stalled"],
+                                "description": "Classification (`deprioritized`, `deferred`, or `stalled`)"
+                            },
+                            "reason": { "type": "string", "description": "Concrete reason for deferral or deprioritization" },
+                            "affected_scope": { "type": "string", "description": "Affected targets, endpoints, or Intent IDs" },
+                            "related_intent_ids": { "type": "array", "items": { "type": "string" } },
+                            "resolved": { "type": "boolean", "description": "Set `true` to mark a deferred direction as resumed/resolved" }
+                        },
+                        "required": ["workstream", "reason", "affected_scope"]
+                    }),
+                },
+            ]);
+        }
+
+        if matches!(
+            role,
+            ActorRole::Lead | ActorRole::Operator | ActorRole::Runtime
+        ) {
+            defs.push(ToolDefinition {
+                name: "set_focus_targets".into(),
+                description: "Focus Swarm scheduling onto a subset of authorized `CaseState.targets` (and optionally defer unclaimed out-of-focus `Open` intents). Pass `targets: []` to clear the focus filter.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "targets": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Authorized target hostnames, origins, wildcards, or target keys to focus on (`[]` clears restriction)"
+                        },
+                        "pause_out_of_focus_intents": {
+                            "type": "boolean",
+                            "description": "Defer unclaimed `Open` intents outside `targets` (default `true` when non-empty)"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Reason for updating `focus_targets`"
+                        }
+                    },
+                    "required": ["targets", "reason"]
+                }),
+            });
+        }
+
+        // Lineage is part of the capsule subsystem: switched off, the schema is exactly
+        // what it was before Phase 4.
+        if allow_deep_modeling
+            && (switches.lineage_capsule || switches.falsification_gate)
+            && let Some(def) = defs.iter_mut().find(|d| d.name == "upsert_intent")
+            && let Some(props) = def
+                .parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+        {
+            props.insert(
+                "parent_intent_id".into(),
+                json!({
+                    "type": "string",
+                    "description": "The intent this one continues (typically an `Exhausted` one). The next worker inherits a capsule of what that intent already tried, so it starts from the checkpoint instead of from zero."
+                }),
+            );
+        }
+        if allow_deep_modeling
+            && (switches.falsification_gate || switches.tactical_priority)
+            && let Some(def) = defs.iter_mut().find(|d| d.name == "upsert_intent")
+            && let Some(props) = def
+                .parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+        {
+            props.insert("domain_cell".into(), json!({ "type": "string" }));
+            props.insert(
+                "risk_area".into(),
+                json!({
+                    "type": "string",
+                    "enum": [
+                        "idor_bac", "authn_session", "sqli", "xss", "ssrf", "cmdi",
+                        "path_traversal", "mass_assignment", "business_logic", "cors_misconfig", "info_leak"
+                    ]
+                }),
+            );
+        }
+
+        if has_mind_palace {
+            defs.push(ToolDefinition {
+                name: "search_mind_palace".into(),
+                description: "Search the operator-linked Mind Palace for cross-Case mechanism priors (EpisodicCards).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "tag": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }),
+            });
+        }
+
+        if self.broker.estate_graph().is_some()
+            && state
+                .program_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && matches!(
+                role,
+                ActorRole::Lead | ActorRole::Strategist | ActorRole::Worker
+            )
+        {
+            defs.push(query_estate_graph_tool_def());
+        }
+
+        if allow_propose {
+            let verification_schema = json!({
+                "type": "object",
+                "description": "Deterministic verification spec (`http_replay`, `http_sequence`, `command_poc`, `static_code_proof`, `crash_trace`, or `browser_check`). Use `http_sequence` (2..=4 steps `Before -> Attack -> After` with `extract_json_pointers` & `{{var}}`) for stateful/write/delete bugs; `http_replay` binds to `target`'s origin with a concrete `expect_body_contains` or `expect_header_contains` (or `204` + `negative_control_url`).",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["http_replay", "http_sequence", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
+                    "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (on `http_replay` and `browser_check`)" },
+                    "method": { "type": "string" },
+                    "url": { "type": "string" },
+                    "headers": { "type": "object" },
+                    "body": { "type": "string" },
+                    "expect_status": { "type": "integer" },
+                    "expect_body_contains": { "type": "string", "description": "Concrete victim-specific value or business-error literal proving reach/read" },
+                    "expect_header_contains": { "type": "string", "description": "Optional header substring (e.g. 'Location: https://...' or 'Access-Control-Allow-Origin')" },
+                    "negative_control_url": { "type": "string" },
+                    "negative_control_method": { "type": "string" },
+                    "negative_control_headers": { "type": "object" },
+                    "negative_control_body": { "type": "string" },
+                    "negative_control_must_not_contain": { "type": "string" },
+                    "negative_control_must_not_contain_header": { "type": "string" },
+                    "object_id_location": { "type": "string", "description": "Target object ID slot in `url` for Gate B sentinel replay (e.g. 'path:2', 'path:-1', 'query:orgId')" },
+                    "sentinel_object_id": { "type": "string", "description": "Optional shape-matched non-existent sentinel ID (auto-synthesized if omitted)" },
+                    "steps": {
+                        "type": "array",
+                        "description": "For `http_sequence`: 2..=4 HTTP step objects `{ method, url, auth_profile?, headers?, body?, expect_status?, expect_body_contains?, expect_body_not_contains?, expect_header_contains?, extract_json_pointers? }`. For `browser_check`: 1..=32 action strings."
+                    },
+                    "start_url": { "type": "string" },
+                    "expect_dom_or_cookie": { "type": "string" },
+                    "expect_cookie_contains": { "type": "string", "description": "Optional origin-scoped Cookie `name=value` substring after `browser_check`" },
+                    "expect_dialog_contains": { "type": "string", "description": "Optional JS dialog message substring during `browser_check`" },
+                    "command": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "cwd": { "type": "string" },
+                    "expect_exit_code": { "type": "integer" },
+                    "expect_stdout_contains": { "type": "string" },
+                    "expect_stderr_contains": { "type": "string" },
+                    "timeout_secs": { "type": "integer" }
+                },
+                "required": ["kind"]
+            });
+            defs.push(ToolDefinition {
+                name: "propose_finding".into(),
+                description: "Register a confirmed, reproducible security defect (`critical`..`info`) backed by live `artifact_hashes` and a deterministic `verification` spec (distinct from `soft_404_hint` or `waf_warning` shells).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Lowercase slug ID (e.g. 'finding-idor-1')" },
+                        "title": { "type": "string" },
+                        "class": {
+                            "type": "string",
+                            "enum": [
+                                "web_api", "broken_access_control", "authentication_bypass", "injection",
+                                "server_side_request_forgery", "cross_site_scripting", "remote_code_execution",
+                                "memory_corruption", "crypto_protocol", "business_logic_flaw",
+                                "code_supply_chain", "cloud_infra_misconfig", "mobile_firmware",
+                                "privilege_escalation", "sensitive_data_exposure", "custom"
+                            ]
+                        },
+                        "severity_candidate": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+                        "cwe": { "type": "string" },
+                        "target": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "impact": { "type": "string" },
+                        "remediation": { "type": "string" },
+                        "hypothesis_id": { "type": "string" },
+                        "granularity": {
+                            "type": "string",
+                            "enum": ["origin_config", "namespace_policy", "shared_asset", "endpoint_logic"],
+                            "description": "Single-Fix scope: `origin_config`, `namespace_policy`, `shared_asset`, or `endpoint_logic` (default)."
+                        },
+                        "root_cause_key": {
+                            "type": "string",
+                            "description": "Canonical root-cause anchor `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` when `granularity != endpoint_logic`."
+                        },
+                        "distinct_root_cause_rationale": {
+                            "type": "string",
+                            "description": "Optional rationale when reporting a genuinely independent second root cause of the same class on an Origin that already has an OriginConfig finding (i.e. fixing the existing primary does NOT fix this bug)."
+                        },
+                        "primitive_ids": { "type": "array", "items": { "type": "string" } },
+                        "artifact_hashes": { "type": "array", "items": { "type": "string" } },
+                        "verification": verification_schema
+                    },
+                    "required": ["id", "title", "class", "severity_candidate", "target", "summary", "impact", "artifact_hashes"]
+                }),
+            });
+        }
+
+        if role == ActorRole::Lead {
+            defs.extend([
+                list_findings_detail_tool_def(),
+                curate_findings_tool_def(),
+                ToolDefinition {
+                    name: "dispatch_curator".into(),
+                    description: "Dispatch an asynchronous `Curator` pass (`ActorRole::Curator`) for full-board finding deduplication, `verification` repair, and SRC report polishing (use `curate_findings` directly for 1–2 item updates).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "focus": {
+                                "type": "string",
+                                "description": "Optional focus instructions for the Curator pass"
+                            }
+                        }
+                    }),
+                },
+            ]);
+        }
+
+        let mcp_tools = self.mcp.all_tools_sync();
+        let has_mcp_chrome_hook = mcp_tools.iter().any(|info| info.server == "chrome-hook");
+
+        // Expose the 13 first-class native Rust CDP `browser_*` tools to `Lead` and `Worker` (`#93`)
+        // only when an external `chrome-hook` MCP server is not already mounted.
+        if matches!(role, ActorRole::Lead | ActorRole::Worker) && !has_mcp_chrome_hook {
+            defs.extend(native_browser_tool_definitions());
+        }
+
+        // Attach dynamically discovered external MCP tools and optional mission-scoped
+        // extension tools for execution-capable actors.
+        if allow_exec {
+            for info in mcp_tools {
+                if info.server == "chrome-hook"
+                    && !CURATED_CHROME_HOOK_TOOLS.contains(&info.name.as_str())
+                {
+                    continue;
+                }
+                defs.push(ToolDefinition {
+                    name: format!("mcp__{}__{}", info.server, info.name),
+                    description: format!("[MCP:{}] {}", info.server, info.description),
+                    parameters: info.input_schema,
+                });
+            }
+            for extra in &self.extra_tools {
+                defs.push(extra.definition());
+            }
+        }
+
+        if state.web_intel_exec_gate_active_for(
+            ctx.actor,
+            &ctx.actor_id,
+            ctx.active_intent_id.as_deref(),
+        ) {
+            defs.retain(|d| {
+                if matches!(
+                    d.name.as_str(),
+                    "shell_exec"
+                        | "crystallize_tool"
+                        | "run_crystallized_tool"
+                        | "run_global_operator"
+                        | "nominate_global_operator"
+                        | "browser_open_real"
+                        | "browser_attach"
+                ) {
+                    return false;
+                }
+                if d.name.starts_with("mcp__") {
+                    return d.name == "mcp__chrome-hook__browser_close"
+                        || d.name.ends_with("__browser_close");
+                }
+                true
+            });
+            for d in &mut defs {
+                if d.name == "fs_write"
+                    && let Some(props) = d
+                        .parameters
+                        .get_mut("properties")
+                        .and_then(Value::as_object_mut)
+                {
+                    props.remove("run_now_args");
+                }
+            }
+        }
+
+        defs
+    }
+}
+
+pub(super) fn http_batch_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "http_batch".into(),
+        description: format!(
+            "Send up to {MAX_HTTP_BATCH_ITEMS} gated HTTP requests concurrently via `RuntimeBroker` for route sweeps, parameter permutations, and role matrices; deduplicates identical requests, stops early on WAF/rate-limit signals, and folds every exchange into the endpoint ledger."
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "requests": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_HTTP_BATCH_ITEMS,
+                    "description": "Requests in priority order.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "method": { "type": "string", "description": "HTTP method (default 'GET')" },
+                            "url": { "type": "string" },
+                            "auth_profile": { "type": "string", "description": "Per-request credential-vault role (overrides batch `auth_profile`)" },
+                            "headers": { "type": "object" },
+                            "body": { "type": "string", "description": "Request body string (serialized JSON)" },
+                            "label": { "type": "string", "description": "Short label echoed in result row" },
+                            "follow_redirects": { "type": "boolean" },
+                            "timeout_secs": { "type": "integer" },
+                            "force": { "type": "boolean", "description": "Bypass byte-exact 401/403/404/405 repeat cache for this item (default false)" }
+                        },
+                        "required": ["url"]
+                    }
+                },
+                "auth_profile": { "type": "string", "description": "Default credential-vault role" },
+                "concurrency": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Max in-flight requests (default 6)" },
+                "stop_on_block": { "type": "boolean", "description": "Stop on WAF / rate-limit response (default true)" },
+                "force": { "type": "boolean", "description": "Bypass byte-exact 401/403/404/405 repeat cache for all items in this batch (default false)" }
+            },
+            "required": ["requests"]
+        }),
+    }
+}
+
+pub(super) fn endpoint_coverage_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "read_endpoint_coverage".into(),
+        description: "Query the structured endpoint ledger (`origin + path_template`), surfacing unprobed routes, discovered HTTP verbs (`DELETE`/`PATCH`/`POST`) not yet tested, single-role endpoints needing cross-role differential checks, and script self-reports.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "origin": { "type": "string", "description": "Restrict to one in-scope target (origin, host, or host:port)" },
+                "unprobed": { "type": "boolean", "description": "Only endpoints never requested yet (default true unless unprobed_methods=true)" },
+                "unprobed_methods": { "type": "boolean", "description": "Only endpoints with discovered HTTP methods not yet probed (default false)" },
+                "single_role": { "type": "boolean", "description": "Only endpoints returning 2xx for a single credential role (default false)" },
+                "self_reported": { "type": "boolean", "description": "Only endpoints backed solely by script self-reports (default false)" },
+                "risk_gaps": { "type": "boolean", "description": "Include 2D `risk_coverage_summary` of open follow-ups and unexamined priority `risk_area`s (default false)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+            }
+        }),
+    }
+}
+
+pub(super) fn dns_lookup_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "dns_lookup".into(),
+        description: "Resolve DNS records over DoH with wildcard canary filtering, dangling CNAME takeover hints, and secret-leak protection.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "names": {
+                    "oneOf": [
+                        { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 32 },
+                        { "type": "string" }
+                    ],
+                    "description": "Domain hostname(s) to resolve (up to 32)"
+                },
+                "record_types": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["A", "AAAA", "CNAME", "TXT", "NS", "MX", "CAA"] },
+                    "description": "Optional DNS record types (default: ['A', 'AAAA', 'CNAME', 'TXT'])"
+                },
+                "wildcard_check": {
+                    "type": "boolean",
+                    "description": "Filter wildcard DNS IPs via canary probe (default true)"
+                }
+            },
+            "required": ["names"]
+        }),
+    }
+}
+
+pub(super) fn calibrate_origin_baseline_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "calibrate_origin_baseline".into(),
+        description: "Register a uniform fault/error shell baseline (`OriginFaultSignature`) on an in-scope Web Origin so `http_request`/`http_batch` emit `soft_fault_hint`.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "origin": { "type": "string", "description": "Target Web Origin (e.g. 'https://api.example.com')" },
+                "status": { "type": "integer", "minimum": 100, "maximum": 599, "description": "HTTP status code of the uniform fault response" },
+                "body_len": { "type": "integer", "minimum": 0, "description": "Exact byte length of the uniform response (0 matches any length)" },
+                "body_contains": { "type": "string", "description": "Characteristic substring of the uniform error shell" },
+                "note": { "type": "string", "description": "Optional diagnostic note" }
+            },
+            "required": ["origin", "status"]
+        }),
+    }
+}
+
+pub(super) fn record_risk_coverage_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "record_risk_coverage".into(),
+        description: "Record empirical 2D risk-area coverage (`surface_key` x `risk_area`) citing on-wire `artifact_hashes` and optional differential control hashes.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "surface_key": { "type": "string", "description": "Endpoint or surface identifier without '#' (e.g. 'POST https://api.example.com/v1/orders')" },
+                "risk_area": {
+                    "type": "string",
+                    "enum": [
+                        "idor_bac", "authn_session", "sqli", "xss", "ssrf", "cmdi",
+                        "path_traversal", "mass_assignment", "business_logic", "cors_misconfig", "info_leak"
+                    ]
+                },
+                "outcome": {
+                    "type": "string",
+                    "enum": ["no_issue_observed", "ruled_out", "not_applicable", "needs_follow_up", "reported"]
+                },
+                "reason": { "type": "string", "description": "Concise empirical observation or follow-up blocker" },
+                "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "Supporting artifact hashes (64-hex or >=12-hex prefix)" },
+                "finding_id": { "type": "string", "description": "Optional Finding ID when outcome='reported'" },
+                "owner_control_artifact_hash": { "type": "string", "description": "Optional owner/positive baseline artifact hash proving business-layer control parity" },
+                "readback_artifact_hash": { "type": "string", "description": "Optional post-mutation readback artifact hash confirming state was not altered" },
+                "inferred_guard_mechanism": { "type": "string", "description": "Optional concise description of the observed server-side guard mechanism" }
+            },
+            "required": ["surface_key", "risk_area", "outcome", "reason"]
+        }),
+    }
+}
+
+pub(super) fn search_traffic_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "search_traffic".into(),
+        description: "Search captured Case HTTP/HAR traffic by origin, path_template, method, status, role, length, header/param name, or body substring, returning redacted snippets with `artifact:<hash>`.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "origin": { "type": "string" },
+                "path_template": { "type": "string" },
+                "method": { "type": "string" },
+                "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+                "role": { "type": "string" },
+                "min_resp_len": { "type": "integer", "minimum": 0 },
+                "max_resp_len": { "type": "integer", "minimum": 0 },
+                "header_name": { "type": "string" },
+                "param_name": { "type": "string" },
+                "body_contains": { "type": "string" },
+                "on_wire": { "type": "boolean" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max hits (default 20, max 50)" },
+                "offset": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    }
+}
+
+pub(super) fn list_findings_detail_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "list_findings_detail".into(),
+        description: "Return a complete inventory of Case findings (`id`, `status`, `severity_candidate`, `class`, `cwe`, `target`, `title`, `summary`, `impact`, `remediation`, `artifact_hashes`, `verification`, and last `Verifier` outcome/summary).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "include_rejected": { "type": "boolean", "description": "Include already-merged/rejected findings (default false)" }
+            }
+        }),
+    }
+}
+
+pub(super) fn curate_findings_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "curate_findings".into(),
+        description: "Batch-curate Case findings (`<= 10` patches): merge duplicates via `merged_into`, archive false-positive Candidates via `archive_reason`, polish `title`/`summary`/`impact`/`remediation`/`granularity`/`root_cause_key`, and repair `verification` specs (re-queuing Verifier when Active).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "patches": {
+                    "type": "array",
+                    "description": "Finding curation patches (field updates apply prior to `merged_into`)",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "finding_id": { "type": "string", "description": "Existing finding ID on the ledger" },
+                            "title": { "type": "string" },
+                            "class": {
+                                "type": "string",
+                                "enum": [
+                                    "web_api", "broken_access_control", "authentication_bypass", "injection",
+                                    "server_side_request_forgery", "cross_site_scripting", "remote_code_execution",
+                                    "memory_corruption", "crypto_protocol", "business_logic_flaw",
+                                    "code_supply_chain", "cloud_infra_misconfig", "mobile_firmware",
+                                    "privilege_escalation", "sensitive_data_exposure", "custom"
+                                ]
+                            },
+                            "severity_candidate": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+                            "cwe": { "type": "string" },
+                            "target": { "type": "string" },
+                            "summary": { "type": "string" },
+                            "impact": { "type": "string" },
+                            "remediation": { "type": "string" },
+                            "add_artifact_hashes": { "type": "array", "items": { "type": "string" } },
+                            "add_primitive_ids": { "type": "array", "items": { "type": "string" } },
+                            "verification": {
+                                "type": "object",
+                                "description": "Repaired VerificationSpec (`http_replay`, `http_sequence`, `command_poc`, or `browser_check`; supports `auth_profile`)."
+                            },
+                            "granularity": {
+                                "type": "string",
+                                "enum": ["origin_config", "namespace_policy", "shared_asset", "endpoint_logic"]
+                            },
+                            "root_cause_key": {
+                                "type": "string",
+                                "description": "Canonical root-cause key `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>`"
+                            },
+                            "appends_to": {
+                                "type": "string",
+                                "description": "Pending link to a `Signed` root-cause finding ID for Operator confirmation"
+                            },
+                            "merged_into": { "type": "string", "description": "Primary `Candidate`/`Verified` `finding_id` to merge into (converts to `appends_to` if target is `Signed`)" },
+                            "archive_reason": { "type": "string", "description": "Reason for duplicate merge or false-positive Candidate archival" }
+                        },
+                        "required": ["finding_id"]
+                    }
+                }
+            },
+            "required": ["patches"]
+        }),
+    }
+}
+
+pub(super) fn curator_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        list_findings_detail_tool_def(),
+        ToolDefinition {
+            name: "fs_read".into(),
+            description: "Read `artifact:<blake3_hash>`, `RECON_STATE.md`, or workspace notes to verify raw HTTP evidence while curating findings.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["path"]
+            }),
+        },
+        curate_findings_tool_def(),
+    ]
+}
+
+pub(super) fn native_browser_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "browser_launch".into(),
+            description: "Launch or reuse an isolated headless Chromium slot routed via `EgressProxy` with JS crypto/XHR/fetch hooks preloaded and optional origin-pinned `auth_profile`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "start_url": { "type": "string", "description": "Optional initial in-scope HTTP(S) URL" },
+                    "slot": { "type": "string", "description": "Slot alias ('a' primary or 'b' secondary)" },
+                    "auth_profile": { "type": "string", "description": "Optional role from auth_profiles.json pinned to start_url's origin" },
+                    "headers": { "type": "object", "description": "Optional extra headers pinned to start_url's origin" },
+                    "wait_ms": { "type": "integer", "minimum": 100, "maximum": 12000 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "browser_open_real".into(),
+            description: "Launch an isolated headed Chromium window via `EgressProxy` for interactive SSO/CAPTCHA flows.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "start_url": { "type": "string" },
+                    "slot": { "type": "string" },
+                    "wait_ms": { "type": "integer", "minimum": 100, "maximum": 12000 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "browser_attach".into(),
+            description: "Attach a browser slot to a local loopback CDP endpoint (`ws://` or `http://`) with Case Scope guards.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "cdp_url": { "type": "string", "description": "Loopback CDP WebSocket or HTTP endpoint" },
+                    "start_url": { "type": "string" },
+                    "slot": { "type": "string" }
+                },
+                "required": ["cdp_url"]
+            }),
+        },
+        ToolDefinition {
+            name: "browser_navigate".into(),
+            description: "Navigate the browser slot to an in-scope HTTP(S) `url` with optional origin-pinned `auth_profile` or `headers`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "In-scope HTTP(S) URL" },
+                    "slot": { "type": "string" },
+                    "auth_profile": { "type": "string", "description": "Optional role from auth_profiles.json pinned to url's origin" },
+                    "headers": { "type": "object" },
+                    "wait_ms": { "type": "integer", "minimum": 100, "maximum": 12000 }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
+            name: "browser_snapshot_actions".into(),
+            description: "Capture an indexed JEV interactive DOM snapshot (`e1..eN` controls, visible text, and JS dialogs) for `browser_action`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "slot": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "browser_action".into(),
+            description: "Perform a UI action (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `reload`, `click_xy`) by `action_id`, `selector`, or `(x, y)`, syncing acquired session tokens to the Case Vault.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action_id": { "type": "string", "description": "JEV element ID from `browser_snapshot_actions` (e.g. 'e1', 'scroll_down')" },
+                    "kind": { "type": "string", "enum": ["click", "fill", "type", "press", "select", "scroll", "wait", "reload", "goto", "click_xy"] },
+                    "selector": { "type": "string", "description": "Optional CSS selector when not using `action_id`" },
+                    "text": { "type": "string", "description": "Text to fill/type or option value" },
+                    "key": { "type": "string", "description": "Key name for `press` (e.g. 'Enter', 'Tab', 'Escape')" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "submit": { "type": "boolean", "description": "Press Enter after filling (default false)" },
+                    "observe": { "type": "boolean", "description": "Return updated JEV snapshot after action (default true)" },
+                    "wait_ms": { "type": "integer", "minimum": 50, "maximum": 5000 },
+                    "slot": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "browser_eval".into(),
+            description: "Evaluate JavaScript in page context (`js`) or set `dump_hooks=true` to drain captured crypto/XHR/fetch hook events.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "js": { "type": "string", "description": "JavaScript expression or async IIFE" },
+                    "dump_hooks": { "type": "boolean", "description": "Drain `window.__hookDump()` buffer when true" },
+                    "slot": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "browser_cookies_set".into(),
+            description: "Inject in-scope cookies (`{ name, value, url?, domain?, path?, secure?, httpOnly?, sameSite? }`) into the browser slot and sync to the Case Vault.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "cookies": {
+                        "type": "array",
+                        "items": { "type": "object" }
+                    },
+                    "slot": { "type": "string" }
+                },
+                "required": ["cookies"]
+            }),
+        },
+        ToolDefinition {
+            name: "browser_sitemap".into(),
+            description: "Summarize in-scope origins, SPA routes, and XHR/Fetch endpoints captured in the browser slot's network ring.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "slot": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "browser_network_dump".into(),
+            description: "Query recent HTTP/XHR/Fetch exchanges in the browser slot (`id`, `method`, `url`, `status`, headers, body previews) for `browser_replay`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "contains": { "type": "string", "description": "Case-insensitive substring filter across URL and bodies" },
+                    "method": { "type": "string" },
+                    "status": { "type": "integer" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 256 },
+                    "slot": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "browser_replay".into(),
+            description: "Replay a captured browser exchange (`event_id`) with optional parameter/header/body/URL overrides or `find`/`replace_with` via `RuntimeBroker`, returning `artifact_hash`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "event_id": { "type": "string", "description": "Captured exchange ID (e.g. 'ev-0002')" },
+                    "method": { "type": "string" },
+                    "url": { "type": "string" },
+                    "headers": { "type": "object" },
+                    "body": { "type": "string" },
+                    "find": { "type": "string", "description": "Optional substring to replace across URL, headers, and body" },
+                    "replace_with": { "type": "string", "description": "Replacement string for `find`" },
+                    "slot": { "type": "string" }
+                },
+                "required": ["event_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "browser_request_dual".into(),
+            description: "Send an HTTP request across two browser session slots (`slot_a` vs `slot_b` or `'anon'`) via `RuntimeBroker` to compare cross-role BOLA/IDOR responses.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "method": { "type": "string", "description": "HTTP method (default GET)" },
+                    "url": { "type": "string", "description": "Target in-scope HTTP(S) URL" },
+                    "slot_a": { "type": "string", "description": "Primary authenticated slot (default 'a')" },
+                    "slot_b": { "type": "string", "description": "Secondary slot ('b' or 'anon')" },
+                    "headers": { "type": "object" },
+                    "body": { "type": "string" }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
+            name: "browser_close".into(),
+            description: "Sync active in-scope cookies and `localStorage` tokens into `auth_profiles.json` and close the browser slot.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "slot": { "type": "string" }
+                }
+            }),
+        },
+    ]
+}
+
+pub(super) fn query_estate_graph_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "query_estate_graph".into(),
+        description: "Query the tenant-isolated Cross-Case Estate Graph (`AssetProgram` scope) for sibling origins sharing an `AuthBoundary`/`Domain`, cross-Case `EndpointTemplate`s, verified `FindingRootCause` mechanisms, and `DeadEnd` exclusions. Treat results as cross-Case priors to verify on in-scope targets with fresh artifacts.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["neighborhood", "shortest_path", "shared_siblings", "search"],
+                    "description": "Traversal mode (default 'neighborhood')"
+                },
+                "seeds": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "array", "items": { "type": "string" } }
+                    ],
+                    "description": "Seed origin/domain/key(s) for `neighborhood` (defaults to current Case `focus_targets` / `targets`)"
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Source node key/substring for `shortest_path`"
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Destination node key/substring for `shortest_path`"
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Origin or hostname for `shared_siblings` (discovers sibling origins sharing an AuthBoundary, TechComponent, or parent Domain)"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Full-text search query for `search` mode"
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": [
+                        "program", "case", "organization", "domain", "host_port", "web_origin",
+                        "endpoint_template", "auth_boundary", "tech_component", "product_model",
+                        "invariant", "primitive", "finding_root_cause", "dead_end", "episodic_mechanism"
+                    ],
+                    "description": "Optional vertex kind filter for `search` mode"
+                },
+                "max_hops": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "Max BFS hops (`1..=6` default 2 for `neighborhood`; `1..=8` default 5 for `shortest_path`)"
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64,
+                    "description": "Max returned items"
+                }
+            }
+        }),
+    }
+}
