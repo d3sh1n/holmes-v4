@@ -764,7 +764,7 @@ fn park_ready_intents(broker: &RuntimeBroker, state: &CaseState, reason: &str) -
     let ids: Vec<String> = state
         .intents
         .values()
-        .filter(|intent| intent.status == IntentStatus::Open && state.is_intent_dag_ready(intent))
+        .filter(|intent| state.is_intent_claimable_open(intent))
         .map(|intent| intent.id.clone())
         .collect();
     ids.into_iter()

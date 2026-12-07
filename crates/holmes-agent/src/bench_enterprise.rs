@@ -3822,10 +3822,10 @@ pub async fn run_one(
             });
         let queue_settled = !any_actor_busy
             && !planners_busy
-            && !state.intents.values().any(|i| {
-                i.status == IntentStatus::Claimed
-                    || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
-            })
+            && !state
+                .intents
+                .values()
+                .any(|i| i.status == IntentStatus::Claimed || state.is_intent_claimable_open(i))
             && (last_change.elapsed() >= Duration::from_secs(20)
                 || (state.completion_audit().phase
                     == holmes_kernel::CaseExecutionPhase::Completed

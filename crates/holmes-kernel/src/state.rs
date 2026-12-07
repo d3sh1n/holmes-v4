@@ -2932,11 +2932,8 @@ impl CaseState {
 
     /// True when `candidate_target` matches at least one entry in `self.focus_targets`
     /// (or when `self.focus_targets` is empty).
-    pub fn matches_focus_targets(&self, candidate_target: &str) -> bool {
-        if self.focus_targets.is_empty() {
-            return true;
-        }
-        let cand = candidate_target.trim().trim_end_matches('/');
+    fn matches_single_focus_target_atom(&self, candidate_atom: &str) -> bool {
+        let cand = crate::projection::normalize_target_spec_atom(candidate_atom);
         if cand.is_empty() {
             return false;
         }
@@ -2944,13 +2941,14 @@ impl CaseState {
             .strip_prefix("domain:")
             .or_else(|| cand.strip_prefix("web:"))
             .or_else(|| cand.strip_prefix("host:"))
+            .or_else(|| cand.strip_prefix("origin:"))
             .unwrap_or(cand)
             .trim()
             .trim_end_matches('/');
         let cand_endpoint = parse_focus_network_endpoint(cand_stripped);
 
         for raw_ft in &self.focus_targets {
-            let ft = raw_ft.trim().trim_end_matches('/');
+            let ft = crate::projection::normalize_target_spec_atom(raw_ft);
             if ft.is_empty() {
                 continue;
             }
@@ -2961,6 +2959,7 @@ impl CaseState {
                 .strip_prefix("domain:")
                 .or_else(|| ft.strip_prefix("web:"))
                 .or_else(|| ft.strip_prefix("host:"))
+                .or_else(|| ft.strip_prefix("origin:"))
                 .unwrap_or(ft)
                 .trim()
                 .trim_end_matches('/');
@@ -2995,6 +2994,19 @@ impl CaseState {
         false
     }
 
+    pub fn matches_focus_targets(&self, candidate_target: &str) -> bool {
+        if self.focus_targets.is_empty() {
+            return true;
+        }
+        let atoms = crate::projection::split_target_spec_atoms(candidate_target);
+        if atoms.is_empty() {
+            return false;
+        }
+        atoms
+            .into_iter()
+            .any(|atom| self.matches_single_focus_target_atom(atom))
+    }
+
     /// True when `spec` belongs to `self.focus_targets` (used by `ProgramSync` so focused Cases
     /// do not auto-import unfocused sibling targets from their parent `AssetProgram`).
     pub fn is_target_spec_in_focus(&self, spec: &TargetSpec) -> bool {
@@ -3025,33 +3037,41 @@ impl CaseState {
         if self.matches_focus_targets(raw_t) {
             return false;
         }
-        let lc = raw_t.to_ascii_lowercase();
-        if lc == "*" || lc.starts_with("org:") {
+        let atoms = crate::projection::split_target_spec_atoms(raw_t);
+        if atoms.is_empty() {
             return false;
         }
-        let stripped_wc = lc.strip_prefix("domain:").unwrap_or(&lc);
-        if stripped_wc.starts_with("*.") {
-            // A broad parent wildcard (e.g. `*.example.com`) that covers at least one focus target
-            // is non-concrete rather than an out-of-focus sibling; an unrelated wildcard (`*.other.com`)
-            // is out-of-focus.
-            let covers_any_focus = self.focus_targets.iter().any(|ft| {
-                let ft_s = ft
-                    .trim()
-                    .strip_prefix("domain:")
-                    .or_else(|| ft.trim().strip_prefix("web:"))
-                    .or_else(|| ft.trim().strip_prefix("host:"))
-                    .unwrap_or(ft.trim());
-                if let Some(sub) = ft_s.to_ascii_lowercase().strip_prefix("*.") {
-                    host_matches_domain_rule(sub, stripped_wc)
-                } else if let Some((fh, _, _)) = parse_focus_network_endpoint(ft_s) {
-                    host_matches_domain_rule(&fh, stripped_wc)
-                } else {
-                    false
-                }
-            });
-            return !covers_any_focus;
-        }
-        true
+        let any_broad_in_focus = atoms.into_iter().any(|atom| {
+            let norm = crate::projection::normalize_target_spec_atom(atom);
+            let lc = norm.to_ascii_lowercase();
+            if lc.is_empty() || lc == "*" || lc.starts_with("org:") {
+                return true;
+            }
+            let stripped_wc = lc.strip_prefix("domain:").unwrap_or(&lc);
+            if stripped_wc.starts_with("*.") {
+                // A broad parent wildcard (e.g. `*.example.com`) that covers at least one focus target
+                // is non-concrete rather than an out-of-focus sibling; an unrelated wildcard (`*.other.com`)
+                // is out-of-focus.
+                return self.focus_targets.iter().any(|ft| {
+                    let ft_s = crate::projection::normalize_target_spec_atom(ft);
+                    let ft_s = ft_s
+                        .strip_prefix("domain:")
+                        .or_else(|| ft_s.strip_prefix("web:"))
+                        .or_else(|| ft_s.strip_prefix("host:"))
+                        .or_else(|| ft_s.strip_prefix("origin:"))
+                        .unwrap_or(ft_s);
+                    if let Some(sub) = ft_s.to_ascii_lowercase().strip_prefix("*.") {
+                        host_matches_domain_rule(sub, stripped_wc)
+                    } else if let Some((fh, _, _)) = parse_focus_network_endpoint(ft_s) {
+                        host_matches_domain_rule(&fh, stripped_wc)
+                    } else {
+                        false
+                    }
+                });
+            }
+            false
+        });
+        !any_broad_in_focus
     }
 
     /// True when `intent` explicitly targets one of `self.focus_targets`.
@@ -3721,6 +3741,31 @@ impl CaseState {
     /// this downstream intent declares explicit `required_capabilities` (which are verified right
     /// below), we allow the chain to advance once those capabilities have genuinely been acquired
     /// rather than deadlocking the entire downstream graph!
+    fn has_satisfied_capability_for_target(
+        &self,
+        intent_target: Option<&str>,
+        req_cap: &str,
+        consolidated: &BTreeSet<String>,
+    ) -> bool {
+        self.primitives.values().any(|p| {
+            if p.invalidated {
+                return false;
+            }
+            let allow_summary = matches!(p.kind.as_str(), "custom" | "capability" | "general");
+            let target_ok = intent_target.is_none_or(|it| {
+                crate::projection::primitive_matches_intent_target(
+                    &p.target,
+                    it,
+                    &self.targets,
+                    consolidated,
+                )
+            });
+            target_ok
+                && (capability_matches(&p.kind, req_cap)
+                    || (allow_summary && capability_matches(&p.summary, req_cap)))
+        })
+    }
+
     pub fn is_intent_dag_ready(&self, intent: &Intent) -> bool {
         let consolidated = self.consolidated_host_set();
         for dep_id in &intent.depends_on_intent_ids {
@@ -3730,35 +3775,49 @@ impl CaseState {
                         dep.status,
                         IntentStatus::Completed | IntentStatus::Merged | IntentStatus::Pruned
                     ) => {}
-                Some(dep)
-                    if dep.status == IntentStatus::Exhausted
-                        && !intent.required_capabilities.is_empty() => {}
+                // Topological ordering vs capability gating:
+                // `Exhausted` is a terminal settled state of `dep`. It only continues blocking a
+                // successor when `dep` explicitly settled as `GateBlocked` and neither `dep`'s
+                // `blocker_capability` nor explicit `intent.required_capabilities` has been satisfied.
+                Some(dep) if dep.status == IntentStatus::Exhausted => {
+                    if let Some(SettlementVerdict::GateBlocked {
+                        ref blocker_capability,
+                        ..
+                    }) = dep.settlement_verdict
+                        && intent.required_capabilities.is_empty()
+                    {
+                        let cap_unlocked = blocker_capability.as_deref().is_some_and(|cap| {
+                            self.has_satisfied_capability_for_target(
+                                intent.target.as_deref(),
+                                cap,
+                                &consolidated,
+                            )
+                        });
+                        if !cap_unlocked {
+                            return false;
+                        }
+                    }
+                }
                 _ => return false,
             }
         }
         for req_cap in &intent.required_capabilities {
-            let satisfied = self.primitives.values().any(|p| {
-                if p.invalidated {
-                    return false;
-                }
-                let allow_summary = matches!(p.kind.as_str(), "custom" | "capability" | "general");
-                let target_ok = intent.target.as_deref().is_none_or(|it| {
-                    crate::projection::primitive_matches_intent_target(
-                        &p.target,
-                        it,
-                        &self.targets,
-                        &consolidated,
-                    )
-                });
-                target_ok
-                    && (capability_matches(&p.kind, req_cap)
-                        || (allow_summary && capability_matches(&p.summary, req_cap)))
-            });
-            if !satisfied {
+            if !self.has_satisfied_capability_for_target(
+                intent.target.as_deref(),
+                req_cap,
+                &consolidated,
+            ) {
                 return false;
             }
         }
         true
+    }
+
+    /// True when `intent` is `Open`, within active `focus_targets`, and DAG-ready to be claimed.
+    pub fn is_intent_claimable_open(&self, intent: &Intent) -> bool {
+        intent.status == IntentStatus::Open
+            && !self.is_intent_out_of_focus(intent)
+            && self.is_intent_dag_ready(intent)
     }
 
     /// Gated Message-Passing Best-First Search scorer for candidate `Intent` nodes:
@@ -5007,22 +5066,18 @@ impl CaseState {
 }
 
 fn parse_focus_network_endpoint(raw: &str) -> Option<(String, Option<u16>, Option<u16>)> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.starts_with("*.") {
+    let trimmed = crate::projection::normalize_target_spec_atom(raw);
+    if trimmed.is_empty() || trimmed.starts_with("*.") {
         return None;
     }
-    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        && let Ok(parsed) = Url::parse(trimmed)
-        && let Some(h) = parsed.host_str()
+    if let Some(parsed) = crate::projection::parse_http_url_host_port(trimmed) {
+        return Some(parsed);
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.contains(char::is_whitespace)
     {
-        let host_lc = h
-            .trim_matches(['[', ']'])
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if host_lc.is_empty() {
-            return None;
-        }
-        return Some((host_lc, parsed.port(), parsed.port_or_known_default()));
+        return None;
     }
     let host_part = trimmed.split('/').next().unwrap_or(trimmed);
     if let Some(rest) = host_part.strip_prefix('[')

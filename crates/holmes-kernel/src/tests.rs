@@ -9728,3 +9728,416 @@ fn issue_106_narrowed_verdicts_populate_scoped_lens_without_stale_cascade() {
             .any(|m| m.contains("Router rejects DELETE at gateway layer"))
     );
 }
+
+#[test]
+fn convergence_target_algebra_companion_prefix_wire_and_dag_exhausted_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-convergence"));
+    let fe = "http://127.0.0.1:18080";
+    let api = "http://127.0.0.1:3333";
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy.ignore_risk_approvals = true;
+
+    store
+        .open_case(
+            "case-convergence",
+            "Verify target algebra, SPA+API companion prefix convergence, and DAG exhausted semantics",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: fe.into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: api.into(),
+                    notes: None,
+                },
+            ],
+            policy,
+        )
+        .unwrap();
+    store
+        .update_focus_targets(
+            ActorRole::Operator,
+            "operator",
+            vec![fe.into(), api.into()],
+            "Focus on dual-origin lab",
+        )
+        .unwrap();
+
+    let auth_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "auth-vault",
+            b"{\"role\":\"user_a\"}",
+        )
+        .unwrap();
+    store
+        .record_primitive(
+            ActorRole::Worker,
+            "w1",
+            Primitive {
+                id: "prim-auth-a".into(),
+                kind: "auth_session".into(),
+                target: api.into(),
+                summary: "Authenticated API session".into(),
+                verified: true,
+                artifact_hashes: [auth_art.hash.clone()].into(),
+                ..Primitive::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Target Expression Algebra: HTTP-method-prefixed, `#risk_area`-suffixed, and comma-joined
+    //    multi-origin `Intent.target` expressions must stay in focus, match capabilities, and be claimable.
+    for (id, tgt, caps) in [
+        (
+            "int-verb-prefixed",
+            "DELETE http://127.0.0.1:3333/v1/templates/{id}#idor_bac",
+            vec!["auth_session".to_string()],
+        ),
+        (
+            "int-multi-origin",
+            "http://127.0.0.1:3333, http://127.0.0.1:18080",
+            vec!["auth_session".to_string()],
+        ),
+        (
+            "int-wildcard-path",
+            "GET http://127.0.0.1:3333/v1/*",
+            Vec::new(),
+        ),
+    ] {
+        store
+            .upsert_intent(
+                ActorRole::Strategist,
+                "strategist-1",
+                Intent {
+                    id: id.into(),
+                    title: format!("Test {id}"),
+                    description: "Convergence target algebra".into(),
+                    kind: IntentKind::Verify,
+                    target: Some(tgt.into()),
+                    status: IntentStatus::Open,
+                    priority: 100,
+                    required_capabilities: caps.into_iter().collect(),
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-out-of-focus-port".into(),
+                title: "Out of focus port".into(),
+                description: "Must remain out of focus".into(),
+                kind: IntentKind::Explore,
+                target: Some("DELETE http://127.0.0.1:19999/v1/other".into()),
+                status: IntentStatus::Open,
+                priority: 120,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+    for id in ["int-verb-prefixed", "int-multi-origin", "int-wildcard-path"] {
+        assert!(
+            !st.is_intent_out_of_focus(&st.intents[id]),
+            "{id} must be recognized as in-focus"
+        );
+        assert!(
+            st.is_intent_dag_ready(&st.intents[id]),
+            "{id} must satisfy capability matching against companion API primitive"
+        );
+        assert!(st.is_intent_claimable_open(&st.intents[id]));
+    }
+    assert!(
+        st.is_intent_out_of_focus(&st.intents["int-out-of-focus-port"]),
+        "distinct out-of-focus port must still be classified out-of-focus"
+    );
+    let claimable: Vec<&str> = st
+        .next_claimable_intents("w1", 1000, 10)
+        .into_iter()
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(claimable.len(), 3);
+    assert!(!claimable.contains(&"int-out-of-focus-port"));
+
+    // 2. DAG Topological Barrier vs Capability Gate on `Exhausted` Predecessors:
+    //    (a) Non-GateBlocked `Exhausted` predecessor unlocks `required_capabilities: []` successor.
+    //    (b) `GateBlocked` `Exhausted` predecessor keeps `required_capabilities: []` successor blocked
+    //        until `blocker_capability` is recorded as a Primitive.
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-unlock-exhausted".into(),
+                title: "Unlock session".into(),
+                description: "Exhausted after turn cap".into(),
+                target: Some(api.into()),
+                status: IntentStatus::Exhausted,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-after-exhausted".into(),
+                title: "Abuse auth endpoints after unlock".into(),
+                description: "Pure ordering dependency".into(),
+                target: Some(api.into()),
+                status: IntentStatus::Open,
+                depends_on_intent_ids: ["int-unlock-exhausted".to_string()].into(),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-mfa-gate-blocked".into(),
+                title: "Admin MFA wall".into(),
+                description: "Blocked by missing MFA".into(),
+                target: Some(api.into()),
+                status: IntentStatus::Exhausted,
+                settlement_verdict: Some(crate::SettlementVerdict::GateBlocked {
+                    blocker_capability: Some("mfa_assertion".into()),
+                    reason: "Requires hardware MFA token".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-after-mfa-gate".into(),
+                title: "Admin mutation behind MFA".into(),
+                description: "Must stay blocked until mfa_assertion exists".into(),
+                target: Some(api.into()),
+                status: IntentStatus::Open,
+                depends_on_intent_ids: ["int-mfa-gate-blocked".to_string()].into(),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let st_dag = store.read_arc().unwrap();
+    assert!(
+        st_dag.is_intent_dag_ready(&st_dag.intents["int-after-exhausted"]),
+        "non-GateBlocked Exhausted predecessor must satisfy topological depends_on barrier"
+    );
+    assert!(
+        !st_dag.is_intent_dag_ready(&st_dag.intents["int-after-mfa-gate"]),
+        "GateBlocked Exhausted predecessor must continue blocking until blocker_capability is satisfied"
+    );
+    store
+        .record_primitive(
+            ActorRole::Operator,
+            "operator",
+            Primitive {
+                id: "prim-mfa-1".into(),
+                kind: "mfa_assertion".into(),
+                target: api.into(),
+                summary: "Operator supplied MFA assertion".into(),
+                verified: true,
+                artifact_hashes: [auth_art.hash.clone()].into(),
+                ..Primitive::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .is_intent_dag_ready(&store.read_arc().unwrap().intents["int-after-mfa-gate"]),
+        "recording blocker_capability primitive must automatically unblock successor"
+    );
+
+    // 3. SPA Frontend (`:18080`) static bundle discovery + `/v1` prefix expansion vs pure wire API (`:3333`):
+    let mk_obs = |origin: &str,
+                  method: &str,
+                  path: &str,
+                  status: Option<u16>,
+                  signal: EndpointSignal,
+                  on_wire: bool,
+                  hash: Option<String>| EndpointObservation {
+        method: method.into(),
+        origin: origin.into(),
+        path: path.into(),
+        path_template: endpoint_path_template(path),
+        role: "user_a".into(),
+        vector: String::new(),
+        status,
+        signal,
+        content_type: Some("application/json".into()),
+        body_len: 64,
+        actor: ActorRole::Worker,
+        execution_id: None,
+        artifact_hash: hash,
+        intent_id: None,
+        on_wire,
+        observed_at_ms: 1000,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
+    };
+
+    // Single discovery batch on `:18080` emitting root `/auth/signup` + unprefixed & `/v1`-prefixed write routes.
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![
+                    mk_obs(
+                        fe,
+                        "POST",
+                        "/auth/signup",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                        None,
+                    ),
+                    mk_obs(
+                        fe,
+                        "DELETE",
+                        "/checklists/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                        None,
+                    ),
+                    mk_obs(
+                        fe,
+                        "DELETE",
+                        "/v1/checklists/{id}",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                        None,
+                    ),
+                    mk_obs(
+                        fe,
+                        "POST",
+                        "/datasets/prompts",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                        None,
+                    ),
+                    mk_obs(
+                        fe,
+                        "POST",
+                        "/v1/datasets/prompts",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                        None,
+                    ),
+                ],
+                source: "discovered".into(),
+            },
+        )
+        .unwrap();
+
+    // Probe `POST /auth/signup`, `DELETE /v1/checklists/<uuid>`, AND `GET /v1/datasets/prompts` on `:3333`
+    // (confirming `/v1/datasets/prompts` is mounted on `:3333`, while `POST` on `/v1/datasets/prompts` is still unprobed!).
+    let wire_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/vnd.holmes.http+json",
+            "wire-probe",
+            b"{\"ok\":true}",
+        )
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![
+                    mk_obs(
+                        api,
+                        "POST",
+                        "/auth/signup",
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                        Some(wire_art.hash.clone()),
+                    ),
+                    mk_obs(
+                        api,
+                        "DELETE",
+                        "/v1/checklists/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2",
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                        Some(wire_art.hash.clone()),
+                    ),
+                    mk_obs(
+                        api,
+                        "GET",
+                        "/v1/datasets/prompts",
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                        Some(wire_art.hash.clone()),
+                    ),
+                ],
+                source: "runtime".into(),
+            },
+        )
+        .unwrap();
+
+    let audit_mid = store.read_arc().unwrap().completion_audit();
+    assert_eq!(
+        audit_mid.unprobed_write_endpoints,
+        vec!["POST http://127.0.0.1:3333/v1/datasets/prompts".to_string()],
+        "remaining unprobed write must point directly at canonical API origin `:3333/v1/...` without `:18080` prefix-less duplicates"
+    );
+
+    // Now probe `POST /v1/datasets/prompts` on `:3333` -> `unprobed_write_endpoints` becomes completely empty!
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                observations: vec![mk_obs(
+                    api,
+                    "POST",
+                    "/v1/datasets/prompts",
+                    Some(200),
+                    EndpointSignal::Allowed,
+                    true,
+                    Some(wire_art.hash),
+                )],
+                source: "runtime".into(),
+            },
+        )
+        .unwrap();
+
+    let st_final = store.read_arc().unwrap();
+    let audit_final = st_final.completion_audit();
+    assert!(
+        audit_final.unprobed_write_endpoints.is_empty(),
+        "all companion & prefix-shadow write endpoints must resolve once wire API probes complete: {:?}",
+        audit_final.unprobed_write_endpoints
+    );
+    let cov_view = st_final.endpoint_coverage_view(&EndpointCoverageFilter::default());
+    assert_eq!(cov_view.unprobed, 0);
+    assert_eq!(cov_view.unprobed_methods, 0);
+}

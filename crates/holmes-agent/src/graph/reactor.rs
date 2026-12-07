@@ -1245,8 +1245,7 @@ impl GraphReactor {
                         let any_active_pivot = cur_st.intents.values().any(|i| {
                             self.cursors.pivot_spawned_intent_ids.contains(&i.id)
                                 && (i.status == IntentStatus::Claimed
-                                    || (i.status == IntentStatus::Open
-                                        && cur_st.is_intent_dag_ready(i)))
+                                    || cur_st.is_intent_claimable_open(i))
                         });
                         if any_active_pivot {
                             if !self.cursors.pivot_spawned_intent_ids.contains(&intent.id) {

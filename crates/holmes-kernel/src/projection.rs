@@ -45,19 +45,101 @@ const MAX_BB_TOOLS: usize = 25;
 const MAX_BB_HINTS: usize = 20;
 const MAX_BB_STALE: usize = 30;
 
+/// Split a potentially composite target expression (e.g. `"http://127.0.0.1:3333, http://127.0.0.1:18080"`
+/// or `"https://fe.acme.test | https://api.acme.test"`) into non-empty trimmed target atoms.
+pub(crate) fn split_target_spec_atoms(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';']) {
+        for sub in part.split(" | ") {
+            let t = sub.trim();
+            if !t.is_empty() {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// Canonicalize a single target atom by stripping optional leading HTTP method qualifiers
+/// (e.g. `"DELETE http://127.0.0.1:3333/v1/templates/{id}#idor_bac"` -> `"http://127.0.0.1:3333/v1/templates/{id}"`),
+/// optional `#...` risk-cell / fragment suffixes, and trailing slashes.
+pub(crate) fn normalize_target_spec_atom(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some((verb, rest)) = s.split_once(char::is_whitespace)
+        && matches!(
+            verb.to_ascii_uppercase().as_str(),
+            "GET"
+                | "POST"
+                | "PUT"
+                | "PATCH"
+                | "DELETE"
+                | "HEAD"
+                | "OPTIONS"
+                | "TRACE"
+                | "CONNECT"
+                | "*"
+        )
+    {
+        let rest_trimmed = rest.trim_start();
+        if !rest_trimmed.is_empty() {
+            s = rest_trimmed;
+        }
+    }
+    if let Some((before_hash, _)) = s.split_once('#') {
+        let bh = before_hash.trim_end();
+        if !bh.is_empty() {
+            s = bh;
+        }
+    }
+    s.trim_end_matches('/')
+}
+
+pub(crate) fn parse_http_url_host_port(s: &str) -> Option<(String, Option<u16>, Option<u16>)> {
+    if !(s.starts_with("http://") || s.starts_with("https://")) {
+        return None;
+    }
+    if let Ok(u) = Url::parse(s)
+        && let Some(h) = u.host_str()
+    {
+        let host = h
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !host.is_empty() {
+            return Some((host, u.port(), u.port_or_known_default()));
+        }
+    }
+    // Fallback when path template contains unescaped placeholders like `{id}`, `<uuid>`, or `*`:
+    // parse `scheme://authority` up to the first path/query delimiter after `://`.
+    let scheme_end = s.find("://")?;
+    let after_scheme = &s[scheme_end + 3..];
+    let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+    let origin_only = &s[..scheme_end + 3 + authority_end];
+    let u = Url::parse(origin_only).ok()?;
+    let host = u
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, u.port(), u.port_or_known_default()))
+}
+
 fn parse_target_host_port(raw: &str) -> Option<(String, Option<u16>)> {
-    let s = raw.trim().trim_end_matches('/');
+    let s = normalize_target_spec_atom(raw);
     let s = s.strip_prefix("origin:").unwrap_or(s).trim();
     let s = s.strip_prefix("host:").unwrap_or(s).trim();
     if s.is_empty() {
         return None;
     }
-    if s.starts_with("http://") || s.starts_with("https://") {
-        let u = Url::parse(s).ok()?;
-        let host = u.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
-        return Some((host, u.port_or_known_default()));
+    if let Some((host, _, eff_port)) = parse_http_url_host_port(s) {
+        return Some((host, eff_port));
     }
-    if s.starts_with("repo:")
+    if s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("repo:")
         || s.starts_with("binary:")
         || s.starts_with("lab:")
         || s.starts_with("org:")
@@ -97,21 +179,17 @@ fn parse_target_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     Some((authority.to_ascii_lowercase(), None))
 }
 
-/// Scope-aware compatibility check between a `Primitive.target` and an `Intent.target` (`#58`):
-/// a primitive scoped to `*.acme.test`, `.acme.test`, `org:...`, or a CIDR block satisfies intents
-/// targeting concrete origins (`https://app.acme.test`) within that Scope!
-pub(crate) fn primitive_matches_intent_target(
-    prim_target: &str,
-    intent_target: &str,
+fn primitive_matches_single_intent_target(
+    pt: &str,
+    it_raw: &str,
     targets: &BTreeMap<String, TargetSpec>,
     consolidated_hosts: &BTreeSet<String>,
 ) -> bool {
-    let pt = prim_target.trim().trim_end_matches('/');
-    let it = intent_target.trim().trim_end_matches('/');
+    let it = normalize_target_spec_atom(it_raw);
     if pt.is_empty() || pt == "*" || it.is_empty() || it == "*" {
         return true;
     }
-    if targets_match(pt, it, consolidated_hosts) {
+    if single_targets_match(pt, it, consolidated_hosts) {
         return true;
     }
     let intent_hp = parse_target_host_port(it).or_else(|| {
@@ -160,25 +238,48 @@ pub(crate) fn primitive_matches_intent_target(
     false
 }
 
-fn has_explicit_url_port(raw: &str) -> bool {
-    let s = raw.trim().trim_end_matches('/');
-    let s = s.strip_prefix("origin:").unwrap_or(s).trim();
-    if s.starts_with("http://") || s.starts_with("https://") {
-        return Url::parse(s).ok().and_then(|u| u.port()).is_some();
-    }
-    false
-}
-
-pub(crate) fn targets_match(
-    candidate: &str,
-    focus: &str,
+/// Scope-aware compatibility check between a `Primitive.target` and an `Intent.target` (`#58`):
+/// a primitive scoped to `*.acme.test`, `.acme.test`, `org:...`, or a CIDR block satisfies intents
+/// targeting concrete origins (`https://app.acme.test`), verb-qualified surfaces
+/// (`GET https://app.acme.test/v1/items`), or multi-origin sets within that Scope!
+pub(crate) fn primitive_matches_intent_target(
+    prim_target: &str,
+    intent_target: &str,
+    targets: &BTreeMap<String, TargetSpec>,
     consolidated_hosts: &BTreeSet<String>,
 ) -> bool {
-    let focus_trim = focus.trim().trim_end_matches('/');
+    let pt = normalize_target_spec_atom(prim_target);
+    let it_trimmed = intent_target.trim().trim_end_matches('/');
+    if pt.is_empty() || pt == "*" || it_trimmed.is_empty() || it_trimmed == "*" {
+        return true;
+    }
+    let atoms = split_target_spec_atoms(intent_target);
+    if atoms.is_empty() {
+        return true;
+    }
+    atoms
+        .into_iter()
+        .any(|atom| primitive_matches_single_intent_target(pt, atom, targets, consolidated_hosts))
+}
+
+fn has_explicit_url_port(raw: &str) -> bool {
+    let s = normalize_target_spec_atom(raw);
+    let s = s.strip_prefix("origin:").unwrap_or(s).trim();
+    parse_http_url_host_port(s)
+        .and_then(|(_, exp_port, _)| exp_port)
+        .is_some()
+}
+
+fn single_targets_match(
+    cand_raw: &str,
+    focus_raw: &str,
+    consolidated_hosts: &BTreeSet<String>,
+) -> bool {
+    let focus_trim = normalize_target_spec_atom(focus_raw);
     if focus_trim.is_empty() || focus_trim == "*" {
         return true;
     }
-    let cand_trim = candidate.trim().trim_end_matches('/');
+    let cand_trim = normalize_target_spec_atom(cand_raw);
     if cand_trim.eq_ignore_ascii_case(focus_trim) {
         return true;
     }
@@ -204,6 +305,30 @@ pub(crate) fn targets_match(
         }
     }
     false
+}
+
+pub(crate) fn targets_match(
+    candidate: &str,
+    focus: &str,
+    consolidated_hosts: &BTreeSet<String>,
+) -> bool {
+    let focus_trim = focus.trim().trim_end_matches('/');
+    if focus_trim.is_empty() || focus_trim == "*" {
+        return true;
+    }
+    let focus_atoms = split_target_spec_atoms(focus);
+    if focus_atoms.is_empty() {
+        return true;
+    }
+    let cand_atoms = split_target_spec_atoms(candidate);
+    if cand_atoms.is_empty() {
+        return false;
+    }
+    focus_atoms.iter().any(|fa| {
+        cand_atoms
+            .iter()
+            .any(|ca| single_targets_match(ca, fa, consolidated_hosts))
+    })
 }
 
 fn clip_utf8(text: &str, max_bytes: usize) -> String {
@@ -1629,6 +1754,27 @@ impl CaseState {
     /// Aggregate sibling `EndpointCoverageNode`s sharing `path_template` across origins (`#87`),
     /// merging method/vector/role outcomes so a contract probed on a companion API origin clears
     /// static `Discovered` ghost duplicates on the frontend origin while surfacing all `origins`.
+    fn node_has_live_wire_route(node: &EndpointCoverageNode) -> bool {
+        node.methods.iter().any(|(m, cov)| {
+            m != EndpointCoverageNode::DISCOVERED_METHOD
+                && cov.vectors.values().any(|vc| {
+                    vc.roles.values().any(|out| {
+                        out.on_wire
+                            && out.status.is_some_and(|s| s != 404)
+                            && !matches!(
+                                out.signal,
+                                crate::model::EndpointSignal::Denied
+                                    | crate::model::EndpointSignal::NeedsApproval
+                                    | crate::model::EndpointSignal::Discovered
+                                    | crate::model::EndpointSignal::Soft404
+                                    | crate::model::EndpointSignal::Soft500
+                                    | crate::model::EndpointSignal::TransportError
+                            )
+                    })
+                })
+        })
+    }
+
     fn merge_endpoint_group(group: &[&EndpointCoverageNode]) -> EndpointCoverageNode {
         let mut origins_set = BTreeSet::new();
         for n in group {
@@ -1641,7 +1787,20 @@ impl CaseState {
         let primary = group
             .iter()
             .copied()
-            .find(|n| n.probed())
+            .enumerate()
+            .min_by_key(|(idx, n)| {
+                let live_wire = Self::node_has_live_wire_route(n);
+                (
+                    std::cmp::Reverse((
+                        live_wire && n.discovery_revisions.is_empty(),
+                        live_wire,
+                        n.probed_substantively(),
+                        n.probed(),
+                    )),
+                    *idx,
+                )
+            })
+            .map(|(_, n)| n)
             .unwrap_or(group[0]);
         let mut merged = primary.clone();
         merged.origins = origins_set.into_iter().collect();
@@ -1746,15 +1905,120 @@ impl CaseState {
         !apex_a.is_empty() && apex_a == apex_b
     }
 
-    /// Two `EndpointCoverageNode`s only pair as frontend+API companions when they share the exact
-    /// same `path_template`, were registered in the same discovery batch (`discovery_revisions`),
-    /// and belong to a compatible host family (`#89`). Unrelated hosts in a multi-app Case never
-    /// hide or merge each other's unprobed endpoints.
+    /// Two `EndpointCoverageNode`s pair as frontend+API companions when they share the exact
+    /// same `path_template`, belong to a compatible host family (`#89`), and EITHER:
+    /// 1. were registered in the same discovery batch (`!a.discovery_revisions.is_disjoint(&b.discovery_revisions)`), OR
+    /// 2. one side came from static frontend bundle discovery (`!discovery_revisions.is_empty()`) while the
+    ///    companion side is a pure wire-observed API endpoint with no disjoint bundle discovery
+    ///    (`discovery_revisions.is_empty()`) and substantive wire responses (`probed_substantively()`).
+    ///
+    /// Separate independent apps with disjoint non-empty `discovery_revisions` never merge.
     fn nodes_share_companion_discovery(a: &EndpointCoverageNode, b: &EndpointCoverageNode) -> bool {
-        a.key != b.key
-            && a.path_template == b.path_template
-            && !a.discovery_revisions.is_disjoint(&b.discovery_revisions)
-            && Self::origins_can_pair_as_companion(&a.origin, &b.origin)
+        if a.key == b.key
+            || a.path_template != b.path_template
+            || !Self::origins_can_pair_as_companion(&a.origin, &b.origin)
+        {
+            return false;
+        }
+        if !a.discovery_revisions.is_disjoint(&b.discovery_revisions) {
+            return true;
+        }
+        let a_static_b_wire = !a.discovery_revisions.is_empty()
+            && b.discovery_revisions.is_empty()
+            && b.probed_substantively();
+        let b_static_a_wire = !b.discovery_revisions.is_empty()
+            && a.discovery_revisions.is_empty()
+            && a.probed_substantively();
+        a_static_b_wire || b_static_a_wire
+    }
+
+    /// True when `method` (`"*"` or concrete HTTP verb) on `node` is purely static-discovered
+    /// (`!method_probed`) from a frontend JS bundle that simultaneously emitted an API-prefixed
+    /// sibling (`{prefix}{path_template}` in the same `discovery_revisions` batch), AND that
+    /// prefixed API endpoint has already been substantively probed on the wire on `node.origin`
+    /// or a compatible companion API origin.
+    fn static_method_resolved_by_prefixed_companion(
+        &self,
+        node: &EndpointCoverageNode,
+        method: &str,
+    ) -> bool {
+        const KNOWN_API_PREFIXES: [&str; 7] =
+            ["/v1", "/v2", "/v3", "/api/v1", "/api/v2", "/api/v3", "/api"];
+
+        if node.discovery_revisions.is_empty() || !node.path_template.starts_with('/') {
+            return false;
+        }
+        if method == EndpointCoverageNode::DISCOVERED_METHOD {
+            if node.probed() {
+                return false;
+            }
+        } else if node.method_probed(method) {
+            return false;
+        }
+
+        for prefix in KNOWN_API_PREFIXES {
+            if node.path_template == prefix || node.path_template.starts_with(&format!("{prefix}/"))
+            {
+                continue;
+            }
+            let prefixed_template = if node.path_template == "/" {
+                prefix.to_string()
+            } else {
+                format!("{prefix}{}", node.path_template)
+            };
+            let same_orig_key = format!("{}{prefixed_template}", node.origin);
+            let Some(sib) = self
+                .endpoints
+                .get(&same_orig_key)
+                .filter(|s| !node.discovery_revisions.is_disjoint(&s.discovery_revisions))
+            else {
+                continue;
+            };
+            let sib_carries_method = sib.methods.contains_key(method);
+            let node_itself_live_on_wire = Self::node_has_live_wire_route(node);
+            let realized_on_wire = self.endpoints.values().any(|cand| {
+                if cand.path_template != prefixed_template {
+                    return false;
+                }
+                let origin_compatible = cand.origin.eq_ignore_ascii_case(&node.origin)
+                    || (Self::origins_can_pair_as_companion(&node.origin, &cand.origin)
+                        && (cand.discovery_revisions.is_empty()
+                            || !node
+                                .discovery_revisions
+                                .is_disjoint(&cand.discovery_revisions)));
+                if !origin_compatible {
+                    return false;
+                }
+                let method_already_probed = if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                    cand.probed_substantively()
+                } else {
+                    cand.method_probed_substantively(method)
+                };
+                method_already_probed
+                    || (!node_itself_live_on_wire
+                        && sib_carries_method
+                        && Self::node_has_live_wire_route(cand))
+            });
+            if realized_on_wire {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn prune_resolved_prefixed_shadow_methods(&self, node: &mut EndpointCoverageNode) {
+        if node.discovery_revisions.is_empty() {
+            return;
+        }
+        let resolved: Vec<String> = node
+            .methods
+            .keys()
+            .filter(|m| self.static_method_resolved_by_prefixed_companion(node, m))
+            .cloned()
+            .collect();
+        for m in resolved {
+            node.methods.remove(&m);
+        }
     }
 
     fn effective_endpoint_nodes(&self, focus: Option<&str>) -> Vec<EndpointCoverageNode> {
@@ -1781,7 +2045,7 @@ impl CaseState {
                     copy.origins.push(copy.origin.clone());
                 }
                 // Strip static `Discovered`-only methods ONLY when substantively probed (never `Soft404`!)
-                // on a companion origin from the same discovery batch (`#87`, `#89`).
+                // on a companion origin or same-batch API-prefixed realization (`#87`, `#89`).
                 if !node.probed() {
                     copy.methods.retain(|m, _| {
                         if m == EndpointCoverageNode::DISCOVERED_METHOD {
@@ -1790,6 +2054,7 @@ impl CaseState {
                             !companion_probed_method(m)
                         }
                     });
+                    self.prune_resolved_prefixed_shadow_methods(&mut copy);
                     if copy.methods.is_empty() && copy.denied_attempts == 0 {
                         continue;
                     }
@@ -1799,6 +2064,7 @@ impl CaseState {
                             || (m != EndpointCoverageNode::DISCOVERED_METHOD
                                 && !companion_probed_method(m))
                     });
+                    self.prune_resolved_prefixed_shadow_methods(&mut copy);
                 }
                 matched.push(copy);
             }
@@ -1826,7 +2092,13 @@ impl CaseState {
                     idx += 1;
                 }
                 if component.len() == 1 {
-                    out.push(component[0].clone());
+                    let mut single = component[0].clone();
+                    let was_probed = single.probed();
+                    self.prune_resolved_prefixed_shadow_methods(&mut single);
+                    if !was_probed && single.methods.is_empty() && single.denied_attempts == 0 {
+                        continue;
+                    }
+                    out.push(single);
                     continue;
                 }
                 // Never let a `Soft404`-only probe on one companion origin collapse and hide
@@ -1846,7 +2118,13 @@ impl CaseState {
                     if let Some(prim) = primary_substantive {
                         component.sort_by_key(|n| !std::ptr::eq(*n, prim));
                     }
-                    out.push(Self::merge_endpoint_group(&component));
+                    let mut merged = Self::merge_endpoint_group(&component);
+                    let was_probed = merged.probed();
+                    self.prune_resolved_prefixed_shadow_methods(&mut merged);
+                    if !was_probed && merged.methods.is_empty() && merged.denied_attempts == 0 {
+                        continue;
+                    }
+                    out.push(merged);
                 }
             }
             out

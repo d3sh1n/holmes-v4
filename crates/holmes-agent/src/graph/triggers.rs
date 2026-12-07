@@ -104,7 +104,7 @@ pub fn should_suppress_strategist_wakeup(
     let open_ready_count = state
         .intents
         .values()
-        .filter(|i| i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
+        .filter(|i| state.is_intent_claimable_open(i))
         .count();
     let new_prim_hit = active_primitive_count(state) > last_prim_count;
     let new_op_directive = operator_chat_cursor(state) > seen_operator_msg_count;
@@ -245,10 +245,10 @@ pub fn should_trigger_auto_curator(
     if state.operational_state != CaseOperationalState::Active {
         return None;
     }
-    let any_ready_or_claimed_intent = state.intents.values().any(|i| {
-        i.status == IntentStatus::Claimed
-            || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
-    });
+    let any_ready_or_claimed_intent = state
+        .intents
+        .values()
+        .any(|i| i.status == IntentStatus::Claimed || state.is_intent_claimable_open(i));
     if any_ready_or_claimed_intent {
         return None;
     }
@@ -299,10 +299,10 @@ pub fn check_autonomous_lead_wakeup(
     if state.operational_state != CaseOperationalState::Active {
         return None;
     }
-    let any_active_worker_intent = state.intents.values().any(|i| {
-        i.status == IntentStatus::Claimed
-            || (i.status == IntentStatus::Open && state.is_intent_dag_ready(i))
-    });
+    let any_active_worker_intent = state
+        .intents
+        .values()
+        .any(|i| i.status == IntentStatus::Claimed || state.is_intent_claimable_open(i));
     if any_active_worker_intent {
         return None;
     }
@@ -749,21 +749,24 @@ pub fn evaluate_e5_strategist_schedule(
     let active_or_claimed = state
         .intents
         .values()
-        .filter(|i| matches!(i.status, IntentStatus::Open | IntentStatus::Claimed))
+        .filter(|i| {
+            i.status == IntentStatus::Claimed
+                || (i.status == IntentStatus::Open && !state.is_intent_out_of_focus(i))
+        })
         .count();
     let has_exhausted_or_unmet_goals = state
         .intents
         .values()
-        .any(|i| i.status == IntentStatus::Exhausted)
+        .any(|i| i.status == IntentStatus::Exhausted && !state.is_intent_out_of_focus(i))
         || state
             .goals
             .values()
             .any(|g| !matches!(g.status, GoalStatus::Completed | GoalStatus::Abandoned));
-    let has_unresolved_graph = state
-        .intents
-        .values()
-        .any(|i| i.status == IntentStatus::Parked || !state.is_intent_dag_ready(i))
-        || state.gaps.values().any(|g| g.status == GapStatus::Open);
+    let has_unresolved_graph = state.intents.values().any(|i| {
+        !state.is_intent_out_of_focus(i)
+            && (i.status == IntentStatus::Parked
+                || (i.status == IntentStatus::Open && !state.is_intent_dag_ready(i)))
+    }) || state.gaps.values().any(|g| g.status == GapStatus::Open);
     let min_reactive_cooldown = if new_op_directive {
         Duration::from_secs(1)
     } else if active_or_claimed == 0 {
