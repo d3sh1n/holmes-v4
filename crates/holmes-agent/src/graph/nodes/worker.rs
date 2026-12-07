@@ -100,6 +100,7 @@ struct WorkerTurnHooks<'a> {
     attempt_stall: crate::stall_guard::AttemptStall,
     stall_break: Option<String>,
     control_nonce: String,
+    last_web_intel_enabled: bool,
 }
 
 #[async_trait]
@@ -223,8 +224,24 @@ impl TurnHooks for WorkerTurnHooks<'_> {
 
     async fn initial_tools(&mut self) -> Vec<ToolDefinition> {
         let cur_tools_state = self.broker.store().read_arc().unwrap_or_default();
+        self.last_web_intel_enabled = cur_tools_state.policy.web_intel.enabled;
         self.executor
             .definitions_for_context(self.ctx, &cur_tools_state, self.ablation)
+    }
+
+    async fn refresh_tools(&mut self, tctx: TurnToolContext) -> Option<Vec<ToolDefinition>> {
+        if tctx.phase != LoopPhase::Active || !self.ablation.web_intel {
+            return None;
+        }
+        let cur_tools_state = self.broker.store().read_arc().ok()?;
+        if cur_tools_state.policy.web_intel.enabled == self.last_web_intel_enabled {
+            return None;
+        }
+        self.last_web_intel_enabled = cur_tools_state.policy.web_intel.enabled;
+        Some(
+            self.executor
+                .definitions_for_context(self.ctx, &cur_tools_state, self.ablation),
+        )
     }
 
     async fn prepare_turn(
@@ -651,6 +668,7 @@ pub async fn execute_worker_attempt(
         attempt_stall: crate::stall_guard::AttemptStall::default(),
         stall_break: None,
         control_nonce: String::new(),
+        last_web_intel_enabled: false,
     };
     let active_turn_budget = if intent.fast_settlement_only {
         2

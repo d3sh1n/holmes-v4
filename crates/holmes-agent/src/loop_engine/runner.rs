@@ -119,6 +119,10 @@ pub trait TurnHooks: Send {
 
     async fn initial_tools(&mut self) -> Vec<ToolDefinition>;
 
+    async fn refresh_tools(&mut self, _ctx: TurnToolContext) -> Option<Vec<ToolDefinition>> {
+        None
+    }
+
     async fn prepare_turn(
         &mut self,
         _ctx: TurnToolContext,
@@ -503,6 +507,7 @@ impl TurnRunner {
         let mut empty_retries = 0usize;
         let mut rate_limit_retries = 0usize;
         let mut current_max_tokens = params.token_policy.initial_max_tokens;
+        let mut active_tools: Vec<ToolDefinition> = frozen_tools.to_vec();
 
         while turn_index < turn_budget {
             if *cancel_rx.borrow() {
@@ -621,18 +626,19 @@ impl TurnRunner {
                 });
             }
 
-            // 5. Turn-specific notices & `ToolChoicePolicy` (while keeping `frozen_tools` byte-identical):
-            let tool_choice = hooks
-                .prepare_turn(
-                    TurnToolContext {
-                        phase: params.phase,
-                        turn_index,
-                        empty_retries,
-                        turn_budget,
-                    },
-                    messages,
-                )
-                .await;
+            // 5. Turn-specific notices & `ToolChoicePolicy` (refreshing tools only on policy opt-in flips):
+            let tctx = TurnToolContext {
+                phase: params.phase,
+                turn_index,
+                empty_retries,
+                turn_budget,
+            };
+            if turn_index > 0
+                && let Some(updated_tools) = hooks.refresh_tools(tctx).await
+            {
+                active_tools = updated_tools;
+            }
+            let tool_choice = hooks.prepare_turn(tctx, messages).await;
 
             // 6. Priority lane + ModelRoute + Streaming Idle Watchdog + Trace & Usage:
             let vip_priority = match cfg.priority_lane {
@@ -649,7 +655,7 @@ impl TurnRunner {
                 cfg,
                 &params,
                 messages,
-                frozen_tools.to_vec(),
+                active_tools.clone(),
                 tool_choice,
                 current_max_tokens,
                 vip_priority,

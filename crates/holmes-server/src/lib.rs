@@ -22,6 +22,7 @@ use holmes_kernel::{
     EstateGraphStore, MAX_TEXT_BYTES, MindPalaceStore, derive_program_seed_from_case,
 };
 use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast};
 
@@ -46,10 +47,22 @@ pub(crate) fn program_name_for_ledger(name: &str) -> Option<String> {
 
 static PLATFORM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Telemetry snapshot of the currently running mission configuration (`#107`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveMissionProfile {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub model: String,
+    pub mode: holmes_kernel::MissionMode,
+    pub worker_count: u32,
+    pub sandbox_proxy_enabled: bool,
+}
+
 /// Per-Case live runtime state (broker, approval waiters, SSE broadcast channel, active mission).
 pub struct LiveCase {
     pub broker: RuntimeBroker,
     pub mission: Option<MissionHandle>,
+    pub active_profile: Option<ActiveMissionProfile>,
 }
 
 #[derive(Clone)]
@@ -283,6 +296,7 @@ impl AppState {
             LiveCase {
                 broker: broker.clone(),
                 mission: None,
+                active_profile: None,
             },
         );
         Some(broker)

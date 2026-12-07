@@ -24,8 +24,8 @@ pub use strategist::{
 pub use tier0::ensure_origin_baseline_intents;
 #[allow(unused_imports)]
 pub(crate) use tier0::{
-    clear_stale_sticky_affinities, now_ms, reopen_claimed_intents_for_workers, run_tier0_seed,
-    run_tier0_seed_with_options,
+    clear_stale_sticky_affinities, ensure_directed_origin_baseline_intents, now_ms,
+    reopen_claimed_intents_for_workers, run_tier0_seed, run_tier0_seed_with_options,
 };
 pub use verifier::{LlmSemanticTruthJudge, execute_verifier_node};
 pub use worker::{WorkerAttemptOutcome, execute_worker_attempt};

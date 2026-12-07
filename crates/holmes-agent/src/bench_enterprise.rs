@@ -3775,6 +3775,7 @@ pub async fn run_one(
 
     let mission_cfg = MissionConfig {
         models: models.clone(),
+        mission_mode: None,
         enable_swarm: true,
         enable_strategist: cfg.enable_strategist,
         enable_proxy: cfg.enable_proxy,

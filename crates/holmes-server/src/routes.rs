@@ -19,9 +19,9 @@ use holmes_agent::{
 use holmes_kernel::{
     ActorRole, ApprovalDecision, AssetProgramOverview, BoundaryPolicy, CaseOverview, CaseStore,
     ChatMessage, ChatRole, CognitionNote, DenyRule, EndpointCoverageFilter, EpisodicCard, Event,
-    EventQuery, FindingClass, Goal, GoalStatus, MindPalaceKind, MindPalaceSearchQuery,
-    MindPalaceStore, NoteKind, RiskActionClass, SandboxMode, TargetSpec, WebIntelPolicy,
-    derive_program_seed_from_case, normalize_deny_rule, sanitize_slug,
+    EventQuery, FindingClass, Goal, GoalStatus, IntentStatus, MindPalaceKind,
+    MindPalaceSearchQuery, MindPalaceStore, MissionMode, NoteKind, RiskActionClass, SandboxMode,
+    TargetSpec, WebIntelPolicy, derive_program_seed_from_case, normalize_deny_rule, sanitize_slug,
 };
 use holmes_runtime::{
     HttpProbeRequest, RuntimeError, RuntimeEvent, ShellExecRequest, TrafficSearchQuery,
@@ -35,7 +35,9 @@ use tower::limit::ConcurrencyLimitLayer;
 use uuid::Uuid;
 
 use crate::auth::{require_operator_auth, security_headers, verify_host_header};
-use crate::{AppState, VERSION, program_name_for_ledger, report, valid_case_id};
+use crate::{
+    ActiveMissionProfile, AppState, VERSION, program_name_for_ledger, report, valid_case_id,
+};
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
@@ -82,7 +84,7 @@ pub fn router(state: AppState) -> Router {
         .route("/cases/{id}/chat", post(post_chat))
         .route("/cases/{id}/hint", post(post_hint))
         .route("/cases/{id}/control", post(control_case))
-        .route("/cases/{id}/policy", patch(patch_policy))
+        .route("/cases/{id}/policy", patch(patch_policy).put(patch_policy))
         .route("/cases/{id}/bans", post(add_case_ban))
         .route("/cases/{id}/bans/{rule_id}", delete(lift_case_ban))
         .route("/cases/{id}/targets", post(post_targets))
@@ -1047,6 +1049,12 @@ struct CreateCaseReq {
     #[serde(default)]
     ignore_risk_approvals: Option<bool>,
     #[serde(default)]
+    mission_mode: Option<MissionMode>,
+    #[serde(default)]
+    enable_sandbox_proxy: Option<bool>,
+    #[serde(default)]
+    preferred_provider_id: Option<String>,
+    #[serde(default)]
     initial_goals: Vec<InitialGoalReq>,
 }
 
@@ -1222,6 +1230,19 @@ async fn create_case(
     if let Some(w) = req.max_concurrent_workers {
         policy.max_concurrent_workers = w;
     }
+    if let Some(mode) = req.mission_mode {
+        policy.mission_mode = mode;
+    }
+    if let Some(proxy_on) = req.enable_sandbox_proxy {
+        policy.enable_sandbox_proxy = proxy_on;
+    }
+    if let Some(pid) = req
+        .preferred_provider_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        policy.preferred_provider_id = Some(pid);
+    }
     let store = CaseStore::new(&dir);
     // The program's display name travels into the Case ledger for the web-intel leak guard (#90).
     let program_name = pstore
@@ -1340,16 +1361,25 @@ async fn get_case(
     };
     let stale_references = case_state.stale_references();
     let graph = case_state.attack_graph();
-    let (mission_running, token_usage) = {
+    let (mission_running, token_usage, active_mission) = {
         let guard = state.live_cases.lock().await;
-        match guard.get(&id).and_then(|l| l.mission.as_ref()) {
-            Some(m) => (!m.is_stopped(), m.usage()),
-            None => (false, UsageSnapshot::default()),
+        match guard.get(&id) {
+            Some(live) => match live.mission.as_ref() {
+                Some(m) if !m.is_stopped() => (
+                    true,
+                    m.usage(),
+                    serde_json::to_value(&live.active_profile).unwrap_or(Value::Null),
+                ),
+                Some(m) => (false, m.usage(), Value::Null),
+                None => (false, UsageSnapshot::default(), Value::Null),
+            },
+            None => (false, UsageSnapshot::default(), Value::Null),
         }
     };
     let curator_status = holmes_agent::get_curator_status(&id);
     Ok(Json(json!({
         "mission_running": mission_running,
+        "active_mission": active_mission,
         "token_usage": token_usage,
         "curator_status": curator_status,
         "risk_coverage_count": case_state.risk_coverage.len(),
@@ -2493,20 +2523,45 @@ async fn run_http_replay(
 #[derive(Deserialize, Default)]
 struct StartMissionReq {
     provider_id: Option<String>,
-    #[serde(default = "default_true")]
-    enable_swarm: bool,
-    #[serde(default = "default_true")]
-    enable_strategist: bool,
-    #[serde(default = "default_true")]
-    enable_proxy: bool,
-    /// `#90`: mission-level switch for `web_search` / `web_fetch`; the Case policy's own
-    /// opt-in still applies.
-    #[serde(default = "default_true")]
-    enable_web_intel: bool,
+    mission_mode: Option<holmes_kernel::MissionMode>,
+    max_concurrent_workers: Option<u32>,
+    enable_sandbox_proxy: Option<bool>,
+    enable_swarm: Option<bool>,
+    enable_strategist: Option<bool>,
+    enable_proxy: Option<bool>,
+    enable_web_intel: Option<bool>,
 }
 
-fn default_true() -> bool {
-    true
+const DIRECTED_READY_BANNER: &str = "🎯 **[统帅定点攻坚模式已就绪]** 并发 Worker 池与证伪门禁已挂载，已关闭全站自动盲扫与自主扩面。请在下方输入主攻接口/模块指令或添加 Mission Goal。";
+const SOLO_READY_BANNER: &str = "🧑‍💻 **[单兵交互联调模式已就绪]** 后台 Worker 池与 Strategist 已物理关闭，Lead 全工具单兵待命，请直接发送调试或验证指令。";
+
+fn record_mission_system_banner(broker: &holmes_runtime::RuntimeBroker, content: &str) {
+    let already_last = broker
+        .store()
+        .read_arc()
+        .ok()
+        .and_then(|st| st.chat_messages.last().cloned())
+        .is_some_and(|m| m.role == ChatRole::System && m.content == content);
+    if already_last {
+        return;
+    }
+    let msg = ChatMessage {
+        id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12]),
+        role: ChatRole::System,
+        content: content.to_string(),
+        steering: false,
+        timestamp_ms: now_ms(),
+        artifact_hashes: BTreeSet::new(),
+    };
+    if let Ok(st) = broker
+        .store()
+        .record_chat(ActorRole::Runtime, "mission-control", msg.clone())
+    {
+        let _ = broker.events().send(RuntimeEvent::ChatMessage {
+            case_id: st.case_id.clone(),
+            message: msg,
+        });
+    }
 }
 
 struct StartingCaseGuard {
@@ -2551,14 +2606,33 @@ async fn start_mission(
         set: Arc::clone(&state.starting_cases),
         case_id: id.clone(),
     };
-    let prov_cfg = {
+    let preferred_pid = broker
+        .store()
+        .read_arc()
+        .ok()
+        .and_then(|st| st.policy.preferred_provider_id.clone());
+    // `#90` / `#107`: resolve provider via `req.provider_id -> policy.preferred_provider_id -> first`,
+    // and always pass `backend_from_providers(&list)` so toggling `BoundaryPolicy.web_intel.enabled`
+    // mid-mission takes effect immediately on the next LLM turn without restart!
+    let (prov_cfg, web_intel) = {
         let list = state.providers.lock().await;
-        match &req.provider_id {
-            Some(pid) => list.iter().find(|p| &p.id == pid).cloned(),
-            None => list.first().cloned(),
-        }
-    }
-    .ok_or_else(|| {
+        let chosen = if let Some(pid) = req
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            list.iter().find(|p| p.id == pid).cloned()
+        } else {
+            preferred_pid
+                .as_deref()
+                .and_then(|pid| list.iter().find(|p| p.id == pid).cloned())
+                .or_else(|| list.first().cloned())
+        };
+        let wi = holmes_agent::backend_from_providers(&list);
+        (chosen, wi)
+    };
+    let prov_cfg = prov_cfg.ok_or_else(|| {
         api_err(
             StatusCode::BAD_REQUEST,
             "No LLM provider configured; add one in System -> LLM Providers first",
@@ -2571,12 +2645,19 @@ async fn start_mission(
         .fast_model
         .clone()
         .unwrap_or_else(|| prov_cfg.default_model.clone());
-    // `#90`: the first provider that declares a search capability; without one, `web_search`
-    // answers from the key-free OSV / GitHub Advisories / NVD channel.
-    let web_intel = {
-        let list = state.providers.lock().await;
-        holmes_agent::backend_from_providers(&list)
+
+    // Stop and wait for any previous mission BEFORE mutating policy or launching the new engine (#48.3).
+    let prev_handle = {
+        let mut guard = state.live_cases.lock().await;
+        guard.get_mut(&id).and_then(|live| {
+            live.active_profile = None;
+            live.mission.take()
+        })
     };
+    if let Some(old) = prev_handle {
+        old.stop_and_wait(Duration::from_secs(3)).await;
+    }
+
     // Auto-resume a Paused/Stopped Case when Operator explicitly clicks Start Mission!
     if let Ok(st_pre) = broker.store().read_arc() {
         if st_pre.operational_state == holmes_kernel::CaseOperationalState::Paused {
@@ -2598,57 +2679,195 @@ async fn start_mission(
         }
     }
 
-    // Determine whether we should resume an unanswered pre-mission Operator message,
-    // synthesize an initial kickoff on a fresh Case, OR send an unrecorded continuation
-    // wakeup when restarting an already-started Case so Lead never stays silent!
+    let cur_policy = broker
+        .store()
+        .read_arc()
+        .map(|s| s.policy.clone())
+        .unwrap_or_else(|_| BoundaryPolicy::authorized_assessment_default());
+    let effective_mode = if let Some(m) = req.mission_mode {
+        m
+    } else if req.enable_swarm.is_some() || req.enable_strategist.is_some() {
+        if req.enable_swarm == Some(false) {
+            MissionMode::Solo
+        } else if req.enable_strategist == Some(false) {
+            MissionMode::Directed
+        } else {
+            MissionMode::Autonomous
+        }
+    } else {
+        cur_policy.mission_mode
+    };
+    let effective_workers = req
+        .max_concurrent_workers
+        .unwrap_or(cur_policy.max_concurrent_workers)
+        .clamp(1, 16);
+    let effective_proxy = req
+        .enable_sandbox_proxy
+        .or(req.enable_proxy)
+        .unwrap_or(cur_policy.enable_sandbox_proxy);
+    let next_pref_pid = Some(prov_cfg.id.clone());
+
+    if cur_policy.mission_mode != effective_mode
+        || cur_policy.max_concurrent_workers != effective_workers
+        || cur_policy.enable_sandbox_proxy != effective_proxy
+        || cur_policy.preferred_provider_id != next_pref_pid
+    {
+        let pref_for_save = next_pref_pid.clone();
+        if let Ok(updated_st) = edit_policy_with_retry(&broker, |rev| {
+            let latest = broker.store().read_arc()?;
+            let mut next_policy = latest.policy.clone();
+            next_policy.mission_mode = effective_mode;
+            next_policy.max_concurrent_workers = effective_workers;
+            next_policy.enable_sandbox_proxy = effective_proxy;
+            next_policy.preferred_provider_id = pref_for_save.clone();
+            broker
+                .store()
+                .update_policy(rev, next_policy, "Sync mission profile on start")
+        })
+        .await
+        {
+            let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                case_id: updated_st.case_id.clone(),
+                revision: updated_st.revision,
+            });
+        }
+    }
+
+    // Determine kickoff / continuation / 0-token readiness behavior tailored to `effective_mode` (`#107`).
+    let mut pending_system_banner: Option<&'static str> = None;
     let (auto_initial_prompt, unanswered_operator_msg) = match broker.store().read_arc() {
         Ok(st) => {
+            let has_non_system_chat = st.chat_messages.iter().any(|m| m.role != ChatRole::System);
             if let Some(last) = st.chat_messages.last()
                 && last.role == ChatRole::Operator
             {
                 (None, Some(last.content.clone()))
-            } else if st.chat_messages.is_empty() {
-                let targets_desc: Vec<String> =
-                    st.targets.values().map(|t| t.display_label()).collect();
-                let goals_desc: Vec<String> = st
-                    .goals
-                    .values()
-                    .map(|g| format!("- [{}] (P{}) {}", g.id, g.priority, g.title))
-                    .collect();
-                let goals_section = if goals_desc.is_empty() {
-                    String::new()
-                } else {
-                    format!("\nDeclared Mission Goals:\n{}", goals_desc.join("\n"))
-                };
-                let focus_note = if st.focus_targets.is_empty() {
-                    String::new()
-                } else {
-                    format!("\nPrimary Focus Targets: {}", st.focus_targets.join(", "))
-                };
-                let swarm_hint = if req.enable_swarm {
-                    "Swarm workers are already seeded on initial `web_surface_probe` / surface triage — inspect `[LIVE ATTACK GRAPH WAR-BOARD]` first and do NOT duplicate their root scans. Conduct a FULL-SPECTRUM security assessment across ALL vulnerability classes and ALL severity tiers (`critical`, `high`, `medium`, `low`, `info`): unauthenticated config/version/metadata exposure, hardcoded JS keys/secrets & broken client-side crypto, missing CAPTCHA & account/tenant enumeration, session-in-URL & cookie flags, CORS/open-redirect/security-header flaws, linked cloud buckets (`discover_asset`), injection/XSS/SSRF, AND multi-role IDOR/business-logic flaws. Immediately register EVERY reproducible defect via `propose_finding` — NEVER withhold confirmed pre-auth or Medium/Low findings while waiting for login credentials!"
-                } else {
-                    "Swarm is disabled — execute full-spectrum security testing directly (`web_surface_probe`, OSINT discovery, config/secret/crypto/auth/enumeration/CORS/redirect checks, injection/XSS/SSRF, and `auth_diff_probe`), and immediately register EVERY confirmed `critical`/`high`/`medium`/`low`/`info` defect via `propose_finding`."
-                };
-                let kickoff = format!(
-                    "Start full-spectrum security assessment for Case `{}`.\nObjective: {}\nAuthorized Scope: {}{}{}\n{}",
-                    st.case_id,
-                    st.objective,
-                    targets_desc.join(", "),
-                    focus_note,
-                    goals_section,
-                    swarm_hint
-                );
-                (Some(kickoff), None)
             } else {
-                let resume_msg = format!(
-                    "[MISSION RESUMED] AI Mission restarted for Case `{}`. Inspect `[LIVE ATTACK GRAPH WAR-BOARD]` and `RECON_STATE.md` (do NOT repeat completed scans), register any confirmed `[VULN]` / `[LEAK]` not yet in `findings` via `propose_finding`, report live status to the operator, and continue full-spectrum assessment.",
-                    st.case_id
-                );
-                (None, Some(resume_msg))
+                match effective_mode {
+                    MissionMode::Autonomous => {
+                        if !has_non_system_chat {
+                            let targets_desc: Vec<String> =
+                                st.targets.values().map(|t| t.display_label()).collect();
+                            let goals_desc: Vec<String> = st
+                                .goals
+                                .values()
+                                .map(|g| format!("- [{}] (P{}) {}", g.id, g.priority, g.title))
+                                .collect();
+                            let goals_section = if goals_desc.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nDeclared Mission Goals:\n{}", goals_desc.join("\n"))
+                            };
+                            let focus_note = if st.focus_targets.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nPrimary Focus Targets: {}", st.focus_targets.join(", "))
+                            };
+                            let swarm_hint = "Swarm workers are already seeded on initial `web_surface_probe` / surface triage — inspect `[LIVE ATTACK GRAPH WAR-BOARD]` first and do NOT duplicate their root scans. Conduct a FULL-SPECTRUM security assessment across ALL vulnerability classes and ALL severity tiers (`critical`, `high`, `medium`, `low`, `info`): unauthenticated config/version/metadata exposure, hardcoded JS keys/secrets & broken client-side crypto, missing CAPTCHA & account/tenant enumeration, session-in-URL & cookie flags, CORS/open-redirect/security-header flaws, linked cloud buckets (`discover_asset`), injection/XSS/SSRF, AND multi-role IDOR/business-logic flaws. Immediately register EVERY reproducible defect via `propose_finding` — NEVER withhold confirmed pre-auth or Medium/Low findings while waiting for login credentials!";
+                            let kickoff = format!(
+                                "Start full-spectrum security assessment for Case `{}`.\nObjective: {}\nAuthorized Scope: {}{}{}\n{}",
+                                st.case_id,
+                                st.objective,
+                                targets_desc.join(", "),
+                                focus_note,
+                                goals_section,
+                                swarm_hint
+                            );
+                            (Some(kickoff), None)
+                        } else {
+                            let resume_msg = format!(
+                                "[MISSION RESUMED] AI Mission restarted for Case `{}`. Inspect `[LIVE ATTACK GRAPH WAR-BOARD]` and `RECON_STATE.md` (do NOT repeat completed scans), register any confirmed `[VULN]` / `[LEAK]` not yet in `findings` via `propose_finding`, report live status to the operator, and continue full-spectrum assessment.",
+                                st.case_id
+                            );
+                            (None, Some(resume_msg))
+                        }
+                    }
+                    MissionMode::Directed => {
+                        if !has_non_system_chat {
+                            if !st.goals.is_empty() || !st.intents.is_empty() {
+                                let targets_desc: Vec<String> =
+                                    st.targets.values().map(|t| t.display_label()).collect();
+                                let goals_desc: Vec<String> = st
+                                    .goals
+                                    .values()
+                                    .map(|g| format!("- [{}] (P{}) {}", g.id, g.priority, g.title))
+                                    .collect();
+                                let goals_section = if goals_desc.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\nDeclared Mission Goals:\n{}", goals_desc.join("\n"))
+                                };
+                                let intents_desc: Vec<String> = st
+                                    .intents
+                                    .values()
+                                    .take(8)
+                                    .map(|i| format!("- [{}] (P{}) {}", i.id, i.priority, i.title))
+                                    .collect();
+                                let intents_section = if intents_desc.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        "\nAssigned Focal Intents:\n{}",
+                                        intents_desc.join("\n")
+                                    )
+                                };
+                                let kickoff = format!(
+                                    "Start DIRECTED STRIKE assessment for Case `{}`.\nObjective: {}\nAuthorized Scope: {}{}{}\nDecompose and dispatch ONLY the declared Mission Goals and focal intents above for the parallel Worker pool via `upsert_intent` — do NOT initiate unrequested site-wide blind crawling or broad surface expansion.",
+                                    st.case_id,
+                                    st.objective,
+                                    targets_desc.join(", "),
+                                    goals_section,
+                                    intents_section
+                                );
+                                (Some(kickoff), None)
+                            } else {
+                                pending_system_banner = Some(DIRECTED_READY_BANNER);
+                                (None, None)
+                            }
+                        } else {
+                            let has_open_directed_work = st.goals.values().any(|g| {
+                                matches!(g.status, GoalStatus::Open | GoalStatus::InProgress)
+                            }) || st.intents.values().any(|i| {
+                                matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                            });
+                            if has_open_directed_work {
+                                let resume_msg = format!(
+                                    "[DIRECTED MISSION RESUMED] Directed Strike restarted for Case `{}`. Inspect `[LIVE ATTACK GRAPH WAR-BOARD]`, coordinate ONLY the active Mission Goals and assigned focal intents without site-wide blind crawling, and report concise status to the operator.",
+                                    st.case_id
+                                );
+                                (None, Some(resume_msg))
+                            } else {
+                                pending_system_banner = Some(DIRECTED_READY_BANNER);
+                                (None, None)
+                            }
+                        }
+                    }
+                    MissionMode::Solo => {
+                        if st.chat_messages.is_empty() || !has_non_system_chat {
+                            pending_system_banner = Some(SOLO_READY_BANNER);
+                        }
+                        (None, None)
+                    }
+                }
             }
         }
         Err(_) => (None, None),
+    };
+    if let Some(banner) = pending_system_banner {
+        record_mission_system_banner(&broker, banner);
+    }
+
+    let active_profile = ActiveMissionProfile {
+        provider_id: prov_cfg.id.clone(),
+        provider_name: prov_cfg.name.clone(),
+        model: prov_cfg.default_model.clone(),
+        mode: effective_mode,
+        worker_count: if effective_mode == MissionMode::Solo {
+            0
+        } else {
+            effective_workers
+        },
+        sandbox_proxy_enabled: effective_proxy,
     };
 
     let config = MissionConfig {
@@ -2659,9 +2878,10 @@ async fn start_mission(
             fast_model,
             verifier_model_label: Some(prov_cfg.default_model),
         },
-        enable_swarm: req.enable_swarm,
-        enable_strategist: req.enable_strategist,
-        enable_proxy: req.enable_proxy,
+        mission_mode: Some(effective_mode),
+        enable_swarm: effective_mode.enables_swarm(),
+        enable_strategist: effective_mode.enables_strategist(),
+        enable_proxy: effective_proxy,
         strategist_cadence_revisions: 36,
         max_lead_turns_per_message: 40,
         max_worker_turns_per_intent: 20,
@@ -2670,22 +2890,13 @@ async fn start_mission(
         system_prompt_appendix: None,
         extra_tools: Vec::new(),
         ablation: holmes_agent::AblationSwitches {
-            web_intel: req.enable_web_intel,
+            web_intel: req.enable_web_intel.unwrap_or(true),
             ..holmes_agent::AblationSwitches::all_on()
         },
         web_intel,
         disable_trace_rotation: false,
         workstream_stall_notify_ms: holmes_agent::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
     };
-
-    // Stop and wait for any previous mission BEFORE starting the new one so two MissionEngines never overlap (#48.3).
-    let prev_handle = {
-        let mut guard = state.live_cases.lock().await;
-        guard.get_mut(&id).and_then(|live| live.mission.take())
-    };
-    if let Some(old) = prev_handle {
-        old.stop_and_wait(Duration::from_secs(3)).await;
-    }
 
     let handle = MissionEngine::start(broker, state.mcp_registry.clone(), config)
         .await
@@ -2698,6 +2909,7 @@ async fn start_mission(
     let mut guard = state.live_cases.lock().await;
     if let Some(live) = guard.get_mut(&id) {
         live.mission = Some(handle);
+        live.active_profile = Some(active_profile);
     }
     Ok(Json(json!({ "started": true })))
 }
@@ -2709,7 +2921,10 @@ async fn stop_mission(
     let (handle_opt, broker_opt) = {
         let mut guard = state.live_cases.lock().await;
         match guard.get_mut(&id) {
-            Some(live) => (live.mission.take(), Some(live.broker.clone())),
+            Some(live) => {
+                live.active_profile = None;
+                (live.mission.take(), Some(live.broker.clone()))
+            }
             None => (None, None),
         }
     };
@@ -2990,8 +3205,9 @@ fn core_policy_fields_match(a: &BoundaryPolicy, b: &BoundaryPolicy) -> bool {
 
 #[derive(Deserialize)]
 struct PatchPolicyReq {
-    expected_revision: u64,
+    expected_revision: Option<u64>,
     policy: BoundaryPolicy,
+    #[serde(default = "default_policy_update_reason")]
     reason: String,
     #[serde(default)]
     replace_approved_patterns: bool,
@@ -2999,14 +3215,34 @@ struct PatchPolicyReq {
     base_policy: Option<BoundaryPolicy>,
 }
 
+fn default_policy_update_reason() -> String {
+    "Update Case policy".into()
+}
+
 async fn patch_policy(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<PatchPolicyReq>,
+    Json(raw): Json<Value>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let req: PatchPolicyReq = if raw.get("policy").is_some() {
+        serde_json::from_value(raw).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        let policy: BoundaryPolicy = serde_json::from_value(raw)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        PatchPolicyReq {
+            expected_revision: None,
+            policy,
+            reason: default_policy_update_reason(),
+            replace_approved_patterns: false,
+            base_policy: None,
+        }
+    };
+    let expected_revision = req
+        .expected_revision
+        .unwrap_or_else(|| broker.store().current_revision());
     let had_proxy = broker
         .store()
         .read_arc()
@@ -3032,7 +3268,7 @@ async fn patch_policy(
         ));
     }
     let updated = match broker.store().update_policy(
-        req.expected_revision,
+        expected_revision,
         base_policy.clone(),
         reason.clone(),
     ) {

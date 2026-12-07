@@ -6742,3 +6742,468 @@ async fn issue_101_slice6_app_state_bootstraps_and_wires_embedded_estate_graph()
     assert!(stats.total_nodes >= 5);
     assert!(stats.tracked_cases >= 1);
 }
+
+#[tokio::test]
+async fn issue_107_mission_modes_persistence_active_profile_and_hot_web_intel_toggle() {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // Spin up a local OpenAI-compatible + Responses mock server to verify:
+    // - 0 LLM calls on idle Solo / Directed launch
+    // - Live `tools` list on `/v1/chat/completions` before & after `PUT /api/cases/{id}/policy`
+    // - Live `web_search` execution via `/v1/responses` mid-mission without restart!
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let responses_calls = Arc::new(AtomicUsize::new(0));
+    let last_tool_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let chat_calls_h = Arc::clone(&chat_calls);
+    let last_tools_h = Arc::clone(&last_tool_names);
+    let responses_calls_h = Arc::clone(&responses_calls);
+
+    let mock_llm_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(req_body): Json<Value>| {
+                let chat_calls = Arc::clone(&chat_calls_h);
+                let last_tools = Arc::clone(&last_tools_h);
+                async move {
+                    chat_calls.fetch_add(1, Ordering::SeqCst);
+                    let tool_names: Vec<String> = req_body
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| {
+                                    t.pointer("/function/name")
+                                        .or_else(|| t.get("name"))
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let has_web_search = tool_names.iter().any(|n| n == "web_search");
+                    if let Ok(mut g) = last_tools.lock() {
+                        *g = tool_names;
+                    }
+                    let already_ran_tool = req_body
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .is_some_and(|msgs| {
+                            msgs.iter()
+                                .rev()
+                                .take_while(|m| m.get("role").and_then(Value::as_str) != Some("user"))
+                                .any(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                        });
+
+                    let sse_payload = if has_web_search && !already_ran_tool {
+                        let args_str = serde_json::to_string(&json!({
+                            "query": "Spring Cloud Gateway Actuator RCE CVE advisory",
+                            "allowed_domains": ["github.com"]
+                        }))
+                        .unwrap();
+                        let chunk1 = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_ws_107",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "web_search",
+                                            "arguments": args_str
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                        });
+                        format!("data: {chunk1}\n\ndata: [DONE]\n\n")
+                    } else {
+                        let chunk1 = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "Copilot turn complete." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 15, "completion_tokens": 6 }
+                        });
+                        format!("data: {chunk1}\n\ndata: [DONE]\n\n")
+                    };
+
+                    (
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        )],
+                        sse_payload,
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(move |Json(_req_body): Json<Value>| {
+                let responses_calls = Arc::clone(&responses_calls_h);
+                async move {
+                    responses_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "status": "completed",
+                        "output": [
+                            { "type": "web_search_call", "status": "completed" },
+                            {
+                                "type": "message",
+                                "content": [{
+                                    "type": "output_text",
+                                    "text": "Public advisory confirms Spring Cloud Gateway SpEL injection mitigation.",
+                                    "annotations": [{
+                                        "type": "url_citation",
+                                        "url": "https://github.com/advisories/GHSA-107-test",
+                                        "title": "GHSA-107-test"
+                                    }]
+                                }]
+                            }
+                        ],
+                        "usage": { "input_tokens": 25, "output_tokens": 14 }
+                    }))
+                }
+            }),
+        );
+
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, mock_llm_app).await;
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "tok-issue-107-pod-telemetry-and-hot-web-intel".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Configure provider with `openai_responses` search capability.
+    let prov_res = client
+        .post(format!("{base}/api/settings/providers?create=1"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "prov-107",
+            "name": "Pod GLM + Search",
+            "kind": "open_ai_compatible",
+            "base_url": format!("http://{llm_addr}/v1"),
+            "api_key": "sk-107-test",
+            "default_model": "glm-5.1",
+            "web_intel": "openai_responses"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prov_res.status().as_u16(), 200);
+
+    // Create Case (default `web_intel.enabled == false`).
+    let create_res = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-107-pod",
+            "objective": "Verify MissionMode Solo/Directed & hot Web Intel toggle",
+            "targets": [{ "kind": "web_origin", "origin": "https://portal.pod107.test" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status().as_u16(), 201);
+
+    let pre_case: Value = client
+        .get(format!("{base}/api/cases/case-107-pod"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!pre_case["mission_running"].as_bool().unwrap());
+    assert!(pre_case["active_mission"].is_null());
+    assert!(
+        !pre_case["state"]["policy"]["web_intel"]["enabled"]
+            .as_bool()
+            .unwrap()
+    );
+
+    // =========================================================================
+    // 1. Start in `Solo` mode: persists `mission_mode == solo`, spawns 0 seed intents,
+    //    emits 0-token Solo readiness banner, and returns `active_mission.mode == "solo"` & `worker_count == 0`.
+    // =========================================================================
+    let start_solo = client
+        .post(format!("{base}/api/cases/case-107-pod/mission/start"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "provider_id": "prov-107",
+            "mission_mode": "solo",
+            "enable_sandbox_proxy": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_solo.status().as_u16(), 200);
+
+    let solo_case: Value = client
+        .get(format!("{base}/api/cases/case-107-pod"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(solo_case["mission_running"].as_bool().unwrap());
+    assert_eq!(solo_case["state"]["policy"]["mission_mode"], "solo");
+    assert_eq!(solo_case["state"]["policy"]["enable_sandbox_proxy"], false);
+    assert_eq!(
+        solo_case["state"]["policy"]["preferred_provider_id"],
+        "prov-107"
+    );
+    assert_eq!(
+        solo_case["state"]["intents"].as_object().unwrap().len(),
+        0,
+        "Solo mode must spawn 0 seed intents"
+    );
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "Solo readiness must burn 0 LLM tokens until Operator speaks"
+    );
+    let solo_msgs = solo_case["state"]["chat_messages"].as_array().unwrap();
+    assert!(
+        solo_msgs.iter().any(|m| {
+            m["role"] == "system"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("单兵交互联调模式已就绪"))
+        }),
+        "Expected 0-token Solo readiness banner in {solo_msgs:?}"
+    );
+    assert_eq!(solo_case["active_mission"]["provider_id"], "prov-107");
+    assert_eq!(
+        solo_case["active_mission"]["provider_name"],
+        "Pod GLM + Search"
+    );
+    assert_eq!(solo_case["active_mission"]["model"], "glm-5.1");
+    assert_eq!(solo_case["active_mission"]["mode"], "solo");
+    assert_eq!(solo_case["active_mission"]["worker_count"], 0);
+    assert_eq!(solo_case["active_mission"]["sandbox_proxy_enabled"], false);
+
+    // =========================================================================
+    // 2. Switch to `Directed` mode with `max_concurrent_workers = 4` (omitting `provider_id`
+    //    to also verify sticky `preferred_provider_id` resolution): persists `mission_mode == directed`,
+    //    spawns 0 blind site-wide `int-seed-*` intents, and returns `active_mission.mode == "directed"` & `worker_count == 4`.
+    // =========================================================================
+    let start_directed = client
+        .post(format!("{base}/api/cases/case-107-pod/mission/start"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "mission_mode": "directed",
+            "max_concurrent_workers": 4,
+            "enable_sandbox_proxy": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_directed.status().as_u16(), 200);
+
+    let dir_case: Value = client
+        .get(format!("{base}/api/cases/case-107-pod"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dir_case["mission_running"].as_bool().unwrap());
+    assert_eq!(dir_case["state"]["policy"]["mission_mode"], "directed");
+    assert_eq!(dir_case["state"]["policy"]["max_concurrent_workers"], 4);
+    assert_eq!(dir_case["state"]["policy"]["enable_sandbox_proxy"], true);
+    assert_eq!(
+        dir_case["state"]["intents"].as_object().unwrap().len(),
+        0,
+        "Idle Directed mode must spawn 0 blind site-wide `int-seed-*` intents"
+    );
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "Idle Directed mode without goals/intents must burn 0 LLM tokens"
+    );
+    let dir_msgs = dir_case["state"]["chat_messages"].as_array().unwrap();
+    assert!(
+        dir_msgs.iter().any(|m| {
+            m["role"] == "system"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("统帅定点攻坚模式已就绪"))
+        }),
+        "Expected 0-token Directed readiness banner in {dir_msgs:?}"
+    );
+    assert_eq!(dir_case["active_mission"]["provider_id"], "prov-107");
+    assert_eq!(dir_case["active_mission"]["mode"], "directed");
+    assert_eq!(dir_case["active_mission"]["worker_count"], 4);
+    assert_eq!(dir_case["active_mission"]["sandbox_proxy_enabled"], true);
+
+    // =========================================================================
+    // 3. Hot-swappable `Web Intel`: while the mission is ALREADY running with
+    //    `policy.web_intel.enabled == false`, first confirm `web_search` is unmounted,
+    //    then toggle `policy.web_intel.enabled = true` via `PUT /api/cases/{id}/policy`
+    //    mid-mission WITHOUT restarting and verify `web_search` executes on the very next turn!
+    // =========================================================================
+    let chat_before = client
+        .post(format!("{base}/api/cases/case-107-pod/chat"))
+        .bearer_auth(&token)
+        .json(&json!({ "content": "Ping while web_intel is disabled" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_before.status().as_u16(), 200);
+
+    for _ in 0..50 {
+        let cur: Value = client
+            .get(format!("{base}/api/cases/case-107-pod"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lead_replied = cur["state"]["chat_messages"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|m| m["role"] == "lead"));
+        if lead_replied {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        !last_tool_names
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "web_search"),
+        "web_search must NOT be mounted while policy.web_intel.enabled == false"
+    );
+    assert_eq!(responses_calls.load(Ordering::SeqCst), 0);
+
+    // Toggle `policy.web_intel.enabled = true` via `PUT /api/cases/{id}/policy` mid-mission (no restart!).
+    let snap_before_put: Value = client
+        .get(format!("{base}/api/cases/case-107-pod"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_before_put = snap_before_put["overview"]["revision"].as_u64().unwrap();
+    let mut updated_policy = snap_before_put["state"]["policy"].clone();
+    updated_policy["web_intel"]["enabled"] = Value::Bool(true);
+
+    let put_res = client
+        .put(format!("{base}/api/cases/case-107-pod/policy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": rev_before_put,
+            "policy": updated_policy,
+            "reason": "Enable Web Intel mid-mission (#107)"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_res.status().as_u16(), 200);
+
+    // Send next chat message WITHOUT calling `/mission/start` again!
+    let chat_after = client
+        .post(format!("{base}/api/cases/case-107-pod/chat"))
+        .bearer_auth(&token)
+        .json(&json!({ "content": "Search public advisory for Spring Cloud Gateway RCE" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_after.status().as_u16(), 200);
+
+    let mut searches_used = 0u32;
+    for _ in 0..80 {
+        let cur: Value = client
+            .get(format!("{base}/api/cases/case-107-pod"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        searches_used = cur["state"]["web_searches_used"].as_u64().unwrap_or(0) as u32;
+        let lead_msgs = cur["state"]["chat_messages"]
+            .as_array()
+            .map(|arr| arr.iter().filter(|m| m["role"] == "lead").count())
+            .unwrap_or(0);
+        if searches_used >= 1 && lead_msgs >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    assert!(
+        last_tool_names
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "web_search"),
+        "web_search must become immediately available on the next LLM turn without restart!"
+    );
+    assert!(
+        responses_calls.load(Ordering::SeqCst) >= 1 && searches_used >= 1,
+        "Expected live web_search execution via Responses backend after mid-mission PUT /policy (responses_calls={}, searches_used={})",
+        responses_calls.load(Ordering::SeqCst),
+        searches_used
+    );
+
+    // Stop mission -> `active_mission` clears back to `null`!
+    let stop_res = client
+        .post(format!("{base}/api/cases/case-107-pod/mission/stop"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_res.status().as_u16(), 200);
+
+    let post_stop: Value = client
+        .get(format!("{base}/api/cases/case-107-pod"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!post_stop["mission_running"].as_bool().unwrap());
+    assert!(post_stop["active_mission"].is_null());
+
+    server.abort();
+    llm_srv.abort();
+}

@@ -4,6 +4,17 @@ export type SandboxMode =
 
 export type RiskTier = "auto" | "approve" | "deny";
 
+export type MissionMode = "autonomous" | "directed" | "solo";
+
+export interface ActiveMissionProfile {
+  provider_id: string;
+  provider_name: string;
+  model: string;
+  mode: MissionMode;
+  worker_count: number;
+  sandbox_proxy_enabled: boolean;
+}
+
 export interface DenyRule {
   id: string;
   label: string;
@@ -35,6 +46,9 @@ export interface BoundaryPolicy {
   upstream_proxy?: string | null;
   /** Operator hard bans: the runtime refuses every request to these paths. */
   deny_rules?: DenyRule[];
+  mission_mode?: MissionMode;
+  enable_sandbox_proxy?: boolean;
+  preferred_provider_id?: string | null;
 }
 
 /** `#90`: policy of `web_search` / `web_fetch`. Closed by default; the two risk-acceptance
@@ -479,6 +493,7 @@ export interface CuratorJobStatus {
 
 export interface CaseSnapshot {
   mission_running: boolean;
+  active_mission?: ActiveMissionProfile | null;
   token_usage?: TokenUsageSnapshot;
   curator_status?: CuratorJobStatus;
   risk_coverage_count?: number;

@@ -363,6 +363,19 @@ pub(crate) fn run_tier0_seed_with_options(
 
 /// Deterministic front-loaded `WebOrigin` baseline scheduler (`#84` Step 3).
 pub fn ensure_origin_baseline_intents(broker: &RuntimeBroker) -> usize {
+    ensure_origin_baseline_intents_inner(broker, false)
+}
+
+/// Directed-mode `WebOrigin` baseline check (`#107`): skips idle origins that do not yet
+/// have at least one explicit `Intent` on the blackboard targeting that origin.
+pub(crate) fn ensure_directed_origin_baseline_intents(broker: &RuntimeBroker) -> usize {
+    ensure_origin_baseline_intents_inner(broker, true)
+}
+
+fn ensure_origin_baseline_intents_inner(
+    broker: &RuntimeBroker,
+    require_existing_origin_intent: bool,
+) -> usize {
     let Ok(state) = broker.store().read_arc() else {
         return 0;
     };
@@ -404,6 +417,9 @@ pub fn ensure_origin_baseline_intents(broker: &RuntimeBroker) -> usize {
                             == Some(norm_orig.as_str())
                 })
         });
+        if require_existing_origin_intent && !covered {
+            continue;
+        }
         if covered {
             continue;
         }

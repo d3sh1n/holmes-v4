@@ -13,6 +13,7 @@ import type {
   GoalStatus,
   McpServerConfig,
   MindPalaceHit,
+  MissionMode,
   ProviderConfig,
   RiskCoverageResponse,
   SandboxMode,
@@ -203,6 +204,8 @@ export const api = {
     osint_allowed_hosts?: string[];
     web_intel?: WebIntelPolicy;
     ignore_risk_approvals?: boolean;
+    mission_mode?: MissionMode;
+    enable_sandbox_proxy?: boolean;
     initial_goals?: Array<{
       id?: string;
       parent_id?: string;
@@ -346,6 +349,9 @@ export const api = {
     caseId: string,
     opts: {
       provider_id?: string;
+      mission_mode?: MissionMode;
+      max_concurrent_workers?: number;
+      enable_sandbox_proxy?: boolean;
       enable_swarm?: boolean;
       enable_strategist?: boolean;
       enable_proxy?: boolean;

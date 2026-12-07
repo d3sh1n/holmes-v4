@@ -20,14 +20,15 @@ use super::cursors::{
 use super::nodes::{
     CuratorRunSummary, LeadRunOutcome, LeadSession, LlmSemanticTruthJudge, RESUME_SIGNAL_TOKEN,
     StrategistRunOutcome, WorkerAttemptOutcome, abort_claimed_curator_job,
-    clear_stale_sticky_affinities, ensure_origin_baseline_intents, execute_lead_invocation,
+    clear_stale_sticky_affinities, ensure_directed_origin_baseline_intents,
+    ensure_origin_baseline_intents, execute_lead_invocation,
     execute_strategist_invocation_with_options, execute_verifier_node, execute_worker_attempt,
     now_ms, record_system_reply, reopen_claimed_intents_for_workers, run_curator_pass_scoped,
     run_tier0_seed_with_options, try_claim_curator_job,
 };
 use super::triggers::{
     CompletionGateDecision, LeadWakeupDecision, StrategistDecision, TopologyInflight,
-    evaluate_e0_origin_baseline_seed, evaluate_e1_lead_checkpoint_wakeup,
+    evaluate_e0_origin_baseline_seed_with_options, evaluate_e1_lead_checkpoint_wakeup,
     evaluate_e2_worker_intent_claim, evaluate_e3_pending_verification,
     evaluate_e4_urgent_micro_curator, evaluate_e5_strategist_schedule,
     evaluate_e6_drain_auto_curator, evaluate_e7_estate_delta_project,
@@ -180,17 +181,38 @@ impl GraphReactor {
     pub async fn launch(
         broker: RuntimeBroker,
         mcp: crate::mcp::McpRegistry,
-        config: MissionConfig,
+        mut config: MissionConfig,
     ) -> Result<LaunchedGraphMission> {
+        config.normalize_mission_mode();
+        if let Some(mode) = config.mission_mode
+            && let Ok(st) = broker.store().read_arc()
+            && st.policy.mission_mode != mode
+        {
+            let mut next_pol = st.policy.clone();
+            next_pol.mission_mode = mode;
+            let _ = broker.store().update_policy(
+                st.revision,
+                next_pol,
+                "Sync BoundaryPolicy.mission_mode with MissionConfig",
+            );
+        }
         broker.set_disable_trace_rotation(config.disable_trace_rotation);
         if config.enable_proxy {
             let _ = broker.ensure_proxy().await?;
         }
-        run_tier0_seed_with_options(
-            &broker,
-            config.enable_strategist && config.ablation.tactical_priority,
-        )?;
-        ensure_origin_baseline_intents(&broker);
+        match config.mission_mode {
+            Some(holmes_kernel::MissionMode::Autonomous) | None => {
+                run_tier0_seed_with_options(
+                    &broker,
+                    config.enable_strategist && config.ablation.tactical_priority,
+                )?;
+                ensure_origin_baseline_intents(&broker);
+            }
+            Some(holmes_kernel::MissionMode::Directed) => {
+                ensure_directed_origin_baseline_intents(&broker);
+            }
+            Some(holmes_kernel::MissionMode::Solo) => {}
+        }
         enforce_hygiene_and_operator_bans_on_open_queue(&broker);
 
         let frozen_evolution = Arc::new(
@@ -1089,8 +1111,20 @@ impl GraphReactor {
         }
 
         // E0: Origin baseline & operator ban queue hygiene
-        if evaluate_e0_origin_baseline_seed(&state) {
-            ensure_origin_baseline_intents(&self.broker);
+        let allow_auto_origin_baseline = self
+            .config
+            .mission_mode
+            .is_none_or(|m| m.enables_auto_tier0_seed());
+        if evaluate_e0_origin_baseline_seed_with_options(&state, allow_auto_origin_baseline) {
+            match self.config.mission_mode {
+                Some(holmes_kernel::MissionMode::Autonomous) | None => {
+                    ensure_origin_baseline_intents(&self.broker);
+                }
+                Some(holmes_kernel::MissionMode::Directed) => {
+                    ensure_directed_origin_baseline_intents(&self.broker);
+                }
+                Some(holmes_kernel::MissionMode::Solo) => {}
+            }
             enforce_hygiene_and_operator_bans_on_open_queue(&self.broker);
             if let Ok(s) = self.broker.store().read_arc() {
                 state = s;
@@ -1589,9 +1623,16 @@ impl GraphReactor {
             let endpoint_or_risk_ledger_enabled =
                 self.config.ablation.endpoint_ledger || self.config.ablation.risk_coverage_ledger;
             let tuning = self.executor.effective_tuning();
+            let e8_enabled = match self.config.mission_mode {
+                Some(m) => m.enables_e8_gate(),
+                None => self.config.enable_strategist,
+            };
+            let directed_mode =
+                self.config.mission_mode == Some(holmes_kernel::MissionMode::Directed);
             if let Some(decision) = evaluate_e8_completion_gate_with_options(
                 &state,
-                self.config.enable_strategist,
+                e8_enabled,
+                directed_mode,
                 endpoint_or_risk_ledger_enabled,
                 self.config.ablation.falsification_gate,
                 self.config.ablation.falsification_critic,

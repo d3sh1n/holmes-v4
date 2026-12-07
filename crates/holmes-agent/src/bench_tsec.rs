@@ -519,6 +519,9 @@ pub fn benchmark_boundary_policy(max_concurrent_workers: u32) -> BoundaryPolicy 
         deny_rules: Vec::new(),
         web_intel: holmes_kernel::WebIntelPolicy::default(),
         ignore_risk_approvals: false,
+        mission_mode: holmes_kernel::MissionMode::Autonomous,
+        enable_sandbox_proxy: true,
+        preferred_provider_id: None,
     }
 }
 
@@ -1343,6 +1346,7 @@ async fn execute_started_challenge(
 
     let mission_cfg = MissionConfig {
         models: cfg.models.clone(),
+        mission_mode: None,
         enable_swarm: cfg.enable_swarm,
         enable_strategist: cfg.enable_strategist,
         enable_proxy: cfg.enable_proxy,

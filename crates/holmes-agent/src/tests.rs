@@ -2055,6 +2055,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
                 fast_model: "mock-fast".into(),
                 verifier_model_label: None,
             },
+            mission_mode: None,
             enable_swarm: true,
             enable_strategist: false,
             enable_proxy: false,
@@ -2648,6 +2649,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
                 fast_model: "mock-fast".into(),
                 verifier_model_label: None,
             },
+            mission_mode: None,
             enable_swarm: true,
             enable_strategist: false,
             enable_proxy: false,
@@ -2886,6 +2888,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
                 fast_model: "mock-fast".into(),
                 verifier_model_label: None,
             },
+            mission_mode: None,
             enable_swarm: true,
             enable_strategist: false,
             enable_proxy: false,
@@ -3114,6 +3117,7 @@ async fn workspace_prefix_missing_read_strategist_noise_filter_and_mid_turn_chat
                 fast_model: "mock-fast".into(),
                 verifier_model_label: None,
             },
+            mission_mode: None,
             enable_swarm: false,
             enable_strategist: false,
             enable_proxy: false,
@@ -3317,6 +3321,7 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
                 fast_model: "mock-fast".into(),
                 verifier_model_label: None,
             },
+            mission_mode: None,
             enable_swarm: true,
             enable_strategist: false,
             enable_proxy: false,
@@ -3417,6 +3422,7 @@ async fn pause_queues_steering_and_resume_wakes_lead_immediately() {
                 fast_model: "mock-fast".into(),
                 verifier_model_label: None,
             },
+            mission_mode: None,
             enable_swarm: false,
             enable_strategist: false,
             enable_proxy: false,
@@ -3954,6 +3960,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
                 fast_model: "mock-fast".into(),
                 verifier_model_label: None,
             },
+            mission_mode: None,
             enable_swarm: true,
             enable_strategist: false,
             enable_proxy: false,
@@ -6942,6 +6949,7 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
                 fast_model: "mock-fast".into(),
                 verifier_model_label: None,
             },
+            mission_mode: None,
             enable_swarm: true,
             enable_strategist: false,
             enable_proxy: false,
@@ -10002,6 +10010,7 @@ async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_ab
         McpRegistry::new(),
         crate::engine::MissionConfig {
             models,
+            mission_mode: None,
             max_lead_turns_per_message: 2,
             max_worker_turns_per_intent: 2,
             strategist_cadence_revisions: 10,
@@ -22676,6 +22685,7 @@ async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_
             fast_model: "fast-v45".into(),
             verifier_model_label: Some("strong-v45".into()),
         },
+        mission_mode: None,
         enable_swarm: true,
         enable_strategist: true,
         enable_proxy: false,
@@ -22941,4 +22951,390 @@ async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_
             .any(|id| id.starts_with("int-critic-reprobe-")),
         "Valid critic rejection on retry must spawn int-critic-reprobe-* follow-up intent!"
     );
+}
+
+#[tokio::test]
+async fn issue_107_directed_mode_skips_blind_seed_and_enforces_e8_falsification_gate() {
+    use crate::engine::AblationSwitches;
+    use holmes_kernel::{
+        BoundaryPolicy, COMPLETION_GATE_SETTLED_NOTE_ID, CaseExecutionPhase, IntentStatus,
+        MissionMode, TargetSpec,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Mock target where `/` + `/app.js` advertise unrequested passive write routes
+    // (`PATCH /api/v1/unrequested-webhooks`, `POST /api/v1/unrequested-import`), while
+    // `POST /api/v1/target-op` is the Operator/Lead-assigned directed strike endpoint.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let raw_path = parts.next().unwrap_or("/");
+                let p = raw_path.split('?').next().unwrap_or("/");
+                let (status_line, ct, body) = if p == "/" || p == "/index.html" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><script src="/app.js"></script><body>directed-107</body></html>"#,
+                    )
+                } else if p == "/app.js" {
+                    (
+                        "200 OK",
+                        "application/javascript",
+                        r#"fetch('/api/v1/unrequested-webhooks', { method: 'PATCH' }); fetch('/api/v1/unrequested-import', { method: 'POST' });"#,
+                    )
+                } else if p == "/api/v1/target-op" && method.eq_ignore_ascii_case("POST") {
+                    if req.to_ascii_lowercase().contains("x-probe-phase: baseline") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"ok":true,"tenant_id":"self"}"#,
+                        )
+                    } else {
+                        (
+                            "403 Forbidden",
+                            "application/json",
+                            r#"{"ok":false,"error":"tenant_guard_enforced","code":"TENANT_MISMATCH"}"#,
+                        )
+                    }
+                } else {
+                    (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"not found"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    struct DirectedStrikeProvider {
+        origin: String,
+        critic_calls: AtomicUsize,
+        strategist_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for DirectedStrikeProvider {
+        fn provider_name(&self) -> &str {
+            "directed-strike-107-mock"
+        }
+
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            if req
+                .system
+                .starts_with("You are Holmes v4.5 FalsificationCritic")
+            {
+                self.critic_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(LlmResponse {
+                    text: r#"{"rejections":[]}"#.into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if req
+                .system
+                .starts_with("You are Holmes v4 Full-Spectrum Security Strategist")
+            {
+                self.strategist_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(LlmResponse {
+                    text: "Unexpected strategist call in Directed mode.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if req
+                .system
+                .starts_with("You are Holmes v4 Lead Investigator")
+            {
+                // Supervisor Lead: dispatch ONLY the explicit `/api/v1/target-op` intent!
+                let dispatched = req.messages.iter().any(|m| {
+                    matches!(
+                        m,
+                        LlmMessage::ToolResult {
+                            name,
+                            is_error: false,
+                            ..
+                        } if name == "upsert_intent"
+                    )
+                });
+                if dispatched {
+                    return Ok(LlmResponse {
+                        text: "Dispatched directed strike intent `int-directed-target-op` to Worker pool."
+                            .into(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "lead-upsert-107".into(),
+                        name: "upsert_intent".into(),
+                        arguments: json!({
+                            "id": "int-directed-target-op",
+                            "title": "Verify tenant authorization guard on POST /api/v1/target-op",
+                            "description": format!(
+                                "[Single Mandate] Probe POST {}/api/v1/target-op and settle with on-wire evidence.",
+                                self.origin
+                            ),
+                            "kind": "deep_dive",
+                            "target": format!("{}/api/v1/target-op", self.origin),
+                            "priority": 420,
+                            "status": "open"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+
+            // Worker executing `int-directed-target-op`:
+            // 1) `web_surface_probe` (passively ingests `/app.js` unrequested write routes!)
+            // 2) `http_request(POST /api/v1/target-op, X-Probe-Phase: baseline)` -> 200 OK positive baseline
+            // 3) `http_request(POST /api/v1/target-op)` -> 403 Forbidden tamper guard
+            // 4) `complete_intent(verdict=narrowed)`
+            let settled_ok = req.messages.iter().any(|m| {
+                matches!(
+                    m,
+                    LlmMessage::ToolResult {
+                        name,
+                        is_error: false,
+                        ..
+                    } if name == "complete_intent"
+                )
+            });
+            if settled_ok {
+                return Ok(LlmResponse {
+                    text: "Directed target-op intent settled.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            let http_hashes: Vec<String> = req
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    LlmMessage::ToolResult {
+                        name,
+                        content,
+                        is_error: false,
+                        ..
+                    } if name == "http_request" => {
+                        serde_json::from_str::<serde_json::Value>(content)
+                            .ok()
+                            .and_then(|v| v["artifact_hash"].as_str().map(ToOwned::to_owned))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if http_hashes.len() >= 2 {
+                let baseline_hash = &http_hashes[0];
+                let guard_hash = &http_hashes[1];
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "settle-directed-107".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "risk_area": "business_logic",
+                            "verdict": {
+                                "kind": "narrowed",
+                                "guard_evidence_hashes": [guard_hash],
+                                "owner_control_artifact_hash": baseline_hash,
+                                "inferred_guard_mechanism": "POST /api/v1/target-op returns 200 OK on self-tenant baseline and 403 TENANT_MISMATCH on cross-tenant tamper"
+                            }
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            let surface_probed = req.messages.iter().any(|m| {
+                matches!(
+                    m,
+                    LlmMessage::ToolResult {
+                        name,
+                        is_error: false,
+                        ..
+                    } if name == "web_surface_probe"
+                )
+            });
+            if !surface_probed {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "surface-107".into(),
+                        name: "web_surface_probe".into(),
+                        arguments: json!({ "origin": self.origin }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if http_hashes.is_empty() {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "post-target-baseline-107".into(),
+                        name: "http_request".into(),
+                        arguments: json!({
+                            "method": "POST",
+                            "url": format!("{}/api/v1/target-op", self.origin),
+                            "body": r#"{"tenant_id":"self"}"#,
+                            "headers": {
+                                "Content-Type": "application/json",
+                                "X-Probe-Phase": "baseline"
+                            }
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            Ok(LlmResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "post-target-107".into(),
+                    name: "http_request".into(),
+                    arguments: json!({
+                        "method": "POST",
+                        "url": format!("{}/api/v1/target-op", self.origin),
+                        "body": r#"{"tenant_id":"other-tenant"}"#,
+                        "headers": { "Content-Type": "application/json" }
+                    }),
+                }],
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let case_dir = tmp.path().join("case-107-directed");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-107-directed",
+            "Verify Issue #107 Directed mode E0 gating & E8 FalsificationCritic convergence",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let prov = Arc::new(DirectedStrikeProvider {
+        origin: origin.clone(),
+        critic_calls: AtomicUsize::new(0),
+        strategist_calls: AtomicUsize::new(0),
+    });
+    let llm: Arc<dyn LlmProvider> = prov.clone();
+    let mut cfg = MissionConfig::with_single_provider(llm, "directed-v45");
+    cfg.mission_mode = Some(MissionMode::Directed);
+    cfg.auto_verify_findings = false;
+    cfg.ablation = AblationSwitches::all_on();
+
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let handle = MissionEngine::start(broker, McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+
+    // 1. Before Operator gives a target command, Directed mode plants ZERO blind `int-seed-*`
+    //    and ZERO `int-origin-baseline-*` intents, and updates `policy.mission_mode == Directed`!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let st_idle = store.read_arc().unwrap();
+        assert_eq!(st_idle.policy.mission_mode, MissionMode::Directed);
+        assert!(
+            st_idle.intents.is_empty(),
+            "Idle Directed mission must plant 0 blind seed/baseline intents, got: {:?}",
+            st_idle.intents.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // 2. Operator issues explicit strike directive on `/api/v1/target-op`.
+    handle
+        .send_chat(
+            "Focus exclusively on testing POST /api/v1/target-op and verify its tenant guard.",
+        )
+        .await
+        .unwrap();
+
+    let completed = wait_until(Duration::from_secs(15), || {
+        store.read_arc().is_ok_and(|s| {
+            s.notes.contains_key(COMPLETION_GATE_SETTLED_NOTE_ID)
+                && s.completion_audit().phase == CaseExecutionPhase::Completed
+        })
+    })
+    .await;
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+    srv.abort();
+
+    let st = store.read_arc().unwrap();
+    let audit = st.completion_audit();
+    assert!(
+        completed,
+        "Directed mission must pass E8 FalsificationCritic and reach Completed even with passive JS write routes! audit={audit:?} intents={:?} chats={:?} execs={:?} deny={:?}",
+        st.intents
+            .iter()
+            .map(|(k, v)| (k, v.status))
+            .collect::<Vec<_>>(),
+        st.chat_messages
+            .iter()
+            .map(|m| (&m.role, &m.content))
+            .collect::<Vec<_>>(),
+        st.executions
+            .values()
+            .map(|e| (&e.tool, &e.status, &e.error))
+            .collect::<Vec<_>>(),
+        st.policy.deny_rules
+    );
+    assert!(
+        !st.intents.keys().any(|id| {
+            id.starts_with("int-seed-")
+                || id.starts_with("int-origin-baseline-")
+                || id.starts_with("int-completion-sweep-")
+        }),
+        "Directed mode must NEVER plant blind E0 seed or site-wide E8 sweep intents: {:?}",
+        st.intents.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        st.intents["int-directed-target-op"].status,
+        IntentStatus::Completed
+    );
+    assert_eq!(
+        prov.strategist_calls.load(Ordering::SeqCst),
+        0,
+        "Strategist must stay disabled in Directed mode"
+    );
+    assert!(
+        prov.critic_calls.load(Ordering::SeqCst) >= 1,
+        "E8 FalsificationCritic must still audit Narrowed verdicts in Directed mode!"
+    );
+    assert!(
+        !audit.unprobed_write_endpoints.is_empty(),
+        "Passive JS unprobed write endpoints should still be tracked for visibility: {audit:?}"
+    );
+    assert!(audit.is_coverage_satisfied, "audit={audit:?}");
+    assert_eq!(audit.phase, CaseExecutionPhase::Completed);
 }

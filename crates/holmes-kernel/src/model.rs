@@ -1482,6 +1482,35 @@ pub fn normalize_deny_rule(mut rule: DenyRule) -> DenyRule {
     rule
 }
 
+/// Operational posture governing GraphReactor topology (`#107`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionMode {
+    /// Full autonomous hunt: E0 recon seed + Lead supervisor + Strategist + Worker pool + E8 full-surface sweep & Critic.
+    #[default]
+    Autonomous,
+    /// Operator/Lead-directed strike: no blind E0 site-wide explore seed and no E5 autonomous expansion;
+    /// Lead supervisor + Worker pool + E8 targeted verdict/Critic audit on assigned intents only.
+    Directed,
+    /// Single-operator interactive copilot: Lead full-tool direct execution, no Worker pool, no Strategist, no E0 seed.
+    Solo,
+}
+
+impl MissionMode {
+    pub fn enables_swarm(self) -> bool {
+        matches!(self, Self::Autonomous | Self::Directed)
+    }
+    pub fn enables_strategist(self) -> bool {
+        matches!(self, Self::Autonomous)
+    }
+    pub fn enables_auto_tier0_seed(self) -> bool {
+        matches!(self, Self::Autonomous)
+    }
+    pub fn enables_e8_gate(self) -> bool {
+        matches!(self, Self::Autonomous | Self::Directed)
+    }
+}
+
 /// Case-level security boundary enforced by `holmes-runtime` (Risk Gate #1).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct BoundaryPolicy {
@@ -1526,6 +1555,19 @@ pub struct BoundaryPolicy {
     /// enforcing authorized target Scope (`OutOfScopeEgress` = `Deny`) and explicit `deny_rules`.
     #[serde(default)]
     pub ignore_risk_approvals: bool,
+    /// Operational posture governing `GraphReactor` topology (`#107`).
+    #[serde(default)]
+    pub mission_mode: MissionMode,
+    /// Whether to start the Case egress sandbox proxy when launching a mission (`#107`).
+    #[serde(default = "default_enable_sandbox_proxy")]
+    pub enable_sandbox_proxy: bool,
+    /// Sticky LLM provider selection persisted per Case (`#107`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_provider_id: Option<String>,
+}
+
+fn default_enable_sandbox_proxy() -> bool {
+    true
 }
 
 fn default_max_workers() -> u32 {
@@ -1757,6 +1799,9 @@ impl Default for BoundaryPolicy {
             deny_rules: Vec::new(),
             web_intel: WebIntelPolicy::default(),
             ignore_risk_approvals: false,
+            mission_mode: MissionMode::Autonomous,
+            enable_sandbox_proxy: true,
+            preferred_provider_id: None,
         }
     }
 }
@@ -1881,6 +1926,12 @@ impl BoundaryPolicy {
                 "deny rule path_pattern may only end with a single '*' glob",
             )?;
         }
+        if let Some(pid) = &self.preferred_provider_id {
+            ensure(
+                !pid.trim().is_empty() && pid.len() <= 128,
+                "preferred_provider_id must be non-empty and <= 128 bytes",
+            )?;
+        }
         self.web_intel.validate()?;
         Ok(())
     }
@@ -1945,6 +1996,10 @@ impl BoundaryPolicy {
             norm_rules.push(r);
         }
         pol.deny_rules = norm_rules;
+        pol.preferred_provider_id = pol
+            .preferred_provider_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 128);
         pol
     }
 

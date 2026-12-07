@@ -178,6 +178,39 @@ const DICT = {
   optSwarm: { zh: "蜂群 Swarm", en: "Swarm" },
   optStrategist: { zh: "战略家", en: "Strategist" },
   optProxy: { zh: "流量代理", en: "Proxy" },
+  missionModeLabel: { zh: "默认战术模式 (Mission Mode)", en: "Default Mission Mode" },
+  modeAutonomous: { zh: "全自动狩猎", en: "Autonomous" },
+  modeAutonomousHint: {
+    zh: "全站测绘种单 + 战略家阶段编排 + 并发 Worker 池 + E8 完测审计闭环",
+    en: "Full recon seed + Strategist phase planning + Worker pool + E8 completion critic",
+  },
+  modeDirected: { zh: "定点攻坚", en: "Directed" },
+  modeDirectedHint: {
+    zh: "关闭全站盲扫与自主扩面；集中并发 Worker 仅测试你与主控指派的目标，并执行证伪审计",
+    en: "No blind site-wide seed or scope expansion; focuses Workers strictly on assigned goals/intents with falsification critic",
+  },
+  modeSolo: { zh: "单兵联调", en: "Solo" },
+  modeSoloHint: {
+    zh: "物理关闭后台 Worker 与战略家；仅主控单兵全工具实时交互验证",
+    en: "Disables background Workers and Strategist; Lead executes tools directly in interactive chat",
+  },
+  applyMissionChanges: { zh: "热切应用", en: "Apply" },
+  sandboxProxyLabel: {
+    zh: "沙箱内建透明流量捕获 (EgressProxy)",
+    en: "Built-in Sandbox Capture Proxy (EgressProxy)",
+  },
+  sandboxProxyHint: {
+    zh: "拦截并归因命令行 curl/脚本明文流量与 HTTPS 主机边界（默认开启）",
+    en: "Captures CLI/script HTTP traffic and enforces host boundaries (enabled by default)",
+  },
+  webIntelBuiltInHint: {
+    zh: "已启用内置免密钥漏洞库通道 (OSV/GHSA/NVD)；可在设置中挂载外部搜索引擎以增强广域检索",
+    en: "Using built-in key-free advisory channel (OSV/GHSA/NVD); configure a web search provider in Settings for broader search",
+  },
+  upstreamProxyBadgeTitle: {
+    zh: "当前已挂载全局上游代理（点击前往策略页修改）",
+    en: "Upstream proxy active (click to configure in Policy)",
+  },
 
   // Chat & Steering
   chatHeader: { zh: "首席研究员与实时引导", en: "Lead Investigator & Steering" },

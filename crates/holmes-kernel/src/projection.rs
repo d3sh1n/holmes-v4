@@ -19,7 +19,7 @@ use crate::cognition::{
 use crate::events::{Event, LedgerEntry};
 use crate::model::{
     ActorRole, ApprovalStatus, CaseOperationalState, CrystallizedTool, DiscoveredAsset,
-    EndpointCoverageNode, EndpointMethodCoverage, EndpointSignal, FindingStatus,
+    EndpointCoverageNode, EndpointMethodCoverage, EndpointSignal, FindingStatus, MissionMode,
     RiskCoverageOutcome, SandboxMode, TargetSpec, endpoint_path_template, host_matches_domain_rule,
     is_static_asset_path, is_synthetic_role, normalize_web_origin_url,
 };
@@ -2708,12 +2708,13 @@ impl CaseState {
             .get(PARTIAL_COMPLETION_GATE_NOTE_ID)
             .is_some_and(|n| n.recorded_at_revision >= max_intent_updated_rev);
 
+        let directed_mode = self.policy.mission_mode == MissionMode::Directed;
         let is_coverage_satisfied = settled_intents_count > 0
             && active_or_claimed_intents == 0
             && parked_intents_count == 0
             && guard_parked_intents_count == 0
-            && unprobed_write_endpoints.is_empty()
-            && single_role_auth_gaps.is_empty()
+            && (directed_mode
+                || (unprobed_write_endpoints.is_empty() && single_role_auth_gaps.is_empty()))
             && open_risk_follow_ups.is_empty()
             && !critic_inconclusive
             && opaque_surfaces.is_empty();
@@ -2733,8 +2734,9 @@ impl CaseState {
                 } else if settled_intents_count > 0
                     && (has_partial_gate_note || has_settled_gate_note)
                 {
-                    if unprobed_write_endpoints.is_empty()
-                        && single_role_auth_gaps.is_empty()
+                    if (directed_mode
+                        || (unprobed_write_endpoints.is_empty()
+                            && single_role_auth_gaps.is_empty()))
                         && open_risk_follow_ups.is_empty()
                         && !critic_inconclusive
                         && (!opaque_surfaces.is_empty() || !gate_blocked_intents.is_empty())

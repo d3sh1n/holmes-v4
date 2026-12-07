@@ -407,37 +407,46 @@ fn insert_intent_covered_origins(raw_target: &str, out: &mut BTreeSet<String>) {
 
 /// `E0 (OriginBaselineSeed)`: detects uncovered in-scope `WebOrigin`s or open queue ban/goal hygiene work.
 pub fn evaluate_e0_origin_baseline_seed(state: &CaseState) -> bool {
+    evaluate_e0_origin_baseline_seed_with_options(state, true)
+}
+
+pub fn evaluate_e0_origin_baseline_seed_with_options(
+    state: &CaseState,
+    allow_auto_origin_baseline: bool,
+) -> bool {
     if state.operational_state == CaseOperationalState::Stopped {
         return false;
     }
-    let focus_set: BTreeSet<&str> = state.focus_targets.iter().map(String::as_str).collect();
-    let has_focus_filter =
-        !focus_set.is_empty() && state.targets.keys().any(|k| focus_set.contains(k.as_str()));
-    let mut candidate_origins: Vec<(&str, String)> = Vec::new();
-    let mut seen_origins: BTreeSet<String> = BTreeSet::new();
-    for (key, target) in &state.targets {
-        if has_focus_filter && !focus_set.contains(key.as_str()) {
-            continue;
-        }
-        let Some(norm_orig) = holmes_kernel::canonical_origin_dedup_key(target) else {
-            continue;
-        };
-        if seen_origins.insert(norm_orig.clone()) {
-            candidate_origins.push((key.as_str(), norm_orig));
-        }
-    }
-    if !candidate_origins.is_empty() {
-        let mut covered_keys_and_origins: BTreeSet<String> = BTreeSet::new();
-        for i in state.intents.values() {
-            if let Some(t) = i.target.as_deref() {
-                insert_intent_covered_origins(t, &mut covered_keys_and_origins);
+    if allow_auto_origin_baseline {
+        let focus_set: BTreeSet<&str> = state.focus_targets.iter().map(String::as_str).collect();
+        let has_focus_filter =
+            !focus_set.is_empty() && state.targets.keys().any(|k| focus_set.contains(k.as_str()));
+        let mut candidate_origins: Vec<(&str, String)> = Vec::new();
+        let mut seen_origins: BTreeSet<String> = BTreeSet::new();
+        for (key, target) in &state.targets {
+            if has_focus_filter && !focus_set.contains(key.as_str()) {
+                continue;
+            }
+            let Some(norm_orig) = holmes_kernel::canonical_origin_dedup_key(target) else {
+                continue;
+            };
+            if seen_origins.insert(norm_orig.clone()) {
+                candidate_origins.push((key.as_str(), norm_orig));
             }
         }
-        for (key, norm_orig) in &candidate_origins {
-            if !covered_keys_and_origins.contains(*key)
-                && !covered_keys_and_origins.contains(norm_orig.as_str())
-            {
-                return true;
+        if !candidate_origins.is_empty() {
+            let mut covered_keys_and_origins: BTreeSet<String> = BTreeSet::new();
+            for i in state.intents.values() {
+                if let Some(t) = i.target.as_deref() {
+                    insert_intent_covered_origins(t, &mut covered_keys_and_origins);
+                }
+            }
+            for (key, norm_orig) in &candidate_origins {
+                if !covered_keys_and_origins.contains(*key)
+                    && !covered_keys_and_origins.contains(norm_orig.as_str())
+                {
+                    return true;
+                }
             }
         }
     }
@@ -907,6 +916,7 @@ pub fn evaluate_e8_completion_gate(
     evaluate_e8_completion_gate_with_options(
         state,
         enable_strategist,
+        false,
         endpoint_or_risk_ledger_enabled,
         false,
         false,
@@ -920,7 +930,8 @@ pub fn evaluate_e8_completion_gate(
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_e8_completion_gate_with_options(
     state: &CaseState,
-    enable_strategist: bool,
+    e8_enabled: bool,
+    directed_mode: bool,
     endpoint_or_risk_ledger_enabled: bool,
     falsification_gate: bool,
     falsification_critic: bool,
@@ -929,7 +940,7 @@ pub fn evaluate_e8_completion_gate_with_options(
     cursors: &GraphCursors,
     has_pending_wakeup_timer: bool,
 ) -> Option<CompletionGateDecision> {
-    if !enable_strategist
+    if !e8_enabled
         || state.operational_state != CaseOperationalState::Active
         || !inflight.all_idle()
         || inflight.estate_busy
@@ -959,15 +970,19 @@ pub fn evaluate_e8_completion_gate_with_options(
         return None;
     }
 
-    let has_sweepable_gaps = !v45_honest_gate
-        || !audit.unprobed_write_endpoints.is_empty()
-        || !audit.single_role_auth_gaps.is_empty()
-        || !audit.open_risk_follow_ups.is_empty()
-        || audit.unprobed_read_endpoints_count > 0
-        || (state.endpoints.is_empty()
-            && audit.settled_intents_count > 0
-            && audit.opaque_surfaces.is_empty()
-            && audit.gate_blocked_intents.is_empty());
+    let has_sweepable_gaps = if directed_mode {
+        !audit.open_risk_follow_ups.is_empty()
+    } else {
+        !v45_honest_gate
+            || !audit.unprobed_write_endpoints.is_empty()
+            || !audit.single_role_auth_gaps.is_empty()
+            || !audit.open_risk_follow_ups.is_empty()
+            || audit.unprobed_read_endpoints_count > 0
+            || (state.endpoints.is_empty()
+                && audit.settled_intents_count > 0
+                && audit.opaque_surfaces.is_empty()
+                && audit.gate_blocked_intents.is_empty())
+    };
 
     if !audit.is_coverage_satisfied
         && endpoint_or_risk_ledger_enabled
@@ -975,18 +990,28 @@ pub fn evaluate_e8_completion_gate_with_options(
         && audit.settled_intents_count > 0
         && has_sweepable_gaps
     {
-        let target = audit
-            .unprobed_write_endpoints
-            .iter()
-            .chain(audit.single_role_auth_gaps.iter())
-            .chain(audit.open_risk_follow_ups.iter())
-            .find_map(|s| extract_first_audit_origin(s))
-            .filter(|orig| state.focus_targets.is_empty() || state.matches_focus_targets(orig))
-            .or_else(|| state.focus_targets.first().cloned())
-            .or_else(|| state.targets.keys().next().cloned());
+        let target = if directed_mode {
+            audit
+                .open_risk_follow_ups
+                .iter()
+                .find_map(|s| extract_first_audit_origin(s))
+                .filter(|orig| state.focus_targets.is_empty() || state.matches_focus_targets(orig))
+                .or_else(|| state.focus_targets.first().cloned())
+                .or_else(|| state.targets.keys().next().cloned())
+        } else {
+            audit
+                .unprobed_write_endpoints
+                .iter()
+                .chain(audit.single_role_auth_gaps.iter())
+                .chain(audit.open_risk_follow_ups.iter())
+                .find_map(|s| extract_first_audit_origin(s))
+                .filter(|orig| state.focus_targets.is_empty() || state.matches_focus_targets(orig))
+                .or_else(|| state.focus_targets.first().cloned())
+                .or_else(|| state.targets.keys().next().cloned())
+        };
 
         let mut facts_parts = Vec::new();
-        if !audit.unprobed_write_endpoints.is_empty() {
+        if !directed_mode && !audit.unprobed_write_endpoints.is_empty() {
             let items: Vec<String> = audit
                 .unprobed_write_endpoints
                 .iter()
@@ -999,7 +1024,7 @@ pub fn evaluate_e8_completion_gate_with_options(
                 items.join(", ")
             ));
         }
-        if !audit.single_role_auth_gaps.is_empty() {
+        if !directed_mode && !audit.single_role_auth_gaps.is_empty() {
             let items: Vec<String> = audit
                 .single_role_auth_gaps
                 .iter()
@@ -1048,9 +1073,14 @@ pub fn evaluate_e8_completion_gate_with_options(
         } else {
             "Propose reproducible flaws via `propose_finding`, close risk cells via `record_risk_coverage`, and update `RECON_STATE.md`."
         };
+        let single_mandate = if directed_mode {
+            "Resolve remaining `needs_follow_up` risk cells (`record_risk_coverage`) on the directed target scope without site-wide blind crawling."
+        } else {
+            "Exercise remaining discovered write endpoints (within non-destructive read/validation bounds), run cross-role `auth_diff_probe` on single-role authenticated routes, and resolve `needs_follow_up` risk cells (`record_risk_coverage`)."
+        };
         let raw_desc = format!(
             "[Known Facts & Tool/Session] {facts_clipped}. | \
-             [Single Mandate] Exercise remaining discovered write endpoints (within non-destructive read/validation bounds), run cross-role `auth_diff_probe` on single-role authenticated routes, and resolve `needs_follow_up` risk cells (`record_risk_coverage`). | \
+             [Single Mandate] {single_mandate} | \
              [Scope] {scope_label}. | \
              [Deliverable] {deliverable}"
         );
@@ -1072,12 +1102,24 @@ pub fn evaluate_e8_completion_gate_with_options(
     }
 
     if v45_honest_gate {
-        if audit.is_coverage_satisfied
+        let directed_satisfied = audit.settled_intents_count > 0
+            && audit.active_or_claimed_intents == 0
+            && audit.parked_intents_count == 0
+            && audit.guard_parked_intents_count == 0
+            && audit.open_risk_follow_ups.is_empty()
             && !audit.critic_inconclusive
             && audit.opaque_surfaces.is_empty()
-            && audit.gate_blocked_intents.is_empty()
-            && audit.parked_intents_count == 0
-        {
+            && audit.gate_blocked_intents.is_empty();
+        let gate_satisfied = if directed_mode {
+            directed_satisfied
+        } else {
+            audit.is_coverage_satisfied
+                && !audit.critic_inconclusive
+                && audit.opaque_surfaces.is_empty()
+                && audit.gate_blocked_intents.is_empty()
+                && audit.parked_intents_count == 0
+        };
+        if gate_satisfied {
             if !cursors.completion_announced_in_cycle {
                 let active_findings_count = state
                     .findings

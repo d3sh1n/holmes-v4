@@ -78,7 +78,7 @@ pub use model::{
     FindingStatus, HttpSequenceStep, ImportedTrafficSummary, InstanceVerificationStatus,
     MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES,
     MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES,
-    MAX_ROOT_CAUSE_KEY_BYTES, OriginFaultSignature, PARTIAL_COMPLETION_GATE_NOTE_ID,
+    MAX_ROOT_CAUSE_KEY_BYTES, MissionMode, OriginFaultSignature, PARTIAL_COMPLETION_GATE_NOTE_ID,
     ResolvedObjectIdSlot, RiskActionClass, RiskCoverageEntry, RiskCoverageOutcome, RiskTier,
     SandboxMode, SeverityCandidate, TargetSpec, VerificationOutcome, VerificationReceipt,
     VerificationSpec, WebIntelPolicy, WebIntelUsage, can_auto_append_to_primary,

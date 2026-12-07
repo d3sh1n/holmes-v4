@@ -140,6 +140,7 @@ pub(crate) async fn record_operator_chat_with_bans(
 pub struct LeadSession {
     pub history: Vec<LlmMessage>,
     pub system: String,
+    pub last_web_intel_channel: Option<&'static str>,
     pub last_injected_recon: String,
     pub last_injected_revision: u64,
     pub last_injected_recon_len: usize,
@@ -191,19 +192,21 @@ impl LeadSession {
             })
             .unwrap_or_default();
         let has_engaged = !history.is_empty();
+        let web_intel_channel = config
+            .ablation
+            .web_intel
+            .then(|| executor.web_intel_channel())
+            .flatten();
         let system = build_lead_system_prompt(
             broker,
             config.enable_swarm,
             config.system_prompt_appendix.as_deref(),
-            config
-                .ablation
-                .web_intel
-                .then(|| executor.web_intel_channel())
-                .flatten(),
+            web_intel_channel,
         );
         Self {
             history,
             system,
+            last_web_intel_channel: web_intel_channel,
             last_injected_recon: String::new(),
             last_injected_revision: 0,
             last_injected_recon_len: 0,
@@ -241,6 +244,7 @@ struct LeadTurnHooks<'a> {
     lead_replied_or_aborted: bool,
     settled_with_summary: bool,
     control_nonce: String,
+    last_web_intel_enabled: bool,
 }
 
 #[async_trait]
@@ -314,6 +318,7 @@ impl TurnHooks for LeadTurnHooks<'_> {
 
     async fn initial_tools(&mut self) -> Vec<ToolDefinition> {
         let cur_tools_state = self.broker.store().read_arc().unwrap_or_default();
+        self.last_web_intel_enabled = cur_tools_state.policy.web_intel.enabled;
         if self.config.enable_swarm {
             self.executor.definitions_for_swarm_supervisor_context(
                 self.ctx,
@@ -324,6 +329,27 @@ impl TurnHooks for LeadTurnHooks<'_> {
             self.executor
                 .definitions_for_context(self.ctx, &cur_tools_state, self.config.ablation)
         }
+    }
+
+    async fn refresh_tools(&mut self, tctx: TurnToolContext) -> Option<Vec<ToolDefinition>> {
+        if tctx.phase != LoopPhase::Active || !self.config.ablation.web_intel {
+            return None;
+        }
+        let cur_tools_state = self.broker.store().read_arc().ok()?;
+        if cur_tools_state.policy.web_intel.enabled == self.last_web_intel_enabled {
+            return None;
+        }
+        self.last_web_intel_enabled = cur_tools_state.policy.web_intel.enabled;
+        Some(if self.config.enable_swarm {
+            self.executor.definitions_for_swarm_supervisor_context(
+                self.ctx,
+                &cur_tools_state,
+                self.config.ablation,
+            )
+        } else {
+            self.executor
+                .definitions_for_context(self.ctx, &cur_tools_state, self.config.ablation)
+        })
     }
 
     async fn prepare_turn(
@@ -627,6 +653,20 @@ pub async fn execute_lead_invocation(
     session.history.push(LlmMessage::User { content: turn_msg });
 
     let _ = executor.mcp().all_tools().await;
+    let cur_web_intel_channel = config
+        .ablation
+        .web_intel
+        .then(|| executor.web_intel_channel())
+        .flatten();
+    if cur_web_intel_channel != session.last_web_intel_channel {
+        session.system = build_lead_system_prompt(
+            &broker,
+            config.enable_swarm,
+            config.system_prompt_appendix.as_deref(),
+            cur_web_intel_channel,
+        );
+        session.last_web_intel_channel = cur_web_intel_channel;
+    }
     let initial_turn_budget = if config.enable_swarm && config.max_lead_turns_per_message > 8 {
         8
     } else {
@@ -682,6 +722,7 @@ pub async fn execute_lead_invocation(
         lead_replied_or_aborted: false,
         settled_with_summary: false,
         control_nonce: String::new(),
+        last_web_intel_enabled: false,
     };
     let runner_cfg = TurnRunnerConfig {
         broker: broker.clone(),

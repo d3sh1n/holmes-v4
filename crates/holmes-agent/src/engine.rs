@@ -111,6 +111,7 @@ impl AblationSwitches {
 #[derive(Clone)]
 pub struct MissionConfig {
     pub models: TieredModels,
+    pub mission_mode: Option<holmes_kernel::MissionMode>,
     pub enable_swarm: bool,
     pub enable_strategist: bool,
     pub enable_proxy: bool,
@@ -138,6 +139,7 @@ impl MissionConfig {
                 fast_model: model.clone(),
                 verifier_model_label: Some(model),
             },
+            mission_mode: None,
             enable_swarm: true,
             enable_strategist: true,
             enable_proxy: false,
@@ -152,6 +154,13 @@ impl MissionConfig {
             web_intel: None,
             disable_trace_rotation: false,
             workstream_stall_notify_ms: crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
+        }
+    }
+
+    pub fn normalize_mission_mode(&mut self) {
+        if let Some(mode) = self.mission_mode {
+            self.enable_swarm = mode.enables_swarm();
+            self.enable_strategist = mode.enables_strategist();
         }
     }
 }

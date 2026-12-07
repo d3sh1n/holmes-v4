@@ -18,6 +18,7 @@ import {
   type Finding,
   type Goal,
   type GoalStatus,
+  type MissionMode,
   type ProviderConfig,
   type RiskCoverageResponse,
   type RiskTier,
@@ -94,6 +95,16 @@ function severityDotClass(sev?: string): string {
   if (s === "medium") return "medium";
   if (s === "low") return "low";
   return "info";
+}
+
+function providerHasExternalWebSearch(p: ProviderConfig): boolean {
+  const wi: unknown = p.web_intel;
+  if (!wi) return false;
+  if (typeof wi === "string") return wi.trim().length > 0;
+  if (typeof wi === "object" && "enabled" in wi) {
+    return Boolean((wi as { enabled?: unknown }).enabled);
+  }
+  return false;
 }
 
 /**
@@ -254,11 +265,22 @@ export function CaseWorkbench({
     };
   }, [splitDragging]);
 
-  // Mission options
-  const [selectedProvider, setSelectedProvider] = useState(providers[0]?.id || "");
-  const [optSwarm, setOptSwarm] = useState(true);
-  const [optStrategist, setOptStrategist] = useState(true);
-  const [optProxy, setOptProxy] = useState(true);
+  // 3D Mission Control Pod state (synced with snap.state.policy & snap.active_mission)
+  const [selectedProvider, setSelectedProvider] = useState<string>(providers[0]?.id || "");
+  const [selectedMode, setSelectedMode] = useState<MissionMode>("autonomous");
+  const selectedModeRef = useRef<MissionMode>("autonomous");
+  selectedModeRef.current = selectedMode;
+  const [selectedWorkers, setSelectedWorkers] = useState<number>(4);
+  const selectedWorkersRef = useRef<number>(4);
+  selectedWorkersRef.current = selectedWorkers;
+  const [missionApplying, setMissionApplying] = useState<boolean>(false);
+  const missionCtrlDirtyRef = useRef<{ provider: boolean; mode: boolean; workers: boolean }>({
+    provider: false,
+    mode: false,
+    workers: false,
+  });
+  const wasMissionRunningRef = useRef<boolean>(false);
+  const quickPolicyQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   // Chat / Steering / Hint state + smart auto-scroll
   const [chatInput, setChatInput] = useState("");
@@ -543,10 +565,40 @@ export function CaseWorkbench({
   }, [tab, caseId]);
 
   useEffect(() => {
-    if (!selectedProvider && providers.length > 0) {
-      setSelectedProvider(providers[0].id);
+    if (!snap) {
+      wasMissionRunningRef.current = false;
+      if (!missionCtrlDirtyRef.current.provider && !selectedProvider && providers.length > 0) {
+        setSelectedProvider(providers[0].id);
+      }
+      return;
     }
-  }, [providers, selectedProvider]);
+    if (wasMissionRunningRef.current && !snap.mission_running) {
+      missionCtrlDirtyRef.current = { provider: false, mode: false, workers: false };
+    }
+    wasMissionRunningRef.current = snap.mission_running;
+
+    const authMode: MissionMode =
+      snap.state.policy.mission_mode ?? snap.active_mission?.mode ?? "autonomous";
+    const authWorkers: number = snap.state.policy.max_concurrent_workers ?? 4;
+    const rawProv =
+      snap.active_mission?.provider_id || snap.state.policy.preferred_provider_id || "";
+    const authProvider =
+      rawProv && (providers.length === 0 || providers.some((p) => p.id === rawProv))
+        ? rawProv
+        : providers[0]?.id || "";
+
+    if (!missionCtrlDirtyRef.current.mode) {
+      setSelectedMode(authMode);
+      selectedModeRef.current = authMode;
+    }
+    if (!missionCtrlDirtyRef.current.workers) {
+      setSelectedWorkers(authWorkers);
+      selectedWorkersRef.current = authWorkers;
+    }
+    if (!missionCtrlDirtyRef.current.provider) {
+      setSelectedProvider(authProvider);
+    }
+  }, [snap, providers, selectedProvider]);
 
   useEffect(() => {
     if (!snap?.curator_status?.running && !curatingFindings) return;
@@ -599,6 +651,9 @@ export function CaseWorkbench({
     setPolicyDirty(false);
     policyDirtyRef.current = false;
     patternsEditedRef.current = false;
+    missionCtrlDirtyRef.current = { provider: false, mode: false, workers: false };
+    wasMissionRunningRef.current = false;
+    setMissionApplying(false);
     setOsintHostsText("");
     setError(null);
     setNotice(null);
@@ -987,17 +1042,131 @@ export function CaseWorkbench({
     }
   }
 
-  async function handleStartMission() {
-    try {
-      await api.startMission(caseId, {
-        provider_id: selectedProvider || undefined,
-        enable_swarm: optSwarm,
-        enable_strategist: optStrategist,
-        enable_proxy: optProxy,
+  function handlePersistMissionControlsQuick(patch: {
+    mission_mode?: MissionMode;
+    max_concurrent_workers?: number;
+  }): Promise<void> {
+    const reqCaseId = caseId;
+    setError(null);
+    quickPolicyQueueRef.current = quickPolicyQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (activeCaseRef.current !== reqCaseId) return;
+        try {
+          const latestSnap = await api.getCase(reqCaseId);
+          if (activeCaseRef.current !== reqCaseId) return;
+          const nextPolicy: BoundaryPolicy = {
+            ...latestSnap.state.policy,
+            ...(patch.mission_mode !== undefined ? { mission_mode: patch.mission_mode } : {}),
+            ...(patch.max_concurrent_workers !== undefined
+              ? { max_concurrent_workers: patch.max_concurrent_workers }
+              : {}),
+          };
+          const reasonParts: string[] = [];
+          if (patch.mission_mode !== undefined) {
+            reasonParts.push(`mode=${patch.mission_mode}`);
+          }
+          if (patch.max_concurrent_workers !== undefined) {
+            reasonParts.push(`workers=${patch.max_concurrent_workers}`);
+          }
+          await api.updatePolicy(
+            reqCaseId,
+            latestSnap.overview.revision,
+            nextPolicy,
+            `Operator updated mission controls (${reasonParts.join(", ")})`,
+            false,
+            latestSnap.state.policy
+          );
+          if (activeCaseRef.current !== reqCaseId) return;
+          if (!policyDirtyRef.current) {
+            setPolicyDraft(nextPolicy);
+            policyBaseRef.current = nextPolicy;
+          } else {
+            setPolicyDraft((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...(patch.mission_mode !== undefined
+                      ? { mission_mode: patch.mission_mode }
+                      : {}),
+                    ...(patch.max_concurrent_workers !== undefined
+                      ? { max_concurrent_workers: patch.max_concurrent_workers }
+                      : {}),
+                  }
+                : nextPolicy
+            );
+          }
+          if (
+            patch.mission_mode !== undefined &&
+            selectedModeRef.current === patch.mission_mode
+          ) {
+            missionCtrlDirtyRef.current.mode = false;
+          }
+          if (
+            patch.max_concurrent_workers !== undefined &&
+            selectedWorkersRef.current === patch.max_concurrent_workers
+          ) {
+            missionCtrlDirtyRef.current.workers = false;
+          }
+          await refresh();
+        } catch (e) {
+          if (activeCaseRef.current === reqCaseId) {
+            setError((e as Error).message);
+          }
+        }
       });
+    return quickPolicyQueueRef.current;
+  }
+
+  function handleSelectMissionMode(nextMode: MissionMode) {
+    if (nextMode === selectedMode) return;
+    setSelectedMode(nextMode);
+    selectedModeRef.current = nextMode;
+    if (snap?.mission_running) {
+      const curActiveMode =
+        snap.active_mission?.mode ?? snap.state.policy.mission_mode ?? "autonomous";
+      missionCtrlDirtyRef.current.mode = nextMode !== curActiveMode;
+    } else {
+      missionCtrlDirtyRef.current.mode = true;
+      void handlePersistMissionControlsQuick({ mission_mode: nextMode });
+    }
+  }
+
+  function handleSelectWorkerCount(nextWorkers: number) {
+    if (nextWorkers === selectedWorkers) return;
+    const clamped = Math.max(1, Math.min(8, nextWorkers));
+    setSelectedWorkers(clamped);
+    selectedWorkersRef.current = clamped;
+    if (snap?.mission_running) {
+      const curActiveWorkers =
+        snap.active_mission && snap.active_mission.mode !== "solo"
+          ? snap.active_mission.worker_count
+          : (snap.state.policy.max_concurrent_workers ?? 4);
+      missionCtrlDirtyRef.current.workers = clamped !== curActiveWorkers;
+    } else {
+      missionCtrlDirtyRef.current.workers = true;
+      void handlePersistMissionControlsQuick({ max_concurrent_workers: clamped });
+    }
+  }
+
+  async function handleStartMission() {
+    if (!snap || missionApplying) return;
+    setMissionApplying(true);
+    setError(null);
+    try {
+      await quickPolicyQueueRef.current.catch(() => {});
+      await api.startMission(caseId, {
+        provider_id: selectedProvider || providers[0]?.id || undefined,
+        mission_mode: selectedMode,
+        max_concurrent_workers: selectedWorkers,
+        enable_sandbox_proxy: snap.state.policy.enable_sandbox_proxy ?? true,
+      });
+      missionCtrlDirtyRef.current = { provider: false, mode: false, workers: false };
       await refresh();
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setMissionApplying(false);
     }
   }
 
@@ -1431,6 +1600,8 @@ export function CaseWorkbench({
       setPolicyDirty(false);
       policyDirtyRef.current = false;
       patternsEditedRef.current = false;
+      missionCtrlDirtyRef.current.mode = false;
+      missionCtrlDirtyRef.current.workers = false;
       flashNotice(t(lang, "policySaved"));
       await refresh();
     } catch (e) {
@@ -1441,7 +1612,34 @@ export function CaseWorkbench({
   const webIntelEnabled = Boolean(
     (policyDraft ?? snap.state.policy).web_intel?.enabled
   );
+  const hasExternalWebSearch = providers.some(providerHasExternalWebSearch);
   const ignoreRiskEnabled = Boolean(snap.state.policy.ignore_risk_approvals);
+  const upstreamProxy = (snap.state.policy.upstream_proxy ?? "").trim();
+
+  const activeMode: MissionMode =
+    snap.active_mission?.mode ?? snap.state.policy.mission_mode ?? "autonomous";
+  const activeProvider: string =
+    snap.active_mission?.provider_id ||
+    snap.state.policy.preferred_provider_id ||
+    providers[0]?.id ||
+    "";
+  const activeWorkers: number =
+    snap.active_mission && snap.active_mission.mode !== "solo"
+      ? snap.active_mission.worker_count
+      : (snap.state.policy.max_concurrent_workers ?? 4);
+  const policySandboxProxy = snap.state.policy.enable_sandbox_proxy ?? true;
+
+  const hasMissionChanges =
+    snap.mission_running &&
+    (selectedMode !== activeMode ||
+      (selectedMode !== "solo" && selectedWorkers !== activeWorkers) ||
+      Boolean(selectedProvider && activeProvider && selectedProvider !== activeProvider) ||
+      (snap.active_mission != null &&
+        snap.active_mission.sandbox_proxy_enabled !== policySandboxProxy));
+
+  const workerTierOptions = [1, 2, 4, 8].includes(selectedWorkers)
+    ? [1, 2, 4, 8]
+    : [1, 2, 4, 8, selectedWorkers].sort((a, b) => a - b);
 
   return (
     <div className="wb-root">
@@ -1651,65 +1849,20 @@ export function CaseWorkbench({
           </div>
         </div>
 
-        {/* Row 2: Mission Control Pod */}
+        {/* Row 2: 3D Mission Control Pod */}
         <div className="wb-header-row wb-controls-row">
-          <div className="row" style={{ gap: 10 }}>
+          <div className="row" style={{ gap: 8 }}>
+            {/* Zone 1: Lifecycle + Provider + Hot-Swap Apply */}
             {!snap.mission_running ? (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => void handleStartMission()}
-                >
-                  <IconPlay size={12} />
-                  {t(lang, "startMission")}
-                </button>
-                {providers.length > 0 ? (
-                  <select
-                    className="select select-compact"
-                    style={{ width: 205 }}
-                    value={selectedProvider}
-                    onChange={(e) => setSelectedProvider(e.target.value)}
-                  >
-                    {providers.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.default_model})
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  onOpenSettings && (
-                    <button className="btn btn-sm" type="button" onClick={onOpenSettings}>
-                      {t(lang, "goConfigureProvider")}
-                    </button>
-                  )
-                )}
-                <span className="wb-divider-v" />
-                <Switch
-                  size="sm"
-                  checked={optSwarm}
-                  onChange={setOptSwarm}
-                  label={t(lang, "optSwarm")}
-                />
-                <Switch
-                  size="sm"
-                  checked={optStrategist}
-                  onChange={setOptStrategist}
-                  label={t(lang, "optStrategist")}
-                />
-                <Switch
-                  size="sm"
-                  checked={optProxy}
-                  onChange={setOptProxy}
-                  label={t(lang, "optProxy")}
-                />
-                <Switch
-                  size="sm"
-                  checked={webIntelEnabled}
-                  onChange={(next) => void handleToggleWebIntelQuick(next)}
-                  label={lang === "zh" ? "漏洞情报" : "Web Intel"}
-                />
-              </>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={missionApplying}
+                onClick={() => void handleStartMission()}
+              >
+                <IconPlay size={12} />
+                {t(lang, "startMission")}
+              </button>
             ) : (
               <button
                 type="button"
@@ -1718,6 +1871,11 @@ export function CaseWorkbench({
                   try {
                     setStreamingText("");
                     setActiveTool(null);
+                    missionCtrlDirtyRef.current = {
+                      provider: false,
+                      mode: false,
+                      workers: false,
+                    };
                     await api.stopMission(caseId);
                     await refresh();
                   } catch (e) {
@@ -1729,7 +1887,132 @@ export function CaseWorkbench({
                 {t(lang, "stopMission")}
               </button>
             )}
+            {providers.length > 0 ? (
+              <select
+                className="select select-compact"
+                style={{ width: 196 }}
+                title={
+                  snap.mission_running && snap.active_mission
+                    ? `${snap.active_mission.provider_name} · ${snap.active_mission.model}`
+                    : undefined
+                }
+                value={selectedProvider}
+                onChange={(e) => {
+                  const nextProv = e.target.value;
+                  setSelectedProvider(nextProv);
+                  missionCtrlDirtyRef.current.provider = snap.mission_running
+                    ? nextProv !== activeProvider
+                    : true;
+                }}
+              >
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {snap.mission_running && snap.active_mission?.provider_id === p.id
+                      ? `● ${p.name} (${snap.active_mission.model || p.default_model})`
+                      : `${p.name} (${p.default_model})`}
+                  </option>
+                ))}
+              </select>
+            ) : snap.mission_running && snap.active_mission ? (
+              <span className="badge b-green mono">
+                {snap.active_mission.provider_name} ({snap.active_mission.model})
+              </span>
+            ) : (
+              onOpenSettings && (
+                <button className="btn btn-sm" type="button" onClick={onOpenSettings}>
+                  {t(lang, "goConfigureProvider")}
+                </button>
+              )
+            )}
+            {hasMissionChanges && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={missionApplying}
+                onClick={() => void handleStartMission()}
+              >
+                <IconRefresh size={12} />
+                {t(lang, "applyMissionChanges")}
+              </button>
+            )}
+
             <span className="wb-divider-v" />
+
+            {/* Zone 2: Tactical Posture + Worker Concurrency */}
+            <div className="seg-control seg-control-sm" role="group">
+              {(
+                [
+                  {
+                    id: "autonomous" as const,
+                    label: t(lang, "modeAutonomous"),
+                    hint: t(lang, "modeAutonomousHint"),
+                  },
+                  {
+                    id: "directed" as const,
+                    label: t(lang, "modeDirected"),
+                    hint: t(lang, "modeDirectedHint"),
+                  },
+                  {
+                    id: "solo" as const,
+                    label: t(lang, "modeSolo"),
+                    hint: t(lang, "modeSoloHint"),
+                  },
+                ]
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`seg-btn ${selectedMode === m.id ? "active" : ""}`}
+                  title={m.hint}
+                  aria-pressed={selectedMode === m.id}
+                  onClick={() => handleSelectMissionMode(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {selectedMode !== "solo" && (
+              <div className="seg-control seg-control-sm" role="group">
+                {workerTierOptions.map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className={`seg-btn mono ${selectedWorkers === n ? "active" : ""}`}
+                    aria-pressed={selectedWorkers === n}
+                    title={`${t(lang, "workersLabel")}: ${n}`}
+                    onClick={() => handleSelectWorkerCount(n)}
+                  >
+                    {n}x
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <span className="wb-divider-v" />
+
+            {/* Zone 3: Always-Live Hot-Swappable Boundary Gates & Upstream Proxy Pill */}
+            <Switch
+              size="sm"
+              checked={webIntelEnabled}
+              onChange={(next) => void handleToggleWebIntelQuick(next)}
+              label={lang === "zh" ? "漏洞情报" : "Web Intel"}
+            />
+            {webIntelEnabled && !hasExternalWebSearch &&
+              (onOpenSettings ? (
+                <button
+                  type="button"
+                  className="badge b-cyan mono wb-pill-btn"
+                  title={t(lang, "webIntelBuiltInHint")}
+                  onClick={onOpenSettings}
+                >
+                  OSV
+                </button>
+              ) : (
+                <span className="badge b-cyan mono" title={t(lang, "webIntelBuiltInHint")}>
+                  OSV
+                </span>
+              ))}
             <Switch
               size="sm"
               checked={ignoreRiskEnabled}
@@ -1741,6 +2024,16 @@ export function CaseWorkbench({
               <span className="badge b-amber mono" title={t(lang, "ignoreRiskHint")}>
                 AUTO
               </span>
+            )}
+            {upstreamProxy && (
+              <button
+                type="button"
+                className="badge b-cyan mono wb-pill-btn"
+                title={t(lang, "upstreamProxyBadgeTitle")}
+                onClick={() => selectTab("approvals")}
+              >
+                <span className="wb-proxy-pill-text">Proxy: {upstreamProxy}</span>
+              </button>
             )}
           </div>
 
@@ -1796,11 +2089,16 @@ export function CaseWorkbench({
                     );
                     if (!snap.mission_running && providers.length > 0) {
                       await api.startMission(caseId, {
-                        provider_id: selectedProvider || providers[0].id,
-                        enable_swarm: optSwarm,
-                        enable_strategist: optStrategist,
-                        enable_proxy: optProxy,
+                        provider_id: selectedProvider || providers[0]?.id,
+                        mission_mode: selectedMode,
+                        max_concurrent_workers: selectedWorkers,
+                        enable_sandbox_proxy: snap.state.policy.enable_sandbox_proxy ?? true,
                       });
+                      missionCtrlDirtyRef.current = {
+                        provider: false,
+                        mode: false,
+                        workers: false,
+                      };
                     }
                     await refresh();
                   } catch (e) {
@@ -5126,7 +5424,30 @@ export function CaseWorkbench({
                       onChange={(web_intel) => updatePolicyDraft({ ...policyDraft, web_intel })}
                     />
 
-                    <div className="grid-2" style={{ marginTop: 12 }}>
+                    <div className="grid-auto" style={{ marginTop: 12 }}>
+                      <div className="form-field" style={{ marginBottom: 0 }}>
+                        <label>{t(lang, "missionModeLabel")}</label>
+                        <select
+                          className="select"
+                          value={policyDraft.mission_mode ?? "autonomous"}
+                          onChange={(e) =>
+                            updatePolicyDraft({
+                              ...policyDraft,
+                              mission_mode: e.target.value as MissionMode,
+                            })
+                          }
+                        >
+                          <option value="autonomous">
+                            {t(lang, "modeAutonomous")} — {t(lang, "modeAutonomousHint")}
+                          </option>
+                          <option value="directed">
+                            {t(lang, "modeDirected")} — {t(lang, "modeDirectedHint")}
+                          </option>
+                          <option value="solo">
+                            {t(lang, "modeSolo")} — {t(lang, "modeSoloHint")}
+                          </option>
+                        </select>
+                      </div>
                       <div className="form-field" style={{ marginBottom: 0 }}>
                         <label>{t(lang, "workersLabel")}</label>
                         <input
@@ -5162,6 +5483,30 @@ export function CaseWorkbench({
                           }
                         />
                       </div>
+                    </div>
+
+                    <div
+                      className="policy-item"
+                      style={{
+                        marginTop: 12,
+                        flexWrap: "wrap",
+                        gap: 8,
+                      }}
+                    >
+                      <Switch
+                        checked={policyDraft.enable_sandbox_proxy ?? true}
+                        onChange={(checked) =>
+                          updatePolicyDraft({
+                            ...policyDraft,
+                            enable_sandbox_proxy: checked,
+                          })
+                        }
+                        label={t(lang, "sandboxProxyLabel")}
+                        title={t(lang, "sandboxProxyHint")}
+                      />
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        {t(lang, "sandboxProxyHint")}
+                      </span>
                     </div>
 
                     <div className="form-field" style={{ marginTop: 12, marginBottom: 0 }}>
