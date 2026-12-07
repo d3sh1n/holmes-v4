@@ -251,6 +251,13 @@ pub trait SemanticTruthJudge: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BlindJudgeDecision>> + Send + 'a>>;
 }
 
+#[derive(Clone, Debug, Default)]
+struct ExactWireDedupCache {
+    origin_mutation_epoch: HashMap<String, u64>,
+    entries: HashMap<String, HttpProbeResponse>,
+    dedup_probe_timestamps: Vec<(String, u64)>,
+}
+
 #[derive(Clone)]
 pub struct RuntimeBroker {
     store: CaseStore,
@@ -283,6 +290,9 @@ pub struct RuntimeBroker {
     evolution_store: Arc<std::sync::RwLock<Option<holmes_kernel::PlatformEvolutionStore>>>,
     /// `#101` Cross-Case Target Estate & Knowledge Graph (`<platform_root>/platform/estate/`).
     estate_graph: Arc<Mutex<Option<Arc<dyn holmes_kernel::EstateGraphStore>>>>,
+    /// Case-wide byte-exact peripheral rejection (`401/403/404/405`) cache invalidated on any
+    /// origin state mutation (`2xx/3xx` write/cookie exchange), credential update, or primitive change.
+    exact_wire_cache: Arc<Mutex<ExactWireDedupCache>>,
     /// `#83` Phase 0.2: disable `trace.jsonl` -> `trace.1.jsonl` overwrite rotation during
     /// `eval-ablation` benchmark runs so long evaluation traces are 100% lossless.
     disable_trace_rotation: Arc<std::sync::atomic::AtomicBool>,
@@ -366,6 +376,7 @@ impl RuntimeBroker {
             intel_inflight: Arc::new(Mutex::new((0, 0))),
             evolution_store: Arc::new(std::sync::RwLock::new(discovered_evo)),
             estate_graph: Arc::new(Mutex::new(None)),
+            exact_wire_cache: Arc::new(Mutex::new(ExactWireDedupCache::default())),
             disable_trace_rotation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-hooks"))]
             web_intel_test_dns: Arc::new(Mutex::new(HashMap::new())),
@@ -2348,7 +2359,7 @@ impl RuntimeBroker {
             revision: updated.revision,
         });
 
-        Ok(HttpProbeResponse {
+        let probe_resp = HttpProbeResponse {
             execution_id: exec_id,
             status: status_code,
             final_url,
@@ -2361,7 +2372,209 @@ impl RuntimeBroker {
             artifact_hash: meta.hash,
             waf_warning: telemetry.waf_warning,
             soft_404_hint: telemetry.soft_404_hint,
-        })
+        };
+        self.record_wire_exchange_for_exact_dedup(
+            actor,
+            &method_upper,
+            &canonical_req_url,
+            req.auth_role.as_deref(),
+            &current_headers,
+            req.body.as_deref(),
+            req.follow_redirects,
+            &updated,
+            &probe_resp,
+        );
+        Ok(probe_resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_exact_wire_dedup_key(
+        method_upper: &str,
+        canonical_url: &str,
+        auth_role: Option<&str>,
+        effective_headers: &BTreeMap<String, String>,
+        body: Option<&str>,
+        follow_redirects: bool,
+        origin_mutation_epoch: u64,
+        prim_epoch: u64,
+    ) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"holmes-exact-wire-v1\0");
+        hasher.update(method_upper.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(canonical_url.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(auth_role.unwrap_or("none").trim().as_bytes());
+        hasher.update(b"\0");
+        let mut norm_hdrs: Vec<(String, &str)> = effective_headers
+            .iter()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.as_str()))
+            .collect();
+        norm_hdrs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        for (k, v) in norm_hdrs {
+            hasher.update(k.as_bytes());
+            hasher.update(b"=");
+            hasher.update(v.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.update(b"\0");
+        if let Some(b) = body {
+            hasher.update(b.as_bytes());
+        }
+        hasher.update(b"\0");
+        hasher.update(&[u8::from(follow_redirects)]);
+        hasher.update(&origin_mutation_epoch.to_le_bytes());
+        hasher.update(&prim_epoch.to_le_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn origin_primitive_epoch(state: &CaseState, norm_origin: &str) -> u64 {
+        state
+            .primitives
+            .values()
+            .filter(|p| p.target.eq_ignore_ascii_case(norm_origin))
+            .map(|p| {
+                p.recorded_at_revision
+                    .wrapping_mul(131)
+                    .wrapping_add(u64::from(p.verified) * 17)
+                    .wrapping_add(u64::from(p.invalidated) * 31)
+            })
+            .fold(0u64, u64::wrapping_add)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_wire_exchange_for_exact_dedup(
+        &self,
+        actor: ActorRole,
+        method_upper: &str,
+        canonical_url: &str,
+        auth_role: Option<&str>,
+        effective_headers: &BTreeMap<String, String>,
+        body: Option<&str>,
+        follow_redirects: bool,
+        state: &CaseState,
+        resp: &HttpProbeResponse,
+    ) {
+        let Some(norm_origin) = holmes_kernel::normalize_web_origin_url(canonical_url) else {
+            return;
+        };
+        let is_state_mutation = (matches!(method_upper, "POST" | "PUT" | "PATCH" | "DELETE")
+            && resp.status < 400)
+            || (!resp.set_cookies.is_empty() && (200..400).contains(&resp.status));
+        let Ok(mut cache) = self.exact_wire_cache.lock() else {
+            return;
+        };
+        if is_state_mutation {
+            let epoch = cache.origin_mutation_epoch.entry(norm_origin).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
+            return;
+        }
+        if matches!(actor, ActorRole::Verifier | ActorRole::Operator) {
+            return;
+        }
+        if matches!(resp.status, 401 | 403 | 404 | 405) && resp.waf_warning.is_none() {
+            let mut_epoch = cache
+                .origin_mutation_epoch
+                .get(&norm_origin)
+                .copied()
+                .unwrap_or(0);
+            let prim_epoch = Self::origin_primitive_epoch(state, &norm_origin);
+            let key = Self::compute_exact_wire_dedup_key(
+                method_upper,
+                canonical_url,
+                auth_role,
+                effective_headers,
+                body,
+                follow_redirects,
+                mut_epoch,
+                prim_epoch,
+            );
+            if cache.entries.len() >= 1024 && !cache.entries.contains_key(&key) {
+                cache.entries.clear();
+            }
+            cache.entries.insert(key, resp.clone());
+        }
+    }
+
+    /// Look up a byte-identical prior deterministic peripheral rejection (`401/403/404/405`)
+    /// under the exact same URL (including concrete path IDs and query), effective credential +
+    /// custom headers, request body, origin state-mutation epoch, and origin primitive epoch (`R2.5`).
+    ///
+    /// Never intercepts `Verifier` (`Truth Gate #2`) or `Operator` requests.
+    pub fn lookup_exact_wire_dedup(
+        &self,
+        actor: ActorRole,
+        req: &HttpProbeRequest,
+    ) -> Option<HttpProbeResponse> {
+        if matches!(actor, ActorRole::Verifier | ActorRole::Operator) {
+            return None;
+        }
+        let state = self.store.read_arc().ok()?;
+        let parsed = Url::parse(&req.url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?.to_string();
+        if state.policy.denied_by(&host, parsed.path()).is_some() {
+            return None;
+        }
+        let canonical_url = parsed.as_str().to_string();
+        let norm_origin = holmes_kernel::normalize_web_origin_url(&canonical_url)?;
+        let method_upper = if req.method.trim().is_empty() {
+            "GET".to_string()
+        } else {
+            req.method.trim().to_ascii_uppercase()
+        };
+        let mut effective_headers = req.headers.clone();
+        if let Some(ref auth_role) = req.auth_role
+            && self
+                .inject_optional_vault_role_headers_for_url(
+                    auth_role,
+                    &canonical_url,
+                    &state,
+                    &mut effective_headers,
+                )
+                .is_err()
+        {
+            return None;
+        }
+        if let Some(ref slot) = req.session_slot {
+            self.inject_slot_cookies(&host, slot, &mut effective_headers);
+        }
+        let prim_epoch = Self::origin_primitive_epoch(&state, &norm_origin);
+        let mut cache = self.exact_wire_cache.lock().ok()?;
+        let mut_epoch = cache
+            .origin_mutation_epoch
+            .get(&norm_origin)
+            .copied()
+            .unwrap_or(0);
+        let key = Self::compute_exact_wire_dedup_key(
+            &method_upper,
+            &canonical_url,
+            req.auth_role.as_deref(),
+            &effective_headers,
+            req.body.as_deref(),
+            req.follow_redirects,
+            mut_epoch,
+            prim_epoch,
+        );
+        let hit = cache.entries.get(&key).cloned()?;
+        if let Some(ref iid) = req.intent_id {
+            if cache.dedup_probe_timestamps.len() >= 4096 {
+                cache.dedup_probe_timestamps.drain(..2048);
+            }
+            cache.dedup_probe_timestamps.push((iid.clone(), now_ms()));
+        }
+        Some(hit)
+    }
+
+    /// Return `(intent_id, timestamp_ms)` entries for deduplicated cached probes so `StallGuard`
+    /// still counts repeated dead-line probe attempts even when wire sockets were saved.
+    pub fn dedup_cached_probe_timestamps(&self) -> Vec<(String, u64)> {
+        self.exact_wire_cache
+            .lock()
+            .map(|c| c.dedup_probe_timestamps.clone())
+            .unwrap_or_default()
     }
 
     /// Run many `http_request`s with bounded concurrency. Every item goes through the

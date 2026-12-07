@@ -24164,3 +24164,695 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
         "last_urgent_origin_sets must suppress repeated E4 invocations after Curator review"
     );
 }
+
+#[tokio::test]
+async fn test_memory_and_dedup_four_layer_closed_loop_matrix() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let hit_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let room_joined = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let hc_srv = Arc::clone(&hit_counts);
+    let rj_srv = Arc::clone(&room_joined);
+    let srv_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hc = Arc::clone(&hc_srv);
+            let rj = Arc::clone(&rj_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let mut lines = raw.lines();
+                let req_line = lines.next().unwrap_or("GET / HTTP/1.1");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
+                let path = parts.next().unwrap_or("/").to_string();
+                let auth_hdr = lines
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(|l| l.split_once(':').map(|(_, v)| v.trim()).unwrap_or(""))
+                    .unwrap_or("")
+                    .to_string();
+                {
+                    let mut g = hc.lock().unwrap();
+                    *g.entry(format!("{method} {path}")).or_insert(0) += 1;
+                }
+
+                let (status, reason, body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/v1/admin/secret") => {
+                        if auth_hdr == "Bearer forged_good" {
+                            (200, "OK", r#"{"secret":"crown_jewels"}"#)
+                        } else {
+                            (401, "Unauthorized", r#"{"error":"auth_required"}"#)
+                        }
+                    }
+                    ("GET", "/v1/projects/00000000-0000-0000-0000-000000000000") => {
+                        (404, "Not Found", r#"{"error":"project_not_found"}"#)
+                    }
+                    ("GET", "/v1/projects/99999999-9999-9999-9999-999999999999") => (
+                        200,
+                        "OK",
+                        r#"{"id":"99999999-9999-9999-9999-999999999999","owner":"victim_org"}"#,
+                    ),
+                    ("GET", "/v1/projects/stateful-room") => {
+                        if rj.load(Ordering::SeqCst) {
+                            (200, "OK", r#"{"room":"stateful-room","member":true}"#)
+                        } else {
+                            (403, "Forbidden", r#"{"error":"not_a_member"}"#)
+                        }
+                    }
+                    ("POST", "/v1/projects/stateful-room/join") => {
+                        rj.store(true, Ordering::SeqCst);
+                        (200, "OK", r#"{"joined":true}"#)
+                    }
+                    ("GET", "/v1/users/me") if auth_hdr == "Bearer user_a_tok" => {
+                        (200, "OK", r#"{"id":"u-1","email":"a@acme.test"}"#)
+                    }
+                    _ => (401, "Unauthorized", r#"{"error":"unauthorized"}"#),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = open_switch_case(&temp.path().join("case-memdedup"), "case-memdedup", &origin);
+    {
+        let mut policy = BoundaryPolicy::authorized_assessment_default();
+        policy.rate_limit_ms = None;
+        let rev = store.read_arc().unwrap().revision;
+        store
+            .update_policy(
+                rev,
+                policy,
+                "authorized auto write + zero rate limit for test",
+            )
+            .unwrap();
+    }
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let mut switches = crate::engine::AblationSwitches::all_on();
+    switches.auto_curator = false;
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new()).with_ablation(switches);
+
+    let worker_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: None,
+    };
+    let lead_ctx = ToolContext {
+        actor: ActorRole::Lead,
+        actor_id: "lead-1".into(),
+        active_intent_id: None,
+    };
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+    };
+    let verifier_ctx = ToolContext {
+        actor: ActorRole::Verifier,
+        actor_id: "verifier-1".into(),
+        active_intent_id: None,
+    };
+
+    // --- Layer 1A: Canary 401 creates 0 Gaps; 4 distinct /v1/* pre-auth 401s coalesce into ONE Gap & ONE autochain ---
+    let canary_out = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/v1/holmes-canary-check") }),
+        )
+        .await;
+    assert!(!canary_out.is_error, "{}", canary_out.content);
+    assert!(
+        store.read_arc().unwrap().gaps.is_empty(),
+        "Canary 401 probe must never mint an auth_session Gap"
+    );
+
+    let preauth_batch = exec
+        .execute(
+            &worker_ctx,
+            "http_batch",
+            json!({
+                "requests": [
+                    { "method": "GET", "url": format!("{origin}/v1/users/me") },
+                    { "method": "GET", "url": format!("{origin}/v1/projects/11111111-1111-1111-1111-111111111111") },
+                    { "method": "GET", "url": format!("{origin}/v1/projects/22222222-2222-2222-2222-222222222222") },
+                    { "method": "GET", "url": format!("{origin}/v1/runs") }
+                ]
+            }),
+        )
+        .await;
+    assert!(!preauth_batch.is_error, "{}", preauth_batch.content);
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(
+            st.gaps.len(),
+            1,
+            "4 pre-auth /v1/* 401 routes on the same origin must coalesce into 1 realm auth Gap: {:?}",
+            st.gaps.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Authenticate as user_a and record `auth_session` primitive -> exactly ONE `int-autochain-*`,
+    // and completing that `int-autochain-*` closes the Gap (`GapStatus::Closed`)!
+    let auth_me = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/v1/users/me"),
+                "headers": { "Authorization": "Bearer user_a_tok" }
+            }),
+        )
+        .await;
+    assert!(!auth_me.is_error, "{}", auth_me.content);
+    let auth_me_val: Value = serde_json::from_str(&auth_me.content).unwrap();
+    let auth_art = auth_me_val["artifact_hash"].as_str().unwrap().to_string();
+
+    store
+        .record_primitive(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_kernel::Primitive {
+                id: "prim-user-a-session".into(),
+                kind: "auth_session".into(),
+                target: origin.clone(),
+                summary: "Authenticated user_a bearer token".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [auth_art.clone()].into(),
+                reusable_tool_id: None,
+                verified: true,
+                invalidated: false,
+                invalidated_reason: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    let autochain_id = {
+        let st = store.read_arc().unwrap();
+        let chains: Vec<&Intent> = st
+            .intents
+            .values()
+            .filter(|i| i.id.starts_with("int-autochain-"))
+            .collect();
+        assert_eq!(
+            chains.len(),
+            1,
+            "Must mint exactly 1 int-autochain-*: {chains:?}"
+        );
+        let gid = st.gaps.keys().next().unwrap().clone();
+        assert_eq!(st.gaps[&gid].status, GapStatus::Bridged);
+        chains[0].id.clone()
+    };
+    let rev_claim = store.read_arc().unwrap().revision;
+    store
+        .claim_intent(rev_claim, &autochain_id, "worker-1", 60_000)
+        .unwrap();
+    let settle_chain = exec
+        .execute(
+            &ToolContext {
+                actor: ActorRole::Worker,
+                actor_id: "worker-1".into(),
+                active_intent_id: Some(autochain_id.clone()),
+            },
+            "complete_intent",
+            json!({
+                "intent_id": autochain_id,
+                "verdict": {
+                    "kind": "narrowed",
+                    "summary": "Verified authenticated /v1/users/me returns caller profile only",
+                    "inferred_guard_mechanism": "Strict JWT subject binding enforced on /v1/users/me",
+                    "owner_control_artifact_hash": &auth_art[..12],
+                    "guard_evidence_hashes": [&auth_art[..12]]
+                }
+            }),
+        )
+        .await;
+    assert!(!settle_chain.is_error, "{}", settle_chain.content);
+    {
+        let st = store.read_arc().unwrap();
+        let gid = st.gaps.keys().next().unwrap();
+        assert_eq!(
+            st.gaps[gid].status,
+            GapStatus::Closed,
+            "Completing the bridging intent with a non-Opaque verdict must transition Gap from Bridged -> Closed"
+        );
+    }
+
+    // --- Layer 1B: Lead P0 priority floor (`>= 400`) cannot be clamped down to 110 by Strategist ---
+    let lead_up = exec
+        .execute(
+            &lead_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-lead-master-plan",
+                "title": "Audit multi-tenant billing authorization matrix",
+                "description": "Primary Lead directive",
+                "kind": "deep_dive",
+                "target": origin,
+                "priority": 450
+            }),
+        )
+        .await;
+    assert!(!lead_up.is_error, "{}", lead_up.content);
+    let strat_touch = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-lead-master-plan",
+                "description": "Strategist refined handoff details",
+                "priority": 105
+            }),
+        )
+        .await;
+    assert!(!strat_touch.is_error, "{}", strat_touch.content);
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-lead-master-plan"].priority,
+        450,
+        "Strategist MUST NOT clamp or demote Lead >=400 priority intents!"
+    );
+
+    // --- Layer 2: Worker `tested_surface_matrix_brief` & `LineageCapsule` `http_batch` per-row expansion ---
+    {
+        let st = store.read_arc().unwrap();
+        let matrix =
+            st.tested_surface_matrix_brief(Some(&origin), &[format!("{origin}/v1/users/me")]);
+        assert!(
+            matrix.contains("[ALREADY PROBED WIRE MATRIX")
+                && matrix.contains("GET /v1/users/me")
+                && matrix.contains(&auth_art[..12]),
+            "Worker probed matrix must project endpoint, status, and short artifact hash: {matrix}"
+        );
+    }
+    let mut trace = crate::lineage::AttemptTrace::start(1_000);
+    trace.record(
+        "http_batch",
+        &json!({ "requests": [{ "url": format!("{origin}/v1/users/me") }, { "url": format!("{origin}/v1/runs") }] }),
+        &preauth_batch.content,
+        false,
+        12,
+    );
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-parent-cap".into(),
+                title: "Parent batch probe".into(),
+                description: "Probe /v1 routes".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(format!("{origin}/v1/runs")),
+                status: IntentStatus::Exhausted,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let parent_for_cap = store.read_arc().unwrap().intents["int-parent-cap"].clone();
+    let cap_hash = crate::lineage::persist_capsule(
+        &broker,
+        "worker-1",
+        &parent_for_cap,
+        &trace,
+        IntentStatus::Exhausted,
+        "Checked initial /v1 auth walls",
+        None,
+        2_000,
+    )
+    .expect("capsule persisted");
+    let mut parent_with_cap = store.read_arc().unwrap().intents["int-parent-cap"].clone();
+    parent_with_cap.lineage_capsule_hash = Some(cap_hash);
+    store
+        .upsert_intent(ActorRole::Runtime, "runtime", parent_with_cap)
+        .unwrap();
+    let child_intent = Intent {
+        id: "int-child-cap".into(),
+        parent_intent_id: Some("int-parent-cap".into()),
+        ..Intent::default()
+    };
+    let rendered_cap = crate::lineage::lineage_prompt(&broker, &child_intent)
+        .expect("child must inherit parent capsule");
+    assert!(
+        rendered_cap.contains("GET /v1/users/me")
+            && rendered_cap.contains("GET /v1/projects/{id}")
+            && rendered_cap.contains("GET /v1/runs"),
+        "LineageCapsule must expand per-row http_batch outcomes instead of truncating at 90 chars: {rendered_cap}"
+    );
+
+    // --- Layer 4: Byte-exact 401/403/404/405 dedup cache, `force: true`, Verifier bypass, IDOR concrete-ID safety, and state-mutation epoch invalidation ---
+    let admin_1 = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/v1/admin/secret") }),
+        )
+        .await;
+    assert!(!admin_1.is_error);
+    let admin_1_val: Value = serde_json::from_str(&admin_1.content).unwrap();
+    let admin_art = admin_1_val["artifact_hash"].as_str().unwrap().to_string();
+    assert_eq!(
+        hit_counts
+            .lock()
+            .unwrap()
+            .get("GET /v1/admin/secret")
+            .copied(),
+        Some(1)
+    );
+
+    // 2nd identical 401 request -> 0 new wire hits, returns `dedup_cached: true` + 1st artifact_hash!
+    let admin_2 = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/v1/admin/secret") }),
+        )
+        .await;
+    let admin_2_val: Value = serde_json::from_str(&admin_2.content).unwrap();
+    assert_eq!(admin_2_val["dedup_cached"], json!(true));
+    assert_eq!(admin_2_val["artifact_hash"], json!(admin_art));
+    assert_eq!(
+        hit_counts
+            .lock()
+            .unwrap()
+            .get("GET /v1/admin/secret")
+            .copied(),
+        Some(1),
+        "Byte-identical 401 repeat must not send a second wire request"
+    );
+
+    // `force: true` -> hits wire (count = 2)!
+    let admin_force = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/v1/admin/secret"), "force": true }),
+        )
+        .await;
+    assert!(!admin_force.is_error);
+    assert_eq!(
+        hit_counts
+            .lock()
+            .unwrap()
+            .get("GET /v1/admin/secret")
+            .copied(),
+        Some(2)
+    );
+
+    // `Verifier` actor -> always hits wire (count = 3)!
+    let admin_ver = exec
+        .execute(
+            &verifier_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/v1/admin/secret") }),
+        )
+        .await;
+    assert!(!admin_ver.is_error);
+    assert_eq!(
+        hit_counts
+            .lock()
+            .unwrap()
+            .get("GET /v1/admin/secret")
+            .copied(),
+        Some(3)
+    );
+
+    // Different forged Authorization header on same URL -> MUST hit wire and find 200 bypass (count = 4)!
+    let admin_forged = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/v1/admin/secret"),
+                "headers": { "Authorization": "Bearer forged_good" }
+            }),
+        )
+        .await;
+    let admin_forged_val: Value = serde_json::from_str(&admin_forged.content).unwrap();
+    assert_eq!(admin_forged_val["status"], json!(200));
+    assert_eq!(
+        hit_counts
+            .lock()
+            .unwrap()
+            .get("GET /v1/admin/secret")
+            .copied(),
+        Some(4)
+    );
+
+    // IDOR concrete-ID recall safety: 404 on sentinel UUID MUST NOT block 200 on victim UUID sharing `/v1/projects/{id}`!
+    let idor_miss = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/v1/projects/00000000-0000-0000-0000-000000000000")
+            }),
+        )
+        .await;
+    let idor_miss_val: Value = serde_json::from_str(&idor_miss.content).unwrap();
+    assert_eq!(idor_miss_val["status"], json!(404));
+    let idor_miss_art = idor_miss_val["artifact_hash"].as_str().unwrap().to_string();
+
+    let idor_hit = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/v1/projects/99999999-9999-9999-9999-999999999999")
+            }),
+        )
+        .await;
+    let idor_hit_val: Value = serde_json::from_str(&idor_hit.content).unwrap();
+    assert_eq!(
+        idor_hit_val["status"],
+        json!(200),
+        "404 on sentinel UUID must NEVER block different concrete victim UUID on same /v1/projects/{{id}} template!"
+    );
+
+    // Stateful exploit mutation-epoch safety: `GET -> 403`, then `POST /join -> 200`, then identical `GET -> 200`!
+    let room_before = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/v1/projects/stateful-room") }),
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&room_before.content).unwrap()["status"],
+        json!(403)
+    );
+    let room_join = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "POST", "url": format!("{origin}/v1/projects/stateful-room/join") }),
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&room_join.content).unwrap()["status"],
+        json!(200)
+    );
+    let room_after = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/v1/projects/stateful-room") }),
+        )
+        .await;
+    let room_after_val: Value = serde_json::from_str(&room_after.content).unwrap();
+    assert_eq!(
+        room_after_val["status"],
+        json!(200),
+        "2xx POST mutation on origin must advance mutation_epoch so subsequent byte-identical GET observes 200!"
+    );
+
+    // --- Layer 3: Structured DeadEnd dedup, canonical `surface_key`, active intent coalescing, closed-surface rejection, and covered-parent continuation guard ---
+    let de1 = exec
+        .execute(
+            &worker_ctx,
+            "record_dead_end",
+            json!({
+                "fingerprint": "auth-401-prelogin-wall-1",
+                "target": origin,
+                "reason": "Unauthenticated requests hit global 401 auth wall before business handler"
+            }),
+        )
+        .await;
+    assert!(!de1.is_error, "{}", de1.content);
+    let de2 = exec
+        .execute(
+            &worker_ctx,
+            "record_dead_end",
+            json!({
+                "fingerprint": "global-401-unauthorized-gate-duplicate",
+                "target": origin,
+                "reason": "401 unauthorized auth wall blocks anonymous probes"
+            }),
+        )
+        .await;
+    assert!(!de2.is_error, "{}", de2.content);
+    assert_eq!(
+        serde_json::from_str::<Value>(&de2.content).unwrap()["deduplicated"],
+        json!(true),
+        "Equivalent origin 401 auth-wall DeadEnds must deduplicate instead of multiplying"
+    );
+
+    // Active same-key route intent coalescing across concrete UUIDs -> collapses to `{id}` and returns existing ID!
+    let i_first = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-projects-idor-1",
+                "title": "Test BOLA on project detail endpoint",
+                "description": "Cross-tenant GET /v1/projects/{id}",
+                "kind": "deep_dive",
+                "target": format!("GET {origin}/v1/projects/11111111-1111-1111-1111-111111111111"),
+                "risk_area": "idor_bac"
+            }),
+        )
+        .await;
+    assert!(!i_first.is_error, "{}", i_first.content);
+    let i_dup = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-projects-idor-2",
+                "title": "Verify cross-org read on project UUID",
+                "description": "Another wording for GET /v1/projects/{id}",
+                "kind": "deep_dive",
+                "target": format!("GET {origin}/v1/projects/22222222-2222-2222-2222-222222222222"),
+                "risk_area": "idor_bac"
+            }),
+        )
+        .await;
+    assert!(!i_dup.is_error, "{}", i_dup.content);
+    let i_dup_val: Value = serde_json::from_str(&i_dup.content).unwrap();
+    assert_eq!(i_dup_val["deduplicated"], json!(true));
+    assert_eq!(
+        i_dup_val["merged_into_existing_intent_id"],
+        json!("int-projects-idor-1")
+    );
+
+    // Close `/v1/projects/{id}` for `not_applicable` (`file_upload`) via concrete UUID -> canonicalized to `{id}`,
+    // then `delta: "initial"` new Strategist intent on that closed cell is REJECTED citing closing evidence!
+    let rc_close = exec
+        .execute(
+            &worker_ctx,
+            "record_risk_coverage",
+            json!({
+                "surface_key": format!("GET {origin}/v1/projects/00000000-0000-0000-0000-000000000000"),
+                "risk_area": "file_upload",
+                "outcome": "not_applicable",
+                "reason": "Pure JSON metadata GET endpoint accepts no file uploads",
+                "artifact_hashes": [&idor_miss_art[..12]]
+            }),
+        )
+        .await;
+    assert!(!rc_close.is_error, "{}", rc_close.content);
+    let rc_close_val: Value = serde_json::from_str(&rc_close.content).unwrap();
+    assert_eq!(
+        rc_close_val["surface_key"],
+        json!(format!("GET {origin}/v1/projects/{{id}}")),
+        "record_risk_coverage must canonicalize concrete UUID paths to `{{id}}` route templates"
+    );
+
+    let closed_reject = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-projects-upload-retest",
+                "title": "Test file upload on GET /v1/projects/{id}",
+                "description": "Redundant initial test on closed cell",
+                "kind": "deep_dive",
+                "target": format!("GET {origin}/v1/projects/99999999-9999-9999-9999-999999999999"),
+                "risk_area": "file_upload",
+                "delta": "initial"
+            }),
+        )
+        .await;
+    assert!(
+        closed_reject.is_error
+            && closed_reject
+                .content
+                .contains("Closed-surface duplicate blocked")
+            && closed_reject.content.contains(&idor_miss_art[..12]),
+        "Closed cell must reject delta=initial Strategist intent with evidence hash: {}",
+        closed_reject.content
+    );
+
+    // Covered-parent continuation guard: `int-parent-cap` targets `{origin}/v1/runs`, which was already
+    // probed on wire (`GET /v1/runs`) with 0 unprobed methods and 0 follow-ups -> blind continuation rejected,
+    // while `delta: "new_mechanism"` continuation passes!
+    let blind_cont = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-runs-blind-cont",
+                "title": "Continue probing /v1/runs",
+                "description": "Blind continuation with no new delta",
+                "kind": "deep_dive",
+                "target": format!("{origin}/v1/runs"),
+                "parent_intent_id": "int-parent-cap"
+            }),
+        )
+        .await;
+    assert!(
+        blind_cont.is_error && blind_cont.content.contains("Continuation blocked"),
+        "Blind continuation of already-probed route with 0 open items must be rejected: {}",
+        blind_cont.content
+    );
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .war_board_summary()
+            .contains("[SURFACE COVERED"),
+        "War-board must tag covered Exhausted intents with `[SURFACE COVERED` instead of urging continuation"
+    );
+
+    let mech_cont = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-runs-new-mech-cont",
+                "title": "Test batch NDJSON parser smuggling on /v1/runs",
+                "description": "Distinct mechanism hypothesis",
+                "kind": "deep_dive",
+                "target": format!("{origin}/v1/runs"),
+                "parent_intent_id": "int-parent-cap",
+                "delta": "new_mechanism",
+                "delta_reason": "content-type x-ndjson chunk framing differential"
+            }),
+        )
+        .await;
+    assert!(
+        !mech_cont.is_error,
+        "Continuation with explicit `new_mechanism` delta must be allowed: {}",
+        mech_cont.content
+    );
+
+    srv_handle.abort();
+}

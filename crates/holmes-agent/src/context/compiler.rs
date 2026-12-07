@@ -91,7 +91,16 @@ impl ContextCompiler {
         let endpoint_brief = params
             .ablation
             .endpoint_ledger
-            .then(|| state_r.endpoint_coverage_brief(Some(lens_target)))
+            .then(|| {
+                let todo = state_r.endpoint_coverage_brief(Some(lens_target));
+                let probed = state_r.tested_surface_matrix_brief(Some(lens_target), &worker_seeds);
+                match (todo.is_empty(), probed.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => todo,
+                    (true, false) => probed,
+                    (false, false) => format!("{todo}\n\n{probed}"),
+                }
+            })
             .filter(|brief| !brief.is_empty());
 
         let lineage_capsule = params
@@ -257,24 +266,6 @@ impl ContextCompiler {
                 &endpoint_body,
             );
         }
-        if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS && !endpoint_body.is_empty()
-        {
-            let excess = user_content.chars().count() - MAX_WORKER_INITIAL_USER_CHARS;
-            let cur_ep = endpoint_body.chars().count();
-            if cur_ep > excess + 280 {
-                endpoint_body =
-                    compile_scoped_recon_excerpt(&endpoint_body, &worker_seeds, cur_ep - excess);
-            } else {
-                endpoint_body.clear();
-            }
-            user_content = assemble_user(
-                &lens_body,
-                &lineage_body,
-                &playbook_and_handoff,
-                &shared_workspace,
-                &endpoint_body,
-            );
-        }
         if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS
             && !playbook_and_handoff.is_empty()
         {
@@ -295,14 +286,15 @@ impl ContextCompiler {
                 &endpoint_body,
             );
         }
-        if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS && !lineage_body.is_empty()
+        if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS && !endpoint_body.is_empty()
         {
             let excess = user_content.chars().count() - MAX_WORKER_INITIAL_USER_CHARS;
-            let cur_lin = lineage_body.chars().count();
-            if cur_lin > excess + 256 {
-                lineage_body = clip_head_tail(&lineage_body, cur_lin - excess);
+            let cur_ep = endpoint_body.chars().count();
+            if cur_ep > excess + 280 {
+                endpoint_body =
+                    compile_scoped_recon_excerpt(&endpoint_body, &worker_seeds, cur_ep - excess);
             } else {
-                lineage_body.clear();
+                endpoint_body.clear();
             }
             user_content = assemble_user(
                 &lens_body,
@@ -325,6 +317,25 @@ impl ContextCompiler {
                     &endpoint_body,
                 );
             }
+        }
+        // Lineage capsule (`R2.9`) is clipped LAST so continuation Workers never lose parent wire history
+        // before generic playbooks or ScopedContextLens JSON.
+        if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS && !lineage_body.is_empty()
+        {
+            let excess = user_content.chars().count() - MAX_WORKER_INITIAL_USER_CHARS;
+            let cur_lin = lineage_body.chars().count();
+            if cur_lin > excess + 256 {
+                lineage_body = clip_head_tail(&lineage_body, cur_lin - excess);
+            } else {
+                lineage_body.clear();
+            }
+            user_content = assemble_user(
+                &lens_body,
+                &lineage_body,
+                &playbook_and_handoff,
+                &shared_workspace,
+                &endpoint_body,
+            );
         }
 
         let initial_messages = vec![LlmMessage::User {

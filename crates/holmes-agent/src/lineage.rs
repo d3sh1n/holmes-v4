@@ -54,6 +54,10 @@ pub struct TraceCall {
     /// Set when this call created a new finding on the ledger.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finding_id: Option<String>,
+    /// Expanded per-endpoint wire outcomes for `http_batch` (`R2.9`), preserving
+    /// `METHOD path [role] -> status signal len=B art=12hex` across continuations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_rows: Vec<String>,
 }
 
 /// Everything an attempt did, collected as it goes (so context compaction cannot lose it).
@@ -111,6 +115,48 @@ impl AttemptTrace {
                 })
             })
             .flatten();
+        let batch_rows = if tool == "http_batch" {
+            value
+                .as_ref()
+                .and_then(|v| v.get("results"))
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .take(24)
+                        .filter_map(|row| {
+                            let method = row.get("method").and_then(Value::as_str).unwrap_or("GET");
+                            let target = row.get("target").and_then(Value::as_str)?;
+                            let path_only = target.split('?').next().unwrap_or(target);
+                            let tmpl = holmes_kernel::endpoint_path_template(path_only);
+                            let role = row.get("role").and_then(Value::as_str).unwrap_or("none");
+                            if let Some(err) = row.get("error").and_then(Value::as_str) {
+                                return Some(format!(
+                                    "{method} {tmpl} [{role}] -> ERR {}",
+                                    clip(err, 48)
+                                ));
+                            }
+                            let st = row
+                                .get("status")
+                                .and_then(Value::as_u64)
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "?".into());
+                            let sig = row.get("signal").and_then(Value::as_str).unwrap_or("");
+                            let len = row.get("len").and_then(Value::as_u64).unwrap_or(0);
+                            let art = row
+                                .get("artifact")
+                                .and_then(Value::as_str)
+                                .map(|a| format!(" art={a}"))
+                                .unwrap_or_default();
+                            Some(format!(
+                                "{method} {tmpl} [{role}] -> {st} {sig} len={len}{art}"
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         self.calls.push(TraceCall {
             seq: self.calls.len() + 1,
             tool: tool.to_string(),
@@ -120,6 +166,7 @@ impl AttemptTrace {
             artifact,
             gist,
             finding_id,
+            batch_rows,
         });
     }
 }
@@ -442,7 +489,7 @@ fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str, max_bytes: usi
                     .and_then(Value::as_str)
                     .map(|h| format!(" artifact={}", h.chars().take(12).collect::<String>()))
                     .unwrap_or_default();
-                let line = format!(
+                let mut line = format!(
                     " {}. {}{}{} → {}{}",
                     call.get("seq").and_then(Value::as_u64).unwrap_or(0),
                     call.get("tool").and_then(Value::as_str).unwrap_or("?"),
@@ -451,6 +498,19 @@ fn render_capsule(broker: &RuntimeBroker, kind: &str, hash: &str, max_bytes: usi
                     call.get("gist").and_then(Value::as_str).unwrap_or("?"),
                     artifact
                 );
+                if let Some(brows) = call
+                    .get("batch_rows")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                {
+                    for br in brows.iter().filter_map(Value::as_str).take(16) {
+                        let sub = format!("\n    • {br}");
+                        if line.len() + sub.len() + 1 > body_budget {
+                            break;
+                        }
+                        line.push_str(&sub);
+                    }
+                }
                 if line.len() + 1 > body_budget {
                     break;
                 }

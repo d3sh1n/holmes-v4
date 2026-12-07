@@ -47,7 +47,7 @@ const MAX_BB_STALE: usize = 30;
 
 /// Split a potentially composite target expression (e.g. `"http://127.0.0.1:3333, http://127.0.0.1:18080"`
 /// or `"https://fe.acme.test | https://api.acme.test"`) into non-empty trimmed target atoms.
-pub(crate) fn split_target_spec_atoms(raw: &str) -> Vec<&str> {
+pub fn split_target_spec_atoms(raw: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for part in raw.split([',', ';']) {
         for sub in part.split(" | ") {
@@ -63,7 +63,7 @@ pub(crate) fn split_target_spec_atoms(raw: &str) -> Vec<&str> {
 /// Canonicalize a single target atom by stripping optional leading HTTP method qualifiers
 /// (e.g. `"DELETE http://127.0.0.1:3333/v1/templates/{id}#idor_bac"` -> `"http://127.0.0.1:3333/v1/templates/{id}"`),
 /// optional `#...` risk-cell / fragment suffixes, and trailing slashes.
-pub(crate) fn normalize_target_spec_atom(raw: &str) -> &str {
+pub fn normalize_target_spec_atom(raw: &str) -> &str {
     let mut s = raw.trim();
     if let Some((verb, rest)) = s.split_once(char::is_whitespace)
         && matches!(
@@ -2021,7 +2021,7 @@ impl CaseState {
         }
     }
 
-    fn effective_endpoint_nodes(&self, focus: Option<&str>) -> Vec<EndpointCoverageNode> {
+    pub fn effective_endpoint_nodes(&self, focus: Option<&str>) -> Vec<EndpointCoverageNode> {
         let consolidated = self.consolidated_host_set();
 
         if let Some(f) = focus {
@@ -2254,6 +2254,427 @@ impl CaseState {
         lines.join("\n")
     }
 
+    /// Canonicalize a free-form `surface_key` or intent target atom into a deterministic
+    /// endpoint-method, endpoint-template, or origin-scope key (`#108` follow-up R1.3 / R3.1).
+    ///
+    /// Supports both route surfaces (e.g. `"GET http://host:3333/v1/projects/550e8400-e29b-41d4-a716-446655440000"`
+    /// -> `"GET http://host:3333/v1/projects/{id}"`, `"/api/orders/42"` -> `"http://host/api/orders/{id}"`)
+    /// and origin-wide scopes (`"http://host:3333::cors"` or `"http://host:3333"`).
+    pub fn canonicalize_surface_spec(
+        &self,
+        raw: &str,
+        default_origin: Option<&str>,
+    ) -> Option<String> {
+        let mut s = raw.trim();
+        if s.is_empty() || s == "*" {
+            return None;
+        }
+        if let Some((before_hash, _)) = s.split_once('#') {
+            let bh = before_hash.trim();
+            if !bh.is_empty() {
+                s = bh;
+            }
+        }
+        let mut method_opt: Option<String> = None;
+        if let Some((verb, rest)) = s.split_once(char::is_whitespace) {
+            let v_up = verb.trim().to_ascii_uppercase();
+            if matches!(
+                v_up.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            ) {
+                let rest_t = rest.trim();
+                if !rest_t.is_empty() {
+                    method_opt = Some(v_up);
+                    s = rest_t;
+                }
+            }
+        }
+        // Origin-scoped syntax `http://host:port::scope` (e.g. `::cors`, `::jwt_authn`).
+        if let Some((orig_part, scope_part)) = s.split_once("::") {
+            let scope_clean: String = scope_part
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .take(48)
+                .collect();
+            if let Some(norm_orig) = crate::model::normalize_web_origin_url(orig_part.trim()) {
+                return if scope_clean.is_empty() {
+                    Some(norm_orig)
+                } else {
+                    Some(format!("{norm_orig}::{scope_clean}"))
+                };
+            }
+        }
+
+        let fallback_origin = default_origin
+            .and_then(crate::model::normalize_web_origin_url)
+            .or_else(|| {
+                self.focus_targets
+                    .iter()
+                    .find_map(|ft| crate::model::normalize_web_origin_url(ft))
+            })
+            .or_else(|| {
+                let mut distinct_origins: BTreeSet<String> =
+                    self.endpoints.values().map(|n| n.origin.clone()).collect();
+                (distinct_origins.len() == 1).then(|| distinct_origins.pop_first().unwrap())
+            });
+
+        let (origin_opt, raw_path) = if s.starts_with("http://") || s.starts_with("https://") {
+            let scheme_end = s.find("://")?;
+            let after_scheme = &s[scheme_end + 3..];
+            let path_start = after_scheme
+                .find(['/', '?'])
+                .map(|idx| scheme_end + 3 + idx);
+            let authority = match path_start {
+                Some(idx) => &s[..idx],
+                None => s,
+            };
+            let norm_orig = crate::model::normalize_web_origin_url(authority)?;
+            let rest = match path_start {
+                Some(idx) => &s[idx..],
+                None => "",
+            };
+            let path_no_q = rest.split('?').next().unwrap_or("");
+            (Some(norm_orig), path_no_q.to_string())
+        } else if s.starts_with('/') {
+            let path_no_q = s.split('?').next().unwrap_or(s);
+            (fallback_origin, path_no_q.to_string())
+        } else {
+            return None;
+        };
+
+        let trimmed_path = if raw_path.is_empty() {
+            String::new()
+        } else if raw_path == "/" {
+            "/".to_string()
+        } else {
+            raw_path.trim_end_matches('/').to_string()
+        };
+
+        if trimmed_path.is_empty() || (trimmed_path == "/" && method_opt.is_none()) {
+            return origin_opt;
+        }
+
+        let mut tmpl = crate::model::endpoint_path_template(&trimmed_path);
+        if tmpl.len() > 1 {
+            tmpl = tmpl.trim_end_matches('/').to_string();
+        }
+        if let Some(ref orig) = origin_opt {
+            let exact_key = format!("{orig}{tmpl}");
+            if !self.endpoints.contains_key(&exact_key)
+                && let Some(node) = self.endpoints.values().find(|n| {
+                    n.origin.eq_ignore_ascii_case(orig)
+                        && n.path_template.eq_ignore_ascii_case(&tmpl)
+                })
+            {
+                tmpl = node.path_template.clone();
+            }
+        }
+
+        Some(match (method_opt, origin_opt) {
+            (Some(m), Some(orig)) => format!("{m} {orig}{tmpl}"),
+            (Some(m), None) => format!("{m} {tmpl}"),
+            (None, Some(orig)) => format!("{orig}{tmpl}"),
+            (None, None) => tmpl,
+        })
+    }
+
+    /// Worker-facing summary matrix of already-probed wire endpoints and recorded risk conclusions
+    /// on `focus` / `target_seeds` (`R2.4`), preventing new Workers from re-probing `/v1/users/me`
+    /// or repeating already-closed baseline checks across intents.
+    pub fn tested_surface_matrix_brief(
+        &self,
+        focus: Option<&str>,
+        target_seeds: &[String],
+    ) -> String {
+        let nodes = self.effective_endpoint_nodes(focus);
+        if nodes.is_empty() {
+            return String::new();
+        }
+        let seed_paths: Vec<String> = target_seeds
+            .iter()
+            .flat_map(|s| split_target_spec_atoms(s))
+            .filter_map(|atom| {
+                let norm = normalize_target_spec_atom(atom);
+                if norm.starts_with("http://") || norm.starts_with("https://") {
+                    let after = &norm[norm.find("://")? + 3..];
+                    let idx = after.find('/')?;
+                    let p = after[idx..].split('?').next().unwrap_or("");
+                    let t = crate::model::endpoint_path_template(p.trim_end_matches('/'));
+                    (!t.is_empty() && t != "/").then_some(t)
+                } else if norm.starts_with('/') {
+                    let p = norm.split('?').next().unwrap_or(norm);
+                    let t = crate::model::endpoint_path_template(p.trim_end_matches('/'));
+                    (!t.is_empty() && t != "/").then_some(t)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Index risk coverage outcomes by normalized path template for O(1) annotation.
+        let mut risk_by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for entry in self.risk_coverage.values() {
+            let sk = entry.surface_key.trim();
+            let path_hint = if let Some(idx) = sk.find("://") {
+                let after = &sk[idx + 3..];
+                after
+                    .find('/')
+                    .map(|i| crate::model::endpoint_path_template(after[i..].trim_end_matches('/')))
+            } else {
+                sk.find('/').map(|idx| {
+                    crate::model::endpoint_path_template(sk[idx..].trim_end_matches('/'))
+                })
+            };
+            if let Some(p) = path_hint.filter(|p| !p.is_empty()) {
+                let tag = format!("{}={:?}", entry.risk_area, entry.outcome);
+                let bucket = risk_by_path.entry(p).or_default();
+                if bucket.len() < 4 && !bucket.contains(&tag) {
+                    bucket.push(tag);
+                }
+            }
+        }
+
+        let mut rows: Vec<(bool, u64, String)> = Vec::new();
+        for node in &nodes {
+            let seed_hit = seed_paths.iter().any(|sp| {
+                node.path_template == *sp
+                    || node.path_template.starts_with(&format!("{sp}/"))
+                    || sp.starts_with(&format!("{}/", node.path_template))
+            });
+            for (method, cov) in &node.methods {
+                if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                    continue;
+                }
+                let mut role_map: BTreeMap<String, &crate::model::EndpointRoleOutcome> =
+                    BTreeMap::new();
+                for vc in cov.vectors.values() {
+                    for (role, out) in &vc.roles {
+                        if !out.on_wire
+                            || matches!(
+                                out.signal,
+                                EndpointSignal::Denied
+                                    | EndpointSignal::NeedsApproval
+                                    | EndpointSignal::Discovered
+                            )
+                        {
+                            continue;
+                        }
+                        let replace = role_map
+                            .get(role)
+                            .is_none_or(|prev| out.last_seen_revision >= prev.last_seen_revision);
+                        if replace {
+                            role_map.insert(role.clone(), out);
+                        }
+                    }
+                }
+                if role_map.is_empty() {
+                    continue;
+                }
+                let mut max_rev = 0u64;
+                let mut role_parts: Vec<String> = Vec::new();
+                for (role, out) in &role_map {
+                    max_rev = max_rev.max(out.last_seen_revision);
+                    let st_txt = out
+                        .status
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "ERR".into());
+                    let art_txt = out
+                        .artifact_hash
+                        .as_deref()
+                        .filter(|h| h.len() >= 12)
+                        .map(|h| format!(" art:{}", &h[..12]))
+                        .unwrap_or_default();
+                    role_parts.push(format!(
+                        "{role}:{st_txt} {:?} x{} r{}{art_txt}",
+                        out.signal, out.request_count, out.last_seen_revision
+                    ));
+                }
+                let risk_suffix = risk_by_path
+                    .get(&node.path_template)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!(" [risk: {}]", v.join(", ")))
+                    .unwrap_or_default();
+                rows.push((
+                    seed_hit,
+                    max_rev,
+                    format!(
+                        "- {method} {} -> {}{risk_suffix}",
+                        node.path_template,
+                        role_parts.join(" | ")
+                    ),
+                ));
+            }
+        }
+        if rows.is_empty() {
+            return String::new();
+        }
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut out_lines = vec![
+            "[ALREADY PROBED WIRE MATRIX — reuse `art:<12hex>` evidence directly; do not re-send unchanged baseline probes]".to_string(),
+        ];
+        let mut total_chars = out_lines[0].len();
+        let mut shown = 0usize;
+        for (_, _, line) in &rows {
+            if shown >= 14 || total_chars + line.len() + 1 > 1_800 {
+                break;
+            }
+            total_chars += line.len() + 1;
+            out_lines.push(line.clone());
+            shown += 1;
+        }
+        if rows.len() > shown {
+            out_lines.push(format!(
+                "  (+{} more probed method row(s); call `read_endpoint_coverage(unprobed=false)` if needed)",
+                rows.len() - shown
+            ));
+        }
+        out_lines.join("\n")
+    }
+
+    /// Return concrete unclosed coverage items (`UNPROBED`, `SINGLE-ROLE`, `FOLLOW-UP`) remaining
+    /// on `target_spec`, or `None` when `target_spec` is wildcard/origin-level with no matched
+    /// route nodes yet (`R3.5` continuation gate).
+    pub fn unclosed_surface_items_for_target(
+        &self,
+        target_spec: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let raw = target_spec?.trim();
+        if raw.is_empty() || raw == "*" {
+            return None;
+        }
+        let atoms = split_target_spec_atoms(raw);
+        if atoms.is_empty() {
+            return None;
+        }
+        let effective_nodes = self.effective_endpoint_nodes(None);
+        let has_multi_role = self.live_2xx_auth_roles().len() >= 2
+            || self
+                .primitives
+                .values()
+                .filter(|p| {
+                    !p.invalidated && p.verified && p.kind.eq_ignore_ascii_case("auth_session")
+                })
+                .count()
+                >= 2;
+
+        let mut matched_any_route = false;
+        let mut remaining: Vec<String> = Vec::new();
+
+        for atom in atoms {
+            let mut explicit_method: Option<String> = None;
+            let trimmed_atom = atom.trim();
+            if let Some((verb, _)) = trimmed_atom.split_once(char::is_whitespace) {
+                let v_up = verb.to_ascii_uppercase();
+                if matches!(
+                    v_up.as_str(),
+                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                ) {
+                    explicit_method = Some(v_up);
+                }
+            }
+            let norm = normalize_target_spec_atom(trimmed_atom);
+            let (orig_opt, path_opt) = if norm.starts_with("http://")
+                || norm.starts_with("https://")
+            {
+                let Some(scheme_end) = norm.find("://") else {
+                    continue;
+                };
+                let after = &norm[scheme_end + 3..];
+                if let Some(slash_idx) = after.find('/') {
+                    let orig =
+                        crate::model::normalize_web_origin_url(&norm[..scheme_end + 3 + slash_idx]);
+                    let p = after[slash_idx..].split('?').next().unwrap_or("");
+                    let t = crate::model::endpoint_path_template(p.trim_end_matches('/'));
+                    (orig, (!t.is_empty() && t != "/").then_some(t))
+                } else {
+                    (crate::model::normalize_web_origin_url(norm), None)
+                }
+            } else if norm.starts_with('/') {
+                let p = norm.split('?').next().unwrap_or(norm);
+                let t = crate::model::endpoint_path_template(p.trim_end_matches('/'));
+                (None, (!t.is_empty() && t != "/").then_some(t))
+            } else {
+                continue;
+            };
+
+            let Some(target_tmpl) = path_opt else {
+                // Origin-wide intent target without a specific route template: leave open-ended.
+                return None;
+            };
+
+            for node in &effective_nodes {
+                if let Some(ref orig) = orig_opt
+                    && !node.origin.eq_ignore_ascii_case(orig)
+                    && !node.origins.iter().any(|o| o.eq_ignore_ascii_case(orig))
+                    && !Self::origins_can_pair_as_companion(&node.origin, orig)
+                {
+                    continue;
+                }
+                let path_matches = node.path_template == target_tmpl
+                    || node.path_template.starts_with(&format!("{target_tmpl}/"));
+                if !path_matches {
+                    continue;
+                }
+                matched_any_route = true;
+                if let Some(ref m_req) = explicit_method {
+                    if !node.method_probed(m_req) {
+                        let item = format!("UNPROBED {m_req} {}", node.path_template);
+                        if !remaining.contains(&item) {
+                            remaining.push(item);
+                        }
+                    }
+                } else {
+                    if node.unprobed() {
+                        let item = format!("UNPROBED {}", node.path_template);
+                        if !remaining.contains(&item) {
+                            remaining.push(item);
+                        }
+                    }
+                    for um in node.unprobed_methods() {
+                        let item = format!("UNPROBED {um} {}", node.path_template);
+                        if !remaining.contains(&item) {
+                            remaining.push(item);
+                        }
+                    }
+                }
+                if has_multi_role {
+                    for (m, _vec, roles) in node.single_role_vectors() {
+                        if explicit_method.as_deref().is_some_and(|em| em != m) {
+                            continue;
+                        }
+                        if looks_like_api_or_data_route(&node.path_template, &m, &node.methods[&m])
+                            && !self.surface_has_settled_idor_bac(node, &node.origin, &m)
+                        {
+                            let item = format!("SINGLE-ROLE {m} {} [{roles}]", node.path_template);
+                            if !remaining.contains(&item) {
+                                remaining.push(item);
+                            }
+                        }
+                    }
+                }
+                for rc in self.risk_coverage.values() {
+                    if rc.outcome == RiskCoverageOutcome::NeedsFollowUp
+                        && rc.surface_key.contains(&node.path_template)
+                    {
+                        let item = format!("FOLLOW-UP {} on {}", rc.risk_area, node.path_template);
+                        if !remaining.contains(&item) {
+                            remaining.push(item);
+                        }
+                    }
+                }
+            }
+        }
+
+        matched_any_route.then_some(remaining)
+    }
+
     /// Paged, filtered view of the endpoint coverage ledger for the console and
     /// `read_endpoint_coverage`.
     pub fn endpoint_coverage_view(&self, filter: &EndpointCoverageFilter) -> EndpointCoverageView {
@@ -2452,14 +2873,33 @@ impl CaseState {
 
         if !exhausted_recent.is_empty() {
             lines.push(
-                "Exhausted Intents (UNFINISHED — cut off by turn budget after Settlement; Strategist MUST dispatch a continuation intent if target surface is not yet fully covered):"
+                "Exhausted Intents (cut off by turn budget — ONLY dispatch a continuation intent when `[UNCLOSED: ...]` items remain or a new Primitive/mechanism unlocked):"
                     .into(),
             );
             for ex in exhausted_recent {
+                let coverage_tag = match self.unclosed_surface_items_for_target(ex.target.as_deref())
+                {
+                    Some(rem) if rem.is_empty() => {
+                        " [SURFACE COVERED — 0 unprobed methods/follow-ups remain; DO NOT re-dispatch without new Primitive/mechanism]"
+                            .to_string()
+                    }
+                    Some(rem) => {
+                        let preview: Vec<String> = rem.iter().take(4).cloned().collect();
+                        let extra = rem.len().saturating_sub(preview.len());
+                        let suffix = if extra > 0 {
+                            format!(" (+{extra} more)")
+                        } else {
+                            String::new()
+                        };
+                        format!(" [UNCLOSED: {}{suffix}]", preview.join("; "))
+                    }
+                    None => String::new(),
+                };
                 lines.push(format!(
-                    "- [EXHAUSTED] `{}` (on {:?}): {} -> checkpoint: {}",
+                    "- [EXHAUSTED] `{}` (on {:?}){}: {} -> checkpoint: {}",
                     ex.id,
                     ex.target,
+                    coverage_tag,
                     clip_utf8(&ex.title, 70),
                     clip_utf8(
                         ex.outcome_summary

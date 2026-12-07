@@ -110,19 +110,54 @@ impl TurnHooks for StrategistTurnHooks {
         };
         if on_final_commit_turn && needs_commit_nudge && !self.commit_prompt_pushed {
             self.commit_prompt_pushed = true;
-            let content = if is_pivot {
-                format!(
+            let cur_state = self
+                .broker
+                .store()
+                .read_arc()
+                .unwrap_or_else(|_| Arc::clone(&self.fallback_state));
+            let worker_cap = cur_state.policy.max_concurrent_workers.clamp(1, 16) as usize;
+            let open_ready_count = cur_state
+                .intents
+                .values()
+                .filter(|i| cur_state.is_intent_claimable_open(i))
+                .count();
+            let starved_backlog = crate::graph::triggers::has_starved_claimable_intent(
+                &cur_state,
+                holmes_kernel::unix_millis(),
+            );
+            let zero_addressable_open_surfaces = !cur_state.endpoints.is_empty()
+                && cur_state
+                    .effective_endpoint_nodes(None)
+                    .iter()
+                    .all(|n| !n.unprobed() && n.unprobed_methods().is_empty())
+                && !cur_state
+                    .risk_coverage
+                    .values()
+                    .any(|rc| rc.outcome == holmes_kernel::RiskCoverageOutcome::NeedsFollowUp)
+                && !cur_state.deferred_directions.values().any(|d| !d.resolved);
+
+            if is_pivot {
+                let content = format!(
                     "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..=2 `escalation_tier=2` (`priority >= 360`) `deep_dive` or `chain` `upsert_intent` calls testing your lateral hypotheses, or return a 1-sentence status with 0 intents if all plausible angles are exhausted.",
                     self.control_nonce
-                )
-            } else {
+                );
+                messages.push(LlmMessage::User { content });
+            } else if starved_backlog {
+                let content = format!(
+                    "[HOLMES-CTRL:{}] [BACKLOG DRAIN MODE — read tools disabled] Claimable queue already has starved unattempted work; ONLY prune/merge redundant intents or return a 1-sentence status with 0 new intents.",
+                    self.control_nonce
+                );
+                messages.push(LlmMessage::User { content });
+            } else if open_ready_count < worker_cap.saturating_mul(2)
+                && !zero_addressable_open_surfaces
+            {
                 let cap = if self.post_recon_fanout { 6 } else { 3 };
-                format!(
+                let content = format!(
                     "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..={cap} concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or return a 1-sentence status if no changes are needed.",
                     self.control_nonce
-                )
-            };
-            messages.push(LlmMessage::User { content });
+                );
+                messages.push(LlmMessage::User { content });
+            }
         }
         ToolChoicePolicy::Auto
     }

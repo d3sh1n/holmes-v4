@@ -190,8 +190,11 @@ fn http_added_nothing(broker: &RuntimeBroker, content: &str, stall: &mut Attempt
         return false;
     };
     let Some(execution_id) = value.get("execution_id").and_then(Value::as_str) else {
-        return false;
+        return value.get("dedup_cached").and_then(Value::as_bool) == Some(true);
     };
+    if value.get("dedup_cached").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
     let Ok(state) = broker.store().read_arc() else {
         return false;
     };
@@ -264,7 +267,9 @@ fn http_batch_added_nothing(broker: Option<&RuntimeBroker>, content: &str) -> bo
     }
     let state_opt = broker.and_then(|b| b.store().read_arc().ok());
     for row in rows {
-        if row.get("error").is_some() {
+        if row.get("error").is_some()
+            || row.get("dedup_cached").and_then(Value::as_bool) == Some(true)
+        {
             continue;
         }
         let sig = row.get("signal").and_then(Value::as_str).unwrap_or("");
@@ -457,7 +462,7 @@ pub fn is_meaningful_endpoint_outcome(
     true
 }
 
-fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
+fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)]) -> Verdict {
     let mut views = store
         .query_events(&EventQuery {
             event_types: Some(VIEWED.iter().map(|s| s.to_string()).collect()),
@@ -553,6 +558,12 @@ fn evaluate(state: &CaseState, store: &CaseStore) -> Verdict {
                 .or_default()
                 .push(execution.started_at_ms);
         }
+    }
+    for (intent_id, ts) in cached_probes {
+        probes_by_intent
+            .entry(intent_id.as_str())
+            .or_default()
+            .push(*ts);
     }
     let has_supported_hyp_with_artifacts = state.hypotheses.values().any(|hyp| {
         hyp.status == HypothesisStatus::Supported && !hyp.supporting_artifacts.is_empty()
@@ -865,7 +876,8 @@ fn stall_reason(streak: usize, low_value_streak: usize) -> String {
 /// `E5-Meta` Metacognitive Pivot first.
 pub fn pre_trip_stall_streak(broker: &RuntimeBroker) -> Option<usize> {
     let state = broker.store().read_arc().ok()?;
-    let verdict = evaluate(&state, broker.store());
+    let cached_probes = broker.dedup_cached_probe_timestamps();
+    let verdict = evaluate(&state, broker.store(), &cached_probes);
     if verdict.tripped {
         return None;
     }
@@ -892,7 +904,8 @@ pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> Gua
             GuardAction::Proceed
         };
     }
-    let verdict = evaluate(&state, broker.store());
+    let cached_probes = broker.dedup_cached_probe_timestamps();
+    let verdict = evaluate(&state, broker.store(), &cached_probes);
     let action = match verdict {
         Verdict {
             tripped: true,
@@ -985,7 +998,8 @@ pub fn guard_while_idle(broker: &RuntimeBroker) -> GuardAction {
     if !state.intents.values().any(is_guard_parked) {
         return GuardAction::Proceed;
     }
-    match evaluate(&state, broker.store()) {
+    let cached_probes = broker.dedup_cached_probe_timestamps();
+    match evaluate(&state, broker.store(), &cached_probes) {
         Verdict {
             tripped: true,
             release: Some(evidence),

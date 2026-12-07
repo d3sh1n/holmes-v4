@@ -670,7 +670,16 @@ pub fn build_strategist_risk_briefing(state: &CaseState) -> String {
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if state.risk_coverage.is_empty() && follow_ups.is_empty() && unexamined.is_empty() {
+    let open_deferrals: Vec<&holmes_kernel::DeferredDirection> = state
+        .deferred_directions
+        .values()
+        .filter(|d| !d.resolved)
+        .collect();
+    if state.risk_coverage.is_empty()
+        && follow_ups.is_empty()
+        && unexamined.is_empty()
+        && open_deferrals.is_empty()
+    {
         return String::new();
     }
     let total = summary
@@ -696,6 +705,17 @@ pub fn build_strategist_risk_briefing(state: &CaseState) -> String {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             lines.push(format!("- `{sk}#{area}`: {}", preview_chars(reason, 96)));
+        }
+    }
+    if !open_deferrals.is_empty() {
+        lines.push("Unresolved Deferred Directions:".into());
+        for def in open_deferrals.iter().take(6) {
+            lines.push(format!(
+                "- `{}` on `{}`: {}",
+                def.id,
+                preview_chars(&def.affected_scope, 64),
+                preview_chars(&def.reason, 88)
+            ));
         }
     }
     if !unexamined.is_empty() {

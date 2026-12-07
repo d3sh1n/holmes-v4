@@ -92,6 +92,28 @@ pub enum CompletionGateDecision {
     MarkPartialConvergence { summary_banner: String },
 }
 
+/// True when the claimable queue already fills at least `worker_cap` slots AND contains an
+/// unattempted business intent that has waited `>= 160` revisions (or `>= 10` minutes),
+/// signaling queue starvation where Strategist must not pile on fresh low-delta intents.
+pub fn has_starved_claimable_intent(state: &CaseState, now_ms: u64) -> bool {
+    let worker_cap = state.policy.max_concurrent_workers.clamp(1, 16) as usize;
+    let claimable: Vec<&Intent> = state
+        .intents
+        .values()
+        .filter(|i| state.is_intent_claimable_open(i))
+        .collect();
+    if claimable.len() < worker_cap {
+        return false;
+    }
+    claimable.iter().any(|i| {
+        i.attempt_count == 0
+            && i.kind != IntentKind::Verify
+            && ((i.updated_at_revision > 0
+                && state.revision.saturating_sub(i.updated_at_revision) >= 160)
+                || (now_ms > 0 && state.intent_wait_age_ms(i, now_ms) >= 600_000))
+    })
+}
+
 /// Pure gating helper for Strategist queue backpressure & StallGuard quiescence (`#91` Item 7).
 pub fn should_suppress_strategist_wakeup(
     state: &CaseState,
@@ -118,7 +140,8 @@ pub fn should_suppress_strategist_wakeup(
                         || i.title.contains(&g.id))
             })
     });
-    if open_ready_count >= (worker_cap as usize).saturating_mul(2)
+    let starved_backlog = has_starved_claimable_intent(state, holmes_kernel::unix_millis());
+    if (open_ready_count >= (worker_cap as usize).saturating_mul(2) || starved_backlog)
         && !has_unscheduled_goal
         && !new_prim_hit
         && !new_op_directive

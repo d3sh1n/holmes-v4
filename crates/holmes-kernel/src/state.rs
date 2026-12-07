@@ -1189,6 +1189,23 @@ impl CaseState {
                             def.updated_at_ms = entry_ts;
                         }
                     }
+                    let evaluated_conclusion = !matches!(
+                        stored.settlement_verdict,
+                        Some(
+                            SettlementVerdict::Opaque { .. }
+                                | SettlementVerdict::GateBlocked { .. }
+                        )
+                    );
+                    if evaluated_conclusion {
+                        for gid in &stored.fills_gap_ids {
+                            if let Some(gap) = self.gaps.get_mut(gid)
+                                && gap.status == GapStatus::Bridged
+                            {
+                                gap.status = GapStatus::Closed;
+                                gap.updated_at_revision = entry.revision;
+                            }
+                        }
+                    }
                 }
                 self.intents.insert(stored.id.clone(), stored);
             }
@@ -1379,68 +1396,105 @@ impl CaseState {
                     }
                 }
 
-                // 3. For any newly bridged Gap (`Open -> Bridged` transition ONLY) that has NO existing
-                //    non-pruned Intent targeting it yet, synthesize a single `IntentKind::Chain` node!
+                // 3. For newly bridged Gaps (`Open -> Bridged` transition ONLY) that have NO existing
+                //    non-pruned Intent targeting them and no blocking DeadEnd, coalesce by
+                //    `(target, required_capability)` so N pre-auth gaps on one origin synthesize at
+                //    most ONE `IntentKind::Chain` node carrying all bridged `fills_gap_ids`.
+                let mut grouped_bridged: BTreeMap<(String, String), Vec<Gap>> = BTreeMap::new();
                 for gap in newly_bridged_gaps {
+                    if gap.status == GapStatus::Closed {
+                        continue;
+                    }
                     let covered = self.intents.values().any(|i| {
                         !matches!(i.status, IntentStatus::Pruned)
                             && i.fills_gap_ids.contains(&gap.id)
                     });
-                    if !covered && self.intents.len() < 512 {
-                        let slug: String = gap
-                            .id
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                            .take(28)
-                            .collect();
-                        let chain_id = format!("int-autochain-{slug}-r{}", entry.revision);
-                        if valid_id(&chain_id) && !self.intents.contains_key(&chain_id) {
-                            let tool_note = prim_tool
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty())
-                                .map(|t| format!(", tool='{t}'"))
-                                .unwrap_or_default();
-                            let art_note = if prim_short_arts.is_empty() {
-                                String::new()
-                            } else {
-                                let refs: Vec<String> = prim_short_arts
-                                    .iter()
-                                    .map(|h| format!("artifact:{h}"))
-                                    .collect();
-                                format!(", evidence=[{}]", refs.join(", "))
-                            };
-                            let prim_summary_clipped = clip_utf8_state(&prim_summary, 280);
-                            let gap_desc_clipped = clip_utf8_state(&gap.description, 320);
-                            let handoff_desc = clip_utf8_state(
-                                &format!(
-                                    "[Known Facts & Tool/Session] primitive='{prim_id}' ({prim_kind}{tool_note}{art_note}): {prim_summary_clipped} | [Single Mandate] Bridge gap '{}' ({}: {gap_desc_clipped}) via non-destructive validation | [Scope] {} | [Deliverable] Measured target artifact + propose_finding or falsified hypothesis",
-                                    gap.id, gap.required_capability, gap.target
+                    let blocked_by_dead_end = self.dead_ends.values().any(|de| {
+                        de.target.eq_ignore_ascii_case(&gap.target)
+                            && (de
+                                .fingerprint
+                                .to_ascii_lowercase()
+                                .contains(&gap.id.to_ascii_lowercase())
+                                || de
+                                    .fingerprint
+                                    .to_ascii_lowercase()
+                                    .starts_with("waf-block:"))
+                    });
+                    if !covered && !blocked_by_dead_end {
+                        grouped_bridged
+                            .entry((
+                                gap.target.trim().to_ascii_lowercase(),
+                                gap.required_capability.trim().to_ascii_lowercase(),
+                            ))
+                            .or_default()
+                            .push(gap);
+                    }
+                }
+                for (_bucket_key, bucket_gaps) in grouped_bridged {
+                    if self.intents.len() >= 512 {
+                        break;
+                    }
+                    let gap = &bucket_gaps[0];
+                    let all_gap_ids: BTreeSet<String> =
+                        bucket_gaps.iter().map(|g| g.id.clone()).collect();
+                    let slug: String = gap
+                        .id
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .take(28)
+                        .collect();
+                    let chain_id = format!("int-autochain-{slug}-r{}", entry.revision);
+                    if valid_id(&chain_id) && !self.intents.contains_key(&chain_id) {
+                        let tool_note = prim_tool
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(|t| format!(", tool='{t}'"))
+                            .unwrap_or_default();
+                        let art_note = if prim_short_arts.is_empty() {
+                            String::new()
+                        } else {
+                            let refs: Vec<String> = prim_short_arts
+                                .iter()
+                                .map(|h| format!("artifact:{h}"))
+                                .collect();
+                            format!(", evidence=[{}]", refs.join(", "))
+                        };
+                        let prim_summary_clipped = clip_utf8_state(&prim_summary, 280);
+                        let gap_desc_clipped = clip_utf8_state(&gap.description, 320);
+                        let extra_gaps_note = if bucket_gaps.len() > 1 {
+                            format!(" (+{} coalesced sibling gap(s))", bucket_gaps.len() - 1)
+                        } else {
+                            String::new()
+                        };
+                        let handoff_desc = clip_utf8_state(
+                            &format!(
+                                "[Known Facts & Tool/Session] primitive='{prim_id}' ({prim_kind}{tool_note}{art_note}): {prim_summary_clipped} | [Single Mandate] Bridge gap '{}'{} ({}: {gap_desc_clipped}) via non-destructive validation | [Scope] {} | [Deliverable] Measured target artifact + propose_finding or falsified hypothesis",
+                                gap.id, extra_gaps_note, gap.required_capability, gap.target
+                            ),
+                            MAX_TEXT_BYTES,
+                        );
+                        self.intents.insert(
+                            chain_id.clone(),
+                            Intent {
+                                id: chain_id,
+                                title: format!(
+                                    "Chain '{}' -> bridge gap '{}' on {}",
+                                    prim_id, gap.id, gap.target
                                 ),
-                                MAX_TEXT_BYTES,
-                            );
-                            self.intents.insert(
-                                chain_id.clone(),
-                                Intent {
-                                    id: chain_id,
-                                    title: format!(
-                                        "Chain '{}' -> bridge gap '{}' on {}",
-                                        prim_id, gap.id, gap.target
-                                    ),
-                                    description: handoff_desc,
-                                    kind: IntentKind::Chain,
-                                    affinity: IntentAffinity::Stateless,
-                                    target: Some(gap.target.clone()),
-                                    priority: 88,
-                                    status: IntentStatus::Open,
-                                    source_primitive_ids: [prim_id.clone()].into(),
-                                    fills_gap_ids: [gap.id.clone()].into(),
-                                    escalation_tier: 2,
-                                    updated_at_revision: entry.revision,
-                                    ..Intent::default()
-                                },
-                            );
-                        }
+                                description: handoff_desc,
+                                kind: IntentKind::Chain,
+                                affinity: IntentAffinity::Stateless,
+                                target: Some(gap.target.clone()),
+                                priority: 88,
+                                status: IntentStatus::Open,
+                                source_primitive_ids: [prim_id.clone()].into(),
+                                fills_gap_ids: all_gap_ids,
+                                escalation_tier: 2,
+                                updated_at_revision: entry.revision,
+                                ..Intent::default()
+                            },
+                        );
                     }
                 }
             }
@@ -3950,7 +4004,36 @@ impl CaseState {
             score += 10;
         }
 
+        // 8. Queue-Aging Anti-Starvation Boost: unattempted Open intents accumulate bounded
+        //    revision-age priority after 24 revisions so newly minted Strategist intents cannot
+        //    indefinitely starve older queued business intents.
+        if intent.status == IntentStatus::Open
+            && intent.attempt_count == 0
+            && intent.updated_at_revision > 0
+        {
+            let age_revs = self.revision.saturating_sub(intent.updated_at_revision);
+            if age_revs >= 24 {
+                score += (((age_revs - 24) / 16 + 1) as i64 * 6).min(96);
+            }
+        }
+
         score
+    }
+
+    pub fn intent_wait_age_ms(&self, intent: &Intent, now_ms: u64) -> u64 {
+        let created_ms = if intent.created_at_ms > 0 {
+            intent.created_at_ms
+        } else {
+            self.intent_activity_ms
+                .get(&intent.id)
+                .map(|(created, _)| *created)
+                .unwrap_or(0)
+        };
+        if created_ms > 0 {
+            now_ms.saturating_sub(created_ms)
+        } else {
+            0
+        }
     }
 
     pub fn is_p0_command_or_verified_goal(&self, intent: &Intent) -> bool {
@@ -4029,6 +4112,15 @@ impl CaseState {
             })
             .collect();
 
+        let has_starved_business = candidates.iter().any(|c| {
+            c.kind != IntentKind::Verify
+                && c.status == IntentStatus::Open
+                && c.attempt_count == 0
+                && ((c.updated_at_revision > 0
+                    && self.revision.saturating_sub(c.updated_at_revision) >= 120)
+                    || self.intent_wait_age_ms(c, now_ms) >= 300_000)
+        });
+
         candidates.sort_by(|a, b| {
             let focus_a = self.is_intent_in_primary_focus(a);
             let focus_b = self.is_intent_in_primary_focus(b);
@@ -4036,6 +4128,10 @@ impl CaseState {
             let p0_b = self.is_p0_command_or_verified_goal(b);
             let chain_a = self.is_bridged_chain_intent(a);
             let chain_b = self.is_bridged_chain_intent(b);
+            let verify_deprioritized_a =
+                has_starved_business && a.kind == IntentKind::Verify && !p0_a;
+            let verify_deprioritized_b =
+                has_starved_business && b.kind == IntentKind::Verify && !p0_b;
             let phase_a = self.effective_tactical_phase(a, now_ms);
             let phase_b = self.effective_tactical_phase(b, now_ms);
             let sticky_a =
@@ -4047,6 +4143,7 @@ impl CaseState {
             focus_b
                 .cmp(&focus_a)
                 .then_with(|| p0_b.cmp(&p0_a))
+                .then_with(|| verify_deprioritized_a.cmp(&verify_deprioritized_b))
                 .then_with(|| chain_b.cmp(&chain_a))
                 .then_with(|| phase_a.cmp(&phase_b))
                 .then_with(|| sticky_b.cmp(&sticky_a))

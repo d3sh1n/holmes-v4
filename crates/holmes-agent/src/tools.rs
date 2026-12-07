@@ -530,7 +530,8 @@ impl ToolExecutor {
                             "headers": { "type": "object" },
                             "body": { "type": "string", "description": "Request body string (serialized JSON for JSON payloads)" },
                             "follow_redirects": { "type": "boolean", "description": "Follow up to 5 in-scope 3xx redirects (default false)" },
-                            "session_slot": { "type": "string", "description": "Named session slot persisting Set-Cookie jars across requests" }
+                            "session_slot": { "type": "string", "description": "Named session slot persisting Set-Cookie jars across requests" },
+                            "force": { "type": "boolean", "description": "Bypass byte-exact 401/403/404/405 repeat cache when re-testing after an out-of-band state change (default false)" }
                         },
                         "required": ["method", "url"]
                     }),
@@ -1005,7 +1006,22 @@ impl ToolExecutor {
                             "escalation_tier": { "type": "integer", "minimum": 0, "maximum": 2 },
                             "outcome_summary": { "type": "string" },
                             "merged_into": { "type": "string" },
-                            "prune_reason": { "type": "string" }
+                            "prune_reason": { "type": "string" },
+                            "delta": {
+                                "type": "string",
+                                "enum": [
+                                    "initial",
+                                    "new_role",
+                                    "new_primitive",
+                                    "new_mechanism",
+                                    "state_change",
+                                    "transient",
+                                    "operator",
+                                    "verification"
+                                ],
+                                "description": "Optional explicit re-test change reason when revisiting a previously covered surface"
+                            },
+                            "delta_reason": { "type": "string", "description": "Optional rationale or mechanism key for `delta`" }
                         },
                         "required": ["id"]
                     }),
@@ -2713,7 +2729,7 @@ impl ToolExecutor {
             }
 
             "record_risk_coverage" => {
-                let surface_key = req_str(&args, "surface_key")?.trim().to_string();
+                let raw_surface_key = req_str(&args, "surface_key")?.trim().to_string();
                 let raw_area = req_str(&args, "risk_area")?;
                 let risk_area = normalize_risk_area(&raw_area)?;
                 let outcome: RiskCoverageOutcome = serde_json::from_value(
@@ -2733,6 +2749,11 @@ impl ToolExecutor {
                     .into_iter()
                     .filter(|h| cur_state.artifacts.contains_key(h))
                     .collect();
+                let surface_key = resolve_or_canonicalize_risk_surface_key(
+                    &cur_state,
+                    &raw_surface_key,
+                    &resolved_hashes,
+                )?;
                 let finding_id = opt_str(&args, "finding_id").filter(|s| !s.trim().is_empty());
                 let owner_control_artifact_hash = opt_str(&args, "owner_control_artifact_hash")
                     .map(|raw| resolve_single_artifact_hash(&cur_state, &raw))
@@ -2832,7 +2853,11 @@ impl ToolExecutor {
                     ));
                 }
                 let default_role = opt_str(&args, "auth_profile");
+                let batch_force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let mut live_indices: Vec<usize> = Vec::new();
                 let mut items: Vec<(Option<String>, HttpProbeRequest)> = Vec::new();
+                let mut cached_outcomes: Vec<(holmes_runtime::HttpBatchItemOutcome, bool)> =
+                    Vec::new();
                 for (index, request) in requests.iter().enumerate() {
                     let method = request
                         .get("method")
@@ -2852,6 +2877,11 @@ impl ToolExecutor {
                         .filter(|r| !r.is_empty())
                         .map(ToOwned::to_owned)
                         .or_else(|| default_role.clone());
+                    let req_force = batch_force
+                        || request
+                            .get("force")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                     let mut headers = BTreeMap::new();
                     if let Some(map) = request.get("headers").and_then(Value::as_object) {
                         for (k, v) in map {
@@ -2881,37 +2911,82 @@ impl ToolExecutor {
                         Some(Value::Number(n)) => Some(n.to_string()),
                         _ => None,
                     };
-                    items.push((
-                        opt_str(request, "label"),
-                        HttpProbeRequest {
-                            method: method.to_string(),
-                            url: url.to_string(),
-                            headers,
-                            body,
-                            timeout_secs: request.get("timeout_secs").and_then(Value::as_u64),
-                            intent_id: ctx.active_intent_id.clone(),
-                            session_slot: opt_str(request, "session_slot"),
-                            follow_redirects: request
-                                .get("follow_redirects")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            auth_role: role,
-                        },
-                    ));
-                }
-                let batch = self
-                    .broker
-                    .http_batch(
-                        ctx.actor,
-                        &ctx.actor_id,
-                        items,
-                        args.get("concurrency").and_then(Value::as_u64).unwrap_or(6) as usize,
-                        args.get("stop_on_block")
+                    let label = opt_str(request, "label");
+                    let probe_req = HttpProbeRequest {
+                        method: method.to_string(),
+                        url: url.to_string(),
+                        headers,
+                        body,
+                        timeout_secs: request.get("timeout_secs").and_then(Value::as_u64),
+                        intent_id: ctx.active_intent_id.clone(),
+                        session_slot: opt_str(request, "session_slot"),
+                        follow_redirects: request
+                            .get("follow_redirects")
                             .and_then(Value::as_bool)
-                            .unwrap_or(true),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                            .unwrap_or(false),
+                        auth_role: role.clone(),
+                    };
+                    if self.ablation.endpoint_ledger
+                        && !req_force
+                        && let Some(cached) =
+                            self.broker.lookup_exact_wire_dedup(ctx.actor, &probe_req)
+                    {
+                        let role_label = role.unwrap_or_else(|| "none".into());
+                        cached_outcomes.push((
+                            holmes_runtime::HttpBatchItemOutcome {
+                                index,
+                                label,
+                                method,
+                                url: url.to_string(),
+                                role: role_label,
+                                status: Some(cached.status),
+                                signal: holmes_kernel::EndpointSignal::classify(
+                                    Some(cached.status),
+                                    cached.waf_warning.is_some(),
+                                    cached.soft_404_hint.is_some(),
+                                ),
+                                body_len: cached.body_len,
+                                artifact_hash: Some(cached.artifact_hash),
+                                execution_id: Some(cached.execution_id),
+                                error: None,
+                            },
+                            true,
+                        ));
+                        continue;
+                    }
+                    live_indices.push(index);
+                    items.push((label, probe_req));
+                }
+                let dedup_cached_count = cached_outcomes.len();
+                let (sent_count, stopped_early, duration_ms, merged_outcomes) = if items.is_empty()
+                {
+                    let mut all = cached_outcomes;
+                    all.sort_by_key(|(o, _)| o.index);
+                    (0usize, None, 0u64, all)
+                } else {
+                    let batch = self
+                        .broker
+                        .http_batch(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            items,
+                            args.get("concurrency").and_then(Value::as_u64).unwrap_or(6) as usize,
+                            args.get("stop_on_block")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut all = cached_outcomes;
+                    for mut out in batch.outcomes {
+                        if let Some(&orig_idx) = live_indices.get(out.index) {
+                            out.index = orig_idx;
+                        }
+                        all.push((out, false));
+                    }
+                    all.sort_by_key(|(o, _)| o.index);
+                    (batch.sent, batch.stopped_early, batch.duration_ms, all)
+                };
                 let post_batch_state = store.read_arc().ok();
                 let tuning = self.effective_tuning();
                 let preview_bytes = tuning.http_batch_preview_bytes;
@@ -2921,10 +2996,9 @@ impl ToolExecutor {
                     Vec::new()
                 };
                 let mut by_signal: BTreeMap<String, usize> = BTreeMap::new();
-                let rows: Vec<Value> = batch
-                    .outcomes
+                let rows: Vec<Value> = merged_outcomes
                     .iter()
-                    .map(|outcome| {
+                    .map(|(outcome, was_cached)| {
                         *by_signal
                             .entry(format!("{:?}", outcome.signal))
                             .or_default() += 1;
@@ -2947,6 +3021,9 @@ impl ToolExecutor {
                             "signal": outcome.signal,
                             "len": outcome.body_len,
                         });
+                        if *was_cached {
+                            row["dedup_cached"] = json!(true);
+                        }
                         if let Some(label) = &outcome.label {
                             row["label"] = json!(label);
                         }
@@ -2998,17 +3075,18 @@ impl ToolExecutor {
                         row
                     })
                     .collect();
-                Ok((
-                    json!({
-                        "sent": batch.sent,
-                        "stopped_early": batch.stopped_early,
-                        "duration_ms": batch.duration_ms,
-                        "by_signal": by_signal,
-                        "results": rows,
-                        "note": "Every row is a gated, captured request folded into the endpoint ledger. Non-noise responses include `untrusted_preview`; only call fs_read(path=\"artifact:<12-char-id>\") when you need full body lines beyond the preview.",
-                    }),
-                    None,
-                ))
+                let mut payload = json!({
+                    "sent": sent_count,
+                    "stopped_early": stopped_early,
+                    "duration_ms": duration_ms,
+                    "by_signal": by_signal,
+                    "results": rows,
+                    "note": "Every row is a gated, captured request folded into the endpoint ledger. Non-noise responses include `untrusted_preview`; only call fs_read(path=\"artifact:<12-char-id>\") when you need full body lines beyond the preview.",
+                });
+                if dedup_cached_count > 0 {
+                    payload["dedup_cached_count"] = json!(dedup_cached_count);
+                }
+                Ok((payload, None))
             }
 
             "read_endpoint_coverage" => {
@@ -3273,27 +3351,44 @@ impl ToolExecutor {
                     .get("follow_redirects")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
                 let req_url = url.clone();
-                let res = self
-                    .broker
-                    .http_request(
-                        ctx.actor,
-                        &ctx.actor_id,
-                        HttpProbeRequest {
-                            method,
-                            url,
-                            headers,
-                            body,
-                            timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
-                            intent_id: ctx.active_intent_id.clone(),
-                            session_slot: opt_str(&args, "session_slot"),
-                            follow_redirects,
-                            auth_role: used_profile.clone(),
-                        },
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let probe_req = HttpProbeRequest {
+                    method,
+                    url,
+                    headers,
+                    body,
+                    timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
+                    intent_id: ctx.active_intent_id.clone(),
+                    session_slot: opt_str(&args, "session_slot"),
+                    follow_redirects,
+                    auth_role: used_profile.clone(),
+                };
+                let (res, was_dedup_cached) = if self.ablation.endpoint_ledger
+                    && !force
+                    && let Some(cached) =
+                        self.broker.lookup_exact_wire_dedup(ctx.actor, &probe_req)
+                {
+                    (cached, true)
+                } else {
+                    let live = self
+                        .broker
+                        .http_request(ctx.actor, &ctx.actor_id, probe_req)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    (live, false)
+                };
                 let mut out_val = serde_json::to_value(&res).unwrap_or(Value::Null);
+                if was_dedup_cached && let Value::Object(ref mut map) = out_val {
+                    map.insert("dedup_cached".into(), Value::Bool(true));
+                    map.insert(
+                        "dedup_note".into(),
+                        Value::String(
+                            "Byte-identical request matched prior deterministic rejection with unchanged credentials and origin state; returning cached artifact_hash without re-sending wire traffic (pass `force: true` to force re-send)."
+                                .into(),
+                        ),
+                    );
+                }
                 if let Some(ref prof) = used_profile
                     && let Some(exp_warn) = check_auth_profile_expiry(prof, &res)
                     && let Value::Object(ref mut map) = out_val
@@ -4855,6 +4950,12 @@ impl ToolExecutor {
                 let text_mutated = existing.is_none()
                     || args.get("title").is_some()
                     || args.get("description").is_some();
+                let explicit_delta = opt_str(&args, "delta")
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .filter(|d| !d.is_empty());
+                let explicit_delta_reason = opt_str(&args, "delta_reason")
+                    .map(|d| d.trim().to_string())
+                    .filter(|d| !d.is_empty());
                 if status == IntentStatus::Open {
                     if ctx.actor == ActorRole::Strategist
                         && text_mutated
@@ -4862,6 +4963,69 @@ impl ToolExecutor {
                             detect_census_or_retest_churn_intent(&intent_id, &title, &description)
                     {
                         return Err(reason);
+                    }
+                    if ctx.actor == ActorRole::Strategist
+                        && existing.is_none()
+                        && let Some(ref st) = cur_state_opt
+                    {
+                        // 1. Backlog Starvation Drain Guard (`R4.1`): block fresh Strategist pile-on
+                        //    when older unattempted business intents are starving in the queue.
+                        if crate::graph::triggers::has_starved_claimable_intent(st, now_ms())
+                            && resolved_source_primitive_ids.is_empty()
+                            && !matches!(
+                                explicit_delta.as_deref(),
+                                Some("operator" | "new_primitive")
+                            )
+                        {
+                            return Err(
+                                "Backlog drain guard: claimable queue already has starved unattempted business intents; reprioritize/merge existing intents or return 0 new intents until Workers drain the backlog."
+                                    .into(),
+                            );
+                        }
+                        // 2. Same-Key Active Intent Coalescing (`R3.3` Step 2): merge duplicate queued
+                        //    route-level intents sharing `(canonical_target_atoms, kind, risk_area, source_primitive_ids)`
+                        //    into the existing active intent instead of enqueuing a clone.
+                        if let Some(existing_active_id) = find_coalescable_active_intent(
+                            st,
+                            &intent_id,
+                            kind,
+                            resolved_target.as_deref(),
+                            risk_area.as_deref(),
+                            &resolved_source_primitive_ids,
+                            explicit_delta.as_deref(),
+                        ) {
+                            let existing_prio = st
+                                .intents
+                                .get(&existing_active_id)
+                                .map(|i| i.priority)
+                                .unwrap_or(50);
+                            return Ok((
+                                json!({
+                                    "revision": st.revision,
+                                    "deduplicated": true,
+                                    "merged_into_existing_intent_id": existing_active_id,
+                                    "effective_priority": existing_prio,
+                                }),
+                                None,
+                            ));
+                        }
+                        // 3. Evidenced Closed-Surface Guard (`R3.3` Step 3): reject re-testing route
+                        //    cells that already have evidenced negative/reported risk conclusions when
+                        //    neither kernel state nor `delta` supplies a post-closure change reason.
+                        if (self.ablation.risk_coverage_ledger || self.ablation.falsification_gate)
+                            && let Some(closed_err) = check_closed_surface_intent_guard(
+                                st,
+                                kind,
+                                resolved_target.as_deref(),
+                                risk_area.as_deref(),
+                                &title,
+                                &resolved_source_primitive_ids,
+                                explicit_delta.as_deref(),
+                                explicit_delta_reason.as_deref(),
+                            )
+                        {
+                            return Err(closed_err);
+                        }
                     }
                     if let Some(ref st) = cur_state_opt
                         && let Some(dup_reason) = detect_semantic_duplicate_intent(
@@ -4959,6 +5123,43 @@ impl ToolExecutor {
                             tuning.max_seam_depth
                         ));
                     }
+                    // Covered-Parent Subset Continuation Guard (`R3.3` Step 5): block Strategist
+                    // continuations (`seam_depth >= 1`) when the target route already has 0 unprobed
+                    // methods / single-role gaps / follow-ups and no new Primitive or delta applies.
+                    if ctx.actor == ActorRole::Strategist
+                        && seam_depth >= 1
+                        && let Some(ref st) = cur_state_opt
+                        && let Some(ref pid) = parent_intent_id
+                        && let Some(parent) = st.intents.get(pid)
+                        && let Some(rem) =
+                            st.unclosed_surface_items_for_target(resolved_target.as_deref())
+                        && rem.is_empty()
+                    {
+                        let parent_rev = parent.updated_at_revision;
+                        let has_new_verified_prim = st.primitives.values().any(|p| {
+                            !p.invalidated
+                                && p.verified
+                                && (p.recorded_at_revision > parent_rev
+                                    || (!parent.source_primitive_ids.contains(&p.id)
+                                        && resolved_source_primitive_ids.contains(&p.id)))
+                        });
+                        let has_allowed_continuation_delta = matches!(
+                            explicit_delta.as_deref(),
+                            Some(
+                                "new_primitive"
+                                    | "new_mechanism"
+                                    | "new_role"
+                                    | "state_change"
+                                    | "operator"
+                            )
+                        );
+                        if !has_new_verified_prim && !has_allowed_continuation_delta {
+                            return Err(format!(
+                                "Continuation blocked: parent intent '{}' surface ({:?}) already has 0 unprobed methods, single-role gaps, or open follow-ups, and no new verified Primitive or `delta` (`new_primitive | new_mechanism | new_role | state_change`) was supplied.",
+                                pid, resolved_target
+                            ));
+                        }
+                    }
                     if let Some(ref st) = cur_state_opt {
                         for surf_key in candidate_surface_keys_for_intent(
                             st,
@@ -5041,9 +5242,16 @@ impl ToolExecutor {
                     .map(|n| n as i32)
                     .or_else(|| existing.as_ref().map(|e| e.priority))
                     .unwrap_or(50);
-                // Operator / Lead P0 Preemption: intents dispatched by `Lead` on behalf of the
-                // Operator jump straight to the front of the Swarm queue (`>= 400`)!
-                let effective_prio = if ctx.actor == ActorRole::Lead
+                // Operator / Lead P0 Preemption (`R3.6`): intents dispatched by `Lead` on behalf of
+                // the Operator jump straight to the front of the Swarm queue (`>= 400`), and non-Operator
+                // actors (`Strategist`) can NEVER demote an existing `>= 400` Lead/Operator intent!
+                let existing_p0_floor = existing
+                    .as_ref()
+                    .filter(|e| e.priority >= 400 && ctx.actor != ActorRole::Operator)
+                    .map(|e| e.priority);
+                let effective_prio = if let Some(floor) = existing_p0_floor {
+                    raw_prio.max(floor)
+                } else if ctx.actor == ActorRole::Lead
                     && matches!(status, IntentStatus::Open | IntentStatus::Claimed)
                 {
                     raw_prio.max(400)
@@ -5994,11 +6202,55 @@ impl ToolExecutor {
             "record_dead_end" => {
                 let cur_state = store.read_arc().map_err(|e| e.to_string())?;
                 let raw_hashes = opt_str_set(&args, "artifact_hashes");
+                let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
+                let raw_fp = clip_utf8_bytes(&req_str(&args, "fingerprint")?, 250);
+                let raw_target = clip_utf8_bytes(&req_str(&args, "target")?, 250);
+                let reason = clip_utf8_bytes(&req_str(&args, "reason")?, 500);
+                let norm_target = holmes_kernel::normalize_web_origin_url(&raw_target)
+                    .unwrap_or_else(|| raw_target.clone());
+                let incoming_sig =
+                    structured_dead_end_signature(&norm_target, &raw_fp, &reason, &cur_state, &resolved_hashes);
+                if let Some(existing_de) = cur_state.dead_ends.values().find(|d| {
+                    d.fingerprint.eq_ignore_ascii_case(&raw_fp)
+                        || (incoming_sig.is_some()
+                            && structured_dead_end_signature(
+                                &holmes_kernel::normalize_web_origin_url(&d.target)
+                                    .unwrap_or_else(|| d.target.clone()),
+                                &d.fingerprint,
+                                &d.reason,
+                                &cur_state,
+                                &d.artifact_hashes,
+                            ) == incoming_sig)
+                }) {
+                    let existing_fp = existing_de.fingerprint.clone();
+                    let mut merged_arts = existing_de.artifact_hashes.clone();
+                    let prev_len = merged_arts.len();
+                    merged_arts.extend(resolved_hashes);
+                    let final_rev = if merged_arts.len() > prev_len {
+                        let mut updated_de = existing_de.clone();
+                        updated_de.artifact_hashes = merged_arts;
+                        store
+                            .record_dead_end(ctx.actor, &ctx.actor_id, updated_de)
+                            .map(|s| s.revision)
+                            .unwrap_or(cur_state.revision)
+                    } else {
+                        cur_state.revision
+                    };
+                    return Ok((
+                        json!({
+                            "revision": final_rev,
+                            "deduplicated": true,
+                            "existing_fingerprint": existing_fp,
+                            "auto_pruned_intents": Vec::<String>::new(),
+                        }),
+                        None,
+                    ));
+                }
                 let de = DeadEnd {
-                    fingerprint: clip_utf8_bytes(&req_str(&args, "fingerprint")?, 250),
-                    target: clip_utf8_bytes(&req_str(&args, "target")?, 250),
-                    reason: clip_utf8_bytes(&req_str(&args, "reason")?, 500),
-                    artifact_hashes: resolve_artifact_hashes(&cur_state, raw_hashes),
+                    fingerprint: raw_fp,
+                    target: norm_target,
+                    reason,
+                    artifact_hashes: resolved_hashes,
                     recorded_at_revision: 0,
                 };
                 let state = store
@@ -8100,14 +8352,16 @@ fn http_batch_tool_def() -> ToolDefinition {
                             "body": { "type": "string", "description": "Request body string (serialized JSON)" },
                             "label": { "type": "string", "description": "Short label echoed in result row" },
                             "follow_redirects": { "type": "boolean" },
-                            "timeout_secs": { "type": "integer" }
+                            "timeout_secs": { "type": "integer" },
+                            "force": { "type": "boolean", "description": "Bypass byte-exact 401/403/404/405 repeat cache for this item (default false)" }
                         },
                         "required": ["url"]
                     }
                 },
                 "auth_profile": { "type": "string", "description": "Default credential-vault role" },
                 "concurrency": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Max in-flight requests (default 6)" },
-                "stop_on_block": { "type": "boolean", "description": "Stop on WAF / rate-limit response (default true)" }
+                "stop_on_block": { "type": "boolean", "description": "Stop on WAF / rate-limit response (default true)" },
+                "force": { "type": "boolean", "description": "Bypass byte-exact 401/403/404/405 repeat cache for all items in this batch (default false)" }
             },
             "required": ["requests"]
         }),
@@ -9295,6 +9549,350 @@ fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     } else {
         inter as f64 / union as f64
     }
+}
+
+fn resolve_or_canonicalize_risk_surface_key(
+    state: &CaseState,
+    raw_surface_key: &str,
+    artifact_hashes: &BTreeSet<String>,
+) -> std::result::Result<String, String> {
+    let trimmed = raw_surface_key.trim();
+    if trimmed.is_empty() {
+        return Err("record_risk_coverage requires a non-empty `surface_key`".into());
+    }
+    if let Some(canon) = state.canonicalize_surface_spec(trimmed, None) {
+        return Ok(canon);
+    }
+    // Auto-snap from cited wire observation(s) when all cited artifacts point to one endpoint!
+    let mut obs_surfaces: BTreeSet<String> = BTreeSet::new();
+    for h in artifact_hashes {
+        if let Some(obs) = state.obs_by_artifact.get(h) {
+            obs_surfaces.insert(format!("{}{}", obs.origin, obs.path_template));
+        }
+    }
+    if obs_surfaces.len() == 1 {
+        return Ok(obs_surfaces.pop_first().unwrap());
+    }
+    // Support explicit origin-wide scope slugs (`cors`, `jwt`, `headers`, `graphql`, `tls`, `bundle`).
+    let lc = trimmed.to_ascii_lowercase();
+    let is_origin_scope_slug = [
+        "cors",
+        "jwt",
+        "authn",
+        "session",
+        "tls",
+        "header",
+        "csp",
+        "graphql",
+        "bundle",
+        "sourcemap",
+        "origin",
+        "global",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw));
+    if is_origin_scope_slug {
+        let slug: String = lc
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(48)
+            .collect();
+        if let Some(orig) = state
+            .focus_targets
+            .iter()
+            .find_map(|ft| holmes_kernel::normalize_web_origin_url(ft))
+            .or_else(|| state.endpoints.values().next().map(|n| n.origin.clone()))
+        {
+            return Ok(format!("{orig}::{}", slug.trim_matches('_')));
+        }
+    }
+    // Preserve compatibility when no endpoint ledger routes exist yet on the Case (e.g. cold unit tests),
+    // provided the key is a clean slug/identifier without whitespace prose.
+    if state.endpoints.is_empty() || !trimmed.contains(char::is_whitespace) {
+        return Ok(trimmed.to_string());
+    }
+    let suggestions: Vec<String> = state
+        .endpoints
+        .values()
+        .take(6)
+        .map(|n| format!("{}{}", n.origin, n.path_template))
+        .collect();
+    Err(format!(
+        "record_risk_coverage `surface_key` '{}' could not be resolved to an endpoint template (`[METHOD ]http(s)://origin/path_template`) or origin scope (`http(s)://origin::scope`). Known endpoints include: [{}]",
+        trimmed,
+        suggestions.join(", ")
+    ))
+}
+
+fn structured_dead_end_signature(
+    norm_target: &str,
+    fingerprint: &str,
+    reason: &str,
+    state: &CaseState,
+    artifact_hashes: &BTreeSet<String>,
+) -> Option<(String, String, &'static str)> {
+    let combined_lc = format!("{fingerprint} {reason}").to_ascii_lowercase();
+    let blocker = if combined_lc.contains("waf")
+        || combined_lc.contains("429")
+        || combined_lc.contains("rate limit")
+    {
+        "waf_or_ratelimit"
+    } else if combined_lc.contains("405") || combined_lc.contains("method not allowed") {
+        "http_405"
+    } else if combined_lc.contains("404") || combined_lc.contains("not found") {
+        "http_404"
+    } else if combined_lc.contains("401")
+        || combined_lc.contains("403")
+        || combined_lc.contains("auth wall")
+        || combined_lc.contains("unauthenticated")
+        || combined_lc.contains("unauthorized")
+        || combined_lc.contains("前置认证")
+    {
+        "auth_wall"
+    } else {
+        return None;
+    };
+
+    // Extract canonical path template from cited wire observation first, else from `/path` token in text,
+    // else collapse origin-wide pre-auth walls onto `origin::auth_wall`.
+    for h in artifact_hashes {
+        if let Some(obs) = state.obs_by_artifact.get(h) {
+            return Some((
+                obs.origin.to_ascii_lowercase(),
+                obs.path_template.to_ascii_lowercase(),
+                blocker,
+            ));
+        }
+    }
+    for tok in fingerprint
+        .split_whitespace()
+        .chain(reason.split_whitespace())
+    {
+        let clean = tok.trim_matches(|c: char| {
+            matches!(c, '\'' | '"' | '`' | ',' | ';' | '(' | ')' | '[' | ']')
+        });
+        if clean.starts_with('/') && clean.len() > 1 {
+            let path_only = clean
+                .split('?')
+                .next()
+                .unwrap_or(clean)
+                .trim_end_matches('/');
+            let tmpl = holmes_kernel::endpoint_path_template(path_only).to_ascii_lowercase();
+            return Some((norm_target.to_ascii_lowercase(), tmpl, blocker));
+        }
+    }
+    if blocker == "auth_wall" {
+        return Some((
+            norm_target.to_ascii_lowercase(),
+            "origin::auth_wall".to_string(),
+            blocker,
+        ));
+    }
+    None
+}
+
+fn canonical_route_atoms_for_intent(state: &CaseState, target: Option<&str>) -> BTreeSet<String> {
+    let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty() && *s != "*") else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    for atom in holmes_kernel::projection::split_target_spec_atoms(raw) {
+        if let Some(canon) = state.canonicalize_surface_spec(atom, None) {
+            // Only treat atoms containing a concrete route path (beyond bare `scheme://host[:port]`)
+            // as route-level keys so broad origin-wide Explore/Chain intents are not falsely merged.
+            let has_route_path = if let Some(idx) = canon.find("://") {
+                canon[idx + 3..].contains('/')
+            } else {
+                canon.contains('/')
+            };
+            if has_route_path {
+                out.insert(canon);
+            }
+        }
+    }
+    out
+}
+
+fn infer_intent_risk_area<'a>(explicit_risk_area: Option<&'a str>, title: &str) -> Option<&'a str> {
+    if let Some(ra) = explicit_risk_area {
+        return Some(ra);
+    }
+    let t = title.to_ascii_lowercase();
+    if t.contains("idor") || t.contains("bola") || t.contains("bac") || t.contains("cross-tenant") {
+        Some("idor_bac")
+    } else if t.contains("sqli") || t.contains("sql injection") {
+        Some("sqli")
+    } else if t.contains("xss") {
+        Some("xss")
+    } else if t.contains("ssrf") {
+        Some("ssrf")
+    } else if t.contains("mass assignment") {
+        Some("mass_assignment")
+    } else if t.contains("cors") {
+        Some("cors_misconfig")
+    } else {
+        None
+    }
+}
+
+fn find_coalescable_active_intent(
+    state: &CaseState,
+    incoming_id: &str,
+    kind: IntentKind,
+    target: Option<&str>,
+    risk_area: Option<&str>,
+    source_primitive_ids: &BTreeSet<String>,
+    explicit_delta: Option<&str>,
+) -> Option<String> {
+    if matches!(kind, IntentKind::Explore | IntentKind::Verify) {
+        return None;
+    }
+    if matches!(
+        explicit_delta,
+        Some("new_role" | "new_mechanism" | "state_change" | "operator")
+    ) {
+        return None;
+    }
+    let cand_atoms = canonical_route_atoms_for_intent(state, target);
+    if cand_atoms.is_empty() {
+        return None;
+    }
+    for ex in state.intents.values() {
+        if ex.id == incoming_id
+            || !matches!(ex.status, IntentStatus::Open | IntentStatus::Claimed)
+            || ex.kind != kind
+            || ex.source_primitive_ids != *source_primitive_ids
+            || ex.risk_area.as_deref() != risk_area
+        {
+            continue;
+        }
+        let ex_atoms = canonical_route_atoms_for_intent(state, ex.target.as_deref());
+        if ex_atoms == cand_atoms {
+            return Some(ex.id.clone());
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_closed_surface_intent_guard(
+    state: &CaseState,
+    kind: IntentKind,
+    target: Option<&str>,
+    explicit_risk_area: Option<&str>,
+    title: &str,
+    source_primitive_ids: &BTreeSet<String>,
+    explicit_delta: Option<&str>,
+    explicit_delta_reason: Option<&str>,
+) -> Option<String> {
+    if matches!(kind, IntentKind::Explore | IntentKind::Verify) {
+        return None;
+    }
+    if matches!(
+        explicit_delta,
+        Some(
+            "new_role"
+                | "new_primitive"
+                | "new_mechanism"
+                | "state_change"
+                | "transient"
+                | "operator"
+                | "verification"
+        )
+    ) {
+        // Require `new_primitive` to actually reference at least one active verified primitive;
+        // other non-initial deltas (`new_mechanism`, `new_role`, `state_change`, `transient`, `operator`) pass.
+        if explicit_delta != Some("new_primitive")
+            || source_primitive_ids.iter().any(|pid| {
+                state
+                    .primitives
+                    .get(pid)
+                    .is_some_and(|p| !p.invalidated && p.verified)
+            })
+            || explicit_delta_reason.is_some()
+        {
+            return None;
+        }
+    }
+    let area = infer_intent_risk_area(explicit_risk_area, title)?;
+    let cand_atoms = canonical_route_atoms_for_intent(state, target);
+    if cand_atoms.is_empty() {
+        return None;
+    }
+
+    let mut max_closed_rev = 0u64;
+    let mut closing_evidence: BTreeSet<String> = BTreeSet::new();
+    let mut closing_keys: Vec<String> = Vec::new();
+
+    for atom in &cand_atoms {
+        let stripped_atom = atom
+            .split_once(char::is_whitespace)
+            .map(|(_, rest)| rest)
+            .unwrap_or(atom.as_str());
+        let matched_rc = state.risk_coverage.values().find(|rc| {
+            if !rc.risk_area.eq_ignore_ascii_case(area)
+                || !matches!(
+                    rc.outcome,
+                    RiskCoverageOutcome::NoIssueObserved
+                        | RiskCoverageOutcome::RuledOut
+                        | RiskCoverageOutcome::NotApplicable
+                        | RiskCoverageOutcome::Reported
+                )
+                || (rc.artifact_hashes.is_empty() && rc.finding_id.is_none())
+            {
+                return false;
+            }
+            let rc_canon = state
+                .canonicalize_surface_spec(&rc.surface_key, None)
+                .unwrap_or_else(|| rc.surface_key.trim().to_string());
+            let rc_stripped = rc_canon
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest)
+                .unwrap_or(rc_canon.as_str());
+            rc_canon.eq_ignore_ascii_case(atom) || rc_stripped.eq_ignore_ascii_case(stripped_atom)
+        })?;
+        max_closed_rev = max_closed_rev.max(matched_rc.updated_at_revision);
+        closing_keys.push(matched_rc.canonical_key());
+        for h in matched_rc.artifact_hashes.iter().take(2) {
+            closing_evidence.insert(h.chars().take(12).collect());
+        }
+        if let Some(ref fid) = matched_rc.finding_id {
+            closing_evidence.insert(format!("finding:{fid}"));
+        }
+    }
+
+    // Kernel auto-delta check: did any verified Primitive or new authenticated wire role appear AFTER `max_closed_rev`?
+    let has_newer_verified_prim = state.primitives.values().any(|p| {
+        !p.invalidated
+            && p.verified
+            && (p.recorded_at_revision > max_closed_rev
+                || source_primitive_ids.contains(&p.id) && p.recorded_at_revision >= max_closed_rev)
+    });
+    if has_newer_verified_prim {
+        return None;
+    }
+    let has_newer_auth_role = state.endpoints.values().any(|n| {
+        n.methods.values().any(|m| {
+            m.vectors.values().any(|v| {
+                v.roles.iter().any(|(r, out)| {
+                    !holmes_kernel::is_synthetic_role(r)
+                        && out.on_wire
+                        && out.first_seen_revision > max_closed_rev
+                })
+            })
+        })
+    });
+    if has_newer_auth_role {
+        return None;
+    }
+
+    let ev_list: Vec<String> = closing_evidence.into_iter().collect();
+    Some(format!(
+        "Closed-surface duplicate blocked: target surface(s) [{}] are already closed with evidenced conclusions (rev r{}, evidence=[{}]) and no newer verified Primitive or new role appeared since closure. Supply `delta` (`new_mechanism | state_change | new_role | new_primitive`) only if testing a distinct mechanism or state mutation.",
+        closing_keys.join(", "),
+        max_closed_rev,
+        ev_list.join(", ")
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13352,37 +13950,20 @@ pub const CANONICAL_RISK_AREAS: &[&str] = &[
     "path_traversal",
     "mass_assignment",
     "business_logic",
+    "file_upload",
     "cors_misconfig",
     "info_leak",
 ];
 
 fn normalize_risk_area(raw: &str) -> std::result::Result<String, String> {
-    let lc = raw.trim().to_ascii_lowercase().replace('-', "_");
-    let mapped = match lc.as_str() {
-        "idor_bac" | "idor" | "bola" | "bac" | "broken_access_control" => "idor_bac",
-        "authn_session"
-        | "authn"
-        | "auth"
-        | "session"
-        | "authentication"
-        | "authentication_bypass" => "authn_session",
-        "sqli" | "sql_injection" | "sql" => "sqli",
-        "xss" | "cross_site_scripting" => "xss",
-        "ssrf" | "server_side_request_forgery" => "ssrf",
-        "cmdi" | "command_injection" | "rce" | "remote_code_execution" => "cmdi",
-        "path_traversal" | "lfi" | "traversal" | "file_read" => "path_traversal",
-        "mass_assignment" | "privilege_escalation" => "mass_assignment",
-        "business_logic" | "business_logic_flaw" | "logic" => "business_logic",
-        "cors_misconfig" | "cors" => "cors_misconfig",
-        "info_leak" | "sensitive_data_exposure" | "config_leak" => "info_leak",
-        _ => {
-            return Err(format!(
+    holmes_kernel::normalize_risk_area(raw)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            format!(
                 "invalid `risk_area` '{raw}'; allowed values: {}",
                 CANONICAL_RISK_AREAS.join(", ")
-            ));
-        }
-    };
-    Ok(mapped.to_string())
+            )
+        })
 }
 
 fn infer_priority_risk_areas(path_template: &str, on_wire_methods: &[&str]) -> Vec<&'static str> {

@@ -360,22 +360,74 @@ pub fn harvest_http_telemetry(
     }
 
     // Gate 2: Backward `auth_session` Gap on genuine business 401/403 (WAF already filtered out above!).
-    if matches!(status, 401 | 403) && state.gaps.len() < 64 {
+    // Coalesce per `(origin, auth_realm)` and skip canary/baseline-404/dead-end routes so pre-login
+    // probing across N protected routes creates at most ONE realm auth gap instead of N autochains.
+    if matches!(status, 401 | 403) && soft_404_hint.is_none() && state.gaps.len() < 64 {
         let path_lc = path.to_ascii_lowercase();
-        let is_interesting = [
-            "/api",
-            "/admin",
-            "/manage",
-            "/internal",
-            "/export",
-            "/user",
-            "/order",
-            "/v1",
-            "/v2",
-            "/graphql",
+        let is_canary_or_calibration = [
+            "holmes-canary",
+            "__holmes",
+            "canary",
+            "nonexistent",
+            "404-calibration",
+            "does-not-exist",
         ]
         .iter()
-        .any(|p| path_lc.contains(p));
+        .any(|kw| path_lc.contains(kw));
+        let matches_fault_or_404_baseline =
+            state.matches_origin_fault_baseline(&origin, status, body_preview.len() as u64)
+                || state
+                    .origin_fault_baselines
+                    .get(&origin)
+                    .is_some_and(|sigs| {
+                        sigs.iter().any(|s| {
+                            s.status == 404
+                                && !s.body_fingerprint.starts_with("calibrated:")
+                                && body_preview.contains(&s.body_fingerprint)
+                        })
+                    });
+        let tmpl = holmes_kernel::endpoint_path_template(path);
+        let tmpl_lc = tmpl.to_ascii_lowercase();
+        let auth_realm = if ["/admin", "/manage", "/internal"].iter().any(|p| {
+            path_lc.starts_with(p)
+                || path_lc.contains(&format!("/v1{p}"))
+                || path_lc.contains(&format!("/api{p}"))
+        }) {
+            "admin"
+        } else {
+            "api"
+        };
+        let has_matching_dead_end = state.dead_ends.values().any(|de| {
+            if !de.target.eq_ignore_ascii_case(&origin) {
+                return false;
+            }
+            let fp_lc = de.fingerprint.to_ascii_lowercase();
+            let reason_lc = de.reason.to_ascii_lowercase();
+            fp_lc.contains(&tmpl_lc)
+                || fp_lc.contains(&format!("auth-wall:{auth_realm}"))
+                || (fp_lc.contains("auth") && fp_lc.contains("wall") && fp_lc.contains(auth_realm))
+                || (reason_lc.contains(&tmpl_lc)
+                    && (reason_lc.contains("401")
+                        || reason_lc.contains("403")
+                        || reason_lc.contains("404")))
+        });
+        let is_interesting = !is_canary_or_calibration
+            && !matches_fault_or_404_baseline
+            && !has_matching_dead_end
+            && [
+                "/api",
+                "/admin",
+                "/manage",
+                "/internal",
+                "/export",
+                "/user",
+                "/order",
+                "/v1",
+                "/v2",
+                "/graphql",
+            ]
+            .iter()
+            .any(|p| path_lc.contains(p));
         if is_interesting {
             let has_auth_prim = state.primitives.values().any(|p| {
                 !p.invalidated
@@ -383,14 +435,17 @@ pub fn harvest_http_telemetry(
                     && holmes_kernel::capability_matches(&p.kind, "auth_session")
             });
             if !has_auth_prim {
-                let path_slug: String = path
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .take(18)
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                let gap_id = format!("auto-gap-auth-{host_slug}-{path_slug}");
-                if !state.gaps.contains_key(&gap_id) {
+                let gap_id = format!("auto-gap-auth-{host_slug}-{auth_realm}");
+                let already_has_realm_gap = state.gaps.contains_key(&gap_id)
+                    || state.gaps.values().any(|g| {
+                        g.target.eq_ignore_ascii_case(&origin)
+                            && holmes_kernel::capability_matches(
+                                "auth_session",
+                                &g.required_capability,
+                            )
+                            && (auth_realm == "api" || g.id.contains(auth_realm))
+                    });
+                if !already_has_realm_gap {
                     let _ = store.upsert_gap(
                         actor,
                         actor_id,
@@ -399,8 +454,8 @@ pub fn harvest_http_telemetry(
                             target: origin,
                             target_invariant_id: None,
                             description: format!(
-                                "Protected endpoint {} {} returned HTTP {} (auth wall)",
-                                method, path, status
+                                "Protected {auth_realm} surface (e.g. {} {}) returned HTTP {} (auth wall)",
+                                method, tmpl, status
                             ),
                             required_capability: "auth_session".into(),
                             status: GapStatus::Open,
