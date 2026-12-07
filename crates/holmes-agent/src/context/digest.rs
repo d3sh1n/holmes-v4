@@ -78,6 +78,9 @@ pub fn strategist_cognitive_signature(state: &CaseState) -> u64 {
     for (id, finding) in &state.findings {
         id.hash(&mut h);
         std::mem::discriminant(&finding.status).hash(&mut h);
+        std::mem::discriminant(&finding.granularity).hash(&mut h);
+        finding.root_cause_key.hash(&mut h);
+        finding.instances.len().hash(&mut h);
     }
     for (id, asset) in &state.discovered_assets {
         id.hash(&mut h);
@@ -194,13 +197,29 @@ pub fn build_worker_origin_findings_index(state: &CaseState, intent: &Intent) ->
                 FindingGranularity::EndpointLogic => "endpoint_logic",
             };
             let rck = f.root_cause_key.as_deref().unwrap_or("-");
+            let extra = if f.instances.is_empty() && f.primitive_ids.is_empty() {
+                String::new()
+            } else {
+                let mut tags = Vec::new();
+                if !f.primitive_ids.is_empty() {
+                    let ps: Vec<&str> =
+                        f.primitive_ids.iter().take(3).map(String::as_str).collect();
+                    tags.push(format!("prims=[{}]", ps.join(",")));
+                }
+                if !f.instances.is_empty() {
+                    tags.push(format!("+{} instances", f.instances.len()));
+                }
+                format!(" ({})", tags.join(", "))
+            };
             format!(
-                "- `{}` | {} | {} | {} | {}",
+                "- `{}` | {} | {:?} | {} | {} | {}{}",
                 f.id,
                 status_s,
+                f.class,
                 gran_s,
                 rck,
-                preview_chars(&f.title, 90)
+                preview_chars(&f.title, 90),
+                extra
             )
         })
         .collect();
@@ -496,10 +515,39 @@ pub fn build_strategist_compact_digest(
         .take(16)
         .map(|a| format!("{} [{:?}]", a.id, a.status))
         .collect();
+    let mut active_findings: Vec<&Finding> = state
+        .findings
+        .values()
+        .filter(|f| f.status != FindingStatus::Rejected)
+        .collect();
+    active_findings.sort_by(|a, b| {
+        b.proposed_at_revision
+            .cmp(&a.proposed_at_revision)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let findings_digest: Vec<serde_json::Value> = active_findings
+        .into_iter()
+        .take(20)
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "status": f.status,
+                "severity": f.severity_candidate,
+                "class": f.class,
+                "granularity": f.granularity,
+                "target": preview_chars(&f.target, 96),
+                "root_cause_key": f.root_cause_key,
+                "primitive_ids": f.primitive_ids,
+                "instances_count": f.instances.len(),
+                "title": preview_chars(&f.title, 96),
+            })
+        })
+        .collect();
     let mut digest = json!({
         "operator_directives": operator_directives,
         "operator_bans": operator_bans,
         "goals": goals,
+        "findings": findings_digest,
         "primitives": prims,
         "crystallized_tools": tools,
         "discovered_assets": assets,

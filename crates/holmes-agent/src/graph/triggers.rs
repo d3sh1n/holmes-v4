@@ -187,6 +187,8 @@ pub fn collect_urgent_micro_curator_targets(
     let mut target_ids = BTreeSet::new();
     let mut repair_triggers = Vec::new();
     let mut origin_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut origin_verified_companions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut origin_class_active: BTreeMap<(String, String), Vec<&Finding>> = BTreeMap::new();
 
     for f in state.findings.values() {
         if finding_has_urgent_needs_repair_with_hint(f) {
@@ -198,14 +200,27 @@ pub fn collect_urgent_micro_curator_targets(
                 repair_triggers.push((f.id.clone(), cur_ver_cnt));
             }
         }
-        if f.status == FindingStatus::Candidate
-            && f.appends_to.is_none()
-            && let Some(orig) = holmes_kernel::extract_single_finding_origin(f)
+        if matches!(f.status, FindingStatus::Rejected | FindingStatus::Signed)
+            || f.appends_to.is_some()
         {
-            origin_candidates
-                .entry(orig)
+            continue;
+        }
+        if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
+            if f.status == FindingStatus::Candidate {
+                origin_candidates
+                    .entry(orig.clone())
+                    .or_default()
+                    .insert(f.id.clone());
+            } else if f.status == FindingStatus::Verified {
+                origin_verified_companions
+                    .entry(orig.clone())
+                    .or_default()
+                    .insert(f.id.clone());
+            }
+            origin_class_active
+                .entry((orig, format!("{:?}", f.class)))
                 .or_default()
-                .insert(f.id.clone());
+                .push(f);
         }
     }
 
@@ -213,7 +228,49 @@ pub fn collect_urgent_micro_curator_targets(
     for (orig, ids) in origin_candidates {
         if ids.len() >= 3 && last_urgent_origin_sets.get(&orig) != Some(&ids) {
             target_ids.extend(ids.iter().cloned());
+            // Include already-Verified non-Signed primaries on the same origin in the batch details
+            // so Curator sees their `granularity` / `root_cause_key` / `verification` immediately (#108).
+            if let Some(ver_ids) = origin_verified_companions.get(&orig) {
+                target_ids.extend(ver_ids.iter().cloned());
+            }
             triggered_origins.insert(orig, ids);
+        }
+    }
+
+    // Layer 4 (#108): Cross-granularity or shared-primitive same-Origin + same-FindingClass collision
+    // (e.g. Verified `OriginConfig` primary + newly Verified `EndpointLogic` sibling that escaped 0-token dedup).
+    for ((orig, class_tag), group) in origin_class_active {
+        if group.len() < 2 {
+            continue;
+        }
+        let has_broad_or_rck = group.iter().any(|f| {
+            f.granularity != holmes_kernel::FindingGranularity::EndpointLogic
+                || f.root_cause_key.is_some()
+        });
+        let has_shared_prim = {
+            let mut seen_prims = BTreeSet::new();
+            let mut shared = false;
+            for f in &group {
+                for p in &f.primitive_ids {
+                    if !seen_prims.insert(p.as_str()) {
+                        shared = true;
+                        break;
+                    }
+                }
+                if shared {
+                    break;
+                }
+            }
+            shared
+        };
+        if !has_broad_or_rck && !has_shared_prim {
+            continue;
+        }
+        let ids: BTreeSet<String> = group.into_iter().map(|f| f.id.clone()).collect();
+        let dedup_key = format!("{orig}#class:{class_tag}");
+        if last_urgent_origin_sets.get(&dedup_key) != Some(&ids) {
+            target_ids.extend(ids.iter().cloned());
+            triggered_origins.insert(dedup_key, ids);
         }
     }
 

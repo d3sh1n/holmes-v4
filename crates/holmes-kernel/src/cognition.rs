@@ -332,10 +332,13 @@ pub enum TacticalPhase {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OpaqueBlockerKind {
+    #[serde(alias = "auth_401_expired")]
     Auth401Expired,
+    #[serde(alias = "redirect_3xx_login")]
     Redirect3xxLogin,
     CsrfOrSignature,
     WafOrRateLimit,
+    #[serde(alias = "soft_404_or_fault")]
     Soft404OrFault,
     TransportTimeout,
     EncryptedPayload,

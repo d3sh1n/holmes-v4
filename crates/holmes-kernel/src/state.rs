@@ -4402,8 +4402,30 @@ impl CaseState {
                     let f = self.findings.get(fid).ok_or_else(|| {
                         Error::Denied(format!("Broken verdict cites unknown finding '{fid}'"))
                     })?;
+                    let is_active_or_consolidated = if f.status != FindingStatus::Rejected {
+                        true
+                    } else {
+                        // A duplicate finding consolidated by Curator (`merged_into = Some(primary)`)
+                        // has `status == Rejected` for deduplication, NOT falsification (#108).
+                        let mut cur_opt = f.signoff.as_ref().and_then(|s| s.merged_into.as_deref());
+                        let mut valid_primary = false;
+                        for _ in 0..4 {
+                            let Some(pid) = cur_opt else {
+                                break;
+                            };
+                            let Some(pf) = self.findings.get(pid) else {
+                                break;
+                            };
+                            if pf.status != FindingStatus::Rejected {
+                                valid_primary = true;
+                                break;
+                            }
+                            cur_opt = pf.signoff.as_ref().and_then(|s| s.merged_into.as_deref());
+                        }
+                        valid_primary
+                    };
                     ensure(
-                        f.status != FindingStatus::Rejected,
+                        is_active_or_consolidated,
                         format!("Broken verdict cannot cite Rejected finding '{fid}'"),
                     )?;
                 }

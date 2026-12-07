@@ -2369,12 +2369,32 @@ impl CaseState {
                     .into(),
             );
             for f in active_findings.into_iter().take(24) {
+                let mut meta_parts = Vec::new();
+                if let Some(ref rck) = f.root_cause_key {
+                    meta_parts.push(format!("rck={rck}"));
+                }
+                if !f.primitive_ids.is_empty() {
+                    let p_list: Vec<&str> =
+                        f.primitive_ids.iter().take(3).map(String::as_str).collect();
+                    meta_parts.push(format!("prims=[{}]", p_list.join(",")));
+                }
+                if !f.instances.is_empty() {
+                    meta_parts.push(format!("+{} instances", f.instances.len()));
+                }
+                let meta_suffix = if meta_parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", meta_parts.join(", "))
+                };
                 lines.push(format!(
-                    "- [{:?} | {:?}] `{}` on `{}`: {}",
+                    "- [{:?} | {:?} | {:?} | {:?}] `{}` on `{}`{}: {}",
                     f.status,
                     f.severity_candidate,
+                    f.class,
+                    f.granularity,
                     f.id,
                     f.target,
+                    meta_suffix,
                     clip_utf8(&f.title, 90)
                 ));
             }

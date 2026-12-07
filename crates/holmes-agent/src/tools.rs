@@ -831,11 +831,14 @@ impl ToolExecutor {
                                         "enum": ["recon_mapped", "broken", "narrowed", "opaque", "gate_blocked"]
                                     },
                                     "summary": { "type": "string" },
+                                    "surface_artifact_hashes": { "type": "array", "items": { "type": "string" } },
                                     "finding_ids": { "type": "array", "items": { "type": "string" } },
+                                    "evidence_hashes": { "type": "array", "items": { "type": "string" } },
                                     "inferred_guard_mechanism": { "type": "string" },
                                     "open_seams": { "type": "array", "items": { "type": "string" } },
                                     "guard_evidence_hashes": { "type": "array", "items": { "type": "string" } },
                                     "owner_control_artifact_hash": { "type": "string" },
+                                    "canary_artifact_hash": { "type": "string" },
                                     "readback_artifact_hash": { "type": "string" },
                                     "blocker": {
                                         "type": "string",
@@ -1279,6 +1282,10 @@ impl ToolExecutor {
                         "root_cause_key": {
                             "type": "string",
                             "description": "Canonical root-cause anchor `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` when `granularity != endpoint_logic`."
+                        },
+                        "distinct_root_cause_rationale": {
+                            "type": "string",
+                            "description": "Optional rationale when reporting a genuinely independent second root cause of the same class on an Origin that already has an OriginConfig finding (i.e. fixing the existing primary does NOT fix this bug)."
                         },
                         "primitive_ids": { "type": "array", "items": { "type": "string" } },
                         "artifact_hashes": { "type": "array", "items": { "type": "string" } },
@@ -5259,8 +5266,11 @@ impl ToolExecutor {
                         .ok_or_else(|| {
                             "falsification_gate requires `complete_intent` to supply a structured `verdict` (`kind` = recon_mapped | broken | narrowed | opaque | gate_blocked)".to_string()
                         })?;
-                    let resolved_verdict_val =
-                        resolve_verdict_json_artifact_hashes(&cur_state, raw_verdict_val);
+                    let resolved_verdict_val = resolve_verdict_json_with_fallbacks(
+                        &cur_state,
+                        raw_verdict_val,
+                        &resolved_art_hashes,
+                    );
                     let verdict: holmes_kernel::SettlementVerdict =
                         parse_settlement_verdict_value(resolved_verdict_val)?;
 
@@ -6191,6 +6201,9 @@ impl ToolExecutor {
                         _ => None,
                     };
                 let raw_root_cause_key = opt_str(&args, "root_cause_key");
+                let distinct_root_cause_rationale = opt_str(&args, "distinct_root_cause_rationale")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let inferred_granularity =
                     match (explicit_granularity, raw_root_cause_key.as_deref().map(str::trim)) {
                         (Some(g), _) => g,
@@ -6316,8 +6329,23 @@ impl ToolExecutor {
                 } else {
                     None
                 };
-                if let Some(primary) = explicit_rck_primary.or(surface_primary) {
-                    let matched_via_explicit_rck = explicit_rck_primary.is_some();
+                let origin_mechanism_primary =
+                    if explicit_rck_primary.is_none() && surface_primary.is_none() {
+                        find_matching_origin_wide_mechanism_primary(
+                            &cur_state,
+                            &finding,
+                            ctx.active_intent_id.as_deref(),
+                            distinct_root_cause_rationale.as_deref(),
+                        )
+                    } else {
+                        None
+                    };
+                if let Some(primary) = explicit_rck_primary
+                    .or(surface_primary)
+                    .or(origin_mechanism_primary)
+                {
+                    let matched_via_explicit_rck =
+                        explicit_rck_primary.is_some() || origin_mechanism_primary.is_some();
                     if !has_replayable_spec && !matched_via_explicit_rck {
                         let reverify_id = (primary.status == FindingStatus::Candidate)
                             .then(|| primary.id.clone());
@@ -7213,6 +7241,19 @@ fn shares_concept_keyword_group(a: &Finding, b: &Finding) -> bool {
         &["tenant", "租户"],
         &["redirect", "重定向"],
         &["aes", "key", "硬编码", "密钥", "httpencrypt"],
+        &[
+            "jwt",
+            "jws",
+            "hs256",
+            "rs256",
+            "alg:none",
+            "hmac",
+            "empty-secret",
+            "empty secret",
+            "weak-secret",
+            "空密钥",
+            "空字符串",
+        ],
         &["cors", "跨域"],
         &["idor", "越权", "bola", "unauthorized", "未授权"],
         &["xss", "跨站脚本"],
@@ -7220,11 +7261,261 @@ fn shares_concept_keyword_group(a: &Finding, b: &Finding) -> bool {
         &["ssrf", "服务端请求伪造"],
         &["sourcemap", ".js.map", "源码映射"],
         &["swagger", "openapi", "actuator", "graphql"],
+        &[
+            "postgres",
+            "postgresql",
+            "prisma",
+            "typeorm",
+            "stack trace",
+            "堆栈",
+        ],
         &["confluence", "192.168.", "internal", "内网"],
     ];
     CONCEPTS.iter().any(|group| {
         group.iter().any(|kw| hay_a.contains(kw)) && group.iter().any(|kw| hay_b.contains(kw))
     })
+}
+
+fn shares_high_specificity_origin_mechanism(a: &Finding, b: &Finding) -> bool {
+    let hay_a = format!("{} {} {}", a.id, a.title, a.summary).to_ascii_lowercase();
+    let hay_b = format!("{} {} {}", b.id, b.title, b.summary).to_ascii_lowercase();
+    const MECHANISMS: &[&[&str]] = &[
+        &[
+            "jwt",
+            "jws",
+            "hs256",
+            "rs256",
+            "alg:none",
+            "empty-secret",
+            "empty secret",
+            "weak-secret",
+            "空密钥",
+            "空字符串",
+        ],
+        &["cors", "access-control-allow-origin", "跨域"],
+        &["sourcemap", "source map", ".js.map", "源码映射"],
+        &[
+            "postgreserror",
+            "postgresql",
+            "prismaclient",
+            "异常过滤器",
+            "驱动报错",
+            "driver error",
+        ],
+    ];
+    MECHANISMS.iter().any(|group| {
+        group.iter().any(|kw| hay_a.contains(kw)) && group.iter().any(|kw| hay_b.contains(kw))
+    })
+}
+
+fn is_forged_or_bypass_primitive(state: &holmes_kernel::CaseState, prim_id: &str) -> bool {
+    let lc = prim_id.to_ascii_lowercase();
+    if matches!(
+        lc.as_str(),
+        "prim-auth-user_a"
+            | "prim-auth-user_b"
+            | "prim-auth-user_c"
+            | "prim-auth-admin"
+            | "prim-auth-owner"
+    ) {
+        return false;
+    }
+    if lc.contains("forge")
+        || lc.contains("jwt")
+        || lc.contains("jws")
+        || lc.contains("bypass")
+        || lc.contains("empty-secret")
+        || lc.contains("weaksecret")
+    {
+        return true;
+    }
+    state.primitives.get(prim_id).is_some_and(|p| {
+        let s = format!("{} {}", p.kind, p.summary).to_ascii_lowercase();
+        s.contains("forge")
+            || s.contains("empty-secret")
+            || s.contains("empty secret")
+            || s.contains("unsigned")
+            || s.contains("伪造")
+            || s.contains("空密钥")
+    })
+}
+
+fn finding_uses_forged_credential_or_jws(state: &holmes_kernel::CaseState, cand: &Finding) -> bool {
+    let spec_uses_forged = match &cand.verification {
+        VerificationSpec::HttpReplay {
+            url, headers, body, ..
+        } => {
+            url.contains("eyJ")
+                || headers
+                    .values()
+                    .any(|v| v.contains("eyJ") || v.to_ascii_lowercase().contains("forge"))
+                || body.as_deref().is_some_and(|b| b.contains("eyJ"))
+        }
+        VerificationSpec::HttpSequence { steps } => steps.iter().any(|s| {
+            s.auth_profile
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains("forge"))
+                || s.url.contains("eyJ")
+                || s.headers
+                    .values()
+                    .any(|v| v.contains("eyJ") || v.to_ascii_lowercase().contains("forge"))
+                || s.body.as_deref().is_some_and(|b| b.contains("eyJ"))
+        }),
+        _ => false,
+    };
+    if spec_uses_forged {
+        return true;
+    }
+    cand.artifact_hashes.iter().any(|h| {
+        state.resolve_observation_by_artifact(h).is_some_and(|obs| {
+            obs.role.to_ascii_lowercase().contains("forge") || obs.path.contains("eyJ")
+        })
+    })
+}
+
+/// Layer 3 (#108): Cross-granularity & forged-primitive-lineage absorption onto an existing
+/// same-origin primary when a downstream Worker proposes a default `EndpointLogic` (`root_cause_key == None`)
+/// finding that merely demonstrates another blast-radius symptom of the same single-fix root cause.
+///
+/// Enforces 4 strict recall-safety invariants:
+/// 1. Same Web Origin / same-app-family host alias (plus namespace prefix match for `NamespacePolicy`).
+/// 2. Exact `FindingClass` equality (`Injection`, `Ssrf`, `BrokenAccessControl` are NEVER absorbed into `AuthenticationBypass`).
+/// 3. High-specificity origin mechanism match OR direct forged-credential / auth-bypass `Primitive` lineage.
+/// 4. Escape hatch: bypassed whenever the caller provides a distinct `root_cause_key` or `distinct_root_cause_rationale`.
+fn matches_origin_wide_mechanism_consolidation(
+    state: &holmes_kernel::CaseState,
+    primary: &Finding,
+    cand: &Finding,
+    active_intent_id: Option<&str>,
+    distinct_root_cause_rationale: Option<&str>,
+) -> bool {
+    if distinct_root_cause_rationale.is_some_and(|r| !r.trim().is_empty()) {
+        return false;
+    }
+    if primary.id == cand.id
+        || primary.status == FindingStatus::Rejected
+        || primary.appends_to.is_some()
+        || primary.instances.len() >= holmes_kernel::MAX_FINDING_INSTANCES
+    {
+        return false;
+    }
+    if cand.granularity != holmes_kernel::FindingGranularity::EndpointLogic
+        || cand.root_cause_key.is_some()
+    {
+        return false;
+    }
+    // Guard 2: Hard red line — never absorb across distinct vulnerability classes!
+    if primary.class != cand.class {
+        return false;
+    }
+    // Guard 1: Same Web Origin / same-app-family host alias.
+    let (Some(orig_p), Some(orig_c)) = (
+        holmes_kernel::extract_single_finding_origin(primary),
+        holmes_kernel::extract_single_finding_origin(cand),
+    ) else {
+        return false;
+    };
+    if !holmes_kernel::hosts_belong_to_same_app_family(Some(state), &orig_p, &orig_c) {
+        return false;
+    }
+    if primary.granularity == holmes_kernel::FindingGranularity::NamespacePolicy
+        && let Some(ref rck) = primary.root_cause_key
+        && let Some(hash_idx) = rck.find('#')
+        && let Some(ns_after_scheme) = rck[..hash_idx].strip_prefix("ns://")
+        && let Some(slash_idx) = ns_after_scheme.find('/')
+    {
+        let ns_path = &ns_after_scheme[slash_idx..];
+        if ns_path.len() > 1
+            && let Some((_, cand_path)) = extract_specific_finding_endpoint(cand)
+            && cand_path != ns_path
+            && !cand_path.starts_with(&format!("{}/", ns_path.trim_end_matches('/')))
+        {
+            return false;
+        }
+    }
+
+    let primary_is_broad = primary.granularity != holmes_kernel::FindingGranularity::EndpointLogic;
+    // Guard 3(a): High-specificity origin-wide mechanism match against a broad-granularity primary.
+    if primary_is_broad && shares_high_specificity_origin_mechanism(primary, cand) {
+        return true;
+    }
+
+    // Guard 3(b): Forged-credential / auth-bypass primitive lineage (`AuthenticationBypass` only).
+    if primary.class == FindingClass::AuthenticationBypass {
+        let mut prim_forged_ids: BTreeSet<&str> = primary
+            .primitive_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|pid| is_forged_or_bypass_primitive(state, pid))
+            .collect();
+        if primary_is_broad && prim_forged_ids.is_empty() {
+            for (pid, p) in &state.primitives {
+                if !p.invalidated
+                    && is_forged_or_bypass_primitive(state, pid)
+                    && holmes_kernel::normalize_web_origin_url(&p.target)
+                        .is_some_and(|po| po.eq_ignore_ascii_case(&orig_p))
+                    && p.artifact_hashes
+                        .iter()
+                        .any(|h| primary.artifact_hashes.contains(h))
+                {
+                    prim_forged_ids.insert(pid.as_str());
+                }
+            }
+        }
+        if !prim_forged_ids.is_empty() {
+            let cand_cites_forged_prim = cand
+                .primitive_ids
+                .iter()
+                .any(|pid| prim_forged_ids.contains(pid.as_str()));
+            if cand_cites_forged_prim {
+                return true;
+            }
+            let intent_cites_forged_prim = active_intent_id
+                .and_then(|iid| state.intents.get(iid))
+                .is_some_and(|it| {
+                    it.source_primitive_ids
+                        .iter()
+                        .any(|pid| prim_forged_ids.contains(pid.as_str()))
+                });
+            if intent_cites_forged_prim
+                && (finding_uses_forged_credential_or_jws(state, cand)
+                    || shares_high_specificity_origin_mechanism(primary, cand))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_matching_origin_wide_mechanism_primary<'a>(
+    state: &'a holmes_kernel::CaseState,
+    cand: &Finding,
+    active_intent_id: Option<&str>,
+    distinct_root_cause_rationale: Option<&str>,
+) -> Option<&'a Finding> {
+    let mut matches: Vec<&'a Finding> = state
+        .findings
+        .values()
+        .filter(|ex| {
+            matches_origin_wide_mechanism_consolidation(
+                state,
+                ex,
+                cand,
+                active_intent_id,
+                distinct_root_cause_rationale,
+            )
+        })
+        .collect();
+    matches.sort_by(|a, b| {
+        let broad_a = u8::from(a.granularity != holmes_kernel::FindingGranularity::EndpointLogic);
+        let broad_b = u8::from(b.granularity != holmes_kernel::FindingGranularity::EndpointLogic);
+        broad_b
+            .cmp(&broad_a)
+            .then_with(|| finding_primary_rank(b).cmp(&finding_primary_rank(a)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    matches.into_iter().next()
 }
 
 fn shares_vuln_concept(a: &Finding, b: &Finding) -> bool {
@@ -8353,6 +8644,9 @@ fn is_deterministic_duplicate_finding_in_state(
         return true;
     }
     if matches_surface_consolidation(state, primary, cand) {
+        return true;
+    }
+    if matches_origin_wide_mechanism_consolidation(state, primary, cand, None, None) {
         return true;
     }
     let Some(ep_a) = extract_specific_finding_endpoint(primary) else {
@@ -13512,19 +13806,45 @@ fn resolve_single_artifact_hash(state: &holmes_kernel::CaseState, raw: &str) -> 
     stripped
 }
 
+fn normalize_opaque_blocker_spelling(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "auth_401_expired" | "auth401expired" => "auth401_expired".into(),
+        "redirect_3xx_login" | "redirect3xxlogin" => "redirect3xx_login".into(),
+        "soft_404_or_fault" | "soft404orfault" | "soft_404" | "soft404" => {
+            "soft404_or_fault".into()
+        }
+        "waf" | "rate_limit" | "ratelimit" | "waf_block" => "waf_or_rate_limit".into(),
+        "csrf" | "signature" => "csrf_or_signature".into(),
+        "timeout" | "transport_error" => "transport_timeout".into(),
+        _ => norm,
+    }
+}
+
 fn resolve_verdict_json_artifact_hashes(state: &holmes_kernel::CaseState, mut val: Value) -> Value {
     if let Some(obj) = val.as_object_mut() {
-        for arr_key in ["guard_evidence_hashes", "raw_hashes"] {
-            if let Some(arr) = obj.get_mut(arr_key).and_then(Value::as_array_mut) {
-                for item in arr.iter_mut() {
-                    if let Some(s) = item.as_str() {
-                        *item = Value::String(resolve_single_artifact_hash(state, s));
+        if let Some(kind_slot) = obj.get_mut("kind")
+            && let Some(ks) = kind_slot.as_str()
+        {
+            *kind_slot = Value::String(ks.trim().to_ascii_lowercase().replace('-', "_"));
+        }
+        if let Some(blocker_slot) = obj.get_mut("blocker")
+            && let Some(bs) = blocker_slot.as_str()
+        {
+            *blocker_slot = Value::String(normalize_opaque_blocker_spelling(bs));
+        }
+        let keys: Vec<String> = obj.keys().cloned().collect();
+        for key in keys {
+            if key.ends_with("_hashes") {
+                if let Some(arr) = obj.get_mut(&key).and_then(Value::as_array_mut) {
+                    for item in arr.iter_mut() {
+                        if let Some(s) = item.as_str() {
+                            *item = Value::String(resolve_single_artifact_hash(state, s));
+                        }
                     }
                 }
-            }
-        }
-        for single_key in ["owner_control_artifact_hash", "readback_artifact_hash"] {
-            if let Some(slot) = obj.get_mut(single_key)
+            } else if key.ends_with("_hash")
+                && let Some(slot) = obj.get_mut(&key)
                 && let Some(s) = slot.as_str()
             {
                 let trimmed = s.trim();
@@ -13534,6 +13854,96 @@ fn resolve_verdict_json_artifact_hashes(state: &holmes_kernel::CaseState, mut va
                     *slot = Value::String(resolve_single_artifact_hash(state, trimmed));
                 }
             }
+        }
+    }
+    val
+}
+
+fn resolve_verdict_json_with_fallbacks(
+    state: &holmes_kernel::CaseState,
+    raw_val: Value,
+    top_level_resolved_hashes: &BTreeSet<String>,
+) -> Value {
+    let mut val = resolve_verdict_json_artifact_hashes(state, raw_val);
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    if kind == "broken" {
+        // Redirect any Curator-merged secondary finding IDs (`status == Rejected` with `merged_into`)
+        // to their live active primary so concurrent E4 curation never breaks Worker settlement (#108).
+        let mut canonical_fids = Vec::new();
+        if let Some(farr) = obj.get("finding_ids").and_then(Value::as_array) {
+            for item in farr {
+                if let Some(fid) = item.as_str() {
+                    let mut cur = fid;
+                    let mut resolved = fid.to_string();
+                    for _ in 0..4 {
+                        let Some(f) = state.findings.get(cur) else {
+                            break;
+                        };
+                        if f.status != FindingStatus::Rejected {
+                            resolved = f.id.clone();
+                            break;
+                        }
+                        let Some(next_id) =
+                            f.signoff.as_ref().and_then(|s| s.merged_into.as_deref())
+                        else {
+                            break;
+                        };
+                        cur = next_id;
+                    }
+                    if !canonical_fids.contains(&resolved) {
+                        canonical_fids.push(resolved);
+                    }
+                }
+            }
+        }
+        if !canonical_fids.is_empty() {
+            obj.insert("finding_ids".into(), json!(canonical_fids));
+        }
+
+        let needs_ev_fallback = obj
+            .get("evidence_hashes")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if needs_ev_fallback {
+            let mut fallback: Vec<String> = top_level_resolved_hashes.iter().cloned().collect();
+            if fallback.is_empty() {
+                for fid in &canonical_fids {
+                    if let Some(f) = state.findings.get(fid) {
+                        for h in &f.artifact_hashes {
+                            if fallback.len() < 32 && !fallback.contains(h) {
+                                fallback.push(h.clone());
+                            }
+                        }
+                        for inst in &f.instances {
+                            for h in &inst.artifact_hashes {
+                                if fallback.len() < 32 && !fallback.contains(h) {
+                                    fallback.push(h.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !fallback.is_empty() {
+                obj.insert("evidence_hashes".into(), json!(fallback));
+            }
+        }
+    } else if kind == "recon_mapped" {
+        let needs_surf_fallback = obj
+            .get("surface_artifact_hashes")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if needs_surf_fallback && !top_level_resolved_hashes.is_empty() {
+            let surf: Vec<String> = top_level_resolved_hashes.iter().cloned().collect();
+            obj.insert("surface_artifact_hashes".into(), json!(surf));
         }
     }
     val

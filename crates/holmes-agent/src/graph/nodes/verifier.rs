@@ -32,14 +32,48 @@ pub async fn execute_verifier_node(
         return;
     }
     let verifier_id = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
-    if let Some((fid, iid)) = target_key.split_once('#') {
+    let verified_fid = if let Some((fid, iid)) = target_key.split_once('#') {
         let _ = broker
             .run_background_instance_verification(&verifier_id, verifier_model, fid, iid)
             .await;
+        fid
     } else {
         let _ = broker
             .run_background_verification(&verifier_id, verifier_model, &target_key)
             .await;
+        target_key.as_str()
+    };
+    let to_promote: Vec<holmes_kernel::Primitive> = broker
+        .store()
+        .read_arc()
+        .ok()
+        .and_then(|st| {
+            let f = st.findings.get(verified_fid)?;
+            if !matches!(
+                f.status,
+                holmes_kernel::FindingStatus::Verified | holmes_kernel::FindingStatus::Signed
+            ) {
+                return None;
+            }
+            Some(
+                f.primitive_ids
+                    .iter()
+                    .filter_map(|pid| st.primitives.get(pid))
+                    .filter(|p| !p.invalidated && !p.verified)
+                    .map(|p| {
+                        let mut upgraded = p.clone();
+                        upgraded.verified = true;
+                        upgraded
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    for prim in to_promote {
+        let _ =
+            broker
+                .store()
+                .record_primitive(holmes_kernel::ActorRole::Verifier, &verifier_id, prim);
     }
 }
 

@@ -23338,3 +23338,829 @@ async fn issue_107_directed_mode_skips_blind_seed_and_enforces_e8_falsification_
     assert!(audit.is_coverage_satisfied, "audit={audit:?}");
     assert_eq!(audit.phase, CaseExecutionPhase::Completed);
 }
+
+#[tokio::test]
+async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanism_dedup_matrix() {
+    use crate::engine::AblationSwitches;
+    use holmes_kernel::{CaseOperationalState, FindingGranularity, MissionMode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let has_forged_jwt = req_str.contains("Bearer eyJhbGciOiJIUzI1NiJ9");
+                let (status_line, body) = if first_line.starts_with("GET /v1/users/me ") {
+                    if has_forged_jwt {
+                        (
+                            "200 OK",
+                            r#"{"id":"victim-u1","email":"ceo@victim.corp","orgId":"org-victim-99"}"#,
+                        )
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"missing token"}"#)
+                    }
+                } else if first_line.starts_with("GET /v1/projects ") {
+                    if has_forged_jwt {
+                        (
+                            "200 OK",
+                            r#"[{"id":"proj-99","privateApiKey":"sk_live_victim_998877"}]"#,
+                        )
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"missing token"}"#)
+                    }
+                } else if first_line.starts_with("GET /v1/admin/report") {
+                    (
+                        "200 OK",
+                        r#"{"db_error":"PostgreSQL syntax error near 'UNION SELECT version()'"}"#,
+                    )
+                } else if first_line.starts_with("PATCH /v1/projects/proj-99 ") {
+                    if req_str.contains("X-Role: user_a") {
+                        ("200 OK", r#"{"id":"proj-99","name":"tampered_by_user_a"}"#)
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#)
+                    }
+                } else if first_line.starts_with("POST /auth/reset-otp ") {
+                    if req_str.contains("000000") {
+                        ("200 OK", r#"{"reset_ok":true,"session":"otp_bypass_tok"}"#)
+                    } else {
+                        ("403 Forbidden", r#"{"error":"invalid otp"}"#)
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // --- Part A: Positive Test 1 — Worker hits turn budget AFTER proposing a Verified finding
+    //     WITHOUT calling `complete_intent` -> auto-synthesizes `Broken` (`Completed`), upgrades
+    //     `prim-jwt-forge-empty-secret` to `verified = true`, and NEVER leaves a false `Exhausted`! ---
+    struct AutoSettleWorkerProvider {
+        origin: String,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for AutoSettleWorkerProvider {
+        fn provider_name(&self) -> &str {
+            "issue-108-autosettle-mock"
+        }
+
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            if req
+                .system
+                .starts_with("You are Holmes v4.5 FalsificationCritic")
+            {
+                return Ok(LlmResponse {
+                    text: r#"{"rejections":[]}"#.into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if req
+                .system
+                .starts_with("You are Holmes v4 Lead Investigator")
+            {
+                let dispatched = req.messages.iter().any(|m| {
+                    matches!(
+                        m,
+                        LlmMessage::ToolResult {
+                            name,
+                            is_error: false,
+                            ..
+                        } if name == "upsert_intent"
+                    )
+                });
+                if dispatched {
+                    return Ok(LlmResponse {
+                        text: "Dispatched JWT audit intent.".into(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "lead-108".into(),
+                        name: "upsert_intent".into(),
+                        arguments: json!({
+                            "id": "int-jwt-hs256-weaksecret-forge",
+                            "title": "Audit HS256 JWT signing secret",
+                            "description": format!("[Single Mandate] Test empty-secret JWT forgery on {}/v1/users/me", self.origin),
+                            "kind": "deep_dive",
+                            "target": self.origin,
+                            "priority": 410,
+                            "status": "open"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+
+            // Worker deliberately never calls `complete_intent` before turn cap!
+            let mut last_http_hash: Option<String> = None;
+            let mut recorded_prim = false;
+            let mut proposed_finding = false;
+            for m in &req.messages {
+                if let LlmMessage::ToolResult {
+                    name,
+                    content,
+                    is_error: false,
+                    ..
+                } = m
+                {
+                    if name == "http_request"
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(content)
+                        && let Some(h) = v.get("artifact_hash").and_then(|x| x.as_str())
+                    {
+                        last_http_hash = Some(h.to_string());
+                    } else if name == "record_primitive" {
+                        recorded_prim = true;
+                    } else if name == "propose_finding" {
+                        proposed_finding = true;
+                    }
+                }
+            }
+
+            if last_http_hash.is_none() {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "w-http-108".into(),
+                        name: "http_request".into(),
+                        arguments: json!({
+                            "method": "GET",
+                            "url": format!("{}/v1/users/me", self.origin),
+                            "headers": {
+                                "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ2aWN0aW0tdTEifQ.sig"
+                            }
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            let art_h = last_http_hash.unwrap();
+            let short_h = &art_h[..12];
+            if !recorded_prim {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "w-prim-108".into(),
+                        name: "record_primitive".into(),
+                        arguments: json!({
+                            "id": "prim-jwt-forge-empty-secret",
+                            "kind": "auth_session",
+                            "target": self.origin,
+                            "summary": "Offline HS256 empty-secret JWT forgery mints arbitrary user/org claims",
+                            "artifact_hashes": [short_h],
+                            "verified": false
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            if !proposed_finding {
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "w-prop-108".into(),
+                        name: "propose_finding".into(),
+                        arguments: json!({
+                            "id": "finding-jwt-empty-secret-forge",
+                            "title": "Empty-secret HS256 JWT forgery enables arbitrary authentication bypass",
+                            "class": "authentication_bypass",
+                            "severity_candidate": "critical",
+                            "granularity": "origin_config",
+                            "root_cause_key": format!("origin://{}#jwt-empty-secret", self.origin),
+                            "target": format!("{}/v1/users/me", self.origin),
+                            "summary": "Backend verifies HS256 JWTs with an empty string secret",
+                            "impact": "Unauthenticated takeover of any user and org",
+                            "primitive_ids": ["prim-jwt-forge-empty-secret"],
+                            "artifact_hashes": [short_h],
+                            "verification": {
+                                "kind": "http_replay",
+                                "method": "GET",
+                                "url": format!("{}/v1/users/me", self.origin),
+                                "headers": {
+                                    "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ2aWN0aW0tdTEifQ.sig"
+                                },
+                                "expect_status": 200,
+                                "expect_body_contains": "ceo@victim.corp",
+                                "negative_control_headers": { "Authorization": "" },
+                                "negative_control_must_not_contain": "ceo@victim.corp"
+                            }
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+
+            // Return plain text with NO `complete_intent` call!
+            Ok(LlmResponse {
+                text: "Confirmed empty-secret HS256 JWT forgery on /v1/users/me.".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(tmp.path().join("case-108"));
+    let mut pol = BoundaryPolicy::authorized_assessment_default();
+    pol.ignore_risk_approvals = true;
+    store
+        .open_case(
+            "case-108",
+            "Issue #108 5-case falsifiable verification matrix",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            pol,
+        )
+        .unwrap();
+
+    let prov: Arc<dyn LlmProvider> = Arc::new(AutoSettleWorkerProvider {
+        origin: origin.clone(),
+    });
+    let mut cfg = MissionConfig::with_single_provider(prov, "m-108");
+    cfg.mission_mode = Some(MissionMode::Directed);
+    cfg.max_worker_turns_per_intent = 4;
+    cfg.auto_verify_findings = true;
+    cfg.ablation = AblationSwitches::all_on();
+    cfg.ablation.auto_curator = false;
+    cfg.ablation.blind_truth_gate = false;
+
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+    handle
+        .send_chat(format!("Audit HS256 JWT secret on {origin}/v1/users/me"))
+        .await
+        .unwrap();
+
+    let mut auto_settled = false;
+    for _ in 0..80 {
+        let st = store.read_arc().unwrap();
+        if st
+            .intents
+            .get("int-jwt-hs256-weaksecret-forge")
+            .is_some_and(|i| i.status == IntentStatus::Completed)
+            && st
+                .findings
+                .get("finding-jwt-empty-secret-forge")
+                .is_some_and(|f| f.status == FindingStatus::Verified)
+            && st
+                .primitives
+                .get("prim-jwt-forge-empty-secret")
+                .is_some_and(|p| p.verified)
+        {
+            auto_settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+
+    let st1 = store.read_arc().unwrap();
+    assert!(
+        auto_settled,
+        "Worker that produced a Verified finding without calling complete_intent MUST auto-settle as Completed (never Exhausted): intent={:?}",
+        st1.intents.get("int-jwt-hs256-weaksecret-forge")
+    );
+    assert!(
+        matches!(
+            st1.intents["int-jwt-hs256-weaksecret-forge"].settlement_verdict,
+            Some(holmes_kernel::SettlementVerdict::Broken { .. })
+        ),
+        "Auto-settled intent must carry kernel-validated Broken verdict"
+    );
+    assert!(
+        st1.primitives["prim-jwt-forge-empty-secret"].verified,
+        "Linked primitive must auto-upgrade to verified=true once its finding is Verified"
+    );
+    let wb = st1.war_board_summary();
+    assert!(
+        wb.contains("OriginConfig")
+            && wb.contains("jwt-empty-secret")
+            && wb.contains("prim-jwt-forge-empty-secret"),
+        "Layer 2 War-Board must project granularity, root_cause_key, and primitive_ids: {wb}"
+    );
+
+    // --- Part B: Direct `complete_intent` short-hash expansion (`evidence_hashes`, `surface_artifact_hashes`,
+    //     `canary_artifact_hash`), missing inner `evidence_hashes` fallback, `soft_404_or_fault` &
+    //     `auth_401_expired` aliases, AND Curator `merged_into` Broken verdict race tolerance! ---
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new())
+        .with_ablation(AblationSwitches::all_on());
+    let first_art = st1.findings["finding-jwt-empty-secret-forge"]
+        .artifact_hashes
+        .iter()
+        .next()
+        .unwrap()
+        .clone();
+    let short12 = &first_art[..12];
+
+    for (iid, ikind, verdict_payload) in [
+        (
+            "int-short-recon",
+            IntentKind::Explore,
+            json!({
+                "kind": "recon_mapped",
+                "summary": "Mapped endpoints with 12-hex hash",
+                "surface_artifact_hashes": [short12]
+            }),
+        ),
+        (
+            "int-opaque-soft404",
+            IntentKind::DeepDive,
+            json!({
+                "kind": "opaque",
+                "blocker": "soft_404_or_fault",
+                "raw_hashes": [short12],
+                "pivot_plan": "Switch to API port"
+            }),
+        ),
+        (
+            "int-opaque-auth401",
+            IntentKind::DeepDive,
+            json!({
+                "kind": "opaque",
+                "blocker": "auth_401_expired",
+                "raw_hashes": [short12],
+                "pivot_plan": "Refresh session"
+            }),
+        ),
+        (
+            "int-broken-short",
+            IntentKind::DeepDive,
+            json!({
+                "kind": "broken",
+                "finding_ids": ["finding-jwt-empty-secret-forge"],
+                "evidence_hashes": [short12]
+            }),
+        ),
+        (
+            "int-broken-omitted-hashes",
+            IntentKind::DeepDive,
+            json!({
+                "kind": "broken",
+                "finding_ids": ["finding-jwt-empty-secret-forge"]
+            }),
+        ),
+    ] {
+        store
+            .upsert_intent(
+                ActorRole::Strategist,
+                "strategist-1",
+                Intent {
+                    id: iid.into(),
+                    title: iid.into(),
+                    description: "Test verdict ergonomics".into(),
+                    kind: ikind,
+                    target: Some(origin.clone()),
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+        let rev_c = store.read_arc().unwrap().revision;
+        store.claim_intent(rev_c, iid, "w-erg", 60_000).unwrap();
+        let wctx = ToolContext {
+            actor: ActorRole::Worker,
+            actor_id: "w-erg".into(),
+            active_intent_id: Some(iid.into()),
+        };
+        let res = exec
+            .execute(
+                &wctx,
+                "complete_intent",
+                json!({ "verdict": verdict_payload }),
+            )
+            .await;
+        assert!(
+            !res.is_error,
+            "complete_intent `{iid}` must succeed without format rejection: {}",
+            res.content
+        );
+    }
+
+    // Curator `merged_into` race: create a duplicate finding, merge it via Curator (`status == Rejected`,
+    // `merged_into = Some("finding-jwt-empty-secret-forge")`), then settle Worker's `Broken` verdict citing the merged ID!
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "w-race",
+            holmes_kernel::Finding {
+                id: "finding-reset-dup-race".into(),
+                title: "Reset token uses same empty HS256 secret".into(),
+                class: FindingClass::AuthenticationBypass,
+                severity_candidate: SeverityCandidate::Critical,
+                cwe: None,
+                target: format!("{origin}/auth/reset"),
+                summary: "Same empty secret".into(),
+                impact: "ATO".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [first_art.clone()].into(),
+                verification: VerificationSpec::CommandPoC {
+                    command: "echo jwt".into(),
+                    args: Vec::new(),
+                    cwd: None,
+                    expect_exit_code: Some(0),
+                    expect_stdout_contains: Some("jwt".into()),
+                    expect_stderr_contains: None,
+                    script_artifact_hash: None,
+                    timeout_secs: 10,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "w-race".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: Vec::new(),
+                base_severity_candidate: None,
+            },
+        )
+        .unwrap();
+    let rev_pre_merge = store.read_arc().unwrap().revision;
+    store
+        .curate_finding_cas(
+            rev_pre_merge,
+            ActorRole::Curator,
+            "curator-1",
+            holmes_kernel::FindingCurationPatch {
+                finding_id: "finding-reset-dup-race".into(),
+                merged_into: Some("finding-jwt-empty-secret-forge".into()),
+                archive_reason: Some("Consolidated into empty-secret JWT primary".into()),
+                ..holmes_kernel::FindingCurationPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().findings["finding-reset-dup-race"].status,
+        FindingStatus::Rejected
+    );
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-race-merged".into(),
+                title: "Reset token audit".into(),
+                description: "Test merged_into race".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.clone()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let rev_race_claim = store.read_arc().unwrap().revision;
+    store
+        .claim_intent(rev_race_claim, "int-race-merged", "w-race", 60_000)
+        .unwrap();
+    let res_race = exec
+        .execute(
+            &ToolContext {
+                actor: ActorRole::Worker,
+                actor_id: "w-race".into(),
+                active_intent_id: Some("int-race-merged".into()),
+            },
+            "complete_intent",
+            json!({
+                "verdict": {
+                    "kind": "broken",
+                    "finding_ids": ["finding-reset-dup-race"]
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !res_race.is_error,
+        "Broken verdict citing a Curator-consolidated secondary finding must succeed: {}",
+        res_race.content
+    );
+
+    // --- Part C: Positive Test 2 (`blackbox-web-target-v45` Replay Deduplication) ---
+    // Downstream `Chain` intent carrying `prim-jwt-forge-empty-secret` proposes `finding-jwt-forge-xtenant-read`
+    // on `GET /v1/projects` WITHOUT `granularity` or `root_cause_key` -> MUST consolidate as a child
+    // `FindingInstance` on `finding-jwt-empty-secret-forge` (preserving its own VerificationSpec)!
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-jwt-forge-xtenant-read".into(),
+                title: "Chain forged JWT onto /v1/projects".into(),
+                description: "Chain test".into(),
+                kind: IntentKind::Chain,
+                target: Some(origin.clone()),
+                source_primitive_ids: ["prim-jwt-forge-empty-secret".to_string()].into(),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let w_chain = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "w-chain".into(),
+        active_intent_id: Some("int-jwt-forge-xtenant-read".into()),
+    };
+    let proj_http = exec
+        .execute(
+            &w_chain,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/v1/projects"),
+                "headers": {
+                    "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJvcmdJZCI6Im9yZy12aWN0aW0tOTkifQ.sig"
+                }
+            }),
+        )
+        .await;
+    let proj_art =
+        serde_json::from_str::<serde_json::Value>(&proj_http.content).unwrap()["artifact_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    let prop_dup_jwt = exec
+        .execute(
+            &w_chain,
+            "propose_finding",
+            json!({
+                "id": "finding-jwt-forge-xtenant-read",
+                "title": "Unauthenticated attacker mints forged session token to read /v1/projects privateApiKey",
+                "class": "authentication_bypass",
+                "severity_candidate": "critical",
+                "target": format!("{origin}/v1/projects"),
+                "summary": "Forged token reads victim org projects and privateApiKey",
+                "impact": "Cross-tenant API key compromise",
+                "artifact_hashes": [proj_art],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/v1/projects"),
+                    "headers": {
+                        "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJvcmdJZCI6Im9yZy12aWN0aW0tOTkifQ.sig"
+                    },
+                    "expect_status": 200,
+                    "expect_body_contains": "sk_live_victim_998877",
+                    "negative_control_headers": { "Authorization": "" },
+                    "negative_control_must_not_contain": "sk_live_victim_998877"
+                }
+            }),
+        )
+        .await;
+    assert!(!prop_dup_jwt.is_error, "{}", prop_dup_jwt.content);
+    let dup_json: serde_json::Value = serde_json::from_str(&prop_dup_jwt.content).unwrap();
+    assert_eq!(
+        dup_json["finding_id"], "finding-jwt-empty-secret-forge",
+        "Must absorb into primary JWT finding: {dup_json}"
+    );
+    assert_eq!(dup_json["consolidated"], true);
+    {
+        let st_after_dup = store.read_arc().unwrap();
+        assert!(
+            !st_after_dup
+                .findings
+                .contains_key("finding-jwt-forge-xtenant-read"),
+            "Must NOT create a second top-level Critical JWT finding!"
+        );
+        let prim = &st_after_dup.findings["finding-jwt-empty-secret-forge"];
+        assert!(
+            prim.instances
+                .iter()
+                .any(|inst| inst.location.contains("/v1/projects") && inst.verification.is_some()),
+            "Absorbed instance must retain its standalone VerificationSpec for reversibility"
+        );
+    }
+
+    // --- Part D: Negative Anti-Swallow Test 1 — Forged JWT -> Post-Auth Admin SQLi (`Injection`)
+    //     MUST remain an independent 2nd Finding! ---
+    let sqli_http = exec
+        .execute(
+            &w_chain,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/v1/admin/report?sort=1'"),
+                "headers": {
+                    "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.sig"
+                }
+            }),
+        )
+        .await;
+    let sqli_art =
+        serde_json::from_str::<serde_json::Value>(&sqli_http.content).unwrap()["artifact_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let prop_sqli = exec
+        .execute(
+            &w_chain,
+            "propose_finding",
+            json!({
+                "id": "finding-admin-report-sqli",
+                "title": "SQL injection in /v1/admin/report sort parameter",
+                "class": "injection",
+                "severity_candidate": "high",
+                "target": format!("{origin}/v1/admin/report"),
+                "summary": "Unparameterized ORDER BY allows SQL injection behind admin route",
+                "impact": "Arbitrary database read",
+                "artifact_hashes": [sqli_art],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/v1/admin/report?sort=1'"),
+                    "headers": {
+                        "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.sig"
+                    },
+                    "expect_status": 200,
+                    "expect_body_contains": "PostgreSQL syntax error"
+                }
+            }),
+        )
+        .await;
+    assert!(!prop_sqli.is_error, "{}", prop_sqli.content);
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .findings
+            .contains_key("finding-admin-report-sqli"),
+        "Post-auth SQLi (`Injection`) reached via forged JWT MUST remain an independent top-level Finding!"
+    );
+
+    // --- Part E: Negative Anti-Swallow Test 2 — Real dual-account BOLA (`BrokenAccessControl`)
+    //     MUST remain an independent Finding alongside empty-secret JWT! ---
+    let bola_http = exec
+        .execute(
+            &ToolContext {
+                actor: ActorRole::Worker,
+                actor_id: "w-bola".into(),
+                active_intent_id: None,
+            },
+            "http_request",
+            json!({
+                "method": "PATCH",
+                "url": format!("{origin}/v1/projects/proj-99"),
+                "headers": { "X-Role": "user_a", "Content-Type": "application/json" },
+                "body": r#"{"name":"tampered_by_user_a"}"#
+            }),
+        )
+        .await;
+    let bola_art =
+        serde_json::from_str::<serde_json::Value>(&bola_http.content).unwrap()["artifact_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let prop_bola = exec
+        .execute(
+            &ToolContext {
+                actor: ActorRole::Worker,
+                actor_id: "w-bola".into(),
+                active_intent_id: None,
+            },
+            "propose_finding",
+            json!({
+                "id": "finding-projects-patch-bola",
+                "title": "Cross-tenant BOLA on PATCH /v1/projects/{id}",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": format!("{origin}/v1/projects/proj-99"),
+                "summary": "Real authenticated user_a renames user_b's project",
+                "impact": "Cross-tenant integrity tampering",
+                "artifact_hashes": [bola_art],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "PATCH",
+                    "url": format!("{origin}/v1/projects/proj-99"),
+                    "headers": { "X-Role": "user_a", "Content-Type": "application/json" },
+                    "body": r#"{"name":"tampered_by_user_a"}"#,
+                    "expect_status": 200,
+                    "expect_body_contains": "tampered_by_user_a",
+                    "object_id_location": "path:-1",
+                    "sentinel_object_id": "proj-00",
+                    "negative_control_headers": { "X-Role": "anon", "Content-Type": "application/json" },
+                    "negative_control_must_not_contain": "tampered_by_user_a"
+                }
+            }),
+        )
+        .await;
+    assert!(!prop_bola.is_error, "{}", prop_bola.content);
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .findings
+            .contains_key("finding-projects-patch-bola"),
+        "Real dual-account BOLA (`BrokenAccessControl`) MUST remain an independent top-level Finding!"
+    );
+
+    // --- Part F: Negative Anti-Swallow Test 3 — Second distinct `AuthenticationBypass` mechanism
+    //     on the SAME origin (universal OTP `000000` backdoor, even when Worker omits `root_cause_key`!)
+    //     MUST remain an independent Finding AND trigger E4 UrgentMicroCurator collision review once! ---
+    let otp_http = exec
+        .execute(
+            &w_chain,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/auth/reset-otp"),
+                "headers": { "Content-Type": "application/json" },
+                "body": r#"{"email":"ceo@victim.corp","otp":"000000"}"#
+            }),
+        )
+        .await;
+    let otp_art =
+        serde_json::from_str::<serde_json::Value>(&otp_http.content).unwrap()["artifact_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let prop_otp = exec
+        .execute(
+            &w_chain,
+            "propose_finding",
+            json!({
+                "id": "finding-reset-static-otp-bypass",
+                "title": "Hardcoded universal 000000 OTP bypasses /auth/reset-otp",
+                "class": "authentication_bypass",
+                "severity_candidate": "critical",
+                "target": format!("{origin}/auth/reset-otp"),
+                "summary": "Password reset OTP verifier accepts static debug code 000000",
+                "impact": "Independent account takeover even after rotating JWT_SECRET",
+                "artifact_hashes": [otp_art],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "POST",
+                    "url": format!("{origin}/auth/reset-otp"),
+                    "headers": { "Content-Type": "application/json" },
+                    "body": r#"{"email":"ceo@victim.corp","otp":"000000"}"#,
+                    "expect_status": 200,
+                    "expect_body_contains": "otp_bypass_tok",
+                    "negative_control_body": r#"{"email":"ceo@victim.corp","otp":"999999"}"#,
+                    "negative_control_must_not_contain": "otp_bypass_tok"
+                }
+            }),
+        )
+        .await;
+    assert!(!prop_otp.is_error, "{}", prop_otp.content);
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .findings
+            .contains_key("finding-reset-static-otp-bypass"),
+        "Distinct non-JWT AuthenticationBypass (static OTP 000000) MUST NOT be false-swallowed into JWT primary!"
+    );
+
+    // Verify Layer 4: E4 UrgentMicroCurator fires on the cross-granularity same-Origin AuthenticationBypass
+    // pair (including BOTH the Verified `OriginConfig` primary AND the new finding in `target_ids`),
+    // and deduplicates cleanly once recorded in `last_urgent_origin_sets`!
+    let mut st_e4 = (*store.read_arc().unwrap()).clone();
+    st_e4.operational_state = CaseOperationalState::Active;
+    let mut cur_e4 = crate::graph::GraphCursors::default();
+    let inflight_idle = crate::graph::TopologyInflight::default();
+    let plan =
+        crate::graph::evaluate_e4_urgent_micro_curator(&st_e4, true, &inflight_idle, &cur_e4)
+            .expect("E4 must fire on cross-granularity same-origin AuthenticationBypass pair");
+    assert!(plan.target_ids.contains("finding-jwt-empty-secret-forge"));
+    assert!(plan.target_ids.contains("finding-reset-static-otp-bypass"));
+    for (k, v) in plan.triggered_origins {
+        cur_e4.last_urgent_origin_sets.insert(k, v);
+    }
+    assert!(
+        crate::graph::evaluate_e4_urgent_micro_curator(&st_e4, true, &inflight_idle, &cur_e4)
+            .is_none(),
+        "last_urgent_origin_sets must suppress repeated E4 invocations after Curator review"
+    );
+}
