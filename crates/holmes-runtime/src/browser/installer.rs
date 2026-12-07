@@ -988,7 +988,7 @@ pub fn extract_zip_safely(zip_path: &Path, dest_root: &Path) -> Result<()> {
             }
             #[cfg(not(unix))]
             {
-                let _ = json!(link_target.to_string_lossy());
+                let _ = &link_target;
             }
         } else {
             if let Some(parent) = out_path.parent() {
