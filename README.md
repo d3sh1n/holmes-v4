@@ -1,15 +1,15 @@
 # Holmes v4 — AI-Native 安全研究与资产评估平台
 
-Holmes v4 是一个面向授权 SRC 评估、企业安全测试、白盒代码审计与靶场评测的单二进制安全研究工作台（Rust 四层内核 + 内嵌 React 19 / TypeScript Web 控制台 + 内置隔离 Chromium / `chrome-hook` 动态逆向引擎）。
+Holmes v4（当前内核演进基线 `v4.5`）是一个面向授权 SRC 评估、企业安全测试、白盒代码审计与靶场评测的单二进制安全研究工作台（Rust 四层确定性内核 + 事件驱动 `GraphReactor` 多智能体引擎 + 内嵌 React 19 / TypeScript Web 控制台 + 内置 Zero-Keyring 原生 Rust CDP 隔离浏览器逆向引擎）。
 
 ## 工程文档体系导航
 
 | 文档 | 内容定位 |
 | :--- | :--- |
-| **[项目设想与产品蓝图](docs/PROJECT_VISION.md)** | 行业痛点、对标吸收（ARTEX × CyberStrikeAI × Holmes 双门禁内核）、五大架构公理、核心场景与 Phase 4 可证伪演进标尺 |
-| **[系统架构与核心内核设计](docs/ARCHITECTURE_DESIGN.md)** | 四层 Crate 边界、追加写哈希链账本与增量重放缓存、反应式 `Primitive ⇄ Gap` 攻击图、端点覆盖账本、Risk Gate #1 与 Truth Gate #2 设计 |
-| **[多智能体、浏览器与控制台详细设计](docs/AGENT_AND_BROWSER_DESIGN.md)** | 五角色权限矩阵、八道防跑偏治理门禁、驻留型分支 Worker、VIP 并发信号量与 `Curator` 分批编审、内置 `chrome-hook` JS 加解密逆向、协议战法手册与前端深链路由 |
-| **[工程协作规范与演进工作台账](docs/COLLABORATION_PLAN.md)** | 完成定义（DoD）、研发脱敏与单测铁律、`cargo test --workspace` 全量回归验收矩阵、历史里程碑日志与 Phase 4 待办演进池 |
+| **[项目设想与产品蓝图](docs/PROJECT_VISION.md)** | 行业痛点、对标吸收（ARTEX × CyberStrikeAI × Holmes 三门禁内核）、五大架构公理、三层受控自演进（RSI）与 `enterprise-v2` 可证伪消融标尺 |
+| **[系统架构与核心内核设计](docs/ARCHITECTURE_DESIGN.md)** | 四层 Crate 边界、追加写哈希链账本与尾重放缓存、`GraphReactor`（`E0`–`E8`）反应式拓扑、`EstateGraphStore` 跨案资产图谱、Risk Gate #1、双层混合 Truth Gate #2 与负向证伪 Truth Gate #3 |
+| **[多智能体、浏览器与控制台详细设计](docs/AGENT_AND_BROWSER_DESIGN.md)** | 六类执行主体权限矩阵、`TurnRunner` 两阶段结算与零变异 KV 缓存前缀、ADK 上下文折叠与数据面聚光灯隔离、三维指挥舱（`MissionMode` + 热插拔情报）、原生 Rust CDP 浏览器逆向引擎 |
+| **[工程协作规范与演进工作台账](docs/COLLABORATION_PLAN.md)** | 完成定义（DoD）、研发脱敏与单测铁律、全工作区 `198` 项回归测试与 `13/13` 标尺自检矩阵、`#1`–`#107` 演进里程碑日志 |
 
 ---
 
@@ -18,27 +18,25 @@ Holmes v4 是一个面向授权 SRC 评估、企业安全测试、白盒代码�
 ### 1. 编译项目
 
 ```bash
-# 1. 构建前端静态资源（内嵌至 Rust 二进制）
+# 1. 构建前端静态资源（编译期由 rust-embed 内嵌至单一二进制）
 cd web && npm install && npm run build && cd ..
 
 # 2. 编译单文件可执行程序
-cargo build --release --bin holmes
+cargo build --release -p holmes-server --bin holmes
 ```
-
-（开发调试也可直接使用 `./target/debug/holmes`。）
 
 ### 2. 启动本地控制台服务
 
 ```bash
 HOLMES_OPERATOR_TOKEN="your-custom-operator-token-2026" \
-  ./target/debug/holmes serve --root ~/holmes-data --port 18090
+  ./target/release/holmes serve --root ~/holmes-data --port 18090
 ```
 
-- **默认绑定地址**：仅回环地址 `127.0.0.1:<PORT>`（内置 Host DNS-Rebinding 防护与全路由 Bearer Token 鉴权，支持 `--host "[::1]:18090"` IPv6 回环绑定）。
+- **默认绑定地址**：仅回环地址 `127.0.0.1:<PORT>`（内置端口绑定 `Host` 防 DNS-Rebinding 守卫与全路由常量时间 Bearer Token 鉴权，支持 `--host "[::1]"` IPv6 回环或显式 `--host 0.0.0.0` 局域网受控监听）。
 - **操作员 Token（Operator Token）规则**：
-  - 可通过 `--token <TOKEN>` 或环境变量 `HOLMES_OPERATOR_TOKEN` 指定（两者均强制要求长度至少 `16` 个字符，外部传入时不在终端回显明文）；
-  - 若未指定，启动时会自动生成一次性高强度随机 Token 并打印在终端日志 `Operator Token: ...` 行。
-- 首次在浏览器打开 `http://127.0.0.1:18090/` 时，在登录弹窗粘贴 **Operator Token** 即可进入控制台。
+  - 可通过 `--token <TOKEN>` 或环境变量 `HOLMES_OPERATOR_TOKEN` 指定（强制要求长度至少 `16` 个字符，外部传入时不在终端回显明文）；
+  - 若未指定，启动时会自动生成一次性高熵随机 Token 并打印在终端日志 `Operator Token: ...` 行。
+- 首次在浏览器打开 `http://127.0.0.1:18090/` 时，在认证弹窗粘贴 **Operator Token** 即可进入控制台。
 
 ---
 
@@ -46,49 +44,55 @@ HOLMES_OPERATOR_TOKEN="your-custom-operator-token-2026" \
 
 ### 第一步：配置模型 Provider（系统设置）
 1. 点击左侧导航栏 **「系统设置 (Settings)」**。
-2. 添加至少一个大模型服务商（支持 `OpenAI Compatible`、`Anthropic`、`Google Gemini`）：
-   - **主模型 (`default_model`)**：用于 `Lead`（主协调研究脑）、`Strategist`（全局参谋）以及 `T2` 升阶深水区任务（兼容 `gpt-5` / `o3` / `claude` / `gemini-2.5-pro` / `deepseek` / `glm` 等）；
-   - **快模型 (`fast_model`，可选)**：用于 `T1` 广度工蜂（`Explore`），留空则自动复用主模型；
+2. 添加至少一个大模型服务商（原生支持 `OpenAI Compatible` / `OpenCode` 多路由网关、`Anthropic Messages`、`Google Gemini`）：
+   - **主模型 (`default_model`)**：用于 `Lead`（主协调研究脑）、`Strategist`（全局参谋）、`FalsificationCritic`（结案反证审计）、`BlindJudge`（去叙事盲审）以及 `T2` 升阶深水区任务；
+   - **快模型 (`fast_model`，可选)**：用于 `T1` 广度工蜂（`Explore`）与 `Curator` 繁忙降级兜底，留空则自动复用主模型；
+   - 内置多协议零变异静态前缀与缓存断点（Anthropic `ephemeral` / OpenAI & GLM `prompt_cache_key` / OpenCode 会话亲和头），长程任务稳态 KV 缓存命中率可达 `85%+`；
    - 点击 **「测试连接」** 确认返回成功后保存。
-3. 如需接入外部 MCP 工具（如资产情报、反编译或专用扫描器），可在下方 **MCP Servers** 面板配置命令与参数。
+3. 如需接入外部扩展 MCP 工具，可在下方 **MCP Servers** 面板按需挂载。
 
 ### 第二步：创建资产项目（AssetProgram）与专项 Case
 Holmes v4 采用 **「顶层资产项目 (`AssetProgram`) → 下挂多个专项任务 (`Case`)」** 两级架构：
-1. 在首页仪表盘点击 **「+ 新建资产 / Case」**（或进入已有资产如 `🏢 acme-corp` 点击派生新 Case）。
-2. 支持多种授权范围（Scope）类型：
-   - **企业 / 品牌名 (`organization`)**：用于被动 OSINT 收集根域名与子资产；
-   - **通配域名 (`domain_wildcard`)**：如 `*.example.com`（支持填写排除子域）；
+1. 在首页仪表盘点击 **「+ 新建资产 / Case」**（或进入已有资产项目派生新 Case）。
+2. 支持八类授权范围（Scope）：
+   - **企业 / 品牌名 (`organization`)**：仅限白名单被动 OSINT 情报源测绘根域名与归属资产；
+   - **通配域名 (`domain_wildcard`)**：如 `*.example.com`（支持 `exclude_hosts` 黑名单过滤）；
    - **Web 站点 (`web_origin`)**：如 `https://portal.example.com`；
-   - **主机端口 / 网段 (`host_port` / `cidr`)**；
-   - **本地源码仓库 / 二进制文件 (`repo_path` / `binary_file`)**：挂载只读白盒审计目标。
-3. 同一资产项目下的所有子 Case **自动实时共享**：
-   - 已发现并晋升的授权 Scope；
-   - 共享多角色凭证库（`auth_profiles.json`）与侦察情报（`RECON_STATE.md`）；
-   - 已验证业务模型（`ProductModel`）、原子能力原语（`Primitive`）与死胡同指纹（`DeadEnd`）。
+   - **主机端口 / 网段 (`host_port` / `cidr`)**：支持 IP 段与多 CIDR 最小集合自动展开；
+   - **本地源码仓库 / 二进制文件 / 容器靶场 (`repo_path` / `binary_file` / `container_lab`)**。
+3. 同一资产项目下的所有子 Case **自动跨案共享**：
+   - 已发现并经操作员晋升的授权 Scope；
+   - 多角色受控凭证保险箱（`auth_profiles.json`）与结构化侦察板（`RECON_STATE.md`）；
+   - 冷热双层跨案资产图谱 **`EstateGraphStore`**（`SQLite` 持久化 + 内存 `petgraph` $k$-hop 邻域与最短路径检索）。
 
-### 第三步：启动自动化协同测试
-进入目标 `Case` 工作台顶部控制栏：
-- 勾选运行开关（默认全开）：
-  - **Swarm（并发工蜂池）**：自动按反应式攻击图优先级（Best-First Search）并发领取任务；
-  - **Strategist（异步参谋脑）**：在取得新原语或前沿队列阻塞时自动唤醒，归并冗余任务并编排组合链路；
-  - **Proxy（沙箱透明代理）**：自动记录沙箱内工具 HTTP 报文并校验 Scope 边界。
-- 点击 **「启动任务 (Start Mission)」** 即可开始运行，也可随时在左侧对话栏发送指令或开启 **Steering（中途纠偏）** 实时调整方向。
+### 第三步：三维指挥舱（3D Mission Control Pod）编排与热切换
+进入目标 `Case` 工作台顶部三维指挥舱控制栏，按实战阶段选择编排拓扑、并发度与运行期能力（所有偏好自动持久化至 `BoundaryPolicy`）：
+
+1. **三态编排模式分段器（`MissionMode`）**：
+   - **全自动深潜 (`Autonomous`)**：自动播下 `Phase 1` 快速侦察种子（`int-seed-recon-*`），在 `500ms` 合并窗口后唤醒异步 `Strategist` 按五级战术相位（`Phase 1 侦察与凭证解锁 → Phase 2 核心业务与高危面 → Phase 3 低噪配置卫生`）并发调度 Worker 池，并在队列排空时执行 `E8` 完测门禁与 `FalsificationCritic` 反证终审；
+   - **定向攻坚 (`Directed`)**：物理关闭整站自动盲扫种子与 `Strategist` 自主扩面（空闲启动消耗 `0` Token），仅针对操作员对话指令或 `MissionGoal` 点名的接口/模块派出并发 Worker 集火攻坚，同时保留 `E8` 与 `FalsificationCritic` 负向结案反证门禁；
+   - **单兵交互 (`Solo`)**：物理关闭后台 Worker 池与 `Strategist`（空闲启动消耗 `0` Token），由挂载完整探测与浏览器工具集的 `Lead` 按对话指令逐轮联调验证。
+2. **并发倍率与一键热切重拉**：
+   - 在 `全自动深潜` 与 `定向攻坚` 下可选 **`1x / 2x / 4x / 8x`** Worker 并发度；
+   - 运行中修改模式、并发倍率或模型 Provider 时，控制栏自动浮现 **`[ ↻ 热切应用 ]`** 按钮，一键平滑重拉引擎切换至新档位。
+3. **运行期实时热插拔开关（无需重启任务）**：
+   - **漏洞情报 (`Web Intel`)**：运行中随时开关公开 CVE / GHSA / 框架特性检索（配置联网搜索 Provider 时显示 `Live`，否则自动启用内置免 Key 的 `OSV` / GitHub Advisories / NVD 结构化通道）；底层通过 `TurnHooks::refresh_tools` 仅在状态翻转轮次按需刷新工具列表，稳态轮次保持零缓存退化；
+   - **免审批 (`Auto-Approve`)**：实时切换授权范围内高风险动作的自动放行策略；
+   - **代理状态胶囊 (`Proxy`)**：展示当前上游抓包代理（如 Burp `http://127.0.0.1:8080`），点击直达策略页修改并即时热生效。
 
 ### 第四步：多角色凭证协同与越权对比（IDOR / BOLA）
-1. 当目标核心 API 位于统一登录 / SSO / 验证码之后时，任务会自动转为 `Parked`（搁置态），`Lead` 会自动唤醒并在左侧对话框汇总已提取的前端接口清单，提示补充测试凭证。
-2. 切换到 **「轨迹与凭证 (Trace & Vault)」**（或在顶层资产页 **「共享凭证与笔记」**），添加角色（如 `user_a`、`user_b` 的 `Cookie` 或 `Authorization` Header）并保存。
-3. 保存瞬间，内核会自动写入 `auth_session` 原语，**0ms 自动桥接鉴权缺口并唤醒所有挂起的任务**，调用 `auth_diff_probe` 执行跨角色访问控制差分验证（若运行中 Cookie 过期返回 `401`/登录跳转，系统会自动发出过期提醒）。
+1. 当目标核心 API 受限于统一登录 / SSO / MFA 时，Worker 以结构化 `GateBlocked` 裁决将意图转入 `Parked` 并登记 `auth_session` 缺口（`Gap`），`Lead` 自动唤醒汇报已发现的接口契约并提示补充测试账号。
+2. 在 **「轨迹与凭证 (Trace & Vault)」**（或由内置隔离浏览器登录自动同步、或由站点开放注册自主落盘）写入 `user_a`、`user_b` 等角色会话。
+3. 会话落盘同一毫秒内，内核自动登记 `auth_session` 原语，**0ms 桥接鉴权缺口并唤醒挂起任务**，结合 `auth_diff_probe` 与 `HttpSequence` 执行多角色读写越权交叉验证。
 
-### 第五步：风险门控审批（Policy & Approvals）
-- 平台新建 Case 默认放行授权范围内的常规读取、`POST/PUT/PATCH` 接口探测与凭证重放，严格拦截越界流量（`OutOfScopeEgress`）与破坏性操作（`DestructiveOp`），并对 `DELETE` 请求及高风险动作要求人工确认。
-- 当触发待审批动作时，工作台顶部会直接弹出黄色快捷审批条，支持 **「批准本次」**、**「整站放行同类（如 `POST https://host/*`）」** 或 **「拒绝」**。
-- 对历史旧 Case，可在 **「策略与审批」** 页点击 **「⚡ 实战顺畅预设 (放行 POST/凭证)」** 填充策略草稿，再点击 **「保存策略」** 提交生效；已放行的模式规则也支持随时在列表点击 `✕` 撤销。
+### 第五步：风险门控与操作员硬禁令（Risk Gate #1）
+- 全出站通道（原生 HTTP、批量探测、`Verifier` 重放、内置 CDP 浏览器导航/重放、沙箱 `EgressProxy` 与命令行预检）统一执行 Scope 校验、DNS 防重绑/防私网逃逸、真实手机号防轰炸护栏与 `ActionClass` 分级审批。
+- 操作员在对话中下达的明确路径禁令（如“不要测 `/sso/sendSms`”）或在「禁令」面板添加的规则会下沉为内核 `BoundaryPolicy.deny_rules`，经百分号解码与路径规约后约束包括 `Verifier` 在内的全部执行主体，并即时中止在途违禁任务。
 
-### 第六步：独立验证、签字沉淀与报告导出
-1. 所有候选发现必须附带不可篡改 BLAKE3 证据哈希与确定性复现契约（`http_replay`、`command_poc`、`browser_check`、`static_code_proof`、`crash_trace`），由独立验证器（`Verifier`）自动复现并拦截前端 SPA 伪 200 误报。
-2. 点击 **「✨ AI 编审归纳与润色」**（或由对话流指示 `Lead` 调度 `Curator`），系统将通过独立 VIP 优先通道自动完成毫秒级同源重复归并、候选复现规约修补与 SRC 交付标准中文润色，并在面板顶部实时展示批次进度。
-3. 在 **「漏洞与 PoC (Findings)」** 页（或跨案 **「漏洞库」** 深链详情页）对已验证问题点击人工签字确认（`Sign`）后，系统会自动对目标域名与内联敏感凭据脱敏，沉淀为同 `AssetProgram` 作用域的 `EpisodicCard` 存入 **「记忆宫殿 (Mind Palace)」** 供后续关联评估检索复用。
-4. 支持一键导出 **单 Case 报告（MD / JSON / SARIF）** 及顶层资产页 **「📄 导出资产汇总报告」**；默认自动过滤已驳回（`Rejected`）条目并对 `Cookie` / `Authorization` / Bearer / JWT 等敏感凭据脱敏（如需在授权交付件中保留原始凭据，可显式开启 **「含原始凭证 (Include Secrets)」**）。
+### 第六步：三重真实性门禁、AI 编审与诚实结案交付
+1. **正向验证门禁（Truth Gate #2 · Tier 1 确定性重放 + Tier 2 去叙事盲审）**：候选漏洞必须绑定真实线缆 BLAKE3 产物与可重放 `VerificationSpec`（含 `HttpReplay`、`HttpSequence` 多步状态差分、`CommandPoC`、`BrowserCheck`、`StaticCodeProof`、`CrashTrace`），经干净上下文 `Verifier` 独立重放与 `BlindJudge`（物理剥离主观标题与文字描述，仅看脱敏身份锚点与线缆报文）双重核验后方可晋升 `Verified`。
+2. **负向结案证伪门禁（Truth Gate #3 · 五态 `SettlementVerdict` + `E8 FalsificationCritic`）**：禁止口头空手结案；标记接口安全的 `Narrowed` 裁决必须提交同路径 `2xx` 正向基线/Owner 对照哈希与真实业务层拦截证据（拒绝把外层 `401/302`/WAF/伪 200 包装成业务已鉴权），并在 `E8` 完测阶段接受独立 `FalsificationCritic` 抽检与反证重测（`int-critic-*`）；若仍存在外部阻塞或未消解风险格，诚实收敛为 `NeedsOperatorReview`（阶段性收敛），绝不虚报“全站完测”。
+3. **VIP 编审与报告导出**：点击 **「✨ AI 编审归纳与润色」** 通过独立 VIP 通道完成毫秒级同根因预归并（遵循“一处修复准则”合并全域 `origin_config` 问题）、复现规约自动修补与中文 SRC 报告精修；支持一键导出默认脱敏的 **MD / JSON / SARIF 2.1.0** 单案及资产级汇总报告，签字（`Sign`）漏洞自动脱敏沉淀入 **`Mind Palace`**。
 
 ---
 
@@ -98,7 +102,7 @@ Holmes v4 采用 **「顶层资产项目 (`AssetProgram`) → 下挂多个专项
 # 查看 CLI 帮助
 holmes --help
 
-# 启动 Web 控制台（自动加载内置隔离 Chromium 与 chrome-hook 引擎）
+# 启动 Web 控制台（自动加载内置 Zero-Keyring 原生 Rust CDP 隔离浏览器运行时）
 holmes serve --root <DATA_DIR> --port 18090 --token <TOKEN>
 
 # 预打包独立隔离的 Holmes Chromium 浏览器运行时（可选）
@@ -112,31 +116,31 @@ holmes status <CASE_DIR>
 holmes trace <CASE_DIR>
 holmes report <CASE_DIR> md
 
-# 运行可证伪企业靶场标尺自检（零 Token）与脚本化消融核验
+# 运行 enterprise-v2 可证伪企业靶场标尺自检（零 Token，13/13 断言）与四臂脚本化消融核验
 holmes eval-ablation --self-check
 holmes eval-ablation --scripted --runs 2 --out /tmp/holmes-eval-scripted
 ```
 
 ---
 
-## 四、核心内置探测、逆向与编审工具速览
+## 四、核心内置探测、逆向与认知工具速览
 
 | 工具名 | 作用说明 |
 | :--- | :--- |
-| `web_surface_probe` | 一键探测首页与随机 Canary 路径建立 SPA 伪 200 基准，识别 WAF/组件栈，检测 `.js.map` 泄露并从前端 JS 包批量提取隐藏 API 路由与签名头 |
-| `read_endpoint_coverage` | 读取按 `origin + 路径模板 → 方法 → 向量 → 角色` 折叠的结构化端点覆盖账本，直接筛出“已知但从未请求”和“仅单身份测过”的越权待办端点 |
-| `http_batch` | 原生受控并发批量探测（单批 ≤ 64 条、并发 ≤ 8），逐条经过禁令/Scope/风险门禁并写入端点账本，命中 WAF / 429 自动停发 |
-| `http_request` | 受 Scope 与速率策略保护的 HTTP 客户端，支持 `auth_profile` 自动注入凭证库角色、`session_slot` 自动维持多步 Cookie Jar、WAF 与伪 200 提示 |
-| `auth_diff_probe` | 一键横评 `none`（未登录）与多个 `auth_profiles.json` 角色的响应差异，辅助定位水平/垂直越权（IDOR/BOLA） |
-| `web_search` | 检索公开漏洞与技术情报（CVE / GHSA / 厂商通告 / 文档）：配置了搜索 Provider 时走 xAI / OpenAI Responses 服务端搜索（无真实搜索回执即报错），否则直查 OSV / GitHub Advisories / NVD；入参严禁携带目标域名 / IP / 组织名 / 凭据（命中即拒绝并记账），需操作员在策略面板显式开启 |
-| `web_fetch` | 把公开技术页面（通告、厂商公告、文档）读取为 Markdown：强制直连并钉死已校验的公网 IP（不经上游代理），默认主机白名单，仅跟随同主机重定向，跨主机重定向返回并按预检授予一跳许可 |
-| `save_auth_profile` | 受控凭证保险箱写入接口，强制以标准 JSON 数组无损合并多角色会话并自动登记 `auth_session` 原语唤醒挂起任务 |
-| `mcp__chrome-hook__*` | 内置隔离 Chromium 动态分析套件（13 项工具），自动预载 `crypto_log.js` / `xhr_log.js` / `fetch_log.js` 捕获前端加解密密钥与明文参数，登录态自动同步入库 |
-| `crystallize_tool` | 将针对特定目标定制的并发枚举器、加签器或协议测试脚本注册沉淀至 `workspace/tools/` 并支持同轮立即执行 |
-| `oob_probe` | 支持拉起本地/局域网/容器带外回调监听（`start_local` / `poll_local`）或轮询外部 OOB 平台（`poll_external`），自动落盘回调证据 |
-| `shell_exec` / `fs_*` | 在隔离工作区沙箱内运行自定义脚本、读取挂载源码仓库或按行查看 `artifact:<hash>` 原始产物 |
-| `propose_finding` | 提交绑定原始证据哈希与复现规范的候选漏洞（拦截负向非漏洞项），自动触发独立验证器复现 |
-| `dispatch_curator` / `curate_findings` | 唤醒首席漏洞编审官（`ActorRole::Curator`）执行全盘同源合并、复现规约修补与中文 SRC 报告精修 |
+| `web_surface_probe` | 探测首页与随机 Canary 建立 SPA 伪 200 基线，两跳解析 Next.js / Webpack / Vite 动态 Chunk 与内联 SourceMap，自动拼接 API 前缀与具名动词调用契约并写入方法级覆盖账本 |
+| `read_endpoint_coverage` | 读取按 `origin + 路径模板 → 方法 → 向量 → 角色` 折叠的方法级端点覆盖账本，直接筛出未探测写动词（`unprobed_methods`）与仅单身份测过的越权待办面 |
+| `record_risk_coverage` | 维护 `{surface_key}#{risk_area}` 二维实证风险覆盖矩阵（`reported / no_issue_observed / ruled_out / not_applicable / needs_follow_up`），驱动 `E8` 完测审计 |
+| `search_traffic` | 对本案已捕获线缆报文与操作员导入的 HAR/Burp 流量按路径模板、方法、状态码、请求头、参数名或响应体关键词执行毫秒级结构化检索 |
+| `http_batch` | 原生受控并发批量探测（单批 $\le 64$ 条、并发 $\le 8$），逐条经过禁令/Scope/风险门禁并写入线缆端点账本，命中 WAF / 429 自动熔断停发 |
+| `http_request` | 受 Scope 与速率策略保护的 HTTP 客户端，记录请求头键名与 JSON 体顶层键名（`req_header_names` / `req_body_keys`）及业务信封拒绝信号，支持 `auth_profile` 与 `session_slot` |
+| `auth_diff_probe` | 一键横评 `none`（匿名）与多个 `auth_profiles.json` 角色的响应状态、长度与结构差异，定位水平/垂直越权（IDOR / BOLA） |
+| `browser_*` | 原生 Rust Zero-Keyring CDP 隔离浏览器套件（`browser_launch`、`browser_snapshot_actions`、`browser_action`、`browser_eval`、`browser_network_dump`、`browser_replay`、`browser_request_dual` 等，向下兼容 `mcp__chrome-hook__*`），自动预载主世界 `crypto_log.js` / `xhr_log.js` / `fetch_log.js` 并将有效登录态同步入凭证保险箱 |
+| `web_search` / `web_fetch` | 受数据驱动出站防泄密守卫与宿主机执行门禁保护的公开漏洞/技术情报检索与公网 IP 钉扎网页抓取（支持服务端实时搜索与免 Key OSV/GHSA/NVD 结构化查询） |
+| `query_estate_graph` | 检索同 `AssetProgram` 跨案资产关系图谱（`EstateGraphStore`），支持全文检索、$k$-hop 邻域展开与两节点最短攻击路径查询 |
+| `crystallize_tool` / `run_global_operator` | 在案件工作区现场合成专用探测/加签脚本（配合 `holmes_http` 回执入账），或调用经 AST/正则安全审计与人工晋升的平台级只读全局算子 |
+| `complete_intent` | 强制以五态结构化裁决（`recon_mapped / broken / narrowed / opaque / gate_blocked`）结案意图，执行 Truth Gate #3 线缆证据与正负对照校验 |
+| `propose_finding` | 提交绑定实测证据哈希与可重放规约（含 `HttpSequence` 多步序列）的候选漏洞，自动触发 `E3` 独立验证器与 `BlindJudge` 复核 |
+| `dispatch_curator` / `curate_findings` | 唤醒首席漏洞编审官（`ActorRole::Curator`）在独立 VIP 通道执行全盘同根因合并、复现规约修补与中文 SRC 报告精修 |
 
 ---
 

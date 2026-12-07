@@ -1,6 +1,6 @@
 # Holmes v4 系统架构与核心内核设计文档（System & Kernel Architecture Design）
 
-> 文档版本：v4.0
+> 文档版本：v4.5（2026-12-07：同步 `GraphReactor` `E0`–`E8` 事件驱动拓扑、冷热 `EstateGraphStore`、`PlatformEvolutionStore`、双层混合 Truth Gate #2、负向证伪 Truth Gate #3 与三维指挥舱 `MissionMode`）
 > 适用范围：`crates/holmes-kernel` · `crates/holmes-runtime` · `crates/holmes-agent` · `crates/holmes-server`
 > 关联文档：[项目设想与产品蓝图](PROJECT_VISION.md) · [多智能体与浏览器详细设计](AGENT_AND_BROWSER_DESIGN.md) · [工程协作与演进台账](COLLABORATION_PLAN.md)
 
@@ -8,231 +8,238 @@
 
 ## 1. 总体分层架构
 
-Holmes v4 采用严格的**四层 Rust Crate 单向依赖架构**，前端单页应用（`web/dist`）与浏览器 Hook 运行时（`embedded/chrome_hook`）均在编译期静态嵌入最终单一可执行文件 `holmes` 中，无需额外部署 PostgreSQL、Redis 或外部脚本目录。
+Holmes v4 采用严格的**四层 Rust Crate 单向依赖架构**，前端单页应用（`web/dist`）、主世界 JS Hook 脚本与内置预置工具均在编译期静态嵌入单一可执行文件 `holmes` 中，开箱即用，无需外部数据库服务。
 
 ```mermaid
 flowchart TB
     subgraph UI["前端交互层 (web/ · React 19 + TypeScript + Vite)"]
-        SPA["单页安全研究控制台 (AssetProgram ⇄ CaseWorkbench · SSE 实时流)"]
+        SPA["安全研究控制台 (3D Mission Control Pod · AssetProgram ⇄ CaseWorkbench · SSE 实时流)"]
     end
 
     subgraph Server["服务与报告层 (crates/holmes-server)"]
-        Auth["Loopback 绑定 + Host 防 DNS 重绑 + Bearer 鉴权 (auth.rs)"]
-        Routes["REST 控制面 + SSE 事件广播 + 任务生命周期管理 (routes.rs)"]
-        Report["SRC 内联报文 Markdown / JSON / SARIF 2.1.0 导出器 (report.rs)"]
+        Auth["Loopback/受控绑定 + Host 防 DNS 重绑 + 常量时间 Bearer 鉴权 (auth.rs)"]
+        Routes["REST 控制面 + ActiveMissionProfile 遥测 + SSE 广播 (routes.rs)"]
+        Report["统一内核脱敏 Markdown / JSON / SARIF 2.1.0 报告引擎 (report.rs)"]
     end
 
-    subgraph Agent["多智能体认知与编排层 (crates/holmes-agent)"]
-        Engine["五角色双频编排引擎: Lead / Strategist / Worker / Verifier / Curator (engine.rs)"]
-        Tools["角色分权工具执行器 + 战法手册 + 结构化治理门禁 (tools.rs)"]
-        Prov["多协议原生 LLM 客户端 + task_local VIP 双信号量通道 (provider.rs)"]
-        MCP["JSON-RPC 2.0 MCP 客户端注册表 + 内置 chrome-hook 桥接 (mcp.rs)"]
+    subgraph Agent["反应式图编排与认知层 (crates/holmes-agent)"]
+        Reactor["事件驱动 GraphReactor: E0..E8 拓扑调度 (graph/reactor.rs & triggers.rs)"]
+        Runner["统一两阶段 TurnRunner + 零变异 KV 缓存前缀 + 聚光灯防注入 (loop_engine/)"]
+        Tools["六主体分权工具执行器 + Truth Gate #3 裁决校验 + 战法挂载 (tools.rs)"]
+        Prov["多协议流式 LLM 客户端 (OpenAI/OpenCode/Anthropic/Gemini) + VIP 双信号量 (provider.rs)"]
+        Intel["受控在线漏洞情报适配器 (Responses API + OSV/GHSA/NVD · web_intel.rs)"]
     end
 
     subgraph Runtime["受控执行与门禁层 (crates/holmes-runtime)"]
-        Broker["统一运行时代理 + Scope/Risk Gate #1 + 独立验证执行器 (broker.rs)"]
-        Sandbox["工作区路径监禁沙箱 + 进程组超时回收 (sandbox.rs)"]
-        Proxy["案件级透明 HTTP/HTTPS CONNECT 出站审计代理 (proxy.rs)"]
-        Browser["隔离 Chromium 打包管理与内置 chrome-hook 释放器 (browser_bundle.rs)"]
+        Broker["RuntimeBroker: Risk Gate #1 + 防泄密守卫 + Tier 1/Tier 2 验证器 (broker.rs)"]
+        Sandbox["工作区路径监禁沙箱 + 外部受控凭证库同步 + 脚本回执采集 (sandbox.rs / vault.rs)"]
+        Proxy["案件级透明 HTTP/HTTPS CONNECT 出站审计代理 + TLS 首字节防走私 (proxy.rs)"]
+        CDP["Zero-Keyring 原生 Rust CDP 隔离浏览器管理器 + 主世界 JS Hook (browser_cdp.rs)"]
     end
 
     subgraph Kernel["确定性事实与图内核层 (crates/holmes-kernel)"]
-        Store["排他锁追加写哈希链账本 + 内存增量重放缓存 (store.rs / cache.rs)"]
-        State["CaseState 状态机 + 反应式 Primitive ⇄ Gap 攻击图 (state.rs / model.rs)"]
-        Prog["AssetProgram 顶层资产跨案共享存储 (program.rs)"]
-        Palace["MindPalace 跨项目脱敏机制卡片库 (mind_palace.rs)"]
+        Store["排他锁追加写 BLAKE3 哈希链账本 + 增量尾重放缓存 (store.rs / cache.rs)"]
+        State["CaseState + TacticalPhase 五级调度 + O(1) 报文索引 + 统一脱敏器 (state.rs / redact.rs)"]
+        Estate["EstateGraphStore: SQLite 冷存储 + petgraph 热图谱 (estate.rs)"]
+        Evo["PlatformEvolutionStore: 哈希链审计全局算子 / 战法 / 调优仓 (evolution.rs)"]
+        Prog["AssetProgram 顶层资产共享与 MindPalace 经验卡片库 (program.rs / mind_palace.rs)"]
     end
 
     SPA <-->|"HTTP REST + Fetch SSE (Bearer Header)"| Auth
     Auth --> Routes
     Routes --> Report
-    Routes --> Engine
+    Routes --> Reactor
     Routes --> Broker
-    Engine --> Tools
-    Engine --> Prov
-    Tools --> MCP
+    Reactor --> Runner
+    Runner --> Tools
+    Runner --> Prov
+    Tools --> Intel
     Tools --> Broker
-    MCP --> Browser
     Broker --> Sandbox
     Broker --> Proxy
+    Broker --> CDP
     Broker --> Store
+    Broker --> Estate
+    Broker --> Evo
     Store --> State
     Routes --> Prog
-    Routes --> Palace
 ```
 
 ### 各 Crate 边界契约
 | Crate | 核心职责 | 严禁越界红线 |
 | :--- | :--- | :--- |
-| **`holmes-kernel`** | 定义领域模型、哈希链事件 `Event`、确定性状态折叠 `CaseState::apply`、反应式 DAG 就绪判定、`ScopedContextLens` 投影、`AssetProgram` 与 `MindPalace` 存储 | **纯同步确定性内核**：零网络 I/O、零子进程调用、零大模型依赖；相同 `events.jsonl` 在任何机器重放必须得到逐字节一致的 `CaseState` |
-| **`holmes-runtime`** | 强制执行 Scope 边界校验、DNS 解析防内网穿透/防重绑、`ApprovalHub` 人工审批阻塞唤醒、沙箱命令/文件隔离、HTTP 报文捕获、OOB 监听及 `VerificationSpec` 确定性重放 | 不包含任何提示词或 LLM 推理逻辑；任何未通过 `BoundaryPolicy` 的请求必须默认拒绝（Fail-Closed） |
-| **`holmes-agent`** | 原生对接 OpenAI-Compatible / Anthropic / Gemini 流式接口，驱动 `Lead`、`Strategist`、`Worker`、`Curator` 循环，管理角色工具集与结构化治理门禁 | 所有对目标或文件系统的副作用操作**必须**经由 `RuntimeBroker` 与 `CaseStore`，严禁绕过 Broker 直接用 `reqwest` 或 `std::process::Command` 访问目标 |
-| **`holmes-server`** | 提供本地 `127.0.0.1` HTTP API、SSE 实时推送、多 `LiveCase` 任务句柄托管、报告渲染与静态资源托管 | 仅做协议适配与视图投影，不自行篡改调查事实 |
+| **`holmes-kernel`** | 定义领域模型、哈希链事件 `Event`、确定性状态折叠 `CaseState::apply`、`TacticalPhase` 五级调度、`SettlementVerdict` 六项负向证伪校验、$O(1)$ 线缆索引、统一脱敏器、`EstateGraphStore`、`PlatformEvolutionStore`、`AssetProgram` 与 `MindPalace` | **零网络与零子进程确定性内核**：禁止任何网络请求、外部命令执行或大模型调用；相同 `events.jsonl` 在任意机器重放必须得到逐字节一致的 `CaseState` |
+| **`holmes-runtime`** | 强制执行 Scope 与禁令校验、DNS 防内网穿透/防重绑、出站情报防泄密守卫、`ApprovalHub` 实时审批、沙箱隔离、原生 HTTP / `http_batch` / HAR 导入流量检索、原生 Rust CDP 浏览器控制及 Tier 1 `VerificationSpec` 重放 | 不含任何业务提示词或规划推理逻辑；任何未通过 `BoundaryPolicy` 门禁的请求默认拒绝（Fail-Closed） |
+| **`holmes-agent`** | 驱动 `GraphReactor`（`E0`–`E8`）与两阶段 `TurnRunner`，调度 `Lead`、`Strategist`、`Worker`、`Verifier/BlindJudge`、`Curator` 与 `FalsificationCritic`，维护静态 KV Cache 前缀与工具权限边界 | 一切目标网络交互与文件系统落盘**必须**经由 `RuntimeBroker` 与 `CaseStore`，严禁绕过 Broker 直接发包或起子进程 |
+| **`holmes-server`** | 提供受控 HTTP API、SSE 实时流、`ActiveMissionProfile` 运行态托管、策略热更新与多格式脱敏报告导出 | 仅做协议适配、生命周期托管与只读视图投影，不绕过账本直接篡改案件事实 |
 
 ---
 
-## 2. 事件溯源账本与存储模型（`holmes-kernel`）
+## 2. 事件溯源账本、跨案图谱与平台存储模型（`holmes-kernel`）
 
 ### 2.1 磁盘目录布局
-平台根目录（`--root <DATA_DIR>`，默认权限 `0700`）采用“目录即注册表”的自描述结构：
+平台根目录（`--root <DATA_DIR>`，默认权限 `0700`）采用自描述分层结构：
 
 ```text
 <DATA_DIR>/
 ├── platform/
-│   ├── providers.json                 # 模型服务商配置（0600，API Key 前端展示自动掩码）
+│   ├── providers.json                 # 模型服务商配置（0600，API Key 前端自动掩码）
 │   ├── mcp.json                       # 外部扩展 MCP 服务配置
-│   ├── programs/<program_id>/         # 顶层资产项目（共享 Scope / auth_profiles.json / RECON_STATE.md / 认知图）
-│   └── mind-palace/                   # 跨项目经验卡片库（含 TTL、ACL 与撤销状态）
+│   ├── programs/<program_id>/         # 顶层资产项目（共享 Scope / auth_profiles.json / RECON_STATE.md）
+│   ├── estate/estate.sqlite           # 跨案资产关系图谱冷存储（可由各 Case 账本 100% 重建）
+│   ├── evolution/                     # 平台三层受控自演进仓（audit.jsonl 哈希链 + 全局只读算子 + 战法 + 调优参数）
+│   └── mind-palace/                   # 跨项目脱敏机制卡片库（含同资产 ACL、TTL 与撤销状态）
 ├── runtime/
-│   ├── browsers/chromium-bundled/     # 独立隔离的 Holmes Chromium 浏览器包
-│   └── chrome-hook/                   # 自动释放并做完整性校验的内置 chrome-hook 引擎
+│   └── browsers/chromium-bundled/     # Zero-Keyring 物理隔离的 Holmes Chromium 浏览器运行时
 └── case-<id>/
     ├── .lock                          # 跨线程/跨调用 flock 排他/共享锁文件
     ├── events.jsonl                   # 唯一事实权威：BLAKE3 前后哈希链接的追加写事件流
-    ├── artifacts/<2-char>/<blake3>    # 不可变内容寻址证据池（HTTP 原始请求响应、Shell 输出、DOM 快照）
-    ├── logs/trace.jsonl               # 运行诊断遥测（每轮 LLM Token/延迟/折叠状态与工具耗时，非事实权威）
+    ├── leases.json                    # 旁路原子持久化的 Worker 租约续期时间戳（零账本噪音防双抢锁）
+    ├── artifacts/<2-char>/<blake3>    # 不可变内容寻址证据池（HTTP 原始报文、Shell 输出、谱系胶囊、情报快照）
+    ├── logs/
+    │   ├── trace.jsonl                # 原子追加的运行遥测（LLM 缓存命中/延迟、工具耗时、GraphReactor 边触发轨迹）
+    │   └── graph_cursors.json         # GraphReactor 持久化水位线游标（重启不重跑已完成编审或战略轮次）
     └── workspace/                     # 案件沙箱工作区
-        ├── RECON_STATE.md             # 跨角色共享结构化侦察结论板
-        ├── auth_profiles.json         # 受控多角色测试凭证保险箱（强制标准 JSON 数组 Schema）
-        ├── tools/                     # 预置辅助脚本（holmes_auto_enum.py / js_search.py / hooks/*）与结晶工具
-        └── intents/<intent_id>/       # 每个 Worker 任务的独立私有临时目录（杜绝写 /tmp 冲突）
+        ├── RECON_STATE.md             # 跨角色共享结构化侦察结论板（三路无损合并）
+        ├── auth_profiles.json         # 受控多角色凭证保险箱（Origin 钉扎 + 标准 JSON 数组原子合并）
+        ├── tools/                     # 内置辅助库（holmes_http.py / hooks/*）与案件现场结晶工具
+        └── intents/<intent_id>/       # 每个 Worker 意图的独立私有目录与超长交接简报（brief.md）
 ```
 
-### 2.2 哈希链防篡改与增量尾重放（Tail Replay Cache）
+### 2.2 哈希链防篡改、增量尾重放与 $O(1)$ 内存索引
 每一条写入 `events.jsonl` 的记录均为 `LedgerEntry`：
 $$\text{hash}_n = \text{BLAKE3}\bigl(\text{revision}_n \parallel \text{timestamp\_ms}_n \parallel \text{prev\_hash}_{n-1} \parallel \text{actor} \parallel \text{actor\_id} \parallel \text{canonical\_json}(\text{event})\bigr)$$
 
-- **防篡改校验**：读取时逐行核验 `revision` 连续性、`prev_hash == last_hash` 与条目自身 `hash`；任何中间篡改或损坏立即触发 Fail-Closed 告警并隔离在 `corrupt_cases` 列表中；
-- **亚毫秒级增量缓存（`cache.rs`）**：内存维护 `(file_len, head_hash) -> Arc<CaseState>` 快照。当新事件追加或外部读取时，若前缀长度与哈希吻合，仅从上次字节偏移处增量重放新增尾部事件；写入失败时自动 `set_len(prior_len)` 回滚截断并失效缓存，保证强原子性。
+- **防篡改校验与原子截断回滚**：读取时逐行核验 `revision` 连续性、`prev_hash` 与条目自身 `hash`，损坏账本立即 Fail-Closed 隔离至 `corrupt_cases`；追加写入失败时自动 `set_len(prior_len)` 回滚并失效缓存。
+- **亚毫秒级增量缓存（`cache.rs`）**：内存维护 `(file_len, head_hash) -> Arc<CaseState>` 快照，前缀吻合时仅从上次字节偏移增量折叠尾部新事件，并通过 `watch::Receiver<u64>` 零轮询唤醒 `GraphReactor`。
+- **双增量 $O(1)$ 线缆索引（`#[serde(skip)]`）**：`CaseState::fold_endpoint_observation` 在折叠阶段实时维护 `obs_by_artifact: HashMap<String, EndpointObservation>` 与 `method_wire_index: HashMap<(String, String, String), MethodWireStats>`，使 Truth Gate #3 结案反证校验与 `FalsificationCritic` 证据包构建保持严格 $O(1)$ 查询复杂度，无需在结案时回扫 `executions` 历史表。
+- **冷热双层跨案资产图谱（`EstateGraphStore`）**：以 `rusqlite` WAL 模式持久化节点（域名、WebOrigin、端点模板、认证角色、技术组件、原语、漏洞根因）与有向边，内存同步维护按 `program_id` 分区的 `petgraph` 热索引，支持 `<5ms` 增量投影（`E7`）及 $k$-hop 邻域与最短路径查询，且严格执行 `program_id` 边界隔离。
 
 ---
 
-## 3. 反应式攻击图与任务状态机（Reactive `Primitive ⇄ Gap` Graph）
+## 3. 事件驱动执行图（`GraphReactor`）与五级战术调度
 
-Holmes v4 摒弃了静态线性任务列表，在 `CaseState` 内维护由**正向原子能力（`Primitive`）**与**反向前置缺口（`Gap`）**驱动的反应式有向无环攻击图（DAG）：
+### 3.1 `GraphReactor` 九条声明式触发边（`E0`–`E8`）
+`crates/holmes-agent/src/graph/{reactor.rs, triggers.rs}` 以单一 `tokio::task::JoinSet` 替代传统轮询循环，所有调度决策收敛为 `CaseState` 与持久化游标 `GraphCursors` 上的纯函数谓词：
 
+| 触发边 | 触发条件与职责 | `MissionMode` 模式门控 |
+| :--- | :--- | :--- |
+| **`E0` (`OriginBaselineSeed`)** | 检测未覆盖的授权靶标并播下初始快速侦察种子（`int-seed-recon-*`），同时执行存量队列硬禁令与普查清扫 | `Autonomous` 全开；`Directed` 仅清扫禁令、跳过盲扫种子；`Solo` 跳过盲扫种子 |
+| **`E1` (`LeadCheckpointWakeup`)** | 当并发池排空前沿队列且出现新原语/新漏洞突破或命中鉴权阻塞墙时，自动唤醒 `Lead` 输出阶段战报（含 `### 被搁置方向`） | `Autonomous` / `Directed` 开启 |
+| **`E2` (`WorkerIntentClaim`)** | 空闲 Worker 按五级 `TacticalPhase` 字典序原子 CAS 认领就绪 `Intent`（含 `StallGuard` 预检与驻留分支亲和性） | `Autonomous` / `Directed` 开启；`Solo` 物理关闭 Worker 池 |
+| **`E3` (`PendingVerification`)** | 候选漏洞入账或修补 `VerificationSpec` 后，立即在干净上下文中派生独立 `Verifier`（+ `BlindJudge`）复验 | 全模式开启 |
+| **`E4` (`UrgentMicroCurator`)** | 任意候选被判 `NeedsRepair` 或同一 Origin 累积 $\ge 3$ 条未合并候选时，无需等待队列排空即刻在 VIP 通道唤醒增量微编审 | 全模式开启（受 `auto_curator` 控制） |
+| **`E5` (`StrategistSchedule`)** | 覆盖初始侦察完成后的 `500ms` 合并扇出（`E5:recon_fanout`）、常规认知增量排期，以及连续低产出前夕的**元认知转向（`E5:metacognitive_pivot`）** | 仅 `Autonomous` 开启 |
+| **`E6` (`DrainAutoCurator`)** | 所有活跃节点空闲且存在新提报漏洞时，唤醒全盘 `Curator` 按“一处修复准则”归并同根因漏洞 | 全模式开启 |
+| **`E7` (`EstateDeltaProject`)** | 账本推进后在后台 `spawn_blocking` 增量同步跨案 `EstateGraphStore`（`<5ms`，不阻塞主流程） | 全模式开启 |
+| **`E8` (`CompletionGate`)** | 队列、验证器、审批与定时器全部排空后：按需派发 `1` 次覆盖补盲 Sweep、调度 **`FalsificationCritic`** 抽检结案证据包，最终判定 `Completed` 或诚实收敛至 `NeedsOperatorReview` | `Autonomous`（全站覆盖审计）与 `Directed`（仅审计已指派目标、跳过全站盲扫）开启 |
+
+### 3.2 五级战术相位调度（`TacticalPhase`）与防自授特权
+为确保智能体像资深红队专家一样“先拿地图与钥匙、再打核心业务高危面、最后收尾低危配置”，`CaseState::derive_tactical_phase` 与 `next_claimable_intents` 实施五级字典序发牌：
+
+1. **`Phase0CriticCounterProbe`（最高优）**：`E8 FalsificationCritic` 驳回可疑负向结案后派发的定点反证探针（`int-critic-*`），或操作员 / `Lead` 直接下发的 P0 抢占指令（`priority >= 400`）；
+2. **`Phase1ReconAndKeyUnlock`**：初始 `web_surface_probe` 快速测绘、前端 SourceMap/加密逆向、开放注册/登录会话获取与阻断下游的 `Gap` 解锁任务；
+3. **`Phase2CoreImpact`**：多租户/多角色 BOLA/IDOR、认证绕过与令牌伪造、SQLi/RCE/SSRF/SSTI/XXE、文件上传及多步业务状态机逻辑测试；
+4. **`Phase3HygieneAndConfig`**：CORS 头部反射、Cookie 属性、版本横幅与一般信息泄露（内核在 `upsert_intent` 层对 `Strategist` 创建的此类任务强制施加 `priority <= 110` 上限；`Goal.created_by_role` 校验确保 `Strategist` 自建 `Goal` 无法豁免该钳制，仅 `Operator` 或 `Lead` 创建的 `Goal` 享有 P0 豁免权）；
+5. **`Phase4CoverageSweep`**：`E8` 完测门禁派发的尾声未测方法与单身份缺口补盲任务。
+
+### 3.3 五态意图结案状态机
 ```mermaid
 stateDiagram-v2
-    [*] --> Open: Lead (P0>=400) 或 Strategist 创建
-    Open --> Claimed: Worker 原子 CAS 认领 (带租约 Lease)
-    Open --> Pruned: 队列卫生门禁 / 操作员负向禁令裁剪
-    Open --> Merged: Strategist 归并重复意图
-    Claimed --> Completed: complete_intent(completed / dead_end)
-    Claimed --> Parked: 遇鉴权/签名墙 complete_intent(parked + Gap)
-    Claimed --> Open: T1 轮次耗尽自动升阶重试 (escalation_tier++) 或租约超时回收
-    Claimed --> Exhausted: T2 强模型结算后仍未完结 (等待 Strategist 切片续接)
-    Parked --> Open: 新 Primitive (如 auth_session) 落盘 0ms 自动桥接唤醒!
+    [*] --> Open: Lead (P0>=400) / Strategist / E0 / FalsificationCritic 创建
+    Open --> Claimed: E2 Worker 原子 CAS 认领 (带 leases.json 旁路续期)
+    Open --> Pruned: 零接触种子保护通过后的队列清扫 / 操作员硬禁令裁剪
+    Open --> Merged: Strategist 归并指向活跃 Open/Claimed 主意图
+    Claimed --> Completed: complete_intent(ReconMapped | Broken | Narrowed) 通过 Truth Gate #3
+    Claimed --> Parked: complete_intent(GateBlocked) 登记鉴权/外部前置 Gap
+    Claimed --> Open: Opaque(瞬态阻塞 <2 次) 或 T1 未结案升阶 T2 (fast_settlement_only)
+    Claimed --> Exhausted: Opaque(持久阻塞, 超限自动转 DeferredDirection) 或 T2 耗尽未提交裁决
+    Parked --> Open: 新 Primitive (如 auth_session) 落盘 0ms 自动桥接唤醒
 ```
 
-### 核心图调度机制
-1. **自动缺口桥接与唤醒（Reactive Wakeup & Autochain）**
-   - 当 Worker 探测后台接口遇到 `401`/SSO 登录墙或缺少特定签名密钥时，调用 `complete_intent(outcome="parked", blocker_capability="auth_session")`；内核自动将任务置为 `Parked` 并登记 `Gap(status=Open, required_capability="auth_session")`；
-   - 一旦操作员在「凭证保险箱」保存账号、`chrome-hook` 浏览器完成登录同步、或另一名 Worker 调用 `save_auth_profile` / `record_primitive(kind="auth_session")`，`CaseState::apply` 在事件落盘同一毫秒内自动将匹配 `Gap` 置为 `Bridged`，把所有被阻塞的 `Parked` 任务重新翻回 `Open`，并在必要时合成纵深利用任务。
-2. **Best-First 优先级评分与操作员抢占**
-   - `next_claimable_intents` 综合基础 `priority`、是否解锁下游 `Gap`、是否绑定已验证 `Primitive` 以及目标亲和性（`Sticky` vs `Stateless`）排序；
-   - `Lead` 代表操作员创建的任务在内核层强制提权至 `priority >= 400`，绑定活跃自定义 `Goal` 的任务自动提权至 `priority = 450`，确保操作员意志永远第一顺位执行。
-3. **目标作用域透镜（`ScopedContextLens`）**
-   - 为避免把全案数千条历史记录塞爆单个 Worker 的上下文窗口，`store.scoped_lens(target)` 仅投影与当前目标主机/子域直接相关的 `TargetSpec`、`ProductModel`、`Primitive`、`Gap`、`DeadEnd` 与近期观测摘要，实现“全局图共享、局部上下文极简”。
+---
+
+## 4. 第一道门禁：范围、风险与防泄密控制（Risk Gate #1 · `holmes-runtime`）
+
+所有外部网络与宿主机副作用操作全部收口于 `RuntimeBroker`：
+
+1. **严格 Scope 归一化、最小 CIDR 展开与 DNS 防重绑**
+   - 支持 `Organization`（仅限被动 OSINT 白名单主机）、`DomainWildcard`（含 `exclude_hosts`）、`WebOrigin`、`HostPort`、`Cidr`（支持 IP 区间最小 CIDR 集合精确展开）、`RepoPath`、`BinaryFile` 与 `ContainerLab`；
+   - 公网域名发包前强制解析并核验目标 IP，解析至未授权回环 `127.0.0.0/8`、云元数据 `169.254.169.254` 或私网地址时立即阻断。
+2. **分级风险门控（`ActionClass`）与模式化审批（`ApprovalHub`）**
+   - 动作划分为 `LocalAnalysis`、`NetworkRead`、`NetworkWrite`、`CredentialUse`、`ExploitDelivery`、`DestructiveOp`、`OutOfScopeEgress`；命中 `RequireApproval` 时挂起协程并通过 SSE 推送前端快捷审批条，支持单次批准与 `METHOD https://host/prefix*` 模式放行。
+3. **操作员硬禁令（`BoundaryPolicy.deny_rules`）与业务保护护栏**
+   - 路径匹配前统一执行百分号解码、点段消解与重复斜杠折叠，在 `RuntimeBroker`、原生 CDP 浏览器导航与 `browser_replay`、`EgressProxy` 及命令行文本预检处先于 Scope 强制生效，约束全部角色并在途即时中止；
+   - 内置真实手机号 OTP/短信防轰炸限流与 `LocalWorkspace` 符号链接防逃逸路径监禁。
+4. **在线情报出站防泄密守卫与摄入后宿主机执行门禁（`#90` / `#100`）**
+   - **零出站泄密拦截**：与报告脱敏器共源，对 `web_search` 所有查询参数及 `web_fetch` 目标 URL / `focus_topic` 扫描目标域名、已发现资产、目标 IP/网段（含任意 IPv6 等价表示）、组织名/别名、`program_id`、历史项目显示名及凭据原文；去除分隔符与编码变形后一旦命中即本地直接 `Denied`；
+   - **公网 IP 钉扎直连**：`web_fetch` 强制 `.no_proxy()` 直连并钉扎预校验通过的公网 IP，仅允许白名单技术站点与受控一跳跨主机预检；
+   - **宿主机代码执行机械门禁**：一旦本案摄入过任何外部情报（`has_ingested_external_intel == true`），在未启用离线容器隔离且操作员未显式签署风险接受开关前，非操作员调用 `shell_exec`、`crystallize_tool`、`run_global_operator` 与 `CommandPoC` 均被机械阻断，防止被投毒的公开 PoC 在测试机执行。
+5. **透明代理强制边界（如实声明）**
+   - `EgressProxy` 对明文 `http://` 目标拒绝 `CONNECT`，并对所有 `CONNECT` 隧道执行首字节 TLS `ClientHello (0x16)` 校验以零字节阻断明文走私；合法 `HTTPS CONNECT` 隧道强制执行主机级 Scope、私网 IP 阻断与整站 `/*` 禁令，隧道内子路径禁令由原生 HTTP 工具、命令预检与 `holmes_http.py` 协同保障；
+   - 沙箱内绕过代理环境变量的原始 TCP socket 及浏览器页面内目标站点前端脚本自发派生的第三方子资源请求不在 `EgressProxy` 拦截面内。
 
 ---
 
-## 4. 第一道门禁：范围与风险控制（Risk Gate #1 · `holmes-runtime`）
+## 5. 第二道门禁：双层混合正向验证（Truth Gate #2 · `Verifier` & `BlindJudge`）
 
-所有可能产生外部或宿主机副作用的操作（`http_request`、`web_surface_probe`、`auth_diff_probe`、`browser_render`、`shell_exec`、`EgressProxy`）全部收口于 `RuntimeBroker`：
-
-1. **严格 Scope 归一化与通配排除校验**
-   - 支持 `Organization`（仅限 `osint_allowed_hosts` 被动情报源查询，禁止直接向未晋升目标发主动包）、`DomainWildcard`（如 `*.example.com`，严格执行 `exclude_hosts` 黑名单过滤）、`WebOrigin`（自动兼容同主机标准 Web 端口兄弟路由）、`HostPort`、`Cidr`、`RepoPath` 与 `BinaryFile`；
-   - **DNS 重绑定与内网逃逸防护**：对公网域名目标发起连接前解析真实 IP，若非显式声明为私网/回环目标而解析到 `127.0.0.0/8`、`169.254.169.254`（云元数据）或 RFC1918 私网地址，立即按越界阻断。
-2. **五级动作分类（`ActionClass`）与模式化人工审批（`ApprovalHub`）**
-   - 动作划分为 `LocalAnalysis`、`NetworkRead`、`NetworkWrite`、`CredentialUse`、`ExploitDelivery`、`DestructiveOp`、`OutOfScopeEgress`；
-   - 默认策略放行授权范围内的常规读写与凭证测试，硬性阻断越界流量与破坏性操作；当命中 `RequireApproval` 规则时，协程挂起在 `ApprovalHub` 通道上并通过 SSE 向前端推送实时审批条，支持操作员选择 **单次放行**、**按方法+主机前缀模式放行（Pattern Grant）** 或 **拒绝**。
-3. **业务主体保护护栏（SMS 防轰炸与沙箱文件监禁）**
-   - **真实手机号短信防轰炸**：`RuntimeBroker` 自动识别发往短信/OTP 发送端点的请求，限制同一真实手机号在案例周期内的触发次数，强制引导使用 `10000000000` 等不可路由测试号测速率逻辑；
-   - **路径监禁（Path Jail）**：`LocalWorkspaceSandbox` 校验所有相对路径并拒绝符号链接逃逸（Symlink Escape），强制每个 Worker 在 `workspace/intents/<id>/` 内读写临时文件。
-4. **操作员硬禁令（`BoundaryPolicy.deny_rules`）**
-   - 由操作员经 API / 控制台登记，或从操作员对话里点名的两级以上路径自动派生；路径比对前统一执行百分号解码（含 `%2f`）、点段规约与重复斜杠折叠，并在 `RuntimeBroker::http_request` / `http_batch` 预检 / `browser_render`、`chrome-hook` 导航与 `browser_replay`（`resolve_only=true` 预解析实际请求 URL/Method）、`EgressProxy` 以及 shell 命令文本处强制执行，先于 Scope 与风险分级；
-   - 约束所有 actor，包括 `Verifier` 重放与操作员自己的重放；解除后规则保留为 `active = false` 的历史，不会被旧对话重新激活。
-5. **强制执行的边界（如实声明）**
-   - `EgressProxy` 对明文 HTTP 请求校验完整 URL/路径、短信防轰炸护栏与变更类方法审批；对仅以明文 `http://` 纳入 Scope 的目标直接拒绝 `CONNECT`（`403`），并对所有 `CONNECT` 隧道在向目标转发前执行首字节 TLS `ClientHello (0x16)` 校验（任何明文 HTTP 走私在零出站字节处即被阻断并记 `Denied`）；对合法 `HTTPS CONNECT` 加密隧道强制执行主机级 Scope、DNS 解析防内网逃逸（阻断未授权回环/私网/链路本地/云元数据 IP）以及整站 `/*` 禁令，而加密隧道内的子路径禁令由原生 `http_request`/`http_batch`、命令文本预检与 `holmes_http.py` 禁令过滤共同保障；
-   - 直连与 `socks5://` 上游代理在连接层钉扎本地预校验通过的目标 IP；配置 `http://`、`https://` 或 `socks5h://` 上游代理时，本地仍执行前置 DNS 解析拦截私网/元数据地址，但最终连接时的主机名解析按协议规范由上游代理完成（上游代理自身需具备防 DNS 重绑定内网出站策略）；
-   - `LocalWorkspace` 沙箱在宿主机用户态运行，脚本若使用原始 TCP socket 或显式 `--noproxy` 则不经过 `EgressProxy`；
-   - 内嵌 `chrome-hook` 已剥离高危启动参数、强制 `max_redirects=0` 并校验工具层传入的导航/请求/重放 URL，但页面加载后由目标站点自身前端脚本发起的第三方子资源请求仍由 Chromium 直接发出（或经所配 `upstream_proxy`）。
-
----
-
-## 5. 第二道门禁：零幻觉独立验证（Truth Gate #2 · `Verifier`）
-
-> 名称沿用，但要说清楚它证明什么：**`Verified` 表示验证规约可以独立重放并命中非空断言与类别语义契约，不等同于通用业务逻辑正确。**
-
-为彻底杜绝 AI 将“猜测”或“伪 200 错误页”报告为漏洞，Holmes v4 在内核层锁死了漏洞生命周期 `Candidate → Verified → Signed`（或 `Rejected`）：
+> **`Verified` 表示复现规约经干净上下文独立线缆重放通过了确定性正负对照与去叙事盲审语义契约；最终复杂业务定性仍由人类研究员 `Sign` 裁定。**
 
 ```mermaid
 flowchart LR
-    P["Worker / Lead 调用 propose_finding"] --> Check1{"绑定已注册 BLAKE3 产物\n且非 Negative 伪漏洞?"}
-    Check1 -- "否" --> Reject1["工具层直接拒单报错"]
-    Check1 -- "是" --> Cand["写入账本: Finding (Candidate)"]
-    Cand --> Ver["自动派生干净上下文 Verifier"]
-    Ver --> Replay["按 VerificationSpec 独立重放\n(HttpReplay / CommandPoC / BrowserCheck / StaticCode / Crash)"]
-    Replay --> Check2{"命中预期特征 + 排除 SPA 伪 200\n+ 对照组通过?"}
-    Check2 -- "是" --> Verified["晋升为 Verified (附独立回执哈希)"]
-    Check2 -- "401/登录墙过期" --> Rotate["自动轮换 auth_profiles.json 最新会话重试\n仍过期则记 Inconclusive (不误判 Falsified)"]
-    Check2 -- "否" --> Falsified["记回执 Falsified (保持 Candidate 待 Curator 修补或归档)"]
-    Verified --> Sign["操作员审阅点击 Sign"]
-    Sign --> Palace["晋升 Signed + 自动蒸馏入 Mind Palace"]
+    P["Worker / Lead 调用 propose_finding"] --> Pre["校验实测 BLAKE3 产物 + 同源非空规约\n+ 一处修复准则 root_cause_key 校验"]
+    Pre --> Cand["写入账本: Finding (Candidate)"]
+    Cand --> T1["E3 派生干净上下文 Tier 1 Verifier\n(HttpReplay / HttpSequence / CommandPoC / BrowserCheck / StaticCode / Crash)"]
+    T1 --> Gate{"Tier 1 线缆断言 + Gate A 错误码差分\n+ Gate B 随机同形哨兵对照?"}
+    Gate -- "401/会话过期" --> Rot["自动轮换 auth_profiles.json 会话\n全过期则记 Inconclusive"]
+    Gate -- "边界/需语义核验" --> T2["Tier 2 去叙事盲审 BlindJudge\n(剥离标题/描述, 仅看脱敏身份锚点与线缆报文)"]
+    Gate -- "明确通过" --> Ver["晋升 Verified (附独立回执哈希)"]
+    T2 -- "tier1_passed 且语义成立" --> Ver
+    T2 -- "!tier1_passed 但线缆有真实漏洞信号" --> Repair["判 NeedsRepair + 修复提示\n自动触发 E4 UrgentMicroCurator 修补为 HttpSequence"]
+    T2 -- "伪阳性/诱饵/自回显" --> Fals["判 Falsified (拦截误报)"]
+    Ver --> Sign["操作员审阅点击 Sign -> 脱敏入库 Mind Palace"]
 ```
 
-- **宽容输入归一化 + 严格事实核验**：工具层 `normalize_verification_spec_json` 会自动补全模型常漏写的协议字段并校验重放 URL 与漏洞 `target` 同源且位于授权 Scope 内；`Verifier` 重放时完全独立发起请求（最高支持 `2MB` 大报文匹配），不采信 Worker 的任何主观文字描述。
-- **没有兜底规约与通用首行推导**：早先的“`GET <target>` + 200”兜底与从抓包响应首行自动提取文本断言的路径均已移除。`propose_finding` 必须显式携带带具体漏洞断言的 `VerificationSpec`（例如非空的 `expect_body_contains` 或 `expect_stdout_contains`），否则直接拒单。
-- **验证者只对幂等读免审批**：`Verifier` 对 `GET` / `HEAD` / `OPTIONS` 免审批；会改变状态的重放（`POST` / `DELETE` 等）照常走审批，没人批准就记 `Inconclusive`，既不 `Verified` 也不 `Falsified`。
-- **类别语义与对照组契约**：无正文断言且无负面对照差分的纯状态码 `HttpReplay`、非 HTML 渲染类型或仅匹配转义字符的 `CrossSiteScripting` 重放、与匿名基线返回完全一致的公开资源 `BrokenAccessControl` 重放、以及自打印期待字符串的 `CommandPoC` 均直接判 `Falsified`（复杂业务逻辑语义仍需人类最终签字）。
-- **鉴权过期智能容错**：当目标会话中途失效导致重放撞上 `401/403` 登录墙时，`Verifier` 会自动遍历 `workspace/auth_profiles.json` 中最新同步的会话头重放；若全部会话均已过期，判定为 `Inconclusive` 并提醒刷新凭证，避免把真实高危越权误杀为 `Falsified`。
+- **多步状态序列重放（`VerificationSpec::HttpSequence`）**：支持 `2..=4` 步跨角色序列（`Before -> Attack -> After`），内置 `extract_json_pointers` 与 `{{var}}` / `{{stepN.var}}` 模板插值，可确定性重放 `DELETE 204` 空响应写越权与多步订单退款状态机漏洞（如 `G9`）。
+- **声明优先反假阳性双门禁（Gate A & Gate B）**：拒绝将 `>= 400` 报错态判为越权成功；在 `2xx` 幂等读越权验证中，自动构造保持 UUID/ULID/正整数 INT4/前缀标识符同形结构的随机不存在哨兵 ID（Gate B），精准剔除“后端忽略路径 ID 恒返固定公开列表”的伪越权。
+- **Wire-First 盲审铁律**：`BlindJudgePacket` 物理剥离 Worker 提交的 `title`、`summary`、`impact` 等一切主观游说文本，防止大模型“顺从附和”；当 `!tier1_passed` 时，即便盲审认为原始抓包存在漏洞，内核也强制将其钳制为 `NeedsRepair`（绝不越过失败的线缆重放直接盖 `Verified`），并自动唤醒 `E4 Micro-Curator` 修补规约后重新走 Tier 1 复验。
+- **一处修复准则（One-Fix Rule · `FindingGranularity`）**：支持 `EndpointLogic`、`NamespacePolicy`（`ns://`）、`OriginConfig`（`origin://`）与 `SharedAsset`（`asset://`）四级粒度，同根因全域配置或构建缺陷（如全域 CORS、开发态 SourceMap 暴露）在内核层按规范化 `root_cause_key` 自动归并为单条主漏洞下的多实例（`instances`），杜绝症状拆单刷屏。
 
 ---
 
-## 6. 安全控制面与报告引擎（`holmes-server`）
+## 6. 第三道门禁：负向结案证伪与完测反证审计（Truth Gate #3 · `holmes-kernel` & `E8`）
 
-1. **控制台自身安全基线（`auth.rs`）**
-   - 默认仅监听回环地址 `127.0.0.1:<PORT>`（支持 IPv6 `[::1]:<PORT>`）；中间件强制校验 `Host` 头匹配绑定主机与端口，阻断恶意网页通过浏览器发起 DNS Rebinding 攻击；
-   - 所有 `/api/*` 路由（含基于 `fetch` 流式读取的 `/api/cases/{id}/stream` SSE 端点）统一强制执行常量时间（Constant-Time）`Authorization: Bearer <token>` 请求头比对，绝不通过 URL Query 参数传递 Token，防止凭据落入代理或历史日志。
-2. **多格式可交付报告生成与脱敏隔离（`report.rs` & `mind_palace.rs`）**
-   - 默认自动过滤已归并或驳回（`FindingStatus::Rejected`）的条目（可通过 `?include_rejected=1` 显式包含），并在 Markdown 与 JSON 导出的原始 HTTP 报文、命令 PoC 输出及 `VerificationSpec` 中默认脱敏 `Cookie`、`Authorization`、Bearer/JWT、API Key 等敏感凭据（仅在显式指定 `?include_secrets=1` 时保留原始值）；
-   - **SRC 级 Markdown 报告**：按严重度排序，输出漏洞摘要、业务危害、修复建议、复现契约，并直接从 `artifacts/` 读取并内联展开脱敏截断后的原始 **HTTP Request / Response 报文代码块** 或命令输出；
-   - 同时支持结构化 **JSON** 与标准 **SARIF 2.1.0**（携带精确引擎版本号）导出，以及跨子案件汇总的 **`AssetProgram` 资产全景评估报告**；签字沉淀入 `Mind Palace` 的卡片自动擦除客户主机名、邮箱、手机号与内联凭据，并默认将 `allowed_case_ids` 限定于同一 `AssetProgram` 内的关联案件。
+针对复杂业务评估中最致命的**“草率测完即报安全（False Narrowed）”**漏报根源，`v4.5` 在意图结案入口与案件完测出口建立了对称的第三道硬门禁：
+
+### 6.1 五态结构化结案裁决（`SettlementVerdict`）与六项反证铁律
+开启 `falsification_gate` 时：
+1. **堵死无裁决逃逸后门**：禁止通过 `upsert_intent` 直接写入 `Completed / Exhausted`；Worker 纯文本退出不再静默标为 `Completed`，而是自动升阶进入 `fast_settlement_only` 强制提交结构化裁决，仍未提交则诚实标记为 `Exhausted`。
+2. **`ReconMapped` 范围锁定**：仅限 `IntentKind::Explore` 侦察意图使用，且目标主机必须存在至少 `1` 条真实 `on_wire` 探测记录。
+3. **`Broken` 正向对齐**：引用的 `finding_ids` 必须真实存在于本案账本且非 `Rejected`。
+4. **`Narrowed`（接口防线有效）六项负向反证铁律**（任一不满足立即拒单）：
+   - `guard_evidence_hashes` 必须全部对应本案真实 `on_wire` 线缆报文（通过 $O(1)$ `obs_by_artifact` 核验）；
+   - **禁止将外层未到达业务的响应包装成业务防线**：命中 `401`、`301/302/307/308` 登录重定向、`WAF/429`、`Soft-404`、`5xx` 服务端故障或 HTTP `200` 业务拒绝信封提示（`response_envelope_deny_hint`，除非显式绑定同路径 `2xx` 正向基线对照）的哈希一律拒单，强制改报 `Opaque` 或补齐前置条件；
+   - **`idor_bac` 正向对照强制绑定**：越权类 `Narrowed` 必须提供 `owner_control_artifact_hash`（同一 `(origin, path_template, method)` 上的 `2xx` 非伪 200 正向成功报文），且拦截报文与正向报文不得使用同一匿名身份；
+   - **`404/405` 防掩耳盗铃校验**：以 `404` 结案必须证明 Owner 在完全相同的具体路径上返回 `2xx`（防止敲错 URL 把路由不存在当成对象级鉴权隐藏）；以 `405` 结案要求同路径模板在该 HTTP 动词上曾测到过非 `405/404` 响应；
+   - **写动词 `2xx` 读回校验**：对 `POST/PUT/PATCH/DELETE` 凭 `2xx` 报文宣称“写操作被静默忽略/未生效”时，必须附带 `readback_artifact_hash` 读回验证产物。
+5. **`Opaque` 收敛预算**：按目标表面累计非瞬态 `Opaque` 次数达到 `max_opaque_pivots_per_surface`（默认 `2`）时，内核自动登记 `DeferredDirection` 并拒绝继续盲目派生第 3 条重复重试意图。
+
+### 6.2 `E8` 完测门禁与独立 `FalsificationCritic`
+当所有活跃角色与验证器空闲时，`evaluate_e8_completion_gate_with_options` 按序执行：
+1. **按需单次补盲（`SeedCoverageSweep`）**：在 `Autonomous` 模式下若仍存在未探测写端点、单身份鉴权缺口或 `needs_follow_up` 风险格，自动派发 `1` 次 `Phase4CoverageSweep` 补盲意图（`Directed` 模式下仅针对已登记的 `needs_follow_up` 风险格，绝不触发整站盲扫）。
+2. **独立报文反证官（`FalsificationCritic`）**：抽取高风险 `Narrowed / Opaque / GateBlocked` 意图的线缆证据包（含 `owner_control` 与 `probes` 的 `req_header_names`、`req_body_keys`、状态码与头中尾保真切片 `middle_preserving_clip_utf8`），核查“攻击包是否漏带了正向包具备的 `X-CSRF-Token` / 必填 JSON 键”等假阴性破绽。所有驳回必须绑定数据包内精确的 64 位证据哈希与具体反证探针（格式非法支持 `1` 次纠错重试）；有效驳回自动派生最高优 `Phase0CriticCounterProbe`（`int-critic-*`）打回重测。
+3. **诚实结案相位（`CaseExecutionPhase`）**：仅当已结算意图、端点/风险覆盖与反证审计全部满足且无 `Opaque` / `GateBlocked` 遗留阻塞时才盖章 `Completed`；若存在外部鉴权墙、WAF/Opaque 死胡同或反证未决项，诚实落入 **`NeedsOperatorReview`（阶段性收敛）** 并输出待人工介入清单。
 
 ---
 
-## 7. Phase 4 增量：端点覆盖账本、批量探测、谱系胶囊与 StallGuard
+## 7. 方法级覆盖账本、二维风险矩阵、流量检索与受控进化
 
-四个增量都遵循同一条约束：**只经 `CaseStore` / `RuntimeBroker` 写状态，新字段一律 `serde(default)`，历史账本原样重放。**
-
-### 7.1 端点覆盖账本（`holmes-kernel`）
-
-- **模型**：`EndpointObservation`（方法、origin、路径、路径模板、角色、向量、状态、信号、证据产物、是否在线缆上看到）；折叠为 `CaseState.endpoints`，键是 `origin + 路径模板`，下挂方法 → 向量 → 角色矩阵。
-- **路径模板**：纯数字、长十六进制、UUID 与长不透明段归并为 `{id}`，`/orders/1002` 与 `/orders/1003` 是同一个端点；词与版本号保持原样。
-- **向量**：GraphQL 按操作（`op:<operationName 或首个根字段>`），REST 按携带对象 id 的查询参数（`param:userId`）。其余为空串。
-- **来源**：原生 `http_request`、`http_batch`、`Verifier` 重放与经 `EgressProxy` 的流量，观测附在已有的 `ExecutionRecord.endpoint` 上——不多一次账本追加；脚本回执与路由发现走 `Event::EndpointsObserved`（单事件最多 500 条）。
-- **语义**：被拒绝的请求不算“已探测”，也不进“从未请求”清单；静态资源不入账；自述回执 `on_wire = false`，直到运行时在线缆上看到同一端点。上限：每 Case 4096 个端点，每方法 32 个向量，每向量 32 个角色。
-- **读侧**：`CaseState::endpoint_coverage_brief`（给提示词，列出从未请求与单身份端点）、`endpoint_coverage_view`（分页，供 `GET /api/cases/{id}/endpoints`）、`read_endpoint_coverage` 工具。账本不随 Case 载荷序列化，避免拖慢控制台轮询。
-
-### 7.2 批量探测与脚本回执（`holmes-runtime`）
-
-- `RuntimeBroker::http_batch`：最多 64 条，并发不超过 8。发出前整批预检——命中禁令、`Deny` 或需要审批的请求会让整批被拒并点名，所以批量里永远不会挂起一个交互审批。逐条经由 `http_request`，因此门禁、证据捕获与账本观测与单发完全一致。遇到 WAF / 429 响应即停止投递（可用 `stop_on_block = false` 关闭）。
-- 并发上限靠“在飞数量”控制而不是信号量：这些 future 是惰性的，只有被轮询才会前进。
-- `tools/holmes_http.py`：纯标准库的请求助手，沙箱把 `tools/` 放进 `PYTHONPATH`，并按意图设置 `HOLMES_HTTP_RECEIPTS`。`exec_shell` 结束后只收割本次执行新增的行，越界主机的行丢弃，收下的行以 `application/vnd.holmes.script-receipt+jsonl` 落盘。传输错误不产生回执。
-
-### 7.3 谱系胶囊（`holmes-agent::lineage`）
-
-- `Intent` 新增 `parent_intent_id`（续接哪个意图）与 `lineage_capsule_hash`（本意图上一次尝试留下的胶囊）。折叠时 upsert 省略这两个字段就保留原值，所以谱系不会被后续的状态更新抹掉。
-- Worker 每次尝试边做边记（`AttemptTrace`，不受上下文压缩影响），结束时存为内容寻址工件。两种挂接路径：意图被引擎收尾时随状态更新写入；意图被 `complete_intent` 从内部关闭时单独做一次 compare-and-set——存胶囊本身会让账本版本号前进，所以写回必须重读版本号。
-- 下一次尝试在系统提示里拿到有界渲染（最多 40 次调用、3600 字符）：谁做的、怎么结束的、一句话结论、每条调用的参数与结果摘要、已提出的发现。
-
-### 7.4 StallGuard（`holmes-agent::stall_guard`）
-
-- **意图内**：`note_tool_result` 只看工具结果。连续 3 次“干活前失败”（工具不存在、参数 JSON 残缺、脚本以崩溃特征退出）或连续 6 次“无新信息”的 HTTP 探测（同一端点、同一身份、同一状态已在账本里；或 WAF / 伪 200 / 被拒 / 传输错误），就结束探测进入结算。策略拒绝不算崩溃。一次正常调用会清零计数。
-- **案例级**：从账本推导。一次“尝试”指一次 `IntentClaimed` 到下一次状态变更之间；“产出”指这段窗口里首次出现的端点、原语或发现。探测少于 3 次的尝试不计入。最近 3 次尝试连续零产出，就把所有就绪的 `Open` 意图置为 `Parked`，`outcome_summary` 以 `[STALLGUARD]` 开头，并发一条系统消息。
-- **迟滞**：暂挂期间新排入的意图同样会被暂挂。释放只认证据——暂挂之后记录的操作员对话、策略 / 范围变更、操作员笔记或恢复 Case；时间流逝不释放。释放后，释放之前结算的尝试不再计入下一次判断。
-- 标尺目前没有覆盖 `StallGuard` 在真实模型下的误触发率（`P4-REALMODEL-BASELINE`）。
-
-### 7.5 消融开关
-
-`MissionConfig.ablation`（`AblationSwitches`）有四个开关：`endpoint_ledger`、`http_batch`、`lineage_capsule`、`stall_guard`，常规任务全开。关掉的子系统对 agent 不可见：工具不在工具集里、执行期也会被拒、提示词里没有对应段落（其中关闭 `lineage_capsule` 时也会同步关闭 Worker 进程内的 `StickyBranchState` 热上下文延续，杜绝跨尝试记忆侧信道）。全关时 Worker 系统提示词与改造前逐字节一致。
+| 子系统 | 核心架构契约 | 消融开关 |
+| :--- | :--- | :--- |
+| **方法级端点覆盖账本** | 按 `(origin, path_template) -> method -> vector -> role` 折叠；区分被动发现（`Discovered`）与真实线缆探测（`on_wire`），记录请求头名集合、JSON 顶层键名集合与响应信封拒绝提示，精准暴露“仅测了 `GET` 未测 `PATCH/DELETE`”的写面盲区。 | `endpoint_ledger` |
+| **二维实证风险覆盖矩阵** | `CaseState.risk_coverage` 以 `{surface_key}#{risk_area}`（12 类规范化风险域）记录 `reported / no_issue_observed / ruled_out / not_applicable / needs_follow_up` 及正负对照产物哈希，并动态投影 `verified_guard_mechanisms` 至 `ScopedContextLens`。 | `risk_coverage_ledger` |
+| **线缆与 HAR 流量检索** | 支持导入 Burp / 浏览器 HAR 1.2 流量（标记 `on_wire = false` 引导测绘而不伪造实测证据），并通过 `search_traffic` 按路径模板、方法、状态、角色、请求头、参数名与响应体子串检索。 | `traffic_search` |
+| **原生并发 `http_batch`** | 单批 $\le 64$ 条、并发 $\le 8$，发包前整批门禁预检，命中 WAF/429 自动熔断；配合 `tools/holmes_http.py` 采集自定义脚本回执。 | `http_batch` |
+| **谱系胶囊（Lineage Capsule）** | Worker 尝试结束时将工具调用轨迹、关键产物与发现写为不可变胶囊工件，自动注入 `T1 -> T2` 升阶尝试与 `parent_intent_id` 续接子意图。 | `lineage_capsule` |
+| **0-Token StallGuard** | 意图内连续 3 次干活前崩溃或连续 6 次零增量探测即刻转入结算；案例级连续零产出前先触发 `E5:metacognitive_pivot` 元认知换道，仍无增量则暂挂队列等待操作员输入。 | `stall_guard` |
+| **双层盲审 / 自动编审 / 在线情报 / v4.5 三支柱** | `blind_truth_gate`（Tier 2 去叙事盲审）、`auto_curator`（`E4/E6` 事件驱动编审）、`web_intel`（受控漏洞情报）、`falsification_gate`（Truth Gate #3 五态裁决）、`falsification_critic`（`E8` 反证抽检）、`tactical_priority`（五级战术相位调度）。 | 对应同名开关（生产默认全开） |
