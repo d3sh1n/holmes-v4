@@ -27,7 +27,7 @@ pub fn build_lead_system_prompt(
                 "case_id": s.case_id,
                 "objective": s.objective,
                 "targets": targets,
-                "upstream_proxy": s.policy.upstream_proxy,
+                "upstream_proxy": s.policy.masked_upstream_proxy_display(),
                 "osint_allowed_hosts": s.policy.osint_allowed_hosts,
                 "auto_promote_high_confidence_assets": s.policy.auto_promote_high_confidence_assets,
             }))

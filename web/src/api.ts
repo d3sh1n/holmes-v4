@@ -9,18 +9,21 @@ import type {
   CaseTraceReport,
   Finding,
   GlobalOverview,
+  GlobalProxySettingsResponse,
   Goal,
   GoalStatus,
   McpServerConfig,
   MindPalaceHit,
   MissionMode,
   ProviderConfig,
+  ProxyTestResponse,
   RiskCoverageResponse,
   SandboxMode,
   TargetSpec,
   TrafficImportReport,
   TrafficSearchParams,
   TrafficSearchResult,
+  UpstreamProxyConfig,
   WebIntelPolicy,
   EvolutionManifest,
   EvolutionSummaryResponse,
@@ -634,6 +637,24 @@ export const api = {
   deleteMcp: (serverName: string) =>
     request<{ deleted: boolean }>(`/api/settings/mcp/${encodeURIComponent(serverName)}`, {
       method: "DELETE",
+    }),
+
+  getGlobalProxy: () => request<GlobalProxySettingsResponse>("/api/settings/proxy"),
+
+  saveGlobalProxy: (config: UpstreamProxyConfig | null) =>
+    request<GlobalProxySettingsResponse>("/api/settings/proxy", {
+      method: "PUT",
+      body: JSON.stringify({ config }),
+    }),
+
+  testProxy: (payload: {
+    config?: UpstreamProxyConfig | null;
+    test_url?: string;
+    case_id?: string;
+  }) =>
+    request<ProxyTestResponse>("/api/settings/proxy/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   getEvolution: () => request<EvolutionSummaryResponse>("/api/evolution"),

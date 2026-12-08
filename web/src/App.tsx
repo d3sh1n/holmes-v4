@@ -21,6 +21,7 @@ import {
   Switch,
 } from "./components/Icons";
 import { ProgramWorkbench, type ProgramTab } from "./components/ProgramWorkbench";
+import { ProxyConfigEditor } from "./components/ProxyConfigEditor";
 import { getStoredLang, setStoredLang, t, type Lang } from "./i18n";
 import {
   formatTargetLabel,
@@ -2398,6 +2399,12 @@ export function App() {
                       </div>
                     </form>
                   </div>
+
+                  <ProxyConfigEditor
+                    mode="global"
+                    lang={lang}
+                    onError={(msg) => setFormMsg(msg)}
+                  />
 
                   <div className="panel">
                     <h3>

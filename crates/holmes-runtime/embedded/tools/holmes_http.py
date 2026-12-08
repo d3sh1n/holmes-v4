@@ -24,15 +24,49 @@ captures full HTTP artifacts on plain ``http://`` exchanges (``HTTPS CONNECT`` t
 remain end-to-end encrypted and opaque at the method/path layer).
 """
 
+import base64
 import json
 import os
+import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 __all__ = ["request", "Response", "holmes_get", "holmes_post"]
 
 _METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
+
+def _build_proxy_aware_opener():
+    handlers = []
+    if os.environ.get("PYTHONHTTPSVERIFY") == "0":
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    raw_px = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("http_proxy")
+        or ""
+    ).strip()
+    extra_auth = None
+    if raw_px:
+        sp = urllib.parse.urlsplit(raw_px if "://" in raw_px else "http://" + raw_px)
+        if sp.username is not None or sp.password is not None:
+            u = urllib.parse.unquote(sp.username or "")
+            p = urllib.parse.unquote(sp.password or "")
+            b64 = base64.b64encode(("%s:%s" % (u, p)).encode("utf-8")).decode("ascii")
+            extra_auth = "Basic " + b64
+            hp = "[%s]:%s" % (sp.hostname, sp.port) if (sp.hostname and ":" in sp.hostname) else "%s:%s" % (sp.hostname, sp.port or 8080)
+            clean = "%s://%s" % (sp.scheme, hp)
+            handlers.append(urllib.request.ProxyHandler({"http": clean, "https": clean}))
+    opener = urllib.request.build_opener(*handlers)
+    if extra_auth:
+        opener.addheaders.append(("Proxy-Authorization", extra_auth))
+    return opener
 
 
 def _receipt(record):
@@ -97,7 +131,7 @@ def request(method, url, headers=None, body=None, role="none", timeout=15):
         })
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _build_proxy_aware_opener().open(req, timeout=timeout) as resp:
             raw = resp.read()
             text = raw.decode("utf-8", "replace")
             emit(resp.status, raw, resp.headers)

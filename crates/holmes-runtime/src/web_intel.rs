@@ -1116,6 +1116,12 @@ impl RuntimeBroker {
         let mut ips: Vec<IpAddr> = match self.web_intel_test_lookup(clean) {
             Some(answers) => answers,
             None => {
+                let clean_lc = clean.trim_end_matches('.').to_ascii_lowercase();
+                if clean_lc == "invalid" || clean_lc.ends_with(".invalid") {
+                    return Err(RuntimeError::Denied(format!(
+                        "web_intel SSRF guard: '{clean}' did not resolve locally; names that only an upstream proxy could reach are refused"
+                    )));
+                }
                 let lookup = tokio::time::timeout(
                     INTEL_DNS_TIMEOUT,
                     tokio::net::lookup_host((clean.to_string(), port)),

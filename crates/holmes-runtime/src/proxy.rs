@@ -52,6 +52,7 @@ pub struct EgressProxy {
     auth_token: Option<String>,
     task: JoinHandle<()>,
     active_conns: ActiveProxyConns,
+    shared_state: Arc<ProxyState>,
 }
 
 impl EgressProxy {
@@ -68,6 +69,7 @@ impl EgressProxy {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashSet::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(std::sync::RwLock::new(None)),
         )
         .await
     }
@@ -86,6 +88,7 @@ impl EgressProxy {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashSet::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(std::sync::RwLock::new(None)),
         )
         .await
     }
@@ -95,6 +98,7 @@ impl EgressProxy {
     /// prefers `HOLMES_DOCKER_PROXY_BIND` (or loopback on macOS Docker Desktop) and requires a
     /// random per-Case `Proxy-Authorization` token on any non-loopback peer connection when bound
     /// beyond `127.0.0.1`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_with_shared(
         store: CaseStore,
         approvals: ApprovalHub,
@@ -103,6 +107,7 @@ impl EgressProxy {
         host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
         sms_dispatches: Arc<Mutex<HashSet<String>>>,
         dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+        global_proxy: crate::broker::SharedGlobalProxy,
     ) -> Result<Self> {
         let (bind_addr, auth_token) = if allow_docker_bridge {
             let custom_bind = std::env::var("HOLMES_DOCKER_PROXY_BIND")
@@ -149,7 +154,9 @@ impl EgressProxy {
             host_last_req,
             sms_dispatches,
             dns_overrides,
+            global_proxy,
         });
+        let shared_for_struct = Arc::clone(&shared);
         let conns_for_loop = Arc::clone(&active_conns);
         let task = tokio::spawn(async move {
             let mut seq: u64 = 0;
@@ -192,7 +199,14 @@ impl EgressProxy {
             auth_token,
             task,
             active_conns,
+            shared_state: shared_for_struct,
         })
+    }
+
+    pub fn clear_upstream_clients(&self) {
+        if let Ok(mut g) = self.shared_state.upstream_clients.lock() {
+            g.clear();
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -273,6 +287,7 @@ struct ProxyState {
     host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
     sms_dispatches: Arc<Mutex<HashSet<String>>>,
     dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+    global_proxy: crate::broker::SharedGlobalProxy,
 }
 
 fn check_proxy_auth_header(expected_token: &str, raw_header: Option<&str>) -> bool {
@@ -610,12 +625,12 @@ async fn handle_client(
             return Ok(());
         }
 
-        let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
-        let upstream_opt = if is_loopback {
-            None
-        } else {
-            match crate::broker::RuntimeBroker::effective_upstream_proxy_checked(&case) {
-                Ok(up) => up,
+        let upstream_cfg_opt =
+            match crate::broker::RuntimeBroker::resolve_upstream_proxy_config_checked(
+                &case,
+                Some(&state.global_proxy),
+            ) {
+                Ok(cfg_opt) => cfg_opt.filter(|cfg| !cfg.should_bypass_host(host)),
                 Err(err) => {
                     write_simple_response(
                         &mut client_stream,
@@ -625,15 +640,14 @@ async fn handle_client(
                     .await;
                     return Ok(());
                 }
-            }
-        };
+            };
 
-        let pinned_addrs = match crate::broker::resolve_and_validate_target_addrs(
+        let pinned_addrs = match crate::broker::resolve_and_validate_target_addrs_with_proxy(
             &case,
             host,
             port,
             &state.dns_overrides,
-            upstream_opt.is_some(),
+            upstream_cfg_opt.as_ref(),
         )
         .await
         {
@@ -662,13 +676,13 @@ async fn handle_client(
 
         enforce_proxy_rate_limit(&state.host_last_req, host, case.policy.rate_limit_ms).await;
 
-        if let Some(ref up_raw) = upstream_opt {
+        if let Some(ref up_cfg) = upstream_cfg_opt {
             if let Err(err_msg) = connect_via_upstream_proxy(
                 &state,
                 &exec_id,
                 started_at_ms,
                 &mut client_stream,
-                up_raw,
+                up_cfg,
                 host,
                 port,
                 &pinned_addrs,
@@ -1015,31 +1029,29 @@ async fn handle_client(
         write_simple_response(&mut client_stream, "400 Bad Request", "invalid method").await;
         return Ok(());
     };
-    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
-    let up_proxy_opt = if is_loopback {
-        None
-    } else {
-        match crate::broker::RuntimeBroker::effective_upstream_proxy_checked(&case) {
-            Ok(up) => up,
-            Err(err) => {
-                write_simple_response(
-                    &mut client_stream,
-                    "502 Bad Gateway",
-                    &format!("upstream proxy invalid: {err}"),
-                )
-                .await;
-                return Ok(());
-            }
+    let up_cfg_opt = match crate::broker::RuntimeBroker::resolve_upstream_proxy_config_checked(
+        &case,
+        Some(&state.global_proxy),
+    ) {
+        Ok(cfg_opt) => cfg_opt.filter(|cfg| !cfg.should_bypass_host(&host)),
+        Err(err) => {
+            write_simple_response(
+                &mut client_stream,
+                "502 Bad Gateway",
+                &format!("upstream proxy invalid: {err}"),
+            )
+            .await;
+            return Ok(());
         }
     };
 
     let target_port = port.unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
-    let pinned_addrs = match crate::broker::resolve_and_validate_target_addrs(
+    let pinned_addrs = match crate::broker::resolve_and_validate_target_addrs_with_proxy(
         &case,
         &host,
         target_port,
         &state.dns_overrides,
-        up_proxy_opt.is_some(),
+        up_cfg_opt.as_ref(),
     )
     .await
     {
@@ -1075,16 +1087,21 @@ async fn handle_client(
         }
     };
 
-    let forward_client = if let Some(ref up_proxy) = up_proxy_opt {
+    let forward_client = if let Some(ref up_cfg) = up_cfg_opt {
+        let cache_key = format!(
+            "{:?}|{}",
+            up_cfg.to_proxy_url(),
+            serde_json::to_string(up_cfg).unwrap_or_default()
+        );
         let cached = state
             .upstream_clients
             .lock()
             .ok()
-            .and_then(|g| g.get(up_proxy).cloned());
+            .and_then(|g| g.get(&cache_key).cloned());
         if let Some(c) = cached {
             c
         } else {
-            let px = match reqwest::Proxy::all(up_proxy) {
+            let px = match crate::broker::RuntimeBroker::build_reqwest_proxy_from_config(up_cfg) {
                 Ok(p) => p,
                 Err(err) => {
                     write_simple_response(
@@ -1098,7 +1115,7 @@ async fn handle_client(
             };
             match reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_certs(up_cfg.tls_insecure)
                 .proxy(px)
                 .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
                 .timeout(Duration::from_secs(30))
@@ -1106,7 +1123,7 @@ async fn handle_client(
             {
                 Ok(c) => {
                     if let Ok(mut g) = state.upstream_clients.lock() {
-                        g.insert(up_proxy.clone(), c.clone());
+                        g.insert(cache_key, c.clone());
                     }
                     c
                 }
@@ -1586,35 +1603,47 @@ async fn connect_via_upstream_proxy(
     exec_id: &str,
     started_at_ms: u64,
     client_stream: &mut TcpStream,
-    up_raw: &str,
+    up_cfg: &holmes_kernel::UpstreamProxyConfig,
     target_host: &str,
     target_port: u16,
     pinned_addrs: &[SocketAddr],
 ) -> std::result::Result<(), String> {
-    let up_url =
-        Url::parse(up_raw).map_err(|e| format!("invalid upstream proxy URL '{up_raw}': {e}"))?;
-    let up_host = up_url
-        .host_str()
-        .ok_or_else(|| format!("upstream proxy '{up_raw}' missing host"))?;
-    let default_port = match up_url.scheme() {
-        "https" => 443,
-        "socks5" | "socks5h" => 1080,
-        _ => 8080,
-    };
-    let up_port = up_url.port().unwrap_or(default_port);
+    let up_host = up_cfg.clean_host();
+    if up_host.is_empty() {
+        return Err("upstream proxy missing host".into());
+    }
+    let up_port = up_cfg.port;
+    let sch = up_cfg.normalized_scheme();
 
     let tcp = tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
-        TcpStream::connect((up_host.trim_matches(['[', ']']), up_port)),
+        TcpStream::connect((up_host.as_str(), up_port)),
     )
     .await
     .map_err(|_| "upstream proxy TCP connect timed out".to_string())?
     .map_err(|e| format!("upstream proxy connect error: {e}"))?;
 
-    let user = percent_decode_simple(up_url.username());
-    let pass = up_url.password().map(percent_decode_simple);
+    let proxy_auth_hdr = match up_cfg.auth_mode {
+        holmes_kernel::UpstreamProxyAuthMode::None => None,
+        holmes_kernel::UpstreamProxyAuthMode::Basic => {
+            let u = up_cfg.username.as_deref().unwrap_or("");
+            let p = up_cfg.password.as_deref().unwrap_or("");
+            if !u.is_empty() || !p.is_empty() {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+                Some(format!("Basic {b64}"))
+            } else {
+                None
+            }
+        }
+        holmes_kernel::UpstreamProxyAuthMode::CustomHeader => up_cfg
+            .custom_auth_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+            .map(ToOwned::to_owned),
+    };
 
-    match up_url.scheme() {
+    match sch.as_str() {
         "http" => {
             let mut stream = tcp;
             http_connect_tunnel(
@@ -1625,15 +1654,13 @@ async fn connect_via_upstream_proxy(
                 &mut stream,
                 target_host,
                 target_port,
-                (!user.is_empty() || pass.is_some())
-                    .then(|| (user.as_str(), pass.as_deref().unwrap_or(""))),
+                proxy_auth_hdr.as_deref(),
             )
             .await
         }
         "https" => {
-            let tls_connector = build_upstream_tls_connector()?;
-            let clean_up_host = up_host.trim_matches(['[', ']']).to_string();
-            let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(clean_up_host)
+            let tls_connector = build_upstream_tls_connector(up_cfg.tls_insecure)?;
+            let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(up_host)
                 .map_err(|e| format!("invalid upstream TLS server name: {e}"))?;
             let mut tls_stream = tokio::time::timeout(
                 UPSTREAM_CONNECT_TIMEOUT,
@@ -1650,15 +1677,21 @@ async fn connect_via_upstream_proxy(
                 &mut tls_stream,
                 target_host,
                 target_port,
-                (!user.is_empty() || pass.is_some())
-                    .then(|| (user.as_str(), pass.as_deref().unwrap_or(""))),
+                proxy_auth_hdr.as_deref(),
             )
             .await
         }
         "socks5" | "socks5h" => {
             let mut stream = tcp;
-            let socks_target_ip = if up_url.scheme() == "socks5" {
+            let socks_target_ip = if sch == "socks5" && !up_cfg.trust_proxy_dns {
                 pinned_addrs.first().map(SocketAddr::ip)
+            } else {
+                None
+            };
+            let socks_creds = if up_cfg.auth_mode == holmes_kernel::UpstreamProxyAuthMode::Basic {
+                let u = up_cfg.username.as_deref().unwrap_or("");
+                let p = up_cfg.password.as_deref().unwrap_or("");
+                (!u.is_empty() || !p.is_empty()).then_some((u, p))
             } else {
                 None
             };
@@ -1671,8 +1704,7 @@ async fn connect_via_upstream_proxy(
                 target_host,
                 target_port,
                 socks_target_ip,
-                (!user.is_empty() || pass.is_some())
-                    .then(|| (user.as_str(), pass.as_deref().unwrap_or(""))),
+                socks_creds,
             )
             .await
         }
@@ -1689,7 +1721,7 @@ async fn http_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     upstream: &mut S,
     host: &str,
     port: u16,
-    creds: Option<(&str, &str)>,
+    proxy_auth_header_val: Option<&str>,
 ) -> std::result::Result<(), String> {
     let host_authority = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -1699,9 +1731,8 @@ async fn http_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     let mut connect_req = format!(
         "CONNECT {host_authority} HTTP/1.1\r\nHost: {host_authority}\r\nProxy-Connection: Keep-Alive\r\n"
     );
-    if let Some((u, p)) = creds {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
-        connect_req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+    if let Some(auth_val) = proxy_auth_header_val {
+        connect_req.push_str(&format!("Proxy-Authorization: {auth_val}\r\n"));
     }
     connect_req.push_str("\r\n");
 
@@ -1980,11 +2011,16 @@ fn load_pem_certs_from_file(
     certs
 }
 
-fn build_upstream_tls_connector() -> std::result::Result<tokio_rustls::TlsConnector, String> {
+fn build_upstream_tls_connector(
+    cfg_tls_insecure: bool,
+) -> std::result::Result<tokio_rustls::TlsConnector, String> {
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let insecure = std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let insecure = cfg_tls_insecure
+        || std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
     if insecure {
         let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
@@ -2009,28 +2045,6 @@ fn build_upstream_tls_connector() -> std::result::Result<tokio_rustls::TlsConnec
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
-}
-
-fn percent_decode_simple(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode an HTTP/1.1 `Transfer-Encoding: chunked` request body up to `MAX_PROXY_BODY_BYTES`.

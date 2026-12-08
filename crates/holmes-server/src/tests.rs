@@ -7404,3 +7404,697 @@ async fn custom_auth_header_vault_projection_placeholder_rejection_and_cross_cas
 
     server.abort();
 }
+
+#[tokio::test]
+async fn upstream_proxy_account_auth_inheritance_masking_connectivity_test_and_runtime_routing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn b64_encode(input: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(n & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    // Spin up a real loopback HTTP upstream proxy enforcing either Basic (`sec_ops:P@ss:w0rd#2026%ok`)
+    // or CustomHeader (`Bearer CorpGatewayToken_XYZ987`).
+    let basic_secret = "P@ss:w0rd#2026%ok";
+    let expected_basic = format!(
+        "Basic {}",
+        b64_encode(format!("sec_ops:{basic_secret}").as_bytes())
+    );
+    let custom_hdr_secret = "Bearer CorpGatewayToken_XYZ987";
+
+    let basic_hits = Arc::new(AtomicUsize::new(0));
+    let custom_hits = Arc::new(AtomicUsize::new(0));
+    let auth_fail_hits = Arc::new(AtomicUsize::new(0));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let bh = Arc::clone(&basic_hits);
+    let ch = Arc::clone(&custom_hits);
+    let fh = Arc::clone(&auth_fail_hits);
+    let exp_b = expected_basic.clone();
+    let exp_c = custom_hdr_secret.to_string();
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let bh = Arc::clone(&bh);
+            let ch = Arc::clone(&ch);
+            let fh = Arc::clone(&fh);
+            let exp_b = exp_b.clone();
+            let exp_c = exp_c.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(2048);
+                let mut tmp = [0u8; 1024];
+                while buf.len() < 16384 {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&buf);
+                let proxy_auth = req_text.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("proxy-authorization")
+                        .then(|| v.trim().to_string())
+                });
+                let auth_mode_matched = match proxy_auth.as_deref() {
+                    Some(v) if v == exp_b => {
+                        bh.fetch_add(1, Ordering::SeqCst);
+                        Some("basic")
+                    }
+                    Some(v) if v == exp_c => {
+                        ch.fetch_add(1, Ordering::SeqCst);
+                        Some("custom_header")
+                    }
+                    _ => None,
+                };
+                if let Some(mode) = auth_mode_matched {
+                    let body = format!(r#"{{"proxied":true,"auth_mode":"{mode}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    fh.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"HolmesCorp\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Create a Case targeting intranet-only hostname `http://intranet-portal.corp.test:8080`
+    //    (unresolvable in local DNS; requires `trust_proxy_dns: true`).
+    let cr = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-proxy",
+            "objective": "Proxy auth & inheritance verification",
+            "targets": [
+                { "kind": "web_origin", "origin": "http://intranet-portal.corp.test:8080", "notes": null }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cr.status().as_u16(), 201);
+
+    // 2. Connectivity probe with wrong password must report `ok: false` + `status: 407`.
+    let bad_probe: Value = client
+        .post(format!("{base}/api/settings/proxy/test"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-proxy",
+            "test_url": "http://intranet-portal.corp.test:8080/health",
+            "config": {
+                "enabled": true,
+                "scheme": "http",
+                "host": "127.0.0.1",
+                "port": proxy_addr.port(),
+                "auth_mode": "basic",
+                "username": "sec_ops",
+                "password": "wrong-password",
+                "tls_insecure": true,
+                "trust_proxy_dns": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_probe["ok"], false);
+    assert_eq!(bad_probe["status"], 407);
+    assert_eq!(bad_probe["error_kind"], "proxy_auth_required");
+    assert!(auth_fail_hits.load(Ordering::SeqCst) >= 1);
+
+    // 3. Save Global Default Proxy with special-character password (`@`, `:`, `#`, `%`).
+    let put_global: Value = client
+        .put(format!("{base}/api/settings/proxy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "config": {
+                "enabled": true,
+                "scheme": "http",
+                "host": "127.0.0.1",
+                "port": proxy_addr.port(),
+                "auth_mode": "basic",
+                "username": "sec_ops",
+                "password": basic_secret,
+                "tls_insecure": true,
+                "trust_proxy_dns": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_global["has_saved_secret"], true);
+    assert_eq!(put_global["config"]["password"], "***");
+    let expected_masked = format!("http://sec_ops:***@127.0.0.1:{}", proxy_addr.port());
+    assert_eq!(put_global["masked_url"], expected_masked);
+
+    // `GET /api/settings/proxy` must never leak the raw password, and re-saving with `"***"` must preserve it.
+    let get_global_raw = client
+        .get(format!("{base}/api/settings/proxy"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!get_global_raw.contains(basic_secret));
+
+    let resaved_global: Value = client
+        .put(format!("{base}/api/settings/proxy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "config": {
+                "enabled": true,
+                "scheme": "http",
+                "host": "127.0.0.1",
+                "port": proxy_addr.port(),
+                "auth_mode": "basic",
+                "username": "sec_ops",
+                "password": "***",
+                "tls_insecure": false,
+                "trust_proxy_dns": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resaved_global["has_saved_secret"], true);
+
+    // Live connectivity probe using saved `"***"` secret must restore real password and succeed!
+    let ok_probe: Value = client
+        .post(format!("{base}/api/settings/proxy/test"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-proxy",
+            "test_url": "http://intranet-portal.corp.test:8080/health",
+            "config": resaved_global["config"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_probe["ok"], true, "probe failed: {ok_probe}");
+    assert_eq!(ok_probe["status"], 200);
+
+    // 4. Case in default `Inherit Global` mode routes both `RuntimeBroker::http_probe` (`/http`)
+    //    and `EgressProxy` sandbox traffic through the authenticated global proxy!
+    let case_snap_inherit: Value = client
+        .get(format!("{base}/api/cases/case-proxy"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        case_snap_inherit["effective_global_proxy_masked"],
+        expected_masked
+    );
+
+    let hits_before = basic_hits.load(Ordering::SeqCst);
+    let replay_res: Value = client
+        .post(format!("{base}/api/cases/case-proxy/http"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "method": "GET",
+            "url": "http://intranet-portal.corp.test:8080/api/v1/whoami"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_res["status"], 200,
+        "http replay failed: {replay_res}"
+    );
+    assert!(
+        replay_res["body_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains(r#""auth_mode":"basic""#)
+    );
+    assert!(basic_hits.load(Ordering::SeqCst) > hits_before);
+
+    // Also verify `EgressProxy` plain-HTTP forwarding injects the global proxy Basic credentials!
+    let broker = state.ensure_live_broker("case-proxy").await.unwrap();
+    let egress_url = broker.ensure_proxy().await.unwrap();
+    let egress_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&egress_url).unwrap())
+        .build()
+        .unwrap();
+    let egress_resp = egress_client
+        .get("http://intranet-portal.corp.test:8080/egress-check")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(egress_resp.status().as_u16(), 200);
+    let egress_body = egress_resp.text().await.unwrap();
+    assert!(egress_body.contains(r#""auth_mode":"basic""#));
+    assert!(
+        broker
+            .vault_secret_literals()
+            .iter()
+            .any(|s| s == basic_secret),
+        "global proxy secret must be harvested by vault secret literal scrubber"
+    );
+
+    // 5. Override `case-proxy` with a per-Case CustomHeader proxy (`Proxy-Authorization: Bearer ...`),
+    //    verify API masking, artifact/primitive redaction, and conflict-free subsequent policy saves!
+    let rev1 = case_snap_inherit["overview"]["revision"].as_u64().unwrap();
+    let mut custom_policy = case_snap_inherit["state"]["policy"].clone();
+    custom_policy["upstream_proxy_config"] = json!({
+        "enabled": true,
+        "scheme": "http",
+        "host": "127.0.0.1",
+        "port": proxy_addr.port(),
+        "auth_mode": "custom_header",
+        "custom_auth_header": custom_hdr_secret,
+        "tls_insecure": true,
+        "trust_proxy_dns": true
+    });
+    let save_pol1 = client
+        .put(format!("{base}/api/cases/case-proxy/policy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": rev1,
+            "policy": custom_policy,
+            "base_policy": case_snap_inherit["state"]["policy"],
+            "reason": "Set per-case custom proxy auth header"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_pol1.status().as_u16(), 200);
+
+    let case_snap_custom_text = client
+        .get(format!("{base}/api/cases/case-proxy"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !case_snap_custom_text.contains("CorpGatewayToken_XYZ987"),
+        "per-case custom proxy auth header leaked in GET /api/cases/case-proxy"
+    );
+    let case_snap_custom: Value = serde_json::from_str(&case_snap_custom_text).unwrap();
+    assert_eq!(
+        case_snap_custom["state"]["policy"]["upstream_proxy_config"]["custom_auth_header"],
+        "***"
+    );
+
+    // Subsequent unrelated policy edit (`rate_limit_ms: 120`) echoing masked `policy` & `base_policy`
+    // must NOT fail with 409 Conflict and must NOT overwrite the real secret with `"***"`!
+    let rev2 = case_snap_custom["overview"]["revision"].as_u64().unwrap();
+    let mut edited_masked_pol = case_snap_custom["state"]["policy"].clone();
+    edited_masked_pol["rate_limit_ms"] = json!(120);
+    let save_pol2 = client
+        .put(format!("{base}/api/cases/case-proxy/policy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": rev2,
+            "policy": edited_masked_pol,
+            "base_policy": case_snap_custom["state"]["policy"],
+            "reason": "Adjust rate limit while keeping proxy secret masked"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_pol2.status().as_u16(), 200);
+
+    let replay_custom: Value = client
+        .post(format!("{base}/api/cases/case-proxy/http"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "method": "GET",
+            "url": "http://intranet-portal.corp.test:8080/api/v1/custom-gw"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_custom["status"], 200);
+    assert!(
+        replay_custom["body_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains(r#""auth_mode":"custom_header""#)
+    );
+    assert!(custom_hits.load(Ordering::SeqCst) >= 1);
+
+    // 6. Switching Case policy to `Force Direct` (`enabled: false`) overrides the global proxy.
+    let snap3: Value = client
+        .get(format!("{base}/api/cases/case-proxy"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev3 = snap3["overview"]["revision"].as_u64().unwrap();
+    let mut direct_pol = snap3["state"]["policy"].clone();
+    direct_pol["upstream_proxy_config"]["enabled"] = json!(false);
+    direct_pol["upstream_proxy"] = Value::Null;
+    let save_pol3 = client
+        .put(format!("{base}/api/cases/case-proxy/policy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": rev3,
+            "policy": direct_pol,
+            "base_policy": snap3["state"]["policy"],
+            "reason": "Force direct egress on this Case"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_pol3.status().as_u16(), 200);
+    let st_after_direct = broker.store().read_arc().unwrap();
+    assert!(
+        st_after_direct.policy.has_explicit_direct_proxy_override(),
+        "Case must record explicit Force Direct override"
+    );
+
+    server.abort();
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn socks5h_rfc1929_account_auth_and_smart_url_parsing_e2e() {
+    use holmes_kernel::{UpstreamProxyAuthMode, UpstreamProxyConfig};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Smart proxy string parser edge cases: unescaped `@`/`:`/`#` in passwords + residential 4-tuple.
+    let parsed_special =
+        UpstreamProxyConfig::parse_smart("http://corp_user:P@ss:w0rd#2026@10.0.0.5:8080").unwrap();
+    assert_eq!(parsed_special.scheme, "http");
+    assert_eq!(parsed_special.host, "10.0.0.5");
+    assert_eq!(parsed_special.port, 8080);
+    assert_eq!(parsed_special.auth_mode, UpstreamProxyAuthMode::Basic);
+    assert_eq!(parsed_special.username.as_deref(), Some("corp_user"));
+    assert_eq!(parsed_special.password.as_deref(), Some("P@ss:w0rd#2026"));
+
+    let mut parsed_res =
+        UpstreamProxyConfig::parse_smart("gate.proxy.example:7000:res_user:res_p@ss:99").unwrap();
+    assert_eq!(parsed_res.host, "gate.proxy.example");
+    assert_eq!(parsed_res.port, 7000);
+    assert_eq!(parsed_res.username.as_deref(), Some("res_user"));
+    assert_eq!(parsed_res.password.as_deref(), Some("res_p@ss:99"));
+    parsed_res.bypass_hosts = vec!["*.corp.local, 192.168.10.0/24".into()];
+    assert!(parsed_res.should_bypass_host("git.corp.local"));
+    assert!(parsed_res.should_bypass_host("192.168.10.42"));
+    assert!(parsed_res.should_bypass_host("127.0.0.1"));
+    assert!(!parsed_res.should_bypass_host("api.external.example"));
+
+    // 2. Spin up a real RFC 1928 + RFC 1929 SOCKS5h server requiring `socks_u` / `S0cks@Pass:77!`.
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_addr = socks_listener.local_addr().unwrap();
+    let domain_atyp_hits = Arc::new(AtomicUsize::new(0));
+    let dh = Arc::clone(&domain_atyp_hits);
+
+    let socks_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = socks_listener.accept().await else {
+                break;
+            };
+            let dh = Arc::clone(&dh);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 2];
+                if s.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                    return;
+                }
+                let mut methods = vec![0u8; hdr[1] as usize];
+                if s.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if !methods.contains(&0x02) {
+                    let _ = s.write_all(&[0x05, 0xff]).await;
+                    return;
+                }
+                if s.write_all(&[0x05, 0x02]).await.is_err() {
+                    return;
+                }
+                let mut auth_ver = [0u8; 2];
+                if s.read_exact(&mut auth_ver).await.is_err() || auth_ver[0] != 0x01 {
+                    return;
+                }
+                let mut u_bytes = vec![0u8; auth_ver[1] as usize];
+                if s.read_exact(&mut u_bytes).await.is_err() {
+                    return;
+                }
+                let mut plen = [0u8; 1];
+                if s.read_exact(&mut plen).await.is_err() {
+                    return;
+                }
+                let mut p_bytes = vec![0u8; plen[0] as usize];
+                if s.read_exact(&mut p_bytes).await.is_err() {
+                    return;
+                }
+                if u_bytes != b"socks_u" || p_bytes != b"S0cks@Pass:77!" {
+                    let _ = s.write_all(&[0x01, 0x01]).await;
+                    return;
+                }
+                if s.write_all(&[0x01, 0x00]).await.is_err() {
+                    return;
+                }
+                let mut cmd = [0u8; 4];
+                if s.read_exact(&mut cmd).await.is_err() || cmd[1] != 0x01 {
+                    return;
+                }
+                match cmd[3] {
+                    0x03 => {
+                        dh.fetch_add(1, Ordering::SeqCst);
+                        let mut dlen = [0u8; 1];
+                        if s.read_exact(&mut dlen).await.is_err() {
+                            return;
+                        }
+                        let mut dom_and_port = vec![0u8; dlen[0] as usize + 2];
+                        if s.read_exact(&mut dom_and_port).await.is_err() {
+                            return;
+                        }
+                    }
+                    0x01 => {
+                        let mut skip = [0u8; 6];
+                        let _ = s.read_exact(&mut skip).await;
+                    }
+                    0x04 => {
+                        let mut skip = [0u8; 18];
+                        let _ = s.read_exact(&mut skip).await;
+                    }
+                    _ => return,
+                }
+                if s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf).await;
+                let body = r#"{"via":"socks5h-rfc1929","ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let cr = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-socks5h",
+            "objective": "SOCKS5h RFC 1929 verification",
+            "targets": [
+                { "kind": "web_origin", "origin": "http://intranet-socks.corp.test:8080", "notes": null }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cr.status().as_u16(), 201);
+
+    // Wrong SOCKS5 password must fail cleanly via `/api/settings/proxy/test`.
+    let bad_socks: Value = client
+        .post(format!("{base}/api/settings/proxy/test"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-socks5h",
+            "test_url": "http://intranet-socks.corp.test:8080/ping",
+            "config": {
+                "enabled": true,
+                "scheme": "socks5h",
+                "host": "127.0.0.1",
+                "port": socks_addr.port(),
+                "auth_mode": "basic",
+                "username": "socks_u",
+                "password": "bad_password",
+                "tls_insecure": false,
+                "trust_proxy_dns": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_socks["ok"], false);
+
+    // Save valid SOCKS5h proxy globally and verify both connectivity probe & Case HTTP replay
+    // send ATYP=0x03 domain over RFC 1929 authenticated SOCKS5h!
+    let _ = client
+        .put(format!("{base}/api/settings/proxy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "config": {
+                "enabled": true,
+                "scheme": "socks5h",
+                "host": "127.0.0.1",
+                "port": socks_addr.port(),
+                "auth_mode": "basic",
+                "username": "socks_u",
+                "password": "S0cks@Pass:77!",
+                "tls_insecure": false,
+                "trust_proxy_dns": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let ok_socks: Value = client
+        .post(format!("{base}/api/settings/proxy/test"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-socks5h",
+            "test_url": "http://intranet-socks.corp.test:8080/ping"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_socks["ok"], true, "socks5h probe failed: {ok_socks}");
+
+    let replay_socks: Value = client
+        .post(format!("{base}/api/cases/case-socks5h/http"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "method": "GET",
+            "url": "http://intranet-socks.corp.test:8080/api/secret"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_socks["status"], 200);
+    assert!(
+        replay_socks["body_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("socks5h-rfc1929")
+    );
+    assert!(
+        domain_atyp_hits.load(Ordering::SeqCst) >= 2,
+        "socks5h must send ATYP=0x03 domain name to remote SOCKS5 proxy"
+    );
+
+    server.abort();
+    socks_task.abort();
+}

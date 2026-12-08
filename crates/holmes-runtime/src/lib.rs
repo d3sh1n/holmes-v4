@@ -36,9 +36,9 @@ pub use approval::ApprovalHub;
 pub use broker::{
     BlindJudgeDecision, BlindJudgePacket, BlindJudgeVerdict, FileSearchHit, HttpBatchItemOutcome,
     HttpBatchResponse, HttpProbeRequest, HttpProbeResponse, MAX_HTTP_BATCH_ITEMS, RuntimeBroker,
-    SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge, ShellExecRequest,
-    ShellExecResponse, classify_http_action, classify_non_operator_command, endpoint_role,
-    is_forbidden_non_public_ip, max_risk_action_class, normalize_workspace_rel_path,
+    SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge, SharedGlobalProxy,
+    ShellExecRequest, ShellExecResponse, classify_http_action, classify_non_operator_command,
+    endpoint_role, is_forbidden_non_public_ip, max_risk_action_class, normalize_workspace_rel_path,
     reclassify_shell_action_class, try_split_readonly_offline_argv,
 };
 pub use browser::{

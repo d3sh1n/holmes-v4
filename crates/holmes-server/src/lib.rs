@@ -19,9 +19,10 @@ use holmes_agent::{
 };
 use holmes_kernel::{
     ActorRole, AssetProgram, AssetProgramStore, CaseState, CaseStore, EmbeddedEstateGraph,
-    EstateGraphStore, MAX_TEXT_BYTES, MindPalaceStore, derive_program_seed_from_case,
+    EstateGraphStore, MAX_TEXT_BYTES, MindPalaceStore, UpstreamProxyConfig,
+    derive_program_seed_from_case,
 };
-use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent};
+use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent, SharedGlobalProxy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast};
@@ -77,6 +78,7 @@ pub struct AppState {
     pub mcp_configs: Arc<Mutex<Vec<McpServerConfig>>>,
     pub mcp_registry: McpRegistry,
     pub estate_graph: Arc<dyn EstateGraphStore>,
+    pub global_proxy: SharedGlobalProxy,
 }
 
 impl AppState {
@@ -101,6 +103,7 @@ impl AppState {
 
         let providers = load_or_seed_providers(&root_dir);
         let mcp_configs = load_mcp_configs(&root_dir);
+        let global_proxy_cfg = load_global_proxy(&root_dir);
         let estate_graph: Arc<dyn EstateGraphStore> = Arc::new(
             EmbeddedEstateGraph::open(root_dir.join("platform/estate"))
                 .map_err(|e| std::io::Error::other(e.to_string()))?,
@@ -116,6 +119,7 @@ impl AppState {
             mcp_configs: Arc::new(Mutex::new(mcp_configs)),
             mcp_registry: McpRegistry::new(),
             estate_graph,
+            global_proxy: Arc::new(std::sync::RwLock::new(global_proxy_cfg)),
         };
         let _ = state.evolution_store().ensure_seeded();
         state.sync_programs_and_migrate_orphans();
@@ -159,6 +163,24 @@ impl AppState {
 
     pub fn estate_graph(&self) -> Arc<dyn EstateGraphStore> {
         Arc::clone(&self.estate_graph)
+    }
+
+    pub fn global_proxy(&self) -> SharedGlobalProxy {
+        Arc::clone(&self.global_proxy)
+    }
+
+    pub fn get_global_proxy_config(&self) -> Option<UpstreamProxyConfig> {
+        self.global_proxy.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn save_global_proxy_disk(&self, cfg: Option<&UpstreamProxyConfig>) -> std::io::Result<()> {
+        let path = self.root_dir.join("platform/proxy_settings.json");
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap_or_else(|_| b"null".to_vec());
+        atomic_write_0600(&path, &bytes)?;
+        if let Ok(mut g) = self.global_proxy.write() {
+            *g = cfg.cloned();
+        }
+        Ok(())
     }
 
     /// Record the program's display name on one of its Cases when the Case does not have it
@@ -284,6 +306,7 @@ impl AppState {
             if live.broker.estate_graph().is_none() {
                 live.broker.set_estate_graph(Some(self.estate_graph()));
             }
+            live.broker.set_global_proxy_handle(self.global_proxy());
             return Some(live.broker.clone());
         }
         let store = CaseStore::new(dir);
@@ -291,6 +314,7 @@ impl AppState {
         let broker = RuntimeBroker::new(store, ApprovalHub::new(), tx).ok()?;
         broker.set_evolution_store(Some(self.evolution_store()));
         broker.set_estate_graph(Some(self.estate_graph()));
+        broker.set_global_proxy_handle(self.global_proxy());
         guard.insert(
             case_id.to_string(),
             LiveCase {
@@ -699,6 +723,23 @@ fn backup_corrupt_platform_file(path: &Path, label: &str, raw: &[u8], err: &dyn 
         error = %err,
         "Failed to parse {label}; backed up corrupt file instead of silently overwriting"
     );
+}
+
+fn load_global_proxy(root_dir: &Path) -> Option<UpstreamProxyConfig> {
+    let path = root_dir.join("platform/proxy_settings.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return None;
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    match serde_json::from_slice::<Option<UpstreamProxyConfig>>(&bytes) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            backup_corrupt_platform_file(&path, "platform/proxy_settings.json", &bytes, &err);
+            None
+        }
+    }
 }
 
 fn load_mcp_configs(root_dir: &Path) -> Vec<McpServerConfig> {

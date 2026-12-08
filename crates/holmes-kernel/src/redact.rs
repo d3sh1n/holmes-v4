@@ -896,6 +896,51 @@ pub fn harvest_case_vault_secret_literals(case_dir: &Path, min_len: usize) -> Ve
             }
         }
     }
+    let st_path = case_dir.join("state.json");
+    if let Some(st_txt) = read_nofollow_text(&st_path)
+        && let Ok(st_val) = serde_json::from_str::<Value>(&st_txt)
+        && let Some(pol) = st_val.get("policy")
+    {
+        if let Some(cfg) = pol.get("upstream_proxy_config") {
+            for key in ["password", "custom_auth_header"] {
+                if let Some(sec) = cfg
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.len() >= min_len && *s != "***" && !s.contains("<redacted>"))
+                {
+                    merged.insert(sec.to_string());
+                }
+            }
+        }
+        if let Some(raw_up) = pol.get("upstream_proxy").and_then(Value::as_str)
+            && let Ok(parsed_cfg) = crate::model::UpstreamProxyConfig::parse_smart(raw_up)
+            && let Some(sec) = parsed_cfg
+                .password
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() >= min_len && *s != "***" && !s.contains("<redacted>"))
+        {
+            merged.insert(sec.to_string());
+        }
+    }
+    if let Some(root_dir) = case_dir.parent() {
+        let gp_path = root_dir.join("platform/proxy_settings.json");
+        if let Some(gp_txt) = read_nofollow_text(&gp_path)
+            && let Ok(gp_val) = serde_json::from_str::<Value>(&gp_txt)
+        {
+            for key in ["password", "custom_auth_header"] {
+                if let Some(sec) = gp_val
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.len() >= min_len && *s != "***" && !s.contains("<redacted>"))
+                {
+                    merged.insert(sec.to_string());
+                }
+            }
+        }
+    }
     let mut out: Vec<String> = merged.into_iter().collect();
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     out

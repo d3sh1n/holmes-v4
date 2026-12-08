@@ -1168,10 +1168,40 @@ pub fn delete_case_vault_role(store: &CaseStore, role_to_delete: &str) -> Result
 }
 
 pub fn extract_vault_secret_literals(store: &CaseStore) -> Vec<String> {
-    let Ok(entries) = ensure_case_vault_synced(store) else {
-        return holmes_kernel::harvest_case_vault_secret_literals(store.directory(), 6);
-    };
-    extract_auth_profiles_secret_literals(&Value::Array(entries), 6)
+    let mut merged = std::collections::BTreeSet::new();
+    if let Ok(entries) = ensure_case_vault_synced(store) {
+        for lit in extract_auth_profiles_secret_literals(&Value::Array(entries), 6) {
+            merged.insert(lit);
+        }
+    }
+    for lit in holmes_kernel::harvest_case_vault_secret_literals(store.directory(), 6) {
+        merged.insert(lit);
+    }
+    if let Ok(st) = store.read_arc() {
+        if let Some(ref cfg) = st.policy.upstream_proxy_config {
+            for opt in [&cfg.password, &cfg.custom_auth_header] {
+                if let Some(sec) = opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.len() >= 6 && *s != "***" && !s.contains("<redacted>"))
+                {
+                    merged.insert(sec.to_string());
+                }
+            }
+        }
+        if let Some(cfg) = st.policy.effective_proxy_config()
+            && let Some(sec) = cfg
+                .password
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() >= 6 && *s != "***" && !s.contains("<redacted>"))
+        {
+            merged.insert(sec.to_string());
+        }
+    }
+    let mut out: Vec<String> = merged.into_iter().collect();
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out
 }
 
 // ---------------------------------------------------------------------------

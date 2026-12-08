@@ -1540,6 +1540,13 @@ pub struct BoundaryPolicy {
     /// applied uniformly across native `http_request`, `Verifier`, `EgressProxy`, and sandbox subprocesses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_proxy: Option<String>,
+    /// Structured upstream proxy configuration supporting account authentication (`Basic` / RFC 1929 /
+    /// custom `Proxy-Authorization` header), special-character passwords, `NO_PROXY` bypass hosts/CIDRs,
+    /// MITM TLS certificate trust, and remote proxy DNS resolution.
+    /// `None` inherits the system global proxy (when enabled); `Some(cfg)` with `enabled == false`
+    /// forces direct egress for this Case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy_config: Option<UpstreamProxyConfig>,
     /// Operator-issued hard deny rules. Missing on ledgers written before this field
     /// existed (`serde(default)`), so historical `events.jsonl` replays unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1576,6 +1583,476 @@ fn default_max_workers() -> u32 {
 
 fn default_auto_promote_assets() -> bool {
     false
+}
+
+fn default_proxy_scheme() -> String {
+    "http".into()
+}
+
+fn default_proxy_port() -> u16 {
+    8080
+}
+
+fn default_proxy_tls_insecure() -> bool {
+    true
+}
+
+fn percent_decode_utf8_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Mask any embedded `user:pass@` credentials in a proxy URL string for safe display in logs,
+/// LLM system prompts, artifacts, and UI summaries.
+pub fn mask_proxy_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(cfg) = UpstreamProxyConfig::parse_smart(trimmed) {
+        if !cfg.has_credentials() && !trimmed.contains('@') {
+            return trimmed.to_string();
+        }
+        if let Some(masked) = cfg.to_masked_display_url() {
+            return masked;
+        }
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && let Some((userinfo, hostpart)) = rest.rsplit_once('@')
+    {
+        let user = userinfo.split(':').next().unwrap_or("");
+        if user.is_empty() {
+            return format!("{scheme}://***@{hostpart}");
+        }
+        return format!("{scheme}://{user}:***@{hostpart}");
+    }
+    trimmed.to_string()
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamProxyAuthMode {
+    #[default]
+    None,
+    /// Username + Password (`Proxy-Authorization: Basic` for HTTP/HTTPS; RFC 1929 for SOCKS5/SOCKS5h).
+    Basic,
+    /// Custom `Proxy-Authorization` header value (e.g. `Bearer <jwt>` or corporate gateway token) on HTTP/HTTPS proxies.
+    CustomHeader,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct UpstreamProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_proxy_scheme")]
+    pub scheme: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_proxy_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub auth_mode: UpstreamProxyAuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_hosts: Vec<String>,
+    #[serde(default = "default_proxy_tls_insecure")]
+    pub tls_insecure: bool,
+    #[serde(default)]
+    pub trust_proxy_dns: bool,
+}
+
+impl Default for UpstreamProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scheme: default_proxy_scheme(),
+            host: String::new(),
+            port: default_proxy_port(),
+            auth_mode: UpstreamProxyAuthMode::None,
+            username: None,
+            password: None,
+            custom_auth_header: None,
+            bypass_hosts: Vec::new(),
+            tls_insecure: true,
+            trust_proxy_dns: false,
+        }
+    }
+}
+
+impl UpstreamProxyConfig {
+    pub fn normalized_scheme(&self) -> String {
+        self.scheme.trim().to_ascii_lowercase()
+    }
+
+    pub fn clean_host(&self) -> String {
+        self.host.trim().trim_matches(['[', ']']).to_string()
+    }
+
+    pub fn bracketed_host(&self) -> String {
+        let h = self.clean_host();
+        if h.contains(':') { format!("[{h}]") } else { h }
+    }
+
+    pub fn has_credentials(&self) -> bool {
+        match self.auth_mode {
+            UpstreamProxyAuthMode::None => false,
+            UpstreamProxyAuthMode::Basic => {
+                self.username
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+                    || self.password.as_deref().is_some_and(|p| !p.is_empty())
+            }
+            UpstreamProxyAuthMode::CustomHeader => self
+                .custom_auth_header
+                .as_deref()
+                .is_some_and(|h| !h.trim().is_empty()),
+        }
+    }
+
+    /// Parse standard proxy URLs (`scheme://[user:pass@]host[:port]`), passwords containing unescaped
+    /// `@` or `:` (`http://user:p@ss:123@proxy:8080`), bare `host:port`, or residential `host:port:user:pass`.
+    pub fn parse_smart(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        ensure(!trimmed.is_empty(), "upstream proxy URL cannot be empty")?;
+
+        // Shorthand residential format `host:port:user:pass` (no `://`, not IPv6; password may contain `@` or `:`).
+        if !trimmed.contains("://") && !trimmed.starts_with('[') {
+            let parts: Vec<&str> = trimmed.splitn(4, ':').collect();
+            let h0 = parts.first().copied().unwrap_or("").trim();
+            if parts.len() == 4
+                && !h0.is_empty()
+                && !h0.contains('@')
+                && (h0.contains('.') || h0.eq_ignore_ascii_case("localhost"))
+                && let Ok(port) = parts[1].trim().parse::<u16>()
+                && port > 0
+            {
+                let u = parts[2].trim().to_string();
+                let p = parts[3].to_string();
+                let auth_mode = if !u.is_empty() || !p.is_empty() {
+                    UpstreamProxyAuthMode::Basic
+                } else {
+                    UpstreamProxyAuthMode::None
+                };
+                let cfg = Self {
+                    enabled: true,
+                    scheme: "http".into(),
+                    host: parts[0].trim().to_string(),
+                    port,
+                    auth_mode,
+                    username: (!u.is_empty()).then_some(u),
+                    password: (!p.is_empty()).then_some(p),
+                    ..Self::default()
+                };
+                cfg.validate()?;
+                return Ok(cfg);
+            }
+        }
+
+        let (scheme_raw, after_scheme) = match trimmed.split_once("://") {
+            Some((sch, rest)) => (sch.trim().to_ascii_lowercase(), rest),
+            None => ("http".to_string(), trimmed),
+        };
+        ensure(
+            matches!(scheme_raw.as_str(), "http" | "https" | "socks5" | "socks5h"),
+            "upstream_proxy must use http, https, socks5, or socks5h scheme",
+        )?;
+        let authority = after_scheme.split('/').next().unwrap_or("").trim();
+        ensure(!authority.is_empty(), "upstream_proxy missing host")?;
+
+        let (userinfo_opt, hostport) = match authority.rsplit_once('@') {
+            Some((ui, hp)) => (Some(ui), hp.trim()),
+            None => (None, authority),
+        };
+
+        let default_port = match scheme_raw.as_str() {
+            "https" => 443,
+            "socks5" | "socks5h" => 1080,
+            _ => 8080,
+        };
+
+        let (host_str, port) = if let Some(rest_v6) = hostport.strip_prefix('[') {
+            let Some((v6, after_v6)) = rest_v6.split_once(']') else {
+                return Err(crate::Error::Denied(format!(
+                    "invalid IPv6 host in upstream_proxy '{raw}'"
+                )));
+            };
+            let p = if after_v6.is_empty() {
+                default_port
+            } else if let Some(ps) = after_v6.strip_prefix(':') {
+                ps.parse::<u16>().map_err(|_| {
+                    crate::Error::Denied(format!("invalid port in upstream_proxy '{raw}'"))
+                })?
+            } else {
+                return Err(crate::Error::Denied(format!(
+                    "invalid host:port in upstream_proxy '{raw}'"
+                )));
+            };
+            (v6.trim().to_string(), p)
+        } else if let Some((h, ps)) = hostport.rsplit_once(':') {
+            if h.contains(':') {
+                // Unbracketed IPv6 without port
+                (hostport.to_string(), default_port)
+            } else {
+                let p = ps.parse::<u16>().map_err(|_| {
+                    crate::Error::Denied(format!("invalid port in upstream_proxy '{raw}'"))
+                })?;
+                (h.trim().to_string(), p)
+            }
+        } else {
+            (hostport.to_string(), default_port)
+        };
+
+        let (auth_mode, username, password) = if let Some(ui) = userinfo_opt {
+            let (u_raw, p_raw) = match ui.split_once(':') {
+                Some((u, p)) => (u, Some(p)),
+                None => (ui, None),
+            };
+            let u_dec = percent_decode_utf8_lossy(u_raw);
+            let p_dec = p_raw.map(percent_decode_utf8_lossy);
+            if u_dec.is_empty() && p_dec.as_deref().unwrap_or("").is_empty() {
+                (UpstreamProxyAuthMode::None, None, None)
+            } else {
+                (UpstreamProxyAuthMode::Basic, Some(u_dec), p_dec)
+            }
+        } else {
+            (UpstreamProxyAuthMode::None, None, None)
+        };
+
+        let trust_dns = scheme_raw == "socks5h";
+        let cfg = Self {
+            enabled: true,
+            scheme: scheme_raw,
+            host: host_str,
+            port,
+            auth_mode,
+            username,
+            password,
+            custom_auth_header: None,
+            bypass_hosts: Vec::new(),
+            tls_insecure: true,
+            trust_proxy_dns: trust_dns,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let sch = self.normalized_scheme();
+        ensure(
+            matches!(sch.as_str(), "http" | "https" | "socks5" | "socks5h"),
+            "upstream_proxy must use http, https, socks5, or socks5h scheme",
+        )?;
+        let h = self.clean_host();
+        ensure(
+            !h.is_empty()
+                && h.len() <= 253
+                && !h
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?')),
+            "upstream_proxy host is invalid",
+        )?;
+        ensure(self.port >= 1, "upstream_proxy port must be in 1..=65535")?;
+        // Verify base URL parses cleanly via `url::Url`.
+        let base = format!("{sch}://{}:{}", self.bracketed_host(), self.port);
+        let parsed = Url::parse(&base)
+            .map_err(|_| crate::Error::Denied(format!("invalid upstream_proxy host '{h}'")))?;
+        ensure(parsed.host_str().is_some(), "upstream_proxy missing host")?;
+
+        match self.auth_mode {
+            UpstreamProxyAuthMode::None => {}
+            UpstreamProxyAuthMode::Basic => {
+                let u = self.username.as_deref().unwrap_or("");
+                let p = self.password.as_deref().unwrap_or("");
+                ensure(
+                    !u.chars().any(char::is_control) && !p.chars().any(char::is_control),
+                    "proxy username/password cannot contain control characters",
+                )?;
+                if matches!(sch.as_str(), "socks5" | "socks5h") {
+                    ensure(
+                        u.len() <= 255 && p.len() <= 255,
+                        "SOCKS5 username and password must each be <= 255 bytes (RFC 1929)",
+                    )?;
+                }
+            }
+            UpstreamProxyAuthMode::CustomHeader => {
+                ensure(
+                    matches!(sch.as_str(), "http" | "https"),
+                    "custom Proxy-Authorization header is only supported on http/https proxies",
+                )?;
+                let hdr = self.custom_auth_header.as_deref().unwrap_or("").trim();
+                ensure(
+                    !hdr.is_empty() && !hdr.contains('\r') && !hdr.contains('\n'),
+                    "custom Proxy-Authorization header value cannot be empty or contain CR/LF",
+                )?;
+            }
+        }
+        ensure(
+            self.bypass_hosts.len() <= 128,
+            "proxy bypass_hosts exceeds 128 entries",
+        )?;
+        Ok(())
+    }
+
+    pub fn to_base_proxy_url_without_auth(&self) -> Option<String> {
+        if !self.enabled || self.clean_host().is_empty() || self.port == 0 {
+            return None;
+        }
+        Some(format!(
+            "{}://{}:{}",
+            self.normalized_scheme(),
+            self.bracketed_host(),
+            self.port
+        ))
+    }
+
+    pub fn to_proxy_url(&self) -> Option<String> {
+        let base = self.to_base_proxy_url_without_auth()?;
+        let mut parsed = Url::parse(&base).ok()?;
+        if self.auth_mode == UpstreamProxyAuthMode::Basic {
+            let u = self.username.as_deref().unwrap_or("");
+            let p = self.password.as_deref();
+            if !u.is_empty() || p.is_some_and(|s| !s.is_empty()) {
+                let _ = parsed.set_username(u);
+                if let Some(pw) = p.filter(|s| !s.is_empty()) {
+                    let _ = parsed.set_password(Some(pw));
+                }
+            }
+        }
+        Some(parsed.as_str().trim_end_matches('/').to_string())
+    }
+
+    pub fn to_masked_display_url(&self) -> Option<String> {
+        let base = self.to_base_proxy_url_without_auth()?;
+        let sch = self.normalized_scheme();
+        let hp = format!("{}:{}", self.bracketed_host(), self.port);
+        match self.auth_mode {
+            UpstreamProxyAuthMode::None => Some(base),
+            UpstreamProxyAuthMode::Basic => {
+                let u = self.username.as_deref().unwrap_or("").trim();
+                let has_p = self.password.as_deref().is_some_and(|s| !s.is_empty());
+                if u.is_empty() && !has_p {
+                    Some(base)
+                } else if u.is_empty() {
+                    Some(format!("{sch}://***@{hp}"))
+                } else {
+                    Some(format!("{sch}://{u}:***@{hp}"))
+                }
+            }
+            UpstreamProxyAuthMode::CustomHeader => Some(format!("{sch}://[header-auth]@{hp}")),
+        }
+    }
+
+    pub fn masked_for_api(&self) -> Self {
+        let mut c = self.clone();
+        if c.password.as_deref().is_some_and(|s| !s.is_empty()) {
+            c.password = Some("***".into());
+        }
+        if c.custom_auth_header
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            c.custom_auth_header = Some("***".into());
+        }
+        c
+    }
+
+    pub fn restore_masked_secrets_from(&mut self, prev: &Self) {
+        let is_mask = |s: &str| {
+            let t = s.trim();
+            t == "***" || t.contains("<redacted>")
+        };
+        if self.password.as_deref().is_some_and(is_mask) {
+            self.password = prev.password.clone();
+        }
+        if self.custom_auth_header.as_deref().is_some_and(is_mask) {
+            self.custom_auth_header = prev.custom_auth_header.clone();
+        }
+    }
+
+    /// True if `target_host` should bypass this upstream proxy and connect directly.
+    pub fn should_bypass_host(&self, target_host: &str) -> bool {
+        let clean = target_host
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if clean.is_empty() {
+            return false;
+        }
+        let allow_loopback_proxy = self
+            .bypass_hosts
+            .iter()
+            .any(|b| b.trim().eq_ignore_ascii_case("<-loopback>"));
+        if !allow_loopback_proxy && matches!(clean.as_str(), "127.0.0.1" | "localhost" | "::1") {
+            return true;
+        }
+        let target_ip = clean.parse::<IpAddr>().ok();
+        for raw_rule in &self.bypass_hosts {
+            for tok in raw_rule.split([',', ';']) {
+                let pat = tok.trim().to_ascii_lowercase();
+                if pat.is_empty() || pat == "<-loopback>" {
+                    continue;
+                }
+                if pat == "*" {
+                    return true;
+                }
+                if let (Some(IpAddr::V4(ip4)), Some((net_s, mask_s))) =
+                    (target_ip, pat.split_once('/'))
+                    && let (Ok(net_ip), Ok(prefix)) = (
+                        net_s.trim().parse::<Ipv4Addr>(),
+                        mask_s.trim().parse::<u8>(),
+                    )
+                    && prefix <= 32
+                {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    if (u32::from(ip4) & mask) == (u32::from(net_ip) & mask) {
+                        return true;
+                    }
+                }
+                let pat_no_port = pat.split(':').next().unwrap_or(&pat);
+                if let Some(sfx) = pat_no_port
+                    .strip_prefix("*.")
+                    .or_else(|| pat_no_port.strip_prefix('.'))
+                {
+                    if clean == sfx || clean.ends_with(&format!(".{sfx}")) {
+                        return true;
+                    }
+                } else if clean == pat_no_port {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Built-in passive OSINT endpoints permitted under `RiskActionClass::OsintQuery`.
@@ -1796,6 +2273,7 @@ impl Default for BoundaryPolicy {
             auto_promote_high_confidence_assets: default_auto_promote_assets(),
             osint_allowed_hosts: default_osint_allowed_hosts(),
             upstream_proxy: None,
+            upstream_proxy_config: None,
             deny_rules: Vec::new(),
             web_intel: WebIntelPolicy::default(),
             ignore_risk_approvals: false,
@@ -1855,27 +2333,16 @@ impl BoundaryPolicy {
                 "osint_allowed_hosts entry must be a valid hostname or *.domain",
             )?;
         }
+        if let Some(ref cfg) = self.upstream_proxy_config {
+            cfg.validate()?;
+        }
         if let Some(raw) = self
             .upstream_proxy
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let candidate = if raw.contains("://") {
-                raw.to_string()
-            } else {
-                format!("http://{raw}")
-            };
-            let parsed = Url::parse(&candidate).map_err(|_| {
-                crate::Error::Denied(format!(
-                    "invalid upstream_proxy '{raw}' (expected e.g. http://127.0.0.1:8080 or socks5://127.0.0.1:1080)"
-                ))
-            })?;
-            ensure(
-                matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
-                    && parsed.host_str().is_some(),
-                "upstream_proxy must use http, https, socks5, or socks5h scheme",
-            )?;
+            let _ = UpstreamProxyConfig::parse_smart(raw)?;
         }
         ensure(self.deny_rules.len() <= 128, "deny_rules exceeds 128 limit")?;
         let mut rule_ids = BTreeSet::new();
@@ -2043,16 +2510,102 @@ impl BoundaryPolicy {
         })
     }
 
-    /// Return normalized `scheme://host:port` upstream proxy URL if configured on this Case.
-    pub fn normalized_upstream_proxy(&self) -> Option<String> {
+    /// Return structured `UpstreamProxyConfig` if configured and enabled on this Case.
+    pub fn effective_proxy_config(&self) -> Option<UpstreamProxyConfig> {
+        if let Some(ref cfg) = self.upstream_proxy_config {
+            if cfg.enabled && !cfg.clean_host().is_empty() {
+                return Some(cfg.clone());
+            }
+            return None;
+        }
         let raw = self.upstream_proxy.as_deref()?.trim();
         if raw.is_empty() {
             return None;
+        }
+        UpstreamProxyConfig::parse_smart(raw).ok()
+    }
+
+    /// True when this Case explicitly chose "Force Direct (Disable Global Proxy)" (`upstream_proxy_config.enabled == false`).
+    pub fn has_explicit_direct_proxy_override(&self) -> bool {
+        self.upstream_proxy_config
+            .as_ref()
+            .is_some_and(|c| !c.enabled)
+            && self
+                .upstream_proxy
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+
+    /// Return normalized RFC 3986 `scheme://[user:pass@]host:port` upstream proxy URL if configured on this Case.
+    pub fn normalized_upstream_proxy(&self) -> Option<String> {
+        if let Some(ref cfg) = self.upstream_proxy_config {
+            return cfg.to_proxy_url();
+        }
+        let raw = self.upstream_proxy.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(cfg) = UpstreamProxyConfig::parse_smart(raw)
+            && let Some(u) = cfg.to_proxy_url()
+        {
+            return Some(u);
         }
         if raw.contains("://") {
             Some(raw.trim_end_matches('/').to_string())
         } else {
             Some(format!("http://{}", raw.trim_end_matches('/')))
+        }
+    }
+
+    /// Masked display string (`scheme://user:***@host:port`) safe for LLM prompts, logs, and UI badges.
+    pub fn masked_upstream_proxy_display(&self) -> Option<String> {
+        if let Some(cfg) = self.effective_proxy_config() {
+            return cfg.to_masked_display_url();
+        }
+        self.upstream_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(mask_proxy_url_credentials)
+    }
+
+    pub fn masked_for_api(&self) -> Self {
+        let mut p = self.clone();
+        if let Some(ref cfg) = p.upstream_proxy_config {
+            p.upstream_proxy_config = Some(cfg.masked_for_api());
+        }
+        if let Some(ref raw) = p.upstream_proxy
+            && !raw.trim().is_empty()
+        {
+            p.upstream_proxy = Some(mask_proxy_url_credentials(raw));
+        }
+        p
+    }
+
+    pub fn restore_masked_proxy_secrets_from(&mut self, prev: &Self) {
+        if let (Some(cur_cfg), Some(prev_cfg)) = (
+            self.upstream_proxy_config.as_mut(),
+            prev.upstream_proxy_config.as_ref(),
+        ) {
+            cur_cfg.restore_masked_secrets_from(prev_cfg);
+        } else if let Some(cur_cfg) = self.upstream_proxy_config.as_mut()
+            && let Some(prev_derived) = prev.effective_proxy_config()
+        {
+            cur_cfg.restore_masked_secrets_from(&prev_derived);
+        }
+        if let Some(ref cur_raw) = self.upstream_proxy
+            && (cur_raw.contains(":***@")
+                || cur_raw.contains("//***@")
+                || cur_raw.contains("//[header-auth]@")
+                || prev
+                    .upstream_proxy
+                    .as_deref()
+                    .is_some_and(|p| mask_proxy_url_credentials(p) == *cur_raw))
+        {
+            self.upstream_proxy = prev.upstream_proxy.clone();
+        }
+        if let Some(ref cfg) = self.upstream_proxy_config {
+            self.upstream_proxy = cfg.to_proxy_url();
         }
     }
 

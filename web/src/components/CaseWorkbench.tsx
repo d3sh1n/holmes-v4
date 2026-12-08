@@ -62,6 +62,11 @@ import {
   Switch,
 } from "./Icons";
 import { MarkdownView } from "./MarkdownView";
+import {
+  ProxyConfigEditor,
+  formatMaskedProxyConfig,
+  maskRawProxyUrl,
+} from "./ProxyConfigEditor";
 import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
 
 export type WorkbenchTab =
@@ -1734,7 +1739,33 @@ export function CaseWorkbench({
   );
   const hasExternalWebSearch = providers.some(providerHasExternalWebSearch);
   const ignoreRiskEnabled = Boolean(snap.state.policy.ignore_risk_approvals);
-  const upstreamProxy = (snap.state.policy.upstream_proxy ?? "").trim();
+  const upstreamProxy = (() => {
+    const cfg = snap.state.policy.upstream_proxy_config;
+    if (cfg) {
+      return cfg.enabled ? (formatMaskedProxyConfig(cfg) ?? "") : "";
+    }
+    const raw = (snap.state.policy.upstream_proxy ?? "").trim();
+    if (raw) {
+      return maskRawProxyUrl(raw);
+    }
+    const globalMasked = (snap.effective_global_proxy_masked ?? "").trim();
+    if (globalMasked) {
+      return `${globalMasked} (${lang === "zh" ? "全局" : "Global"})`;
+    }
+    return "";
+  })();
+  const defaultProxyTestUrl = (() => {
+    for (const spec of Object.values(snap.state.targets)) {
+      if (spec.kind === "web_origin" && spec.origin) {
+        return spec.origin;
+      }
+      if (spec.kind === "domain_wildcard" && spec.pattern) {
+        const clean = spec.pattern.replace(/^\*\./, "");
+        if (clean) return `https://${clean}`;
+      }
+    }
+    return "https://example.com";
+  })();
 
   const activeMode: MissionMode =
     snap.active_mission?.mode ?? snap.state.policy.mission_mode ?? "autonomous";
@@ -5732,25 +5763,15 @@ export function CaseWorkbench({
                       </span>
                     </div>
 
-                    <div className="form-field" style={{ marginTop: 12, marginBottom: 0 }}>
-                      <label>
-                        {lang === "zh"
-                          ? "全局上游代理 / Burp / SOCKS5 (Upstream Proxy)"
-                          : "Upstream Proxy (HTTP / HTTPS / SOCKS5)"}
-                      </label>
-                      <input
-                        className="input mono"
-                        type="text"
-                        value={policyDraft.upstream_proxy ?? ""}
-                        placeholder="http://127.0.0.1:8080 or socks5://127.0.0.1:1080"
-                        onChange={(e) =>
-                          updatePolicyDraft({
-                            ...policyDraft,
-                            upstream_proxy: e.target.value.trim() ? e.target.value.trim() : null,
-                          })
-                        }
-                      />
-                    </div>
+                    <ProxyConfigEditor
+                      mode="case"
+                      lang={lang}
+                      caseId={caseId}
+                      policyDraft={policyDraft}
+                      effectiveGlobalProxyMasked={snap.effective_global_proxy_masked}
+                      defaultTestUrl={defaultProxyTestUrl}
+                      onChangePolicy={(next) => updatePolicyDraft(next)}
+                    />
 
                     {(policyDraft.approved_patterns.length > 0 || patternsEditedRef.current) && (
                       <div style={{ marginTop: 12 }}>

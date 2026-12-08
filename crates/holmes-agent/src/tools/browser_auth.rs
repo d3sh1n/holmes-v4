@@ -380,7 +380,26 @@ impl ToolExecutor {
                     }
                 }
                 if props.contains("proxy") {
-                    match RuntimeBroker::effective_upstream_proxy(&state) {
+                    let effective_mcp_proxy = if let Some(cfg) =
+                        RuntimeBroker::effective_upstream_proxy_config_for(&self.broker, &state)
+                    {
+                        if cfg.has_credentials()
+                            || matches!(cfg.normalized_scheme().as_str(), "https")
+                        {
+                            // Chromium `--proxy-server` rejects embedded auth credentials (`ERR_PROXY_AUTH_UNSUPPORTED`).
+                            // Route through local unauthenticated `EgressProxy` which injects upstream Basic / SOCKS5 auth!
+                            self.broker
+                                .ensure_proxy()
+                                .await
+                                .ok()
+                                .or_else(|| cfg.to_proxy_url())
+                        } else {
+                            cfg.to_proxy_url()
+                        }
+                    } else {
+                        None
+                    };
+                    match effective_mcp_proxy {
                         Some(up) => {
                             obj.insert("proxy".into(), json!(up));
                         }

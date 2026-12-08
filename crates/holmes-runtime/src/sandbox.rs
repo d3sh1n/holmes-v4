@@ -38,6 +38,7 @@ DEFAULT_PATHS = [
 ]
 
 def build_opener(proxy_url, origin):
+    import base64, urllib.parse
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -45,11 +46,25 @@ def build_opener(proxy_url, origin):
     env_egress = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
     is_loopback = any(h in origin for h in ("//127.0.0.1", "//localhost", "//[::1]"))
     eff_proxy = proxy_url or env_egress or ("" if is_loopback else os.environ.get("HOLMES_UPSTREAM_PROXY") or "")
+    extra_proxy_auth = None
     if eff_proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}))
+        parsed_px = urllib.parse.urlsplit(eff_proxy if "://" in eff_proxy else "http://" + eff_proxy)
+        if parsed_px.username is not None or parsed_px.password is not None:
+            u = urllib.parse.unquote(parsed_px.username or "")
+            p = urllib.parse.unquote(parsed_px.password or "")
+            b64 = base64.b64encode(f"{u}:{p}".encode("utf-8")).decode("ascii")
+            extra_proxy_auth = f"Basic {b64}"
+            host_hp = f"[{parsed_px.hostname}]:{parsed_px.port}" if (parsed_px.hostname and ":" in parsed_px.hostname) else f"{parsed_px.hostname}:{parsed_px.port or 8080}"
+            clean_px = f"{parsed_px.scheme}://{host_hp}"
+            handlers.append(urllib.request.ProxyHandler({"http": clean_px, "https": clean_px}))
+        else:
+            handlers.append(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}))
     else:
         handlers.append(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener(*handlers)
+    opener = urllib.request.build_opener(*handlers)
+    if extra_proxy_auth:
+        opener.addheaders.append(("Proxy-Authorization", extra_proxy_auth))
+    return opener
 
 def fetch(opener, url, method="GET", headers=None, timeout=8):
     req = urllib.request.Request(url, method=method, headers=headers or {"User-Agent": "Holmes-Enum/4.0"})
@@ -723,13 +738,20 @@ pub(crate) fn write_nofollow_file(path: &Path, content: &[u8]) -> Result<()> {
 #[derive(Clone, Debug)]
 pub struct LocalWorkspaceSandbox {
     workspace_dir: PathBuf,
+    force_upstream_tls_insecure: bool,
 }
 
 impl LocalWorkspaceSandbox {
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
         Self {
             workspace_dir: workspace_dir.into(),
+            force_upstream_tls_insecure: false,
         }
+    }
+
+    pub fn with_upstream_tls_insecure(mut self, insecure: bool) -> Self {
+        self.force_upstream_tls_insecure = insecure;
+        self
     }
 
     pub fn workspace_dir(&self) -> &Path {
@@ -845,11 +867,12 @@ impl LocalWorkspaceSandbox {
                     None
                 }
             });
-        let upstream_tls_insecure = std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
+        let upstream_tls_insecure = self.force_upstream_tls_insecure
+            || std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
 
         // Prefer explicit MITM CA bundle injection over disabling TLS verification; only keep
         // `.curlrc` `insecure` while `HOLMES_UPSTREAM_TLS_INSECURE=1` is active, cleaning up
@@ -935,6 +958,7 @@ impl LocalWorkspaceSandbox {
             cmd.env("HOLMES_UPSTREAM_PROXY", up);
             if ca_bundle.is_none() && upstream_tls_insecure {
                 cmd.env("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+                    .env("PYTHONHTTPSVERIFY", "0")
                     .env("GIT_SSL_NO_VERIFY", "true");
             }
         }
@@ -1120,6 +1144,7 @@ pub struct DockerSandbox {
     network_enabled: bool,
     case_id: String,
     workspace_dir: PathBuf,
+    force_upstream_tls_insecure: bool,
 }
 
 impl DockerSandbox {
@@ -1137,7 +1162,13 @@ impl DockerSandbox {
             network_enabled,
             case_id: case_id.into(),
             workspace_dir: workspace_dir.into(),
+            force_upstream_tls_insecure: false,
         }
+    }
+
+    pub fn with_upstream_tls_insecure(mut self, insecure: bool) -> Self {
+        self.force_upstream_tls_insecure = insecure;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1207,11 +1238,12 @@ impl DockerSandbox {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             });
-        let upstream_tls_insecure = std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
+        let upstream_tls_insecure = self.force_upstream_tls_insecure
+            || std::env::var("HOLMES_UPSTREAM_TLS_INSECURE")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
         let host_ca = std::env::var("HOLMES_UPSTREAM_CA_BUNDLE")
             .ok()
             .or_else(|| std::env::var("SSL_CERT_FILE").ok())
@@ -1311,7 +1343,11 @@ impl DockerSandbox {
             args.push("-e".into());
             args.push(format!("HOLMES_UPSTREAM_PROXY={up}"));
             if container_ca.is_none() && upstream_tls_insecure {
-                for kv in ["NODE_TLS_REJECT_UNAUTHORIZED=0", "GIT_SSL_NO_VERIFY=true"] {
+                for kv in [
+                    "NODE_TLS_REJECT_UNAUTHORIZED=0",
+                    "PYTHONHTTPSVERIFY=0",
+                    "GIT_SSL_NO_VERIFY=true",
+                ] {
                     args.push("-e".into());
                     args.push(kv.into());
                 }

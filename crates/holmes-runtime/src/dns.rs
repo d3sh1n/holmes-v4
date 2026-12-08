@@ -665,7 +665,7 @@ impl RuntimeBroker {
     }
 
     fn build_doh_candidates(&self, state: &CaseState) -> Result<Vec<DohCandidate>> {
-        let up_proxy_opt = Self::effective_upstream_proxy_checked(state)?;
+        let up_cfg_opt = self.effective_upstream_proxy_config_checked(state)?;
         #[cfg(any(test, feature = "test-hooks"))]
         let test_map: HashMap<String, Url> = self
             .web_intel_test_endpoints()
@@ -724,17 +724,17 @@ impl RuntimeBroker {
                 .map(|ip| SocketAddr::new(ip, eff_port))
                 .collect();
 
+            let active_up = up_cfg_opt
+                .as_ref()
+                .filter(|cfg| !is_loopback && !cfg.should_bypass_host(&eff_host));
+            let tls_insecure = active_up.is_none_or(|c| c.tls_insecure);
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_certs(tls_insecure)
                 .connect_timeout(Duration::from_secs(4))
                 .timeout(Duration::from_secs(6));
-            if !is_loopback && let Some(ref up) = up_proxy_opt {
-                let px = reqwest::Proxy::all(up).map_err(|e| {
-                    RuntimeError::Denied(format!(
-                        "upstream proxy '{up}' failed to initialize for dns_lookup: {e}"
-                    ))
-                })?;
+            if let Some(cfg) = active_up {
+                let px = Self::build_reqwest_proxy_from_config(cfg)?;
                 builder = builder.proxy(px);
             } else {
                 builder = builder.no_proxy();

@@ -30,6 +30,39 @@ export interface DenyRule {
   active: boolean;
 }
 
+export type UpstreamProxyAuthMode = "none" | "basic" | "custom_header";
+
+export interface UpstreamProxyConfig {
+  enabled: boolean;
+  scheme: "http" | "https" | "socks5" | "socks5h" | string;
+  host: string;
+  port: number;
+  auth_mode: UpstreamProxyAuthMode;
+  username?: string | null;
+  password?: string | null;
+  custom_auth_header?: string | null;
+  bypass_hosts?: string[];
+  tls_insecure: boolean;
+  trust_proxy_dns: boolean;
+}
+
+export interface GlobalProxySettingsResponse {
+  config: UpstreamProxyConfig | null;
+  masked_url?: string | null;
+  has_saved_secret: boolean;
+  env_fallback_masked?: string | null;
+}
+
+export interface ProxyTestResponse {
+  ok: boolean;
+  status?: number | null;
+  latency_ms: number;
+  via_proxy: string;
+  target_url: string;
+  error_kind?: string | null;
+  message: string;
+}
+
 export interface BoundaryPolicy {
   sandbox: SandboxMode;
   risk_rules: Record<string, RiskTier>;
@@ -44,6 +77,7 @@ export interface BoundaryPolicy {
   /** Auto-pass all Risk Gate #1 tiers except `out_of_scope_egress` and explicit `deny_rules`. */
   ignore_risk_approvals?: boolean;
   upstream_proxy?: string | null;
+  upstream_proxy_config?: UpstreamProxyConfig | null;
   /** Operator hard bans: the runtime refuses every request to these paths. */
   deny_rules?: DenyRule[];
   mission_mode?: MissionMode;
@@ -502,6 +536,7 @@ export interface CaseSnapshot {
   risk_coverage_count?: number;
   overview: CaseOverview;
   program?: AssetProgram | null;
+  effective_global_proxy_masked?: string | null;
   state: {
     case_id: string;
     program_id?: string;

@@ -21,10 +21,12 @@ use holmes_kernel::{
     ChatMessage, ChatRole, CognitionNote, DenyRule, EndpointCoverageFilter, EpisodicCard, Event,
     EventQuery, FindingClass, Goal, GoalStatus, IntentStatus, MindPalaceKind,
     MindPalaceSearchQuery, MindPalaceStore, MissionMode, NoteKind, RiskActionClass, SandboxMode,
-    TargetSpec, WebIntelPolicy, derive_program_seed_from_case, normalize_deny_rule, sanitize_slug,
+    TargetSpec, UpstreamProxyConfig, WebIntelPolicy, derive_program_seed_from_case,
+    mask_proxy_url_credentials, normalize_deny_rule, sanitize_slug,
 };
 use holmes_runtime::{
-    HttpProbeRequest, RuntimeError, RuntimeEvent, ShellExecRequest, TrafficSearchQuery,
+    HttpProbeRequest, RuntimeBroker, RuntimeError, RuntimeEvent, ShellExecRequest,
+    TrafficSearchQuery,
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -134,6 +136,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/settings/providers/test", post(test_provider))
         .route("/settings/providers/{provider_id}", delete(delete_provider))
+        .route(
+            "/settings/proxy",
+            get(get_global_proxy)
+                .put(put_global_proxy)
+                .post(put_global_proxy),
+        )
+        .route("/settings/proxy/test", post(test_upstream_proxy))
         .route("/settings/mcp", get(list_mcp).post(add_mcp))
         .route("/settings/mcp/{server_name}", delete(delete_mcp))
         .route("/evolution", get(get_evolution))
@@ -1377,6 +1386,12 @@ async fn get_case(
         }
     };
     let curator_status = holmes_agent::get_curator_status(&id);
+    let mut masked_state = (*case_state).clone();
+    masked_state.policy = masked_state.policy.masked_for_api();
+    let effective_global_proxy_masked = state
+        .get_global_proxy_config()
+        .filter(|c| c.enabled && !c.clean_host().is_empty())
+        .and_then(|c| c.to_masked_display_url());
     Ok(Json(json!({
         "mission_running": mission_running,
         "active_mission": active_mission,
@@ -1385,7 +1400,8 @@ async fn get_case(
         "risk_coverage_count": case_state.risk_coverage.len(),
         "overview": overview,
         "program": program,
-        "state": *case_state,
+        "state": masked_state,
+        "effective_global_proxy_masked": effective_global_proxy_masked,
         "stale_references": stale_references,
         "graph": graph,
     })))
@@ -3314,27 +3330,39 @@ async fn patch_policy(
             base_policy: None,
         }
     };
-    let expected_revision = req
-        .expected_revision
-        .unwrap_or_else(|| broker.store().current_revision());
-    let had_proxy = broker
+    let latest_initial = broker
         .store()
         .read_arc()
-        .ok()
-        .and_then(|s| s.policy.normalized_upstream_proxy())
-        .is_some();
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let expected_revision = req.expected_revision.unwrap_or(latest_initial.revision);
+    let had_proxy = latest_initial.policy.normalized_upstream_proxy().is_some();
 
     // Retry on concurrent revision conflicts ONLY when concurrent events touched non-core fields
     // (e.g. chat/API bans or interactive approvals); if another operator modified core policy
     // settings (rate limit, sandbox, upstream proxy) relative to `base_policy`, return 409 (#72)!
-    let base_policy = req.policy;
-    let baseline = req.base_policy;
+    let req_policy_raw = req.policy;
+    let req_baseline_raw = req.base_policy;
+    let mut base_policy = req_policy_raw.clone();
+    base_policy.restore_masked_proxy_secrets_from(&latest_initial.policy);
+    if base_policy.upstream_proxy_config.as_ref().is_some_and(|c| {
+        c.enabled
+            && (c.password.as_deref() == Some("***")
+                || c.custom_auth_header.as_deref() == Some("***"))
+    }) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "代理认证密钥不能为脱敏占位符 '***'，请输入真实密码或认证头后再保存。",
+        ));
+    }
+    let mut baseline = req_baseline_raw.clone();
+    if let Some(ref mut orig) = baseline {
+        orig.restore_masked_proxy_secrets_from(&latest_initial.policy);
+    }
     let reason = req.reason;
     let replace_patterns = req.replace_approved_patterns;
     if let Some(ref orig) = baseline
-        && let Ok(latest) = broker.store().read_arc()
-        && !core_policy_fields_match(&latest.policy, orig)
-        && !core_policy_fields_match(&latest.policy, &base_policy)
+        && !core_policy_fields_match(&latest_initial.policy, orig)
+        && !core_policy_fields_match(&latest_initial.policy, &base_policy)
     {
         return Err(api_err(
             StatusCode::CONFLICT,
@@ -3348,19 +3376,27 @@ async fn patch_policy(
     ) {
         Ok(st) => st,
         Err(holmes_kernel::Error::Conflict { .. }) => {
-            if let Some(ref orig) = baseline
-                && let Ok(latest) = broker.store().read_arc()
-                && !core_policy_fields_match(&latest.policy, orig)
-                && !core_policy_fields_match(&latest.policy, &base_policy)
-            {
-                return Err(api_err(
-                    StatusCode::CONFLICT,
-                    "Policy settings were modified concurrently by another operator; refresh before saving.",
-                ));
+            if let Ok(latest) = broker.store().read_arc() {
+                let mut retry_orig = req_baseline_raw.clone();
+                if let Some(ref mut orig) = retry_orig {
+                    orig.restore_masked_proxy_secrets_from(&latest.policy);
+                }
+                let mut retry_target = req_policy_raw.clone();
+                retry_target.restore_masked_proxy_secrets_from(&latest.policy);
+                if let Some(ref orig) = retry_orig
+                    && !core_policy_fields_match(&latest.policy, orig)
+                    && !core_policy_fields_match(&latest.policy, &retry_target)
+                {
+                    return Err(api_err(
+                        StatusCode::CONFLICT,
+                        "Policy settings were modified concurrently by another operator; refresh before saving.",
+                    ));
+                }
             }
             edit_policy_with_retry(&broker, |rev| {
                 let latest = broker.store().read_arc()?;
-                let mut merged = base_policy.clone();
+                let mut merged = req_policy_raw.clone();
+                merged.restore_masked_proxy_secrets_from(&latest.policy);
                 for live_rule in &latest.policy.deny_rules {
                     if let Some(pos) = merged.deny_rules.iter().position(|r| r.id == live_rule.id) {
                         // Preserve newly added active status if timestamps show live_rule is newer.
@@ -3383,18 +3419,19 @@ async fn patch_policy(
             .await
             .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?
         }
-        Err(other) => return Err(api_err(StatusCode::CONFLICT, other.to_string())),
+        Err(other) => return Err(api_err(StatusCode::BAD_REQUEST, other.to_string())),
     };
+    broker.refresh_upstream_proxy_cache().await;
     if !had_proxy
-        && let Some(up) = updated.policy.normalized_upstream_proxy()
+        && let Some(up_masked) = updated.policy.masked_upstream_proxy_display()
         && let Some(first_target) = updated.targets.keys().next().cloned()
         && let Ok(art) = broker.store().store_artifact(
             ActorRole::Operator,
             "operator",
             "application/json",
-            format!("Upstream proxy receipt: {up}"),
+            format!("Upstream proxy receipt: {up_masked}"),
             serde_json::to_string_pretty(&json!({
-                "upstream_proxy": up,
+                "upstream_proxy": up_masked,
                 "configured_by": "operator",
             }))
             .unwrap_or_default()
@@ -3408,7 +3445,7 @@ async fn patch_policy(
                 id: "prim-upstream-proxy-vantage".into(),
                 kind: "authorized_network_vantage".into(),
                 target: first_target,
-                summary: format!("Operator configured upstream proxy {up}"),
+                summary: format!("Operator configured upstream proxy {up_masked}"),
                 conditions: Vec::new(),
                 artifact_hashes: [art.hash].into(),
                 reusable_tool_id: None,
@@ -4920,6 +4957,302 @@ async fn delete_provider(
         .save_providers_disk(&list)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "deleted": true })))
+}
+
+fn global_proxy_response_payload(cfg: Option<&UpstreamProxyConfig>) -> Value {
+    let has_saved_secret = cfg.is_some_and(|c| {
+        c.password
+            .as_deref()
+            .is_some_and(|p| !p.is_empty() && p != "***")
+            || c.custom_auth_header
+                .as_deref()
+                .is_some_and(|h| !h.trim().is_empty() && h.trim() != "***")
+    });
+    let env_fallback_masked = std::env::var("HOLMES_UPSTREAM_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| mask_proxy_url_credentials(&s));
+    json!({
+        "config": cfg.map(UpstreamProxyConfig::masked_for_api),
+        "masked_url": cfg
+            .filter(|c| c.enabled && !c.clean_host().is_empty())
+            .and_then(UpstreamProxyConfig::to_masked_display_url),
+        "has_saved_secret": has_saved_secret,
+        "env_fallback_masked": env_fallback_masked,
+    })
+}
+
+async fn get_global_proxy(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.get_global_proxy_config();
+    Json(global_proxy_response_payload(cfg.as_ref()))
+}
+
+async fn put_global_proxy(
+    State(state): State<AppState>,
+    Json(raw): Json<Value>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let incoming: Option<UpstreamProxyConfig> = if let Some(inner) = raw.get("config") {
+        if inner.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value(inner.clone())
+                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
+            )
+        }
+    } else if raw.is_null() {
+        None
+    } else {
+        Some(
+            serde_json::from_value(raw)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
+        )
+    };
+
+    let final_cfg = if let Some(mut cfg) = incoming {
+        if let Some(prev) = state.get_global_proxy_config() {
+            cfg.restore_masked_secrets_from(&prev);
+        }
+        if cfg.password.as_deref() == Some("***")
+            || cfg.custom_auth_header.as_deref() == Some("***")
+        {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "代理认证密钥不能为脱敏占位符 '***'，请输入真实密码或认证头后再保存。",
+            ));
+        }
+        cfg.validate()
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        Some(cfg)
+    } else {
+        None
+    };
+
+    state
+        .save_global_proxy_disk(final_cfg.as_ref())
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let brokers: Vec<RuntimeBroker> = {
+        let guard = state.live_cases.lock().await;
+        guard.values().map(|lc| lc.broker.clone()).collect()
+    };
+    for b in brokers {
+        b.refresh_upstream_proxy_cache().await;
+    }
+
+    Ok(Json(global_proxy_response_payload(final_cfg.as_ref())))
+}
+
+#[derive(Deserialize)]
+struct TestUpstreamProxyReq {
+    #[serde(default)]
+    config: Option<UpstreamProxyConfig>,
+    #[serde(default)]
+    test_url: Option<String>,
+    #[serde(default)]
+    case_id: Option<String>,
+}
+
+fn is_disallowed_unscoped_probe_ip(ip: std::net::IpAddr) -> bool {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 0b0100_0000)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_cloud_metadata_probe_ip(ip: std::net::IpAddr) -> bool {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.octets() == [169, 254, 169, 254] || v4.octets() == [100, 100, 100, 200]
+        }
+        std::net::IpAddr::V6(v6) => v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254],
+    }
+}
+
+async fn test_upstream_proxy(
+    State(state): State<AppState>,
+    Json(req): Json<TestUpstreamProxyReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let case_state = req
+        .case_id
+        .as_deref()
+        .and_then(|cid| state.case_dir(cid))
+        .and_then(|dir| CaseStore::new(dir).read_arc().ok());
+
+    let mut cfg = if let Some(c) = req.config {
+        c
+    } else if let Some(ref st) = case_state
+        && let Some(c) = st.policy.effective_proxy_config()
+    {
+        c
+    } else if let Some(c) = state.get_global_proxy_config() {
+        c
+    } else if let Ok(env_raw) = std::env::var("HOLMES_UPSTREAM_PROXY")
+        && !env_raw.trim().is_empty()
+    {
+        UpstreamProxyConfig::parse_smart(&env_raw)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "未配置可用的上游代理，请先填写代理主机与端口。",
+        ));
+    };
+
+    if let Some(ref st) = case_state {
+        if let Some(ref prev_case_cfg) = st.policy.upstream_proxy_config {
+            cfg.restore_masked_secrets_from(prev_case_cfg);
+        } else if let Some(prev_derived) = st.policy.effective_proxy_config() {
+            cfg.restore_masked_secrets_from(&prev_derived);
+        }
+    }
+    if let Some(prev_global) = state.get_global_proxy_config() {
+        cfg.restore_masked_secrets_from(&prev_global);
+    }
+
+    if !cfg.enabled || cfg.clean_host().is_empty() {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "请先启用代理并填写代理主机与端口后再执行连通性测试。",
+        ));
+    }
+    if cfg.password.as_deref() == Some("***") || cfg.custom_auth_header.as_deref() == Some("***") {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "未找到已保存的代理密钥，请重新输入真实密码或认证头后再测试。",
+        ));
+    }
+    cfg.validate()
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let target_raw = req
+        .test_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://example.com");
+    let parsed_url = url::Url::parse(target_raw).map_err(|e| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!("测试目标 URL 格式无效: {e}"),
+        )
+    })?;
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "测试目标 URL 仅支持 http:// 或 https://",
+        ));
+    }
+    let Some(target_host) = parsed_url.host_str() else {
+        return Err(api_err(StatusCode::BAD_REQUEST, "测试目标 URL 缺少主机名"));
+    };
+    let target_port =
+        parsed_url
+            .port_or_known_default()
+            .unwrap_or(if parsed_url.scheme() == "https" {
+                443
+            } else {
+                80
+            });
+    let clean_target = target_host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if cfg.should_bypass_host(&clean_target) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "目标主机 '{clean_target}' 命中了当前代理绕过列表 (NO_PROXY / 本地回环默认绕过)，不会经过上游代理；请更换外部或内网测试 URL。"
+            ),
+        ));
+    }
+
+    let in_case_scope = case_state
+        .as_ref()
+        .is_some_and(|st| st.is_network_in_scope(&clean_target, Some(target_port)));
+    if let Ok(lit_ip) = clean_target.parse::<std::net::IpAddr>() {
+        if is_cloud_metadata_probe_ip(lit_ip) {
+            return Err(api_err(StatusCode::BAD_REQUEST, "禁止探测云厂商元数据地址"));
+        }
+        if !in_case_scope && is_disallowed_unscoped_probe_ip(lit_ip) {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "未绑定授权案件范围时，禁止对本地回环或内网私有 IP 发起探测",
+            ));
+        }
+    } else {
+        if !in_case_scope
+            && (clean_target == "localhost"
+                || clean_target.ends_with(".localhost")
+                || clean_target == "metadata.google.internal")
+        {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "禁止探测本地回环或云元数据主机名",
+            ));
+        }
+        let remote_proxy_dns = cfg.trust_proxy_dns || cfg.normalized_scheme().as_str() == "socks5h";
+        if !in_case_scope
+            && !remote_proxy_dns
+            && let Ok(addrs) = tokio::net::lookup_host((clean_target.as_str(), target_port)).await
+        {
+            for sa in addrs {
+                let ip = sa.ip();
+                let is_fake_ip_v4 = matches!(
+                    ip,
+                    std::net::IpAddr::V4(v4) if v4.octets()[0] == 198 && matches!(v4.octets()[1], 18 | 19)
+                );
+                if is_fake_ip_v4 {
+                    continue;
+                }
+                if is_cloud_metadata_probe_ip(ip) || is_disallowed_unscoped_probe_ip(ip) {
+                    return Err(api_err(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "测试域名 '{clean_target}' 解析到本地/私网地址 {}，未在授权案件范围内已拦截",
+                            ip
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let result = RuntimeBroker::probe_upstream_proxy_connectivity(&cfg, &parsed_url)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(result))
 }
 
 async fn list_mcp(State(state): State<AppState>) -> impl IntoResponse {
