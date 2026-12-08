@@ -5881,6 +5881,31 @@ impl RuntimeBroker {
         crate::vault::extract_vault_secret_literals(&self.store)
     }
 
+    fn strip_all_auth_headers_for_unauth(&self, headers: &mut BTreeMap<String, String>) {
+        let mut custom_auth_hdrs: Vec<String> = Vec::new();
+        if let Ok(entries) = self.ensure_vault_synced() {
+            for e in entries {
+                if let Some(obj) = e.as_object()
+                    && let Some(hn) = obj
+                        .get("header_name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    custom_auth_hdrs.push(hn.to_string());
+                }
+            }
+        }
+        headers.retain(|k, _| {
+            !k.eq_ignore_ascii_case("cookie")
+                && !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("x-token")
+                && !k.eq_ignore_ascii_case("x-access-token")
+                && !k.eq_ignore_ascii_case("x-api-key")
+                && !custom_auth_hdrs.iter().any(|ch| k.eq_ignore_ascii_case(ch))
+        });
+    }
+
     pub fn resolve_auth_profile_headers_for_url(
         &self,
         profile_name: &str,
@@ -5896,12 +5921,7 @@ impl RuntimeBroker {
             || trimmed.eq_ignore_ascii_case("unauth")
             || trimmed.eq_ignore_ascii_case("anonymous")
         {
-            headers.retain(|k, _| {
-                !k.eq_ignore_ascii_case("cookie")
-                    && !k.eq_ignore_ascii_case("authorization")
-                    && !k.eq_ignore_ascii_case("x-token")
-                    && !k.eq_ignore_ascii_case("x-access-token")
-            });
+            self.strip_all_auth_headers_for_unauth(headers);
             return Ok(());
         }
         let entries = self.ensure_vault_synced()?;
@@ -5939,12 +5959,7 @@ impl RuntimeBroker {
             || trimmed.eq_ignore_ascii_case("unauth")
             || trimmed.eq_ignore_ascii_case("anonymous")
         {
-            headers.retain(|k, _| {
-                !k.eq_ignore_ascii_case("cookie")
-                    && !k.eq_ignore_ascii_case("authorization")
-                    && !k.eq_ignore_ascii_case("x-token")
-                    && !k.eq_ignore_ascii_case("x-access-token")
-            });
+            self.strip_all_auth_headers_for_unauth(headers);
             return Ok(());
         }
         let entries = self.ensure_vault_synced()?;

@@ -125,6 +125,76 @@ function deriveSafeApprovalPattern(summary: string): string | null {
   return `${m[1].toUpperCase()} ${m[2]}/*`;
 }
 
+function inferProjectedHeaderName(obj: Record<string, unknown>): string {
+  if (typeof obj.header_name === "string" && obj.header_name.trim()) {
+    return obj.header_name.trim();
+  }
+  if (obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)) {
+    const keys = Object.keys(obj.headers as Record<string, unknown>).filter((k) => k.trim());
+    if (keys.length > 0) return keys[0];
+  }
+  const kind = typeof obj.auth_kind === "string" ? obj.auth_kind.trim().toLowerCase() : "";
+  if (kind === "bearer" || kind === "basic") return "Authorization";
+  if (kind === "cookie") return "Cookie";
+  if (kind === "api_key") return "X-API-Key";
+  if (kind === "custom_header") return "Custom-Header";
+  return obj.bearer || obj.token ? "Authorization" : "Cookie";
+}
+
+export function resolveSubmittedAuthHeader(
+  kind: "Cookie" | "Authorization" | "Custom",
+  customHeaderName: string,
+  rawValue: string
+): { headerName: string; headerValue: string } | { errorZh: string; errorEn: string } {
+  const trimmedVal = rawValue.trim();
+  if (!trimmedVal) {
+    return {
+      errorZh: "请填写 Header 凭证值后再点击添加",
+      errorEn: "Please enter a header credential value before adding",
+    };
+  }
+  let effHeaderName =
+    kind === "Custom" ? customHeaderName.trim().replace(/:+$/, "").trim() : kind;
+  let effHeaderVal = trimmedVal;
+
+  const pastedLine = trimmedVal.match(/^([!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}):\s+([\s\S]+)$/);
+  if (pastedLine) {
+    const pName = pastedLine[1].trim();
+    const pVal = pastedLine[2].trim();
+    if (kind === "Custom") {
+      if (!effHeaderName || effHeaderName.toLowerCase() === pName.toLowerCase()) {
+        effHeaderName = effHeaderName || pName;
+        effHeaderVal = pVal;
+      }
+    } else if (pName.toLowerCase() === kind.toLowerCase()) {
+      effHeaderVal = pVal;
+    } else {
+      effHeaderName = pName;
+      effHeaderVal = pVal;
+    }
+  }
+
+  if (!effHeaderName) {
+    return {
+      errorZh: "请填写自定义 Header 名称（如 X-Token / ssoSessionId / X-API-Key）",
+      errorEn: "Please enter a custom HTTP header name (e.g. X-Token / X-API-Key)",
+    };
+  }
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(effHeaderName)) {
+    return {
+      errorZh: `非法 HTTP Header 名称 "${effHeaderName}"（不可包含空格、冒号或中文）`,
+      errorEn: `Invalid HTTP header name "${effHeaderName}" (no spaces or colons allowed)`,
+    };
+  }
+  if (!effHeaderVal) {
+    return {
+      errorZh: "解析后的 Header 凭证值不能为空",
+      errorEn: "Header credential value cannot be empty",
+    };
+  }
+  return { headerName: effHeaderName, headerValue: effHeaderVal };
+}
+
 function parseCaseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
   if (!raw || !raw.trim()) return [];
   try {
@@ -135,25 +205,31 @@ function parseCaseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
         .map((item) => {
           const obj = item as Record<string, unknown>;
           const role = String(obj.role || obj.name || obj.id || "").trim();
-          const hdrName = String(
-            obj.header_name || (obj.bearer || obj.token ? "Authorization" : "Cookie")
-          );
+          const hdrName = inferProjectedHeaderName(obj);
           const hdrVal = String(
             obj.header_value ||
               (obj.bearer ? `Bearer ${String(obj.bearer)}` : obj.cookies || obj.token || "")
           );
+          const fp =
+            typeof obj.secret_fingerprint === "string" && obj.secret_fingerprint.trim()
+              ? obj.secret_fingerprint.trim()
+              : undefined;
           return {
             id: String(obj.id || role),
             role,
             header_name: hdrName,
             header_value: hdrVal,
+            secret_fingerprint: fp,
+            auth_kind: typeof obj.auth_kind === "string" ? obj.auth_kind : undefined,
+            verified: typeof obj.verified === "boolean" ? obj.verified : undefined,
             notes: typeof obj.notes === "string" ? obj.notes : undefined,
           };
         })
-        .filter((e) => Boolean(e.role));
+        .filter((e) => Boolean(e.role) && !e.role.startsWith("_"));
     }
     if (parsed && typeof parsed === "object") {
       return Object.entries(parsed as Record<string, unknown>)
+        .filter(([k]) => Boolean(k.trim()) && !k.trim().startsWith("_"))
         .map(([k, v]) => {
           const obj = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
           const hdrVal =
@@ -166,8 +242,12 @@ function parseCaseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
           return {
             id: k,
             role: k,
-            header_name: String(obj.header_name || (obj.bearer ? "Authorization" : "Cookie")),
+            header_name: inferProjectedHeaderName(obj),
             header_value: hdrVal,
+            secret_fingerprint:
+              typeof obj.secret_fingerprint === "string" && obj.secret_fingerprint.trim()
+                ? obj.secret_fingerprint.trim()
+                : undefined,
             notes: typeof obj.notes === "string" ? obj.notes : undefined,
           };
         })
@@ -341,9 +421,13 @@ export function CaseWorkbench({
   authDirtyRef.current = authDirty;
   const [authSaving, setAuthSaving] = useState(false);
   const [newRoleName, setNewRoleName] = useState("");
-  const [newRoleKind, setNewRoleKind] = useState<"Cookie" | "Authorization">("Cookie");
+  const [newRoleKind, setNewRoleKind] = useState<"Cookie" | "Authorization" | "Custom">("Cookie");
+  const [newCustomHeaderName, setNewCustomHeaderName] = useState("");
   const [newRoleVal, setNewRoleVal] = useState("");
   const [newRoleNotes, setNewRoleNotes] = useState("");
+  const [authFeedback, setAuthFeedback] = useState<{ kind: "error" | "ok"; text: string } | null>(
+    null
+  );
 
   // Traffic Search & HAR Import + 2D Risk Coverage state (#95 Steps 2 & 3)
   const [tsKeyword, setTsKeyword] = useState("");
@@ -1311,9 +1395,13 @@ export function CaseWorkbench({
     }
   }
 
-  async function persistAuthProfiles(entriesToWrite: AuthProfileEntry[], replace: boolean) {
+  async function persistAuthProfiles(
+    entriesToWrite: AuthProfileEntry[],
+    replace: boolean
+  ): Promise<boolean> {
     setAuthSaving(true);
     setError(null);
+    setAuthFeedback(null);
     try {
       await api.writeWorkspaceFile(
         caseId,
@@ -1327,26 +1415,58 @@ export function CaseWorkbench({
       flashNotice(t(lang, "credSaved"));
       await loadTraceAndRecon();
       await refresh();
+      return true;
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message;
+      setError(msg);
+      setAuthFeedback({ kind: "error", text: msg });
+      return false;
     } finally {
       setAuthSaving(false);
     }
   }
 
   async function handleAddAuthProfile() {
-    if (!newRoleName.trim() || !newRoleVal.trim()) return;
+    const role = newRoleName.trim();
+    if (!role) {
+      const msg =
+        lang === "zh"
+          ? "请先填写角色名（如 user_a / user_b / admin）"
+          : "Please enter a role name (e.g. user_a / user_b / admin)";
+      setAuthFeedback({ kind: "error", text: msg });
+      setError(msg);
+      return;
+    }
+    const resolved = resolveSubmittedAuthHeader(newRoleKind, newCustomHeaderName, newRoleVal);
+    if ("errorZh" in resolved) {
+      const msg = lang === "zh" ? resolved.errorZh : resolved.errorEn;
+      setAuthFeedback({ kind: "error", text: msg });
+      setError(msg);
+      return;
+    }
     const entry: AuthProfileEntry = {
-      id: newRoleName.trim(),
-      role: newRoleName.trim(),
-      header_name: newRoleKind,
-      header_value: newRoleVal.trim(),
+      id: role,
+      role,
+      header_name: resolved.headerName,
+      header_value: resolved.headerValue,
       notes: newRoleNotes.trim() || undefined,
     };
-    setNewRoleName("");
-    setNewRoleVal("");
-    setNewRoleNotes("");
-    await persistAuthProfiles([entry], false);
+    const ok = await persistAuthProfiles([entry], false);
+    if (ok) {
+      setNewRoleName("");
+      setNewRoleVal("");
+      setNewRoleNotes("");
+      if (newRoleKind === "Custom") {
+        setNewCustomHeaderName("");
+      }
+      setAuthFeedback({
+        kind: "ok",
+        text:
+          lang === "zh"
+            ? `已保存凭证角色 "${role}"（Header: ${resolved.headerName}）并同步至安全凭据库`
+            : `Saved credential role "${role}" (Header: ${resolved.headerName}) to vault`,
+      });
+    }
   }
 
   async function handleRemoveAuthProfile(idx: number) {
@@ -2940,23 +3060,63 @@ export function CaseWorkbench({
                       style={{ flex: "0 0 150px" }}
                       placeholder={t(lang, "credRolePlaceholder")}
                       value={newRoleName}
-                      onChange={(e) => setNewRoleName(e.target.value)}
+                      onChange={(e) => {
+                        setNewRoleName(e.target.value);
+                        if (authFeedback?.kind === "error") setAuthFeedback(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleAddAuthProfile();
+                        }
+                      }}
                     />
                     <select
                       className="select mono"
-                      style={{ flex: "0 0 140px" }}
+                      style={{ flex: "0 0 155px" }}
                       value={newRoleKind}
-                      onChange={(e) => setNewRoleKind(e.target.value as "Cookie" | "Authorization")}
+                      onChange={(e) => {
+                        setNewRoleKind(e.target.value as "Cookie" | "Authorization" | "Custom");
+                        if (authFeedback?.kind === "error") setAuthFeedback(null);
+                      }}
                     >
                       <option value="Cookie">Cookie</option>
                       <option value="Authorization">Authorization</option>
+                      <option value="Custom">{t(lang, "credCustomHeaderOption")}</option>
                     </select>
+                    {newRoleKind === "Custom" && (
+                      <input
+                        className="input mono"
+                        style={{ flex: "0 0 165px" }}
+                        placeholder={t(lang, "credCustomHeaderNamePlaceholder")}
+                        value={newCustomHeaderName}
+                        onChange={(e) => {
+                          setNewCustomHeaderName(e.target.value);
+                          if (authFeedback?.kind === "error") setAuthFeedback(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleAddAuthProfile();
+                          }
+                        }}
+                      />
+                    )}
                     <input
                       className="input mono"
                       style={{ flex: "1 1 220px", minWidth: 160 }}
                       placeholder={t(lang, "credHeaderPlaceholder")}
                       value={newRoleVal}
-                      onChange={(e) => setNewRoleVal(e.target.value)}
+                      onChange={(e) => {
+                        setNewRoleVal(e.target.value);
+                        if (authFeedback?.kind === "error") setAuthFeedback(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleAddAuthProfile();
+                        }
+                      }}
                     />
                     <input
                       className="input"
@@ -2964,6 +3124,12 @@ export function CaseWorkbench({
                       placeholder={lang === "zh" ? "备注（可选）" : "Notes (optional)"}
                       value={newRoleNotes}
                       onChange={(e) => setNewRoleNotes(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleAddAuthProfile();
+                        }
+                      }}
                     />
                     <button
                       type="button"
@@ -2975,41 +3141,98 @@ export function CaseWorkbench({
                       {t(lang, "add")}
                     </button>
                   </div>
+                  {authFeedback && (
+                    <div
+                      style={{
+                        marginBottom: 8,
+                        padding: "6px 10px",
+                        borderRadius: 6,
+                        fontSize: 12,
+                        border:
+                          authFeedback.kind === "error"
+                            ? "1px solid rgba(239, 68, 68, 0.45)"
+                            : "1px solid rgba(16, 185, 129, 0.4)",
+                        background:
+                          authFeedback.kind === "error"
+                            ? "rgba(239, 68, 68, 0.12)"
+                            : "rgba(16, 185, 129, 0.1)",
+                        color: authFeedback.kind === "error" ? "#fca5a5" : "#6ee7b7",
+                      }}
+                    >
+                      {authFeedback.text}
+                    </div>
+                  )}
                   {authProfiles.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       {authProfiles.map((p, idx) => (
                         <div key={`${p.role}-${idx}`} className="policy-item">
-                          <div className="row" style={{ gap: 6, flex: 1, minWidth: 0 }}>
+                          <div
+                            className="row"
+                            style={{ gap: 6, flex: 1, minWidth: 0, flexWrap: "wrap" }}
+                          >
                             <span className="badge mono">{p.role}</span>
-                            <span className="badge mono">{p.header_name}</span>
-                            <span
-                              className="mono text-secondary"
-                              title={p.header_value}
-                              style={{
-                                fontSize: 12,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                                maxWidth: 320,
-                              }}
-                            >
-                              {p.header_value}
-                            </span>
+                            <span className="badge b-blue mono">{p.header_name}</span>
+                            {p.header_value ? (
+                              <span
+                                className="mono text-secondary"
+                                title={p.header_value}
+                                style={{
+                                  fontSize: 12,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  maxWidth: 320,
+                                }}
+                              >
+                                {p.header_value}
+                              </span>
+                            ) : p.secret_fingerprint ? (
+                              <span className="badge b-green mono" style={{ fontSize: 11 }}>
+                                {lang === "zh"
+                                  ? `已加密入库 · 指纹 ${p.secret_fingerprint}`
+                                  : `Vaulted · sha:${p.secret_fingerprint}`}
+                              </span>
+                            ) : null}
                             {p.notes && (
                               <span className="muted" style={{ fontSize: 11.5 }}>
                                 ({p.notes})
                               </span>
                             )}
                           </div>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger btn-icon"
-                            aria-label={t(lang, "remove")}
-                            disabled={!traceLoaded || authSaving}
-                            onClick={() => void handleRemoveAuthProfile(idx)}
-                          >
-                            <IconX size={13} />
-                          </button>
+                          <div className="row" style={{ gap: 4 }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={authSaving}
+                              onClick={() => {
+                                setNewRoleName(p.role);
+                                const hn = p.header_name || "Cookie";
+                                if (hn.toLowerCase() === "cookie") {
+                                  setNewRoleKind("Cookie");
+                                  setNewCustomHeaderName("");
+                                } else if (hn.toLowerCase() === "authorization") {
+                                  setNewRoleKind("Authorization");
+                                  setNewCustomHeaderName("");
+                                } else {
+                                  setNewRoleKind("Custom");
+                                  setNewCustomHeaderName(hn === "Custom-Header" ? "" : hn);
+                                }
+                                setNewRoleNotes(p.notes || "");
+                                setAuthFeedback(null);
+                              }}
+                            >
+                              {lang === "zh" ? "更新" : "Update"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger btn-icon"
+                              aria-label={t(lang, "remove")}
+                              disabled={!traceLoaded || authSaving}
+                              onClick={() => void handleRemoveAuthProfile(idx)}
+                            >
+                              <IconX size={13} />
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>

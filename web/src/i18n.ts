@@ -461,11 +461,13 @@ const DICT = {
   colTime: { zh: "时间", en: "Time" },
   credVaultTitle: { zh: "多角色认证凭证库（workspace/auth_profiles.json）", en: "Multi-Role Auth Credential Vault (auth_profiles.json)" },
   credVaultHint: {
-    zh: "维护 SRC 测试用的多角色会话（如 user_a / user_b / admin 的 Cookie 或 Authorization 头），保存后自动同步注入给 Lead 与全部 Swarm Worker 用于越权/IDOR 差分测试。",
-    en: "Store multi-role cookies or Authorization headers (e.g. user_a / user_b / admin). Saved profiles are automatically injected into Lead & Swarm Workers for IDOR/authz differential testing.",
+    zh: "维护 SRC 测试用的多角色会话（支持 Cookie、Authorization 及任意自定义 Header 头，如 X-Token / ssoSessionId），保存后自动同步注入给 Lead 与全部 Swarm Worker 用于越权/IDOR 差分测试。",
+    en: "Store multi-role session credentials (Cookie, Authorization, or any custom HTTP header such as X-Token / ssoSessionId). Saved profiles are automatically injected into Lead & Swarm Workers for IDOR/authz differential testing.",
   },
   credRolePlaceholder: { zh: "角色名（如 user_a / admin）", en: "Role (e.g. user_a / admin)" },
-  credHeaderPlaceholder: { zh: "Header 值（如 session=abc... 或 Bearer eyJ...）", en: "Header value (e.g. session=abc... or Bearer eyJ...)" },
+  credCustomHeaderOption: { zh: "自定义 Header…", en: "Custom Header…" },
+  credCustomHeaderNamePlaceholder: { zh: "Header 名（如 X-Token）", en: "Header name (e.g. X-Token)" },
+  credHeaderPlaceholder: { zh: "Header 值（如 session=abc... / Bearer eyJ... 或直接粘贴 X-Token: xxx）", en: "Header value (or paste Header-Name: value)" },
   credSaved: { zh: "凭证库已保存并同步至工作区", en: "Auth profiles saved to workspace" },
   goConfigureProvider: { zh: "前往系统配置添加 LLM 模型", en: "Configure LLM Provider" },
 

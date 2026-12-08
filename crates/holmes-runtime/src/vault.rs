@@ -164,6 +164,16 @@ fn profile_entry_role(obj: &Map<String, Value>) -> Option<String> {
     None
 }
 
+fn is_entry_secret_header(obj: &Map<String, Value>, hk: &str) -> bool {
+    is_sensitive_header_name(hk)
+        || obj
+            .get("header_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|hn| hn.eq_ignore_ascii_case(hk))
+}
+
 /// True when `val` contains any unmasked credential material or legacy object-map syntax that
 /// belongs in `<case_dir>/vault/auth_profiles.json` rather than `workspace/auth_profiles.json`.
 pub fn json_contains_unmasked_auth_secrets(val: &Value) -> bool {
@@ -197,7 +207,7 @@ pub fn json_contains_unmasked_auth_secrets(val: &Value) -> bool {
             }
             if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
                 for (hk, hv) in hmap {
-                    if is_sensitive_header_name(hk)
+                    if is_entry_secret_header(obj, hk)
                         && let Some(s) = hv.as_str()
                         && !is_masked_secret_placeholder(s)
                     {
@@ -433,12 +443,19 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
         if let Some(c) = cookies.filter(|s| !is_masked_secret_placeholder(s)) {
             out.insert("cookies".into(), Value::String(c));
         }
+        let hn_for_hdr_filter = out
+            .get("header_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if !hdr_map.is_empty() {
             // Strip any masked header values from vault storage so we don't overwrite real ones.
             hdr_map.retain(|k, v| {
-                v.as_str().is_some_and(|s| {
-                    !is_sensitive_header_name(k) || !is_masked_secret_placeholder(s)
-                })
+                let is_sec_hdr = is_sensitive_header_name(k)
+                    || (!hn_for_hdr_filter.is_empty()
+                        && k.eq_ignore_ascii_case(&hn_for_hdr_filter));
+                v.as_str()
+                    .is_some_and(|s| !is_sec_hdr || !is_masked_secret_placeholder(s))
             });
             if !hdr_map.is_empty() {
                 out.insert("headers".into(), Value::Object(hdr_map));
@@ -567,7 +584,7 @@ fn entry_has_real_secret(obj: &Map<String, Value>) -> bool {
     }
     if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
         for (hk, hv) in hmap {
-            if is_sensitive_header_name(hk)
+            if is_entry_secret_header(obj, hk)
                 && let Some(s) = hv.as_str()
                 && !is_masked_secret_placeholder(s)
             {
@@ -638,9 +655,9 @@ pub fn merge_vault_profiles(
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            combined.retain(|k, _| is_sensitive_header_name(k));
+            combined.retain(|k, _| is_entry_secret_header(&merged, k));
             for (k, v) in next_hdrs {
-                if !is_sensitive_header_name(k) {
+                if !is_entry_secret_header(&merged, k) && !is_entry_secret_header(next, k) {
                     combined.insert(k.clone(), v.clone());
                 }
             }
@@ -749,7 +766,7 @@ fn infer_auth_kind_and_fingerprint(obj: &Map<String, Value>) -> (String, String)
     }
     if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
         for (hk, hv) in hmap {
-            if is_sensitive_header_name(hk)
+            if is_entry_secret_header(obj, hk)
                 && let Some(s) = hv.as_str()
                 && !is_masked_secret_placeholder(s)
             {
@@ -852,11 +869,45 @@ pub fn build_redacted_projection_array(vault_entries: &[Value]) -> Value {
         let raw_notes = obj.get("notes").and_then(Value::as_str).unwrap_or("");
         let safe_notes = redact_inline_credentials_in_text(raw_notes);
 
+        let primary_header_name = obj
+            .get("header_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                if obj
+                    .get("bearer")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    Some("Authorization".to_string())
+                } else if obj
+                    .get("cookies")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    Some("Cookie".to_string())
+                } else {
+                    obj.get("headers")
+                        .and_then(Value::as_object)
+                        .and_then(|hm| {
+                            hm.keys()
+                                .find(|k| is_sensitive_header_name(k))
+                                .or_else(|| hm.keys().next())
+                                .cloned()
+                        })
+                }
+            });
+
         let mut safe_non_sensitive_headers = Map::new();
         if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
             for (hk, hv) in hmap {
-                if !is_sensitive_header_name(hk)
+                if !is_entry_secret_header(obj, hk)
                     && !is_sensitive_json_key_name(hk)
+                    && !primary_header_name
+                        .as_deref()
+                        .is_some_and(|hn| hn.eq_ignore_ascii_case(hk))
                     && let Some(s) = hv.as_str()
                 {
                     let red = redact_inline_credentials_in_text(s);
@@ -871,6 +922,9 @@ pub fn build_redacted_projection_array(vault_entries: &[Value]) -> Value {
         entry.insert("id".into(), Value::String(id.to_string()));
         entry.insert("role".into(), Value::String(role));
         entry.insert("role_tier".into(), Value::String(role_tier));
+        if let Some(hn) = primary_header_name {
+            entry.insert("header_name".into(), Value::String(hn));
+        }
         entry.insert(
             "allowed_origins".into(),
             Value::Array(allowed_origins.into_iter().map(Value::String).collect()),

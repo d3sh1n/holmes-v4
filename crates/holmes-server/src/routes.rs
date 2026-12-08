@@ -1899,9 +1899,79 @@ async fn write_workspace_file(
         }
         let incoming_val: Value = serde_json::from_str(req.content.trim())
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-        let merged_entries =
+        if let Some(arr) = incoming_val.as_array() {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    for sk in ["header_value", "bearer", "cookies", "secret"] {
+                        if let Some(raw_sec) = obj.get(sk).and_then(Value::as_str)
+                            && !raw_sec.trim().is_empty()
+                            && holmes_runtime::vault::is_masked_secret_placeholder(raw_sec)
+                        {
+                            return Err(api_err(
+                                StatusCode::BAD_REQUEST,
+                                "凭证值包含脱敏或截断占位符（如 '...' 或 '<redacted>'），请粘贴完整原始凭证 / Credential value contains a redacted or truncated placeholder ('...' or '<redacted>'); paste the full raw credential.",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let mut merged_entries =
             holmes_runtime::merge_vault_profiles(&base_entries, &incoming_val, false)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        // If Operator added/updated a role without explicit `allowed_origins`, ensure any inherited
+        // cross-Case `allowed_origins` list also authorizes this Case's concrete WebOrigin targets.
+        if let Some(inc_arr) = incoming_val.as_array()
+            && let Ok(cur_st) = broker.store().read_arc()
+        {
+            let case_origins: Vec<String> = cur_st
+                .targets
+                .values()
+                .filter_map(holmes_kernel::canonical_origin_dedup_key)
+                .collect();
+            if !case_origins.is_empty() {
+                for inc_item in inc_arr {
+                    let Some(inc_obj) = inc_item.as_object() else {
+                        continue;
+                    };
+                    let has_explicit_ao = inc_obj
+                        .get("allowed_origins")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if has_explicit_ao {
+                        continue;
+                    }
+                    let Some(inc_role) = ["role", "id", "name"]
+                        .into_iter()
+                        .find_map(|k| inc_obj.get(k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    for m_entry in &mut merged_entries {
+                        let Some(m_obj) = m_entry.as_object_mut() else {
+                            continue;
+                        };
+                        let matches_role = m_obj
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .is_some_and(|r| r.trim().eq_ignore_ascii_case(inc_role));
+                        if matches_role
+                            && let Some(ao_arr) =
+                                m_obj.get_mut("allowed_origins").and_then(Value::as_array_mut)
+                            && !ao_arr.is_empty()
+                        {
+                            for co in &case_origins {
+                                if !ao_arr.iter().any(|x| x.as_str() == Some(co.as_str())) {
+                                    ao_arr.push(Value::String(co.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let merged = serde_json::to_string_pretty(&merged_entries)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         broker.write_vault_auth_profiles(ActorRole::Operator, "operator", &merged, true)
@@ -2049,8 +2119,7 @@ async fn write_workspace_file(
                 .ok()
                 .and_then(|s| crate::parse_auth_profiles_list(&s).ok())
                 .is_some_and(|v| !v.is_empty())
-        {
-            let _ = broker.store().record_primitive(
+            && let Ok(updated) = broker.store().record_primitive(
                 ActorRole::Operator,
                 "operator",
                 holmes_kernel::Primitive {
@@ -2067,7 +2136,12 @@ async fn write_workspace_file(
                     recorded_at_revision: 0,
                     ..holmes_kernel::Primitive::default()
                 },
-            );
+            )
+        {
+            let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                case_id: updated.case_id.clone(),
+                revision: updated.revision,
+            });
         }
     }
     Ok(Json(json!({

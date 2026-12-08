@@ -797,6 +797,11 @@ pub fn extract_auth_profiles_secret_literals(val: &Value, min_len: usize) -> Vec
     };
 
     let inspect_obj = |obj: &serde_json::Map<String, Value>, push_cred: &mut dyn FnMut(&str)| {
+        let declared_hn = obj
+            .get("header_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         for (k, v) in obj {
             if matches!(
                 k.as_str(),
@@ -821,7 +826,9 @@ pub fn extract_auth_profiles_secret_literals(val: &Value, min_len: usize) -> Vec
                 && let Some(hmap) = v.as_object()
             {
                 for (hk, hv) in hmap {
-                    if is_sensitive_header_name(hk)
+                    let is_declared_primary =
+                        declared_hn.is_some_and(|hn| hn.eq_ignore_ascii_case(hk));
+                    if (is_sensitive_header_name(hk) || is_declared_primary)
                         && let Some(s) = hv.as_str()
                     {
                         push_cred(s);

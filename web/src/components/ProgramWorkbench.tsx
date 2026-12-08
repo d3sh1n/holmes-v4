@@ -40,6 +40,8 @@ function severityDotClass(sev?: string): string {
   return "info";
 }
 
+import { resolveSubmittedAuthHeader } from "./CaseWorkbench";
+
 function parseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
   if (!raw || !raw.trim()) return [];
   try {
@@ -50,8 +52,14 @@ function parseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
         .map((item) => {
           const obj = item as Record<string, unknown>;
           const role = String(obj.role || obj.name || obj.id || "").trim();
+          const hdrObjKeys =
+            obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)
+              ? Object.keys(obj.headers as Record<string, unknown>).filter((k) => k.trim())
+              : [];
           const hdrName = String(
-            obj.header_name || (obj.bearer || obj.token ? "Authorization" : "Cookie")
+            (typeof obj.header_name === "string" && obj.header_name.trim()) ||
+              hdrObjKeys[0] ||
+              (obj.bearer || obj.token ? "Authorization" : "Cookie")
           );
           const hdrVal = String(
             obj.header_value ||
@@ -62,13 +70,18 @@ function parseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
             role,
             header_name: hdrName,
             header_value: hdrVal,
+            secret_fingerprint:
+              typeof obj.secret_fingerprint === "string" && obj.secret_fingerprint.trim()
+                ? obj.secret_fingerprint.trim()
+                : undefined,
             notes: typeof obj.notes === "string" ? obj.notes : undefined,
           };
         })
-        .filter((e) => Boolean(e.role));
+        .filter((e) => Boolean(e.role) && !e.role.startsWith("_"));
     }
     if (parsed && typeof parsed === "object") {
       return Object.entries(parsed as Record<string, unknown>)
+        .filter(([k]) => Boolean(k.trim()) && !k.trim().startsWith("_"))
         .map(([k, v]) => {
           const obj = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
           const hdrName = obj.bearer ? "Authorization" : "Cookie";
@@ -150,9 +163,13 @@ export function ProgramWorkbench({
   // Shared Vault & Recon state
   const [authProfiles, setAuthProfiles] = useState<AuthProfileEntry[]>([]);
   const [newRoleName, setNewRoleName] = useState("");
-  const [newRoleKind, setNewRoleKind] = useState<"Cookie" | "Authorization">("Cookie");
+  const [newRoleKind, setNewRoleKind] = useState<"Cookie" | "Authorization" | "Custom">("Cookie");
+  const [newCustomHeaderName, setNewCustomHeaderName] = useState("");
   const [newRoleVal, setNewRoleVal] = useState("");
   const [newRoleNotes, setNewRoleNotes] = useState("");
+  const [authFeedback, setAuthFeedback] = useState<{ kind: "error" | "ok"; text: string } | null>(
+    null
+  );
   const [reconText, setReconText] = useState("");
   const [reconBaseText, setReconBaseText] = useState("");
   const reconTextRef = useRef("");
@@ -511,7 +528,12 @@ export function ProgramWorkbench({
     }
   }
 
-  async function persistSharedAuth(entriesToWrite: AuthProfileEntry[], replace: boolean) {
+  async function persistSharedAuth(
+    entriesToWrite: AuthProfileEntry[],
+    replace: boolean
+  ): Promise<boolean> {
+    setError(null);
+    setAuthFeedback(null);
     try {
       await api.writeProgramSharedFile(
         program.id,
@@ -521,8 +543,55 @@ export function ProgramWorkbench({
       );
       await refresh();
       flash(t(lang, "credSaved"));
+      return true;
     } catch (err) {
-      setError((err as Error).message);
+      const msg = (err as Error).message;
+      setError(msg);
+      setAuthFeedback({ kind: "error", text: msg });
+      return false;
+    }
+  }
+
+  async function handleAddSharedAuthProfile() {
+    const role = newRoleName.trim();
+    if (!role) {
+      const msg =
+        lang === "zh"
+          ? "请先填写角色名（如 user_a / user_b / admin）"
+          : "Please enter a role name (e.g. user_a / user_b / admin)";
+      setAuthFeedback({ kind: "error", text: msg });
+      setError(msg);
+      return;
+    }
+    const resolved = resolveSubmittedAuthHeader(newRoleKind, newCustomHeaderName, newRoleVal);
+    if ("errorZh" in resolved) {
+      const msg = lang === "zh" ? resolved.errorZh : resolved.errorEn;
+      setAuthFeedback({ kind: "error", text: msg });
+      setError(msg);
+      return;
+    }
+    const entry: AuthProfileEntry = {
+      id: role,
+      role,
+      header_name: resolved.headerName,
+      header_value: resolved.headerValue,
+      notes: newRoleNotes.trim() || undefined,
+    };
+    const ok = await persistSharedAuth([entry], false);
+    if (ok) {
+      setNewRoleName("");
+      setNewRoleVal("");
+      setNewRoleNotes("");
+      if (newRoleKind === "Custom") {
+        setNewCustomHeaderName("");
+      }
+      setAuthFeedback({
+        kind: "ok",
+        text:
+          lang === "zh"
+            ? `已保存共享凭证角色 "${role}"（Header: ${resolved.headerName}）并同步至下属 Case`
+            : `Saved shared credential role "${role}" (Header: ${resolved.headerName})`,
+      });
     }
   }
 
@@ -1350,23 +1419,63 @@ export function ProgramWorkbench({
                   style={{ flex: "0 0 130px" }}
                   placeholder={t(lang, "credRolePlaceholder")}
                   value={newRoleName}
-                  onChange={(e) => setNewRoleName(e.target.value)}
+                  onChange={(e) => {
+                    setNewRoleName(e.target.value);
+                    if (authFeedback?.kind === "error") setAuthFeedback(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddSharedAuthProfile();
+                    }
+                  }}
                 />
                 <select
                   className="select mono"
-                  style={{ flex: "0 0 130px" }}
+                  style={{ flex: "0 0 150px" }}
                   value={newRoleKind}
-                  onChange={(e) => setNewRoleKind(e.target.value as "Cookie" | "Authorization")}
+                  onChange={(e) => {
+                    setNewRoleKind(e.target.value as "Cookie" | "Authorization" | "Custom");
+                    if (authFeedback?.kind === "error") setAuthFeedback(null);
+                  }}
                 >
                   <option value="Cookie">Cookie</option>
                   <option value="Authorization">Authorization</option>
+                  <option value="Custom">{t(lang, "credCustomHeaderOption")}</option>
                 </select>
+                {newRoleKind === "Custom" && (
+                  <input
+                    className="input mono"
+                    style={{ flex: "0 0 155px" }}
+                    placeholder={t(lang, "credCustomHeaderNamePlaceholder")}
+                    value={newCustomHeaderName}
+                    onChange={(e) => {
+                      setNewCustomHeaderName(e.target.value);
+                      if (authFeedback?.kind === "error") setAuthFeedback(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleAddSharedAuthProfile();
+                      }
+                    }}
+                  />
+                )}
                 <input
                   className="input mono"
                   style={{ flex: "1 1 180px", minWidth: 120 }}
                   placeholder={t(lang, "credHeaderPlaceholder")}
                   value={newRoleVal}
-                  onChange={(e) => setNewRoleVal(e.target.value)}
+                  onChange={(e) => {
+                    setNewRoleVal(e.target.value);
+                    if (authFeedback?.kind === "error") setAuthFeedback(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddSharedAuthProfile();
+                    }
+                  }}
                 />
                 <input
                   className="input"
@@ -1374,34 +1483,48 @@ export function ProgramWorkbench({
                   placeholder={lang === "zh" ? "备注" : "Notes"}
                   value={newRoleNotes}
                   onChange={(e) => setNewRoleNotes(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddSharedAuthProfile();
+                    }
+                  }}
                 />
                 <button
                   type="button"
                   className="btn btn-primary td-nowrap"
-                  onClick={() => {
-                    if (!newRoleName.trim() || !newRoleVal.trim()) return;
-                    const entry: AuthProfileEntry = {
-                      id: newRoleName.trim(),
-                      role: newRoleName.trim(),
-                      header_name: newRoleKind,
-                      header_value: newRoleVal.trim(),
-                      notes: newRoleNotes.trim() || undefined,
-                    };
-                    setNewRoleName("");
-                    setNewRoleVal("");
-                    setNewRoleNotes("");
-                    void persistSharedAuth([entry], false);
-                  }}
+                  onClick={() => void handleAddSharedAuthProfile()}
                 >
                   <IconPlus size={14} />
                   {t(lang, "add")}
                 </button>
               </div>
+              {authFeedback && (
+                <div
+                  style={{
+                    marginBottom: 8,
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    fontSize: 12,
+                    border:
+                      authFeedback.kind === "error"
+                        ? "1px solid rgba(239, 68, 68, 0.45)"
+                        : "1px solid rgba(16, 185, 129, 0.4)",
+                    background:
+                      authFeedback.kind === "error"
+                        ? "rgba(239, 68, 68, 0.12)"
+                        : "rgba(16, 185, 129, 0.1)",
+                    color: authFeedback.kind === "error" ? "#fca5a5" : "#6ee7b7",
+                  }}
+                >
+                  {authFeedback.text}
+                </div>
+              )}
               {authProfiles.map((p) => (
                 <div key={p.id} className="policy-item" style={{ marginBottom: 6 }}>
-                  <div className="row" style={{ gap: 6, flex: 1, minWidth: 0 }}>
+                  <div className="row" style={{ gap: 6, flex: 1, minWidth: 0, flexWrap: "wrap" }}>
                     <span className="badge mono">{p.role}</span>
-                    <span className="badge mono">{p.header_name}</span>
+                    <span className="badge b-blue mono">{p.header_name}</span>
                     <span
                       className="mono text-secondary"
                       style={{
@@ -1420,28 +1543,52 @@ export function ProgramWorkbench({
                       </span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-danger btn-icon"
-                    aria-label={t(lang, "remove")}
-                    onClick={async () => {
-                      try {
-                        await api.writeProgramSharedFile(
-                          program.id,
-                          "auth_profiles.json",
-                          "[]",
-                          false,
-                          { deleteRole: p.role }
-                        );
-                        await refresh();
-                        flash(t(lang, "credSaved"));
-                      } catch (err) {
-                        setError((err as Error).message);
-                      }
-                    }}
-                  >
-                    <IconX size={13} />
-                  </button>
+                  <div className="row" style={{ gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setNewRoleName(p.role);
+                        const hn = p.header_name || "Cookie";
+                        if (hn.toLowerCase() === "cookie") {
+                          setNewRoleKind("Cookie");
+                          setNewCustomHeaderName("");
+                        } else if (hn.toLowerCase() === "authorization") {
+                          setNewRoleKind("Authorization");
+                          setNewCustomHeaderName("");
+                        } else {
+                          setNewRoleKind("Custom");
+                          setNewCustomHeaderName(hn);
+                        }
+                        setNewRoleNotes(p.notes || "");
+                        setAuthFeedback(null);
+                      }}
+                    >
+                      {lang === "zh" ? "更新" : "Update"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger btn-icon"
+                      aria-label={t(lang, "remove")}
+                      onClick={async () => {
+                        try {
+                          await api.writeProgramSharedFile(
+                            program.id,
+                            "auth_profiles.json",
+                            "[]",
+                            false,
+                            { deleteRole: p.role }
+                          );
+                          await refresh();
+                          flash(t(lang, "credSaved"));
+                        } catch (err) {
+                          setError((err as Error).message);
+                        }
+                      }}
+                    >
+                      <IconX size={13} />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

@@ -374,7 +374,7 @@ fn profile_entry_key(obj: &Map<String, Value>) -> Option<String> {
     for field in ["role", "name", "id"] {
         if let Some(s) = obj.get(field).and_then(Value::as_str) {
             let t = s.trim();
-            if !t.is_empty() {
+            if !t.is_empty() && !t.starts_with('_') {
                 return Some(t.to_string());
             }
         }
@@ -431,7 +431,7 @@ pub fn parse_auth_profiles_list(raw: &str) -> Result<Vec<Value>, String> {
             let mut out = Vec::with_capacity(map.len());
             for (role_name, val) in map {
                 let rname = role_name.trim().to_string();
-                if rname.is_empty() {
+                if rname.is_empty() || rname.starts_with('_') {
                     continue;
                 }
                 match val {

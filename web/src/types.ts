@@ -475,6 +475,9 @@ export interface AuthProfileEntry {
   role: string;
   header_name: string;
   header_value: string;
+  secret_fingerprint?: string;
+  auth_kind?: string;
+  verified?: boolean;
   notes?: string;
 }
 

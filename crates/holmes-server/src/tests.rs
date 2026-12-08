@@ -7207,3 +7207,200 @@ async fn issue_107_mission_modes_persistence_active_profile_and_hot_web_intel_to
     server.abort();
     llm_srv.abort();
 }
+
+#[tokio::test]
+async fn custom_auth_header_vault_projection_placeholder_rejection_and_cross_case_origin_expansion()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Create Program + Case A (`https://a.vendor.test`) and Case B (`https://b.vendor.test`).
+    let prog_res: Value = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "vendor-prog",
+            "name": "Vendor SRC",
+            "targets": [
+                { "kind": "web_origin", "origin": "https://a.vendor.test", "notes": null },
+                { "kind": "web_origin", "origin": "https://b.vendor.test", "notes": null }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prog_res["id"], "vendor-prog");
+
+    for (cid, focus) in [
+        ("case-a", "https://a.vendor.test"),
+        ("case-b", "https://b.vendor.test"),
+    ] {
+        let cr = client
+            .post(format!("{base}/api/cases"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "case_id": cid,
+                "program_id": "vendor-prog",
+                "focus_target_keys": [focus],
+                "objective": "Custom header auth test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cr.status().as_u16(), 201);
+    }
+
+    // 2. Truncated/redacted placeholder in `header_value` must return 400 Bad Request (never silent 200).
+    let bad_placeholder = client
+        .post(format!("{base}/api/cases/case-a/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "auth_profiles.json",
+            "content": serde_json::to_string(&json!([{
+                "id": "user_a",
+                "role": "user_a",
+                "header_name": "X-Loreal-Custom",
+                "header_value": "Bearer eyJhbGci..."
+            }])).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_placeholder.status().as_u16(), 400);
+
+    // 3. Save a custom HTTP header credential (`X-Loreal-Custom` — name does NOT match standard sensitive keywords!)
+    //    initially pinned to `https://a.vendor.test`.
+    let custom_secret = "CustomOpaqueHeaderSecret_987654321";
+    let ok_save = client
+        .post(format!("{base}/api/cases/case-a/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "auth_profiles.json",
+            "content": serde_json::to_string(&json!([{
+                "id": "user_a",
+                "role": "user_a",
+                "header_name": "X-Loreal-Custom",
+                "header_value": custom_secret,
+                "allowed_origins": ["https://a.vendor.test"]
+            }])).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_save.status().as_u16(), 200);
+
+    // `/trace` projection must expose `header_name = "X-Loreal-Custom"` + `secret_fingerprint`,
+    // while NEVER leaking `custom_secret` in `workspace/auth_profiles.json` or `headers`!
+    let trace_a: Value = client
+        .get(format!("{base}/api/cases/case-a/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let proj_raw = trace_a["auth_profiles"].as_str().unwrap();
+    assert!(
+        !proj_raw.contains(custom_secret),
+        "custom header secret leaked into workspace projection: {proj_raw}"
+    );
+    let proj_arr: Value = serde_json::from_str(proj_raw).unwrap();
+    assert_eq!(proj_arr[0]["role"], "user_a");
+    assert_eq!(proj_arr[0]["header_name"], "X-Loreal-Custom");
+    assert!(
+        !proj_arr[0]["secret_fingerprint"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Vault secret literal harvester must include `custom_secret` AND `"none"` must strip `X-Loreal-Custom`!
+    let broker_a = state.ensure_live_broker("case-a").await.unwrap();
+    assert!(
+        broker_a
+            .vault_secret_literals()
+            .iter()
+            .any(|s| s == custom_secret),
+        "custom header value must be harvested for outbound leak redaction"
+    );
+    let st_a = broker_a.store().read_arc().unwrap();
+    let mut hdrs = std::collections::BTreeMap::new();
+    broker_a
+        .resolve_auth_profile_headers_for_url(
+            "user_a",
+            "https://a.vendor.test/api/me",
+            &st_a,
+            &mut hdrs,
+        )
+        .unwrap();
+    assert_eq!(
+        hdrs.get("X-Loreal-Custom").map(String::as_str),
+        Some(custom_secret)
+    );
+    broker_a
+        .resolve_auth_profile_headers_for_url(
+            "none",
+            "https://a.vendor.test/api/me",
+            &st_a,
+            &mut hdrs,
+        )
+        .unwrap();
+    assert!(
+        !hdrs.contains_key("X-Loreal-Custom"),
+        "`none` profile must strip custom vault auth headers during differential probing"
+    );
+
+    // 4. Operator updates `user_a` in `case-b` via Web Console (no explicit `allowed_origins` field):
+    //    inherited `allowed_origins` must expand to authorize `https://b.vendor.test`!
+    let new_b_secret = "UpdatedCaseBCustomSecret_11223344";
+    let ok_save_b = client
+        .post(format!("{base}/api/cases/case-b/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "auth_profiles.json",
+            "content": serde_json::to_string(&json!([{
+                "id": "user_a",
+                "role": "user_a",
+                "header_name": "ssoSessionId",
+                "header_value": new_b_secret
+            }])).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_save_b.status().as_u16(), 200);
+
+    let broker_b = state.ensure_live_broker("case-b").await.unwrap();
+    let st_b = broker_b.store().read_arc().unwrap();
+    let mut hdrs_b = std::collections::BTreeMap::new();
+    broker_b
+        .resolve_auth_profile_headers_for_url(
+            "user_a",
+            "https://b.vendor.test/api/orders",
+            &st_b,
+            &mut hdrs_b,
+        )
+        .expect("Case B operator-updated credential must be usable on Case B targets");
+    assert_eq!(
+        hdrs_b.get("ssoSessionId").map(String::as_str),
+        Some(new_b_secret)
+    );
+
+    server.abort();
+}
