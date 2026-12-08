@@ -1104,6 +1104,13 @@ pub fn ensure_case_vault_synced(store: &CaseStore) -> Result<Vec<Value>> {
             write_workspace_projection_atomic(&ws_dir, &projected)?;
             return Ok(merged);
         }
+        if !existing_vault.is_empty()
+            && let Ok(projected) =
+                serde_json::to_string_pretty(&build_redacted_projection_array(&existing_vault))
+            && ws_text.trim() != projected.trim()
+        {
+            let _ = write_workspace_projection_atomic(&ws_dir, &projected);
+        }
     } else if !existing_vault.is_empty() && !ws_auth.exists() {
         let projected =
             serde_json::to_string_pretty(&build_redacted_projection_array(&existing_vault))?;
