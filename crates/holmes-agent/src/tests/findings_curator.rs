@@ -474,13 +474,14 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
         rec_js.summary
     );
 
-    // --- Fix #5 (#84 v2): Cross-class SharedAsset consolidation via `root_cause_key` ---
+    // --- Fix #5 (#84 v2 / v4.2): Cross-class SharedAsset consolidation via explicit `append_to_finding_id` ---
     let dup_aes = exec
         .execute(
             &ctx,
             "propose_finding",
             json!({
                 "id": "finding-httpencrypt-hardcoded-aes-key",
+                "append_to_finding_id": "finding-aes-key-bundle",
                 "title": "前端硬编码 AES 密钥",
                 "class": "crypto_protocol",
                 "severity_candidate": "medium",
@@ -535,10 +536,10 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
             json!({
                 "id": "finding-phone-enumeration-2",
                 "title": "Phone enumeration on /sso/ajax/resetPasswordCheck",
-                "class": "authentication_bypass",
+                "class": "sensitive_data_exposure",
                 "severity_candidate": "medium",
-                "target": origin.clone(),
-                "summary": "Same endpoint in title with bare origin target",
+                "target": format!("{origin}/sso/ajax/resetPasswordCheck"),
+                "summary": "Exact same endpoint & class retry without spec deduplicates cleanly",
                 "impact": "Enum",
                 "artifact_hashes": [seed_art.hash.clone()]
             }),
@@ -546,7 +547,7 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
         .await;
     assert!(
         !phone_2.is_error && phone_2.content.contains(r#""deduplicated": true"#),
-        "Route extracted from title must deduplicate across classes! Got: {}",
+        "Same-endpoint same-class retry must deduplicate idempotently! Got: {}",
         phone_2.content
     );
 
@@ -2538,6 +2539,7 @@ async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_orig
             "propose_finding",
             json!({
                 "id": "f-overflow-65",
+                "append_to_finding_id": "f-primary-64",
                 "title": "65th route on same root cause",
                 "class": "web_api",
                 "severity_candidate": "medium",
@@ -2637,6 +2639,7 @@ async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_orig
                 "propose_finding",
                 json!({
                     "id": retry_id,
+                    "append_to_finding_id": "f-signed-root",
                     "title": "New route for signed root",
                     "class": "web_api",
                     "severity_candidate": "medium",
@@ -3941,7 +3944,7 @@ async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_alias
         .await;
     assert!(!sqli_q.is_error, "{}", sqli_q.content);
 
-    let sqli_kw = exec
+    let sqli_kw_reminder = exec
         .execute(
             &w1,
             "propose_finding",
@@ -3965,12 +3968,47 @@ async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_alias
             }),
         )
         .await;
+    assert!(
+        sqli_kw_reminder.is_error
+            && sqli_kw_reminder
+                .content
+                .contains("Finding collision reminder (1-shot):")
+            && sqli_kw_reminder.content.contains("finding-search-sqli-q"),
+        "1st colliding sqli_kw without append_to_finding_id must emit 1-shot reminder: {}",
+        sqli_kw_reminder.content
+    );
+
+    let sqli_kw = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-search-sqli-keyword",
+                "append_to_finding_id": "finding-search-sqli-q",
+                "title": "SQL injection on /api/v1/search?keyword=",
+                "class": "injection",
+                "severity_candidate": "high",
+                "target": "https://app-a.acme.test/api/v1/search",
+                "summary": "Error-based SQLi in keyword parameter",
+                "impact": "DB read",
+                "artifact_hashes": [arts[1].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://app-a.acme.test/api/v1/search?keyword=1%27",
+                    "expect_status": 500,
+                    "expect_body_contains": "SQL syntax error near",
+                    "negative_control_url": "https://app-a.acme.test/api/v1/search?keyword=1"
+                }
+            }),
+        )
+        .await;
     assert!(!sqli_kw.is_error, "{}", sqli_kw.content);
     let sqli_kw_val: Value = serde_json::from_str(&sqli_kw.content).unwrap();
     assert_eq!(sqli_kw_val["consolidated"], json!(true), "{sqli_kw_val}");
     assert_eq!(sqli_kw_val["finding_id"], json!("finding-search-sqli-q"));
 
-    // 2. Multiple concrete path IDs (`/api/v1/orders/101` vs `/api/v1/orders/202`) consolidate!
+    // 2. Multiple concrete path IDs (`/api/v1/orders/101` vs `/api/v1/orders/202`) consolidate via explicit `append_to_finding_id`!
     let idor_101 = exec
         .execute(
             &w1,
@@ -4004,6 +4042,7 @@ async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_alias
             "propose_finding",
             json!({
                 "id": "finding-orders-idor-202",
+                "append_to_finding_id": "finding-orders-idor-101",
                 "title": "IDOR on /api/v1/orders/202",
                 "class": "broken_access_control",
                 "severity_candidate": "high",
@@ -4064,6 +4103,7 @@ async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_alias
             "propose_finding",
             json!({
                 "id": "finding-login-leak-b",
+                "append_to_finding_id": "finding-login-leak-a",
                 "title": "Login page internal build metadata leak on portal-b",
                 "class": "sensitive_data_exposure",
                 "severity_candidate": "low",
@@ -4088,31 +4128,29 @@ async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_alias
     assert_eq!(login_b_val["consolidated"], json!(true), "{login_b_val}");
     assert_eq!(login_b_val["finding_id"], json!("finding-login-leak-a"));
 
-    // Also test N=2 host-alias instances without explicit `root_cause_key`:
+    // Also test N=2 host-alias instances with explicit `append_to_finding_id`:
     for (idx, host_sub) in ["portal-a", "portal-b", "portal-c"].into_iter().enumerate() {
-        let out = exec
-            .execute(
-                &w1,
-                "propose_finding",
-                json!({
-                    "id": format!("finding-ver-leak-{host_sub}"),
-                    "title": format!("REST /api/v1/version disclosure on {host_sub}"),
-                    "class": "sensitive_data_exposure",
-                    "severity_candidate": "info",
-                    "target": format!("https://{host_sub}.acme.test/api/v1/version"),
-                    "summary": "Leaks Spring Boot & JVM patch version",
-                    "impact": "Fingerprinting",
-                    "artifact_hashes": [arts[6 + idx].clone()],
-                    "verification": {
-                        "kind": "http_replay",
-                        "method": "GET",
-                        "url": format!("https://{host_sub}.acme.test/api/v1/version"),
-                        "expect_status": 200,
-                        "expect_body_contains": "springBootVersion"
-                    }
-                }),
-            )
-            .await;
+        let mut req_body = json!({
+            "id": format!("finding-ver-leak-{host_sub}"),
+            "title": format!("REST /api/v1/version disclosure on {host_sub}"),
+            "class": "sensitive_data_exposure",
+            "severity_candidate": "info",
+            "target": format!("https://{host_sub}.acme.test/api/v1/version"),
+            "summary": "Leaks Spring Boot & JVM patch version",
+            "impact": "Fingerprinting",
+            "artifact_hashes": [arts[6 + idx].clone()],
+            "verification": {
+                "kind": "http_replay",
+                "method": "GET",
+                "url": format!("https://{host_sub}.acme.test/api/v1/version"),
+                "expect_status": 200,
+                "expect_body_contains": "springBootVersion"
+            }
+        });
+        if idx > 0 {
+            req_body["append_to_finding_id"] = json!("finding-ver-leak-portal-a");
+        }
+        let out = exec.execute(&w1, "propose_finding", req_body).await;
         assert!(!out.is_error, "{}", out.content);
         let v: Value = serde_json::from_str(&out.content).unwrap();
         if idx > 0 {
@@ -4121,7 +4159,8 @@ async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_alias
         }
     }
 
-    // 4. Distinct non-default ports (`:3333` vs `:18080`) MUST still remain separate (#84)!
+    // 4. Distinct non-default ports (`:3333` vs `:18080`) AND free `root_cause_key` without
+    //    `append_to_finding_id` (with `distinct_root_cause_rationale`) remain independent Candidate findings!
     for (port, art_h) in [(3333u16, &arts[8]), (18080u16, &arts[9])] {
         let out = exec
             .execute(
@@ -4151,9 +4190,37 @@ async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_alias
         assert!(!out.is_error, "{}", out.content);
     }
 
+    let free_rck_indep = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-port-3333-distinct-preflight",
+                "title": "Independent preflight cache poisoning on :3333",
+                "class": "web_api",
+                "severity_candidate": "high",
+                "granularity": "origin_config",
+                "root_cause_key": "origin://http://127.0.0.1:3333#cors-reflect",
+                "distinct_root_cause_rationale": "Edge CDN caches Max-Age without Vary: Origin separately from backend CORS middleware",
+                "target": "http://127.0.0.1:3333/api/preflight",
+                "summary": "CDN cache key omits Origin",
+                "impact": "Cross-user cache poisoning",
+                "artifact_hashes": [arts[8].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "http://127.0.0.1:3333/api/preflight",
+                    "expect_status": 200,
+                    "expect_body_contains": "cached_cors"
+                }
+            }),
+        )
+        .await;
+    assert!(!free_rck_indep.is_error, "{}", free_rck_indep.content);
+
     let final_st = store.read_arc().unwrap();
-    // 4 consolidated primaries + 2 distinct-port findings = 6 total findings!
-    assert_eq!(final_st.findings.len(), 6);
+    // 4 consolidated primaries + 2 distinct-port findings + 1 independent free-root_cause_key finding = 7 total!
+    assert_eq!(final_st.findings.len(), 7);
 
     let sqli_primary = &final_st.findings["finding-search-sqli-q"];
     assert_eq!(sqli_primary.instances.len(), 1);
@@ -4550,4 +4617,478 @@ async fn review_fix_two_step_http_sequence_templating_js_anon_callsites_and_stra
     }
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn stage4_explicit_finding_attribution_session_lease_union_census_demotion_and_typed_lead() {
+    use holmes_kernel::{
+        ActorRole, AnomalyLead, AnomalyLeadKind, BoundaryPolicy, CaseOperationalState, CaseState,
+        CaseStore, EndpointCoverageNode, EndpointMethodCoverage, FindingStatus, Intent, IntentKind,
+        IntentStatus, TargetSpec,
+    };
+    use holmes_runtime::{ApprovalHub, RuntimeBroker};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-stage4"));
+    let origin = "http://127.0.0.1:8080".to_string();
+    store
+        .open_case(
+            "case-stage4",
+            "Stage 4 v4.2 explicit finding attribution, SessionMutationLease union, census demotion & typed AnomalyLead",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: origin.clone(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "http://127.0.0.1:9090".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let mut arts = Vec::new();
+    for idx in 0..6 {
+        let a = store
+            .store_artifact(
+                ActorRole::Worker,
+                "worker-1",
+                "application/json",
+                format!("stage4-ev-{idx}"),
+                format!("{{\"evidence\":{idx}}}").as_bytes(),
+            )
+            .unwrap();
+        arts.push(a.hash);
+    }
+
+    let (ev_tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let w1 = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: None,
+        ..Default::default()
+    };
+
+    // 1. `is_security_defect: false` rejects immediately at Negative-Result Gate (regardless of title/slug).
+    let neg_res = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-clean-title-enforced-control",
+                "title": "Admin export endpoint enforces RBAC 403",
+                "class": "broken_access_control",
+                "severity_candidate": "low",
+                "is_security_defect": false,
+                "target": format!("{origin}/api/admin/export"),
+                "summary": "Control is properly enforced",
+                "impact": "None",
+                "artifact_hashes": [arts[0].clone()]
+            }),
+        )
+        .await;
+    assert!(
+        neg_res.is_error && neg_res.content.contains("Negative-Result Gate"),
+        "is_security_defect=false must reject immediately: {}",
+        neg_res.content
+    );
+
+    // 2. Primary SQLi on `/api/users?id=1'`, followed by:
+    //    (a) 1-shot collision reminder on `/api/users?sort=1'`, then 2nd call without `append_to_finding_id`
+    //        registers an independent `Candidate` finding!
+    //    (b) Same-endpoint distinct defect with `distinct_root_cause_rationale` registers immediately!
+    //    (c) Free same-`root_cause_key` without `append_to_finding_id` gets 1-shot reminder, then 2nd call
+    //        registers an independent `Candidate` finding!
+    //    (d) Explicit `append_to_finding_id` appends a child `FindingInstance`!
+    //    (e) `auto_merge_duplicate_findings_in_ledger` NEVER swallows any of those distinct findings!
+    let prim_sqli = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-users-id-sqli",
+                "title": "SQLi in /api/users id filter",
+                "class": "injection",
+                "severity_candidate": "high",
+                "granularity": "namespace_policy",
+                "root_cause_key": format!("ns://{origin}/api/users#raw-sql"),
+                "target": format!("{origin}/api/users"),
+                "summary": "Raw string concat in id filter",
+                "impact": "DB read",
+                "artifact_hashes": [arts[0].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/api/users?id=1%27"),
+                    "expect_status": 500,
+                    "expect_body_contains": "PG::SyntaxError"
+                }
+            }),
+        )
+        .await;
+    assert!(!prim_sqli.is_error, "{}", prim_sqli.content);
+
+    let sort_sqli_args = json!({
+        "id": "finding-users-sort-order-sqli",
+        "title": "Independent ORDER BY SQLi in /api/users sort clause",
+        "class": "injection",
+        "severity_candidate": "high",
+        "target": format!("{origin}/api/users"),
+        "summary": "Separate sort helper interpolates identifier",
+        "impact": "Blind DB extraction",
+        "artifact_hashes": [arts[1].clone()],
+        "verification": {
+            "kind": "http_replay",
+            "method": "GET",
+            "url": format!("{origin}/api/users?sort=name%27"),
+            "expect_status": 500,
+            "expect_body_contains": "syntax error at or near"
+        }
+    });
+    let sort_first = exec
+        .execute(&w1, "propose_finding", sort_sqli_args.clone())
+        .await;
+    assert!(
+        sort_first.is_error
+            && sort_first
+                .content
+                .contains("Finding collision reminder (1-shot):")
+            && sort_first.content.contains("finding-users-id-sqli"),
+        "1st colliding endpoint proposal must emit 1-shot collision reminder: {}",
+        sort_first.content
+    );
+    let sort_second = exec.execute(&w1, "propose_finding", sort_sqli_args).await;
+    assert!(
+        !sort_second.is_error,
+        "2nd call after 1-shot reminder must register independent Candidate finding: {}",
+        sort_second.content
+    );
+
+    let rationale_sqli = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-users-jsonb-sqli",
+                "title": "JSONB path SQLi in /api/users meta query",
+                "class": "injection",
+                "severity_candidate": "high",
+                "distinct_root_cause_rationale": "Separate legacy reporting DAO builds raw JSONB operator SQL",
+                "target": format!("{origin}/api/users"),
+                "summary": "Raw JSONB path concat",
+                "impact": "DB read",
+                "artifact_hashes": [arts[2].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/api/users?meta=1%27"),
+                    "expect_status": 500,
+                    "expect_body_contains": "invalid input syntax for type json"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !rationale_sqli.is_error,
+        "distinct_root_cause_rationale must bypass 1-shot collision reminder: {}",
+        rationale_sqli.content
+    );
+
+    let free_rck_args = json!({
+        "id": "finding-users-audit-rck-free",
+        "title": "Raw SQL in /api/users/audit handler",
+        "class": "injection",
+        "severity_candidate": "high",
+        "granularity": "namespace_policy",
+        "root_cause_key": format!("ns://{origin}/api/users#raw-sql"),
+        "target": format!("{origin}/api/users/audit"),
+        "summary": "Separate audit micro-handler",
+        "impact": "Audit table read",
+        "artifact_hashes": [arts[3].clone()],
+        "verification": {
+            "kind": "http_replay",
+            "method": "POST",
+            "url": format!("{origin}/api/users/audit"),
+            "body": "{\"q\":\"'\"}",
+            "expect_status": 500,
+            "expect_body_contains": "unterminated quoted string"
+        }
+    });
+    let free_rck_first = exec
+        .execute(&w1, "propose_finding", free_rck_args.clone())
+        .await;
+    assert!(
+        free_rck_first.is_error
+            && free_rck_first
+                .content
+                .contains("Finding collision reminder (1-shot):")
+            && free_rck_first.content.contains("finding-users-id-sqli"),
+        "1st colliding root_cause_key without append_to_finding_id must emit 1-shot reminder: {}",
+        free_rck_first.content
+    );
+    let free_rck_second = exec.execute(&w1, "propose_finding", free_rck_args).await;
+    assert!(
+        !free_rck_second.is_error,
+        "2nd call on free same-root_cause_key must register independent Candidate finding: {}",
+        free_rck_second.content
+    );
+
+    let appended_child = exec
+        .execute(
+            &w1,
+            "propose_finding",
+            json!({
+                "id": "finding-users-id2-child",
+                "append_to_finding_id": "finding-users-id-sqli",
+                "title": "Same raw SQL id filter via /api/users?user_id=",
+                "class": "injection",
+                "severity_candidate": "high",
+                "target": format!("{origin}/api/users"),
+                "summary": "Alias query param hitting exact same DAO line",
+                "impact": "DB read",
+                "artifact_hashes": [arts[4].clone()],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/api/users?user_id=1%27"),
+                    "expect_status": 500,
+                    "expect_body_contains": "PG::SyntaxError"
+                }
+            }),
+        )
+        .await;
+    assert!(!appended_child.is_error, "{}", appended_child.content);
+    let appended_val: Value = serde_json::from_str(&appended_child.content).unwrap();
+    assert_eq!(appended_val["consolidated"], json!(true));
+    assert_eq!(appended_val["finding_id"], json!("finding-users-id-sqli"));
+
+    let merged_by_pre_dedup = crate::tools::auto_merge_duplicate_findings_in_ledger(&broker);
+    assert_eq!(
+        merged_by_pre_dedup, 0,
+        "auto_merge_duplicate_findings_in_ledger must NEVER swallow distinct specs or free root_cause_keys!"
+    );
+    {
+        let st = store.read_arc().unwrap();
+        for indep_id in [
+            "finding-users-id-sqli",
+            "finding-users-sort-order-sqli",
+            "finding-users-jsonb-sqli",
+            "finding-users-audit-rck-free",
+        ] {
+            assert_eq!(
+                st.findings[indep_id].status,
+                FindingStatus::Candidate,
+                "{indep_id} must remain an independent Candidate finding"
+            );
+        }
+        assert_eq!(st.findings["finding-users-id-sqli"].instances.len(), 1);
+    }
+
+    // 3. `Intent { mutates_shared_session: true, target: Some("http://127.0.0.1:8080/api/rpc/kickAllSessions") }`
+    //    triggers `is_session_mutating_intent == true` and holds exclusive origin `SessionMutationLease`
+    //    in `evaluate_e2_swarm_claims`!
+    let rpc_kick = Intent {
+        id: "int-rpc-kick".into(),
+        title: "Invoke custom session-kick RPC".into(),
+        description: "Custom RPC without /logout in URL path".into(),
+        kind: IntentKind::DeepStrike,
+        target: Some(format!("{origin}/api/rpc/kickAllSessions")),
+        priority: 120,
+        status: IntentStatus::Claimed,
+        claimed_by: Some("worker-1".into()),
+        lease_expires_at_ms: Some(60_000),
+        mutates_shared_session: true,
+        ..Intent::default()
+    };
+    assert!(crate::graph::is_session_mutating_intent(&rpc_kick));
+    let mut lease_state = CaseState {
+        revision: 12,
+        operational_state: CaseOperationalState::Active,
+        ..CaseState::default()
+    };
+    lease_state.policy.max_concurrent_workers = 4;
+    lease_state
+        .intents
+        .insert(rpc_kick.id.clone(), rpc_kick.clone());
+    lease_state.intents.insert(
+        "int-same-origin-read".into(),
+        Intent {
+            id: "int-same-origin-read".into(),
+            title: "Read orders on 8080".into(),
+            kind: IntentKind::ModuleMap,
+            target: Some(format!("{origin}/api/orders")),
+            priority: 100,
+            status: IntentStatus::Open,
+            ..Intent::default()
+        },
+    );
+    assert!(
+        crate::graph::evaluate_e2_swarm_claims(&lease_state, "worker-2", None, true, 1_000)
+            .is_none(),
+        "Same-origin intents must wait while mutates_shared_session=true holds exclusive SessionMutationLease"
+    );
+    lease_state.intents.insert(
+        "int-other-origin-read".into(),
+        Intent {
+            id: "int-other-origin-read".into(),
+            title: "Read sibling origin 9090".into(),
+            kind: IntentKind::ModuleMap,
+            target: Some("http://127.0.0.1:9090/api/health".into()),
+            priority: 60,
+            status: IntentStatus::Open,
+            ..Intent::default()
+        },
+    );
+    assert_eq!(
+        crate::graph::evaluate_e2_swarm_claims(&lease_state, "worker-2", None, true, 1_000)
+            .unwrap()
+            .0
+            .id,
+        "int-other-origin-read"
+    );
+
+    // 4. Strategist `upsert_intent` with `"title": "Tenant user census"` and `"priority": 105`
+    //    clamps + demotes post-clamp to `priority == 25`!
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        active_intent_id: None,
+        ..Default::default()
+    };
+    let census_res = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-tenant-user-census",
+                "title": "Tenant user census",
+                "description": "Count affected tenant accounts",
+                "target": origin.clone(),
+                "priority": 105
+            }),
+        )
+        .await;
+    assert!(!census_res.is_error, "{}", census_res.content);
+    let census_json: Value = serde_json::from_str(&census_res.content).unwrap();
+    assert_eq!(census_json["effective_priority"], json!(25));
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-tenant-user-census"].priority,
+        25
+    );
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-legacy-open-census".into(),
+                title: "Legacy offline quantification sweep".into(),
+                description: "Quantify affected rows".into(),
+                target: Some(origin.clone()),
+                priority: 85,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(
+            st.intents["int-legacy-open-census"].status,
+            IntentStatus::Open,
+            "Open census intent must be demoted to priority=25 rather than pruned"
+        );
+        assert_eq!(st.intents["int-legacy-open-census"].priority, 25);
+    }
+
+    // 5. Typed `AnomalyLead` consumption (`observed_status: Some(502), risk_area: Some("xss"), summary: "opaque"`):
+    //    routes to `"xss"` and `5xx` coalescing (`int-strike-5xxdiag-*`) purely from typed fields!
+    let mut triage_state = CaseState {
+        revision: 20,
+        operational_state: CaseOperationalState::Active,
+        ..CaseState::default()
+    };
+    triage_state.targets.insert(
+        origin.clone(),
+        TargetSpec::WebOrigin {
+            origin: origin.clone(),
+            notes: None,
+        },
+    );
+    for idx in 1..=3 {
+        let p = format!("/api/w{idx}");
+        let mut methods = std::collections::BTreeMap::new();
+        methods.insert("GET".into(), EndpointMethodCoverage::default());
+        triage_state.endpoints.insert(
+            format!("{origin}{p}"),
+            EndpointCoverageNode {
+                key: format!("{origin}{p}"),
+                origin: origin.clone(),
+                origins: Vec::new(),
+                path_template: p,
+                first_seen_revision: 1,
+                last_seen_revision: 1,
+                methods,
+                provenance: BTreeSet::new(),
+                intent_ids: BTreeSet::new(),
+                discovery_revisions: BTreeSet::new(),
+                denied_attempts: 0,
+            },
+        );
+    }
+    triage_state.origin_5xx_skeletons.insert(
+        (origin.clone(), "502:gw_skel".into()),
+        BTreeSet::from(["/api/w1".to_string(), "/api/w2".to_string()]),
+    );
+    assert!(triage_state.is_origin_degraded(&origin));
+    triage_state.anomaly_leads.insert(
+        "lead-typed-1".into(),
+        AnomalyLead {
+            id: "lead-typed-1".into(),
+            kind: AnomalyLeadKind::CrossModuleDataflow,
+            surface_key: format!("GET {origin}/api/w1 [*]"),
+            summary: "opaque".into(),
+            observed_status: Some(502),
+            risk_area: Some("xss".into()),
+            response_skeleton_hash: "skel-a".into(),
+            root_cause_prefix: format!("GET {origin}/api/w1#typed-a"),
+            ..AnomalyLead::default()
+        },
+    );
+    triage_state.anomaly_leads.insert(
+        "lead-typed-2".into(),
+        AnomalyLead {
+            id: "lead-typed-2".into(),
+            kind: AnomalyLeadKind::HypothesisDriven,
+            surface_key: format!("GET {origin}/api/w2 [*]"),
+            summary: "opaque".into(),
+            observed_status: Some(502),
+            risk_area: Some("xss".into()),
+            response_skeleton_hash: "skel-b".into(),
+            root_cause_prefix: format!("GET {origin}/api/w2#typed-b"),
+            ..AnomalyLead::default()
+        },
+    );
+    let plan = crate::graph::plan_post_worker_anomaly_triage(&triage_state, None);
+    assert_eq!(
+        plan.intents_to_upsert.len(),
+        1,
+        "Typed observed_status=502 leads on degraded origin must coalesce into 1 5xxdiag strike: {:?}",
+        plan.intents_to_upsert
+    );
+    let strike = &plan.intents_to_upsert[0];
+    assert!(
+        strike.id.starts_with("int-strike-5xxdiag-"),
+        "Expected 5xxdiag strike ID from observed_status=502, got {}",
+        strike.id
+    );
+    assert_eq!(
+        strike.risk_area.as_deref(),
+        Some("xss"),
+        "Expected risk_area='xss' purely from typed AnomalyLead.risk_area despite summary='opaque'!"
+    );
 }

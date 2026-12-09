@@ -3,13 +3,14 @@
 Item numbers in the third card are plain digits on purpose: circled digits ⓪-⑬ are panel numbers
 inside the diagram and must not mean two things on one page."""
 
-SUBTITLE = ("按 git 773e8fc 的代码逐条清点：账本事件、状态枚举、进程内控制流，以及它们之间的每一条转移。"
-            "图上每条边都对应一个账本事件或一段确定性代码。图下方三张卡片：读法、覆盖核对结果、清点时发现的可疑转移。")
+SUBTITLE = ("按 Holmes v4.2 代码逐条清点：55 种账本事件、状态与门禁枚举、System-1 校准流，以及它们之间的每一条确定性转移。"
+            "图上每条边都对应一个账本事件或一段确定性代码。图下方三张卡片：读法、覆盖核对结果（48 枚举 / 252 值）、状态流转审计收敛台账。")
 
-FOOTER = ("Holmes v4 端到端状态流转 • 代码基线 773e8fc（2026-12-09）• "
-          "生成器与覆盖核对脚本已纳管至 scripts/stateflow/（输出归档于 docs/holmes-v4-state-flow.html）")
+FOOTER = ("Holmes v4.2 端到端状态流转 • "
+          "生成器与机械覆盖核对脚本纳管于 scripts/stateflow/（输出归档于 docs/holmes-v4-state-flow.html）")
 
 REPRO = "【已复现】"
+FIXED = "【v4.2 已收敛】"
 
 
 def _md(text):
@@ -18,6 +19,7 @@ def _md(text):
     t = html.escape(text, quote=False)
     t = re.sub(r"`([^`]+)`", r"<code>\1</code>", t)
     t = t.replace(REPRO, '<span class="tag">已用 127.0.0.1 mock 动态复现</span>')
+    t = t.replace(FIXED, '<span class="tag">v4.2 已收敛并附回归测试</span>')
     return t
 
 
@@ -45,47 +47,37 @@ CARD_HOW = _card("cyan", "怎么读这张图", [
     "下面两张卡片里的条目用阿拉伯数字编号，和分区编号 ⓪–⑬ 不是一回事。",
 ])
 
-CARD_COVER = _card("emerald", "覆盖范围核对（脚本按名字逐个比对，不是目测）", [
+CARD_COVER = _card("emerald", "覆盖范围核对（cover.py 仅扫 <svg> 按名字逐个机械比对，48 枚举 / 252 值 100% 命中）", [
     "核对脚本只读图本身（`<svg>` 里的文字），不读这几张卡片，所以卡片里提到某个名字不算数。",
-    "账本事件 50 / 50 在图中按名字出现（`events.rs` 的 `Event` 枚举，含只用于重放的 `Unknown`）。",
-    "账本对象的状态枚举 22 个、共 97 个值全部出现：案例 3 + 7、资产 3、执行 5、端点信号 12、审批 2 + 3、风险等级 3、"
-    "验证结果 4、实例 4、发现 4、延期 3、风险覆盖 5、渗透深度 5、假设 6、目标 4、结算 5、意图 7、缺口 3、战术阶段 3、任务模式 3、盲评 3。",
-    "决定转移条件的分类枚举 3 个、共 25 个值全部出现：`OpaqueBlockerKind`（10 种，只有 2 种算瞬时）、`RequiredAxis`"
-    "（7 个，全部有结论才升到 Evaluated）、`ExercisedWireAxis`（8 种，0 token 线路足迹）。",
-    "进程内控制枚举 16 个、共 60 个值全部出现：`LoopPhase`、`PhaseStopReason`（10 种退出原因）、四个钩子决策、`OperationalGate`、"
+    "账本事件 55 / 55 在图中按名字出现（`events.rs` 的 `Event` 枚举，含 v4.2 新增 `PendingChatHoldUpserted` / `PendingChatHoldConfirmed` / `PendingChatHoldReleased` / `OriginEnvelopeCalibrated` / `OperationAxesEvaluated` 与冷重放 `Unknown`）。",
+    "账本对象状态与分类枚举 25 个、共 110 个值全部出现：案例 3 + 7、资产 3、执行 5、拒绝分类 `DenialKind` 5、端点信号 12、业务信封 `EnvelopeVerdict` 3 + `CalibrationSource` 3、"
+    "审批 2 + 3、风险等级 3、验证结果 5（含 `Tier1ReplayedPendingReview`）、实例 4、发现 4、延期 3、风险覆盖 5、渗透深度 5、假设 6、目标 4、结算 5、意图 8（含 `HoldDeferred`）、缺口 3、战术阶段 3、任务模式 3、盲评 3。",
+    "决定转移条件的门禁枚举 3 个、共 22 个值全部出现：`OpaqueBlockerKind`（10 种，仅 2 种算瞬时）、`RequiredAxis`"
+    "（7 个，全部有结论才升到 Evaluated）、`ExercisedWireAxis`（5 种纯物理 0 token 线路足迹，去除了启发式猜测）。",
+    "进程内控制与 System-1 枚举 18 个（共 63 个值）+ 凭证库状态 2 个值全部出现：`LoopPhase`、`PhaseStopReason`（10 种退出原因）、四个钩子决策、`OperationalGate`、"
     "`GuardAction`、`CompletionGateDecision`、`ArchitectMilestone`、`GraphCommand`、`CuratorMode`、`LeadWakeupDecision`、"
-    "`StrategistDecision`、`GraphTaskOutcome`、`FetchOutcome`；另有凭证库档案 active / expired 和反应器触发边 E0–E8。",
+    "`StrategistDecision`、`GraphTaskOutcome`、`CalibrationTier`（2 值）、`System1HealthState`（3 值）、`FetchOutcome`；另有凭证库档案 active / expired 和反应器触发边 E0–E8。",
     "没有单独画成节点的是三类：并发与路由配置（`PriorityLane`、`ModelRoute`、`EmptyRetryPrompt`、`RuntimeEvent`）；"
-    "对象的分类属性（`IntentKind`、`FindingClass`、`SeverityCandidate`、`ActorRole`、`VerificationSpec` 等），它们是字段不是状态机，"
-    "会变的几处（严重度只升不降、策展换规约、upsert 改意图类别）在对应分区用文字说明；报错类型。",
+    "对象的静态分类属性（`IntentKind`、`FindingClass`、`SeverityCandidate`、`ActorRole`、`VerificationSpec` 等）；报错类型。",
 ])
 
-CARD_ISSUES = _card("rose", "清点时发现的可疑转移（逐条对源码核实；2、3、4、14 另用回环 mock 动态复现，其余未复现）", [
-    "`ExecutionStatus::Running` / `PendingApproval` 全仓库零引用：等待审批不是执行记录上的状态，每次执行只追加一条终态记录。",
-    "案例停掉后，发现级的手动验证接口（`POST …/findings/{fid}/verify`）仍会把正向重放包发出去（复现用的是默认直连出网；"
-    "走案例代理的流量在代理入口另有 Active 检查，那条路径没有复现）：`run_verification` 不查案例状态，"
-    "Verifier 也不受运行闸的 Active 约束。随后第一笔账本写入被拒（Case is stopped; reopen before recording new events），"
-    "对照请求不再发，执行记录和回执都落不下来。实例级验证接口有状态检查，不受影响。" + REPRO,
-    "`FindingVerified` 没有 Signed / Rejected 守卫：对已驳回的发现调验证接口，回执照常追加（状态仍是 Rejected）。"
-    "实例验证、升严重度查 Signed，但同样不查 Rejected。Rejected 只对“状态”是终态，对象本身没有冻结。" + REPRO,
-    "Inconclusive 回执带当前规约哈希：一次传输错误之后，同一规约不会再被自动选中重验，发现停在 Candidate，"
-    "直到有人改规约或手动触发。" + REPRO,
-    "租约过期的 Claimed 意图在账本上仍是 Claimed，完成审计把它算作“进行中”；只能靠下一次认领接管，或停任务时统一重开。",
-    "意图的终态能改回：`upsert_intent` 可把 Completed / Pruned / Merged 写回 Open；非 Worker 角色还能对已结算意图再次 "
-    "`complete_intent` 覆盖状态。",
-    "`set_focus_targets` 把失焦的 Open 意图直接写成终态 Pruned，同时记一条“已降级”的延期方向；焦点移回来也不会恢复。",
-    "资产被 reject 时，如果 targets 里只剩它这一个，就不会被移出：资产标成 Rejected，目标却留在授权范围内。"
-    "内核的判断只是 `targets.len() > 1`；读起来是有意避免案例零目标，这是我的推断，未找到对应说明。",
-    "control stop 先拆审批 / 浏览器 / 代理 / 容器，再追加 CaseStopped；追加被拒时返回 409，资源已经拆了。"
-    "它也不停任务句柄，反应器继续空转，直到 mission/stop 或下一次 start。",
-    "启动任务时自动恢复 / 重开案例的写入失败被忽略，任务照常启动。",
-    "`escalation_tier = 1`（注释里叫 Fresh-Eyes Retry）会被写入：新原语唤醒 Parked 意图时内核把它抬到 1，`upsert_intent` 也接受 0–2；"
-    "但调度只看是否 `>= 2`，1 和 0 行为相同，这个档位名存实亡。",
-    "`Merged` 没有专用写入工具，只能靠规划模型在 upsert 里显式写 status=merged。",
-    "`CaseStopped` 内核允许 Lead，但全仓库只有服务端以 Operator 身份写入。",
-    "`CasePaused` 没有前置状态守卫：对已暂停的案例再暂停，状态不变，但会多追加一条事件（CaseResumed 有这个守卫）。" + REPRO,
-    "报告默认包含未验证的 Candidate（只排除 Rejected），带 CANDIDATE 标签。",
-    "核对过、不算问题的一条：审批解决接口不校验 `expected_revision` 是 #2 的既定行为，有回归测试。",
+CARD_ISSUES = _card("emerald", "状态流转审计台账（v4.2 收敛情况与既定设计边界）", [
+    "`ExecutionStatus::Running` / `PendingApproval` 仅保留作冷重放反序列化兼容：每次执行只追加一条终态记录（`Succeeded` / `Failed` / `Denied`，后者带结构化 `DenialKind`）。",
+    "案例 `Stopped` 后全面阻断运行时直连/代理出网及发现级、实例级 `Verifier` 回放（统一返回 `DenialKind::CaseNotRunnable`）。 " + FIXED,
+    "`Signed` 与 `Rejected` 完全冻结发现级与实例级验证回执、升严重度及 Agent 策展，杜绝终态对象被继续改写。 " + FIXED,
+    "瞬时传输型 `Inconclusive`（当前规约哈希 `< 2` 次）由 `E3` 自动重试一次；每案例非对称 2 次 `BlindJudge` 预算耗尽时记 `Tier1ReplayedPendingReview`。 " + FIXED,
+    "租约过期且无活跃 Worker 持有的孤儿 `Claimed` 意图由 `GraphReactor` 自动回收重开为 `Open`。 " + FIXED,
+    "`Worker` 与 `Strategist` 严禁将已达终态（`Completed` / `Pruned` / `Merged`）的意图重新写回 `Open`（仅允许 `Operator` 显式重开）。 " + FIXED,
+    "`set_focus_targets` 失焦与聊天暂挂 `PendingChatHold` 均转入可逆第 8 态 `IntentStatus::HoldDeferred`：释放暂挂或恢复聚焦自动回 `Open`，确认封禁则转 `Pruned`。 " + FIXED,
+    "资产被 reject 时若 `targets` 仅剩最后一个目标，则保留该目标并记入 `suppressed_target_keys`，避免案例落入零目标非法态。",
+    "`control stop` 严格按序执行：① 先停并等待 `MissionHandle` → ② 账本持久化 `CaseStopped` → ③ 最后拆除审批 / 浏览器 / 代理 / 容器资源。 " + FIXED,
+    "`start_mission` 对 `Paused` / `Stopped` 案例自动追加 `CaseResumed` / `CaseReopened` 时严格校验账本返回，失败即返回 `409` 而非忽略。 " + FIXED,
+    "`escalation_tier = 1`（原语唤醒重排）在常规模型上重置干净上下文并扩增回合预算，`tier >= 2` 再升级强模型，三档分工明确。 " + FIXED,
+    "`Merged` 由规划面 `upsert_intent(status=merged, merged_into=...)` 写入（校验目标为 `Open / Claimed`）；发现提案支持显式 `append_to_finding_id`。",
+    "`CaseStopped` 实时写入收敛为仅允许 `ActorRole::Operator`（冷重放兼容历史账本记录）。 " + FIXED,
+    "`CasePaused` 实时写入要求当前为 `Active`；服务端 `control pause` 对已 `Paused` 案例直接幂等返回，不再重复追加事件。 " + FIXED,
+    "案例与资产项目报告（`md` / `json` / `sarif`）新增 `verified_only=true` 导出过滤，严格只输出 `Verified` 与 `Signed` 发现（零 `Candidate` / `Rejected` 泄漏）。 " + FIXED,
+    "审批解决接口不校验陈旧 `expected_revision` 为 `#2` 既定设计，保障并发场景下操作员拍板即时生效。",
 ], cls=" wide", numbered=True)
 
 CARDS_HTML = "\n".join([CARD_HOW, CARD_COVER, CARD_ISSUES])

@@ -958,6 +958,11 @@ impl CaseState {
                     if !stored.fast_settlement_only {
                         stored.fast_settlement_only = prev.fast_settlement_only;
                     }
+                    if !stored.mutates_shared_session
+                        && raw_line.is_some_and(|l| !l.contains("\"mutates_shared_session\""))
+                    {
+                        stored.mutates_shared_session = prev.mutates_shared_session;
+                    }
                     if stored.seam_depth == 0 {
                         stored.seam_depth = prev.seam_depth;
                     }
@@ -1971,7 +1976,8 @@ impl CaseState {
                                 finding.status = FindingStatus::Candidate;
                             }
                         }
-                        VerificationOutcome::Inconclusive => {}
+                        VerificationOutcome::Inconclusive
+                        | VerificationOutcome::Tier1ReplayedPendingReview => {}
                     }
                 }
                 let finding_snap = finding.clone();
@@ -2162,7 +2168,8 @@ impl CaseState {
                         VerificationOutcome::NeedsRepair => {
                             inst.status = InstanceVerificationStatus::NeedsRepair;
                         }
-                        VerificationOutcome::Inconclusive => {}
+                        VerificationOutcome::Inconclusive
+                        | VerificationOutcome::Tier1ReplayedPendingReview => {}
                     }
                 }
             }

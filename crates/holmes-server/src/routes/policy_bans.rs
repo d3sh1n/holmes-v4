@@ -1,6 +1,7 @@
 //! Boundary policy edits, operator scope bans, target updates, discovered asset decisions, and approvals.
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use holmes_kernel::{
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{api_err, edit_policy_with_retry, now_ms};
+use super::{api_err, edit_policy_with_retry, now_ms, truncate_utf8_bytes};
 use crate::AppState;
 
 /// Operator: ban an endpoint path for every actor (Risk Gate #1 hard deny).
@@ -99,6 +100,170 @@ pub(super) async fn lift_case_ban(
         revision: updated.revision,
     });
     Ok(Json(json!({ "revision": updated.revision })))
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct HoldDecisionReq {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn parse_optional_hold_decision(
+    body: &Bytes,
+) -> std::result::Result<HoldDecisionReq, (StatusCode, Json<Value>)> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(HoldDecisionReq::default());
+    }
+    serde_json::from_slice::<HoldDecisionReq>(body)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+/// Operator: promote a `PendingChatHold` into a permanent `DenyRule`, pruning matching
+/// `Open` / `HoldDeferred` intents and aborting matching open proxy tunnels.
+pub(super) async fn confirm_case_hold(
+    State(state): State<AppState>,
+    Path((id, hold_id)): Path<(String, String)>,
+    body: Bytes,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let req = parse_optional_hold_decision(&body)?;
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let cur = broker
+        .store()
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !cur
+        .policy
+        .pending_chat_holds
+        .iter()
+        .any(|h| h.id == hold_id)
+    {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            format!("pending chat hold '{hold_id}' not found"),
+        ));
+    }
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Operator confirmed pending chat hold from the console")
+        .to_string();
+    let hid = hold_id.clone();
+    let updated = edit_policy_with_retry(&broker, |_rev| {
+        broker.store().confirm_pending_chat_hold(
+            ActorRole::Operator,
+            "operator",
+            &hid,
+            reason.clone(),
+        )
+    })
+    .await
+    .map_err(|e| match e {
+        holmes_kernel::Error::Denied(ref msg) if msg.contains("unknown pending chat hold") => {
+            api_err(StatusCode::NOT_FOUND, e.to_string())
+        }
+        _ => api_err(StatusCode::CONFLICT, e.to_string()),
+    })?;
+    for rule in &updated.policy.deny_rules {
+        if rule.active {
+            broker.abort_proxy_for_ban(rule).await;
+        }
+    }
+    holmes_agent::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    let latest = broker.store().read_arc().unwrap_or(updated);
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: latest.case_id.clone(),
+        revision: latest.revision,
+    });
+    Ok(Json(json!({
+        "revision": latest.revision,
+        "confirmed_hold_id": hold_id,
+        "pending_chat_holds": latest.policy.pending_chat_holds,
+        "deny_rules": latest.policy.deny_rules,
+    })))
+}
+
+/// Operator: release a `PendingChatHold`, deterministically reopening matching `HoldDeferred` intents.
+pub(super) async fn release_case_hold(
+    State(state): State<AppState>,
+    Path((id, hold_id)): Path<(String, String)>,
+    body: Bytes,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let req = parse_optional_hold_decision(&body)?;
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let cur = broker
+        .store()
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !cur
+        .policy
+        .pending_chat_holds
+        .iter()
+        .any(|h| h.id == hold_id)
+    {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            format!("pending chat hold '{hold_id}' not found"),
+        ));
+    }
+    let confidence = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_bytes(s, 64))
+        .unwrap_or_else(|| "operator_release".to_string());
+    let hid = hold_id.clone();
+    let updated = edit_policy_with_retry(&broker, |rev| {
+        let latest = broker.store().read_arc()?;
+        let target_hold = latest
+            .policy
+            .pending_chat_holds
+            .iter()
+            .find(|h| h.active && h.id == hid)
+            .or_else(|| {
+                latest
+                    .policy
+                    .pending_chat_holds
+                    .iter()
+                    .find(|h| h.id == hid)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                holmes_kernel::Error::Denied(format!("unknown pending chat hold '{hid}'"))
+            })?;
+        broker.store().release_pending_chat_hold(
+            ActorRole::Operator,
+            "operator",
+            &target_hold.path_pattern,
+            target_hold.host.clone(),
+            &target_hold.msg_blake3,
+            rev,
+            "operator_manual",
+            confidence.clone(),
+        )
+    })
+    .await
+    .map_err(|e| match e {
+        holmes_kernel::Error::Denied(ref msg) if msg.contains("unknown pending chat hold") => {
+            api_err(StatusCode::NOT_FOUND, e.to_string())
+        }
+        _ => api_err(StatusCode::CONFLICT, e.to_string()),
+    })?;
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: updated.revision,
+    });
+    Ok(Json(json!({
+        "revision": updated.revision,
+        "released_hold_id": hold_id,
+        "pending_chat_holds": updated.policy.pending_chat_holds,
+    })))
 }
 
 fn core_policy_fields_match(a: &BoundaryPolicy, b: &BoundaryPolicy) -> bool {

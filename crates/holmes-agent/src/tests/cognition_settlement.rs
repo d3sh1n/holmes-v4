@@ -1802,6 +1802,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
             "propose_finding",
             json!({
                 "id": "finding-jwt-forge-xtenant-read",
+                "append_to_finding_id": "finding-jwt-empty-secret-forge",
                 "title": "Unauthenticated attacker mints forged session token to read /v1/projects privateApiKey",
                 "class": "authentication_bypass",
                 "severity_candidate": "critical",

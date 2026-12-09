@@ -670,6 +670,12 @@ pub(super) async fn get_case_trace(
     let Some(dir) = state.case_dir(&id) else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let system1_status = {
+        let guard = state.live_cases.lock().await;
+        guard
+            .get(&id)
+            .and_then(|live| live.mission.as_ref().map(|m| m.system1_status()))
+    };
     let pstore = state.program_store();
     let payload = tokio::task::spawn_blocking(move || -> Value {
         const TAIL_READ_BYTES: u64 = 512 * 1024;
@@ -751,6 +757,7 @@ pub(super) async fn get_case_trace(
 
         json!({
             "exists": exists,
+            "system1_status": system1_status,
             "llm_calls": stats.llm_calls,
             "llm_errors": stats.llm_errors,
             "read_only_turns": stats.read_only_turns,

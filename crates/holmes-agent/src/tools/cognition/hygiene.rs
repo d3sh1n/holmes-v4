@@ -183,7 +183,7 @@ impl ToolExecutor {
     }
 }
 
-pub(in crate::tools) fn detect_census_or_retest_churn_intent(
+pub(in crate::tools) fn detect_retest_promote_churn_intent(
     id: &str,
     title: &str,
     desc: &str,
@@ -191,7 +191,7 @@ pub(in crate::tools) fn detect_census_or_retest_churn_intent(
     let id_title_lc = format!("{id} {title}").to_ascii_lowercase();
     let full_lc = format!("{id_title_lc} {desc}").to_ascii_lowercase();
 
-    // 1. Block Strategist from asking exploratory Workers to promote existing Candidate findings to Verified!
+    // Block Strategist from asking exploratory Workers to promote existing Candidate findings to Verified!
     let is_retest_promote = id_title_lc.contains("promote-verify")
         || id_title_lc.contains("promote-artifact")
         || id_title_lc.contains("promote-ledger")
@@ -205,23 +205,31 @@ pub(in crate::tools) fn detect_census_or_retest_churn_intent(
                 .into(),
         );
     }
-
-    // 2. Block academic population census / statistical quantification / offline set-join churn on known bugs!
-    let is_census = id_title_lc.contains("census")
-        || id_title_lc.contains("普查")
-        || id_title_lc.contains("offline quantification")
-        || id_title_lc.contains("离线量化")
-        || id_title_lc.contains("offline join")
-        || id_title_lc.contains("离线关联")
-        || id_title_lc.contains("cost-factor census")
-        || id_title_lc.contains("quantify admin-class");
-    if is_census {
-        return Some(
-            "Rejected by Anti-Census Gate (One-Proof-Per-Root-Cause): once a vulnerability class/endpoint is proven with a reproducible sample, do NOT schedule statistical census, population counting, or offline set-join tasks. Pivot to untested endpoints, deeper exploitation chains, or unmet Operator Goals!"
-                .into(),
-        );
-    }
     None
+}
+
+pub(in crate::tools) fn is_census_or_sweep_intent(id: &str, title: &str, desc: &str) -> bool {
+    const HIGH_SPECIFICITY_SWEEP_MARKERS: &[&str] = &[
+        "offline quantification",
+        "离线量化",
+        "offline join",
+        "离线关联",
+        "cost-factor census",
+        "quantify admin-class",
+    ];
+    let id_title_lc = format!("{id} {title}").to_ascii_lowercase();
+    if id_title_lc.contains("census")
+        || id_title_lc.contains("普查")
+        || HIGH_SPECIFICITY_SWEEP_MARKERS
+            .iter()
+            .any(|kw| id_title_lc.contains(kw))
+    {
+        return true;
+    }
+    let desc_lc = desc.to_ascii_lowercase();
+    HIGH_SPECIFICITY_SWEEP_MARKERS
+        .iter()
+        .any(|kw| desc_lc.contains(kw))
 }
 
 pub(super) fn intent_semantic_tokens(title: &str, description: &str) -> BTreeSet<String> {

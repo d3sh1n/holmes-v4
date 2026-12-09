@@ -771,6 +771,7 @@ pub(super) struct ReportParams {
     format: Option<String>,
     include_secrets: Option<String>,
     include_rejected: Option<String>,
+    verified_only: Option<String>,
 }
 
 pub(super) async fn export_report(
@@ -788,6 +789,7 @@ pub(super) async fn export_report(
     let opts = report::ReportExportOptions {
         include_secrets: flag_on(&q.include_secrets),
         include_rejected: flag_on(&q.include_rejected),
+        verified_only: flag_on(&q.verified_only),
     };
     match q.format.as_deref().unwrap_or("md") {
         "json" => (
@@ -829,6 +831,7 @@ pub(super) async fn export_program_report(
     let opts = report::ReportExportOptions {
         include_secrets: flag_on(&q.include_secrets),
         include_rejected: flag_on(&q.include_rejected),
+        verified_only: flag_on(&q.verified_only),
     };
     let mut child_cases: Vec<(holmes_kernel::CaseState, CaseStore)> = Vec::new();
     for (_, dir) in state.list_case_dirs() {
@@ -840,30 +843,12 @@ pub(super) async fn export_program_report(
         }
     }
     match q.format.as_deref().unwrap_or("md") {
-        "json" => {
-            let body = serde_json::to_string_pretty(&json!({
-                "schema": "holmes-v4-program-report",
-                "secrets_redacted": !opts.include_secrets,
-                "rejected_included": opts.include_rejected,
-                "program": program,
-                "cases": child_cases.iter().map(|(s, st)| json!({
-                    "case_id": s.case_id,
-                    "objective": s.objective,
-                    "findings": s.findings
-                        .values()
-                        .filter(|f| opts.include_rejected || f.status != holmes_kernel::FindingStatus::Rejected)
-                        .map(|f| report::finding_for_json_export_with_store(f, Some(st), opts.include_secrets))
-                        .collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
-            }))
-            .unwrap_or_else(|_| "{}".into());
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-                body,
-            )
-                .into_response()
-        }
+        "json" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            report::program_json_report_with_options(&program, &child_cases, opts),
+        )
+            .into_response(),
         _ => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],

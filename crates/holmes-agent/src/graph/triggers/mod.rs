@@ -33,8 +33,9 @@ pub use verify_curate::{
     total_finding_verification_receipts, verifier_dispatch_token,
 };
 pub use worker_claim::{
-    evaluate_e2_worker_claims, evaluate_e2_worker_intent_claim, extract_intent_lease_origins,
-    has_starved_claimable_intent, is_session_mutating_intent, max_concurrent_deep_strikes,
+    evaluate_e2_swarm_claims, evaluate_e2_worker_claims, evaluate_e2_worker_intent_claim,
+    extract_intent_lease_origins, has_starved_claimable_intent, is_session_mutating_intent,
+    max_concurrent_deep_strikes,
 };
 
 use holmes_kernel::Intent;

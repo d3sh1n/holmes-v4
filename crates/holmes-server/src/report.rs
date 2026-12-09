@@ -39,6 +39,20 @@ pub struct ReportExportOptions {
     /// When false (default), `FindingStatus::Rejected` entries are excluded across Markdown, JSON,
     /// and SARIF reports (`#6`).
     pub include_rejected: bool,
+    /// When true (default false), strictly filter exported findings across every report format to
+    /// `FindingStatus::Verified | FindingStatus::Signed` (`#15`).
+    pub verified_only: bool,
+}
+
+impl ReportExportOptions {
+    #[inline]
+    pub fn includes_finding(self, f: &Finding) -> bool {
+        if self.verified_only {
+            matches!(f.status, FindingStatus::Verified | FindingStatus::Signed)
+        } else {
+            self.include_rejected || f.status != FindingStatus::Rejected
+        }
+    }
 }
 
 fn scrub_harvested_literals(text: String, literals: &[String]) -> String {
@@ -341,10 +355,13 @@ pub fn markdown_report_with_options(
             "ENABLED (sensitive headers & tokens masked)"
         }
     ));
+    if opts.verified_only {
+        out.push_str("- **Finding Filter**: VERIFIED / SIGNED ONLY (`verified_only=true`)\n");
+    }
     let active_findings: Vec<&Finding> = state
         .findings
         .values()
-        .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
+        .filter(|f| opts.includes_finding(f))
         .collect();
     out.push_str(&format!(
         "- **Stats**: {} executions · {} immutable artifacts · {} primitives · {} findings\n\n",
@@ -515,19 +532,23 @@ pub fn program_markdown_report_with_options(
             .join(", ")
     ));
     out.push_str(&format!(
-        "- **Shared Knowledge**: {} ProductModels · {} Invariants · {} Primitives · {} DeadEnds\n\n",
+        "- **Shared Knowledge**: {} ProductModels · {} Invariants · {} Primitives · {} DeadEnds\n",
         program.product_models.len(),
         program.invariants.len(),
         program.primitives.len(),
         program.dead_ends.len()
     ));
+    if opts.verified_only {
+        out.push_str("- **Finding Filter**: VERIFIED / SIGNED ONLY (`verified_only=true`)\n");
+    }
+    out.push('\n');
 
     let total_findings: usize = child_cases
         .iter()
         .map(|(s, _)| {
             s.findings
                 .values()
-                .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
+                .filter(|f| opts.includes_finding(f))
                 .count()
         })
         .sum();
@@ -541,7 +562,7 @@ pub fn program_markdown_report_with_options(
         let mut findings: Vec<&Finding> = state
             .findings
             .values()
-            .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
+            .filter(|f| opts.includes_finding(f))
             .collect();
         if findings.is_empty() {
             continue;
@@ -797,6 +818,41 @@ fn render_finding_markdown(
     }
 }
 
+pub fn program_json_report_with_options(
+    program: &AssetProgram,
+    child_cases: &[(CaseState, CaseStore)],
+    opts: ReportExportOptions,
+) -> String {
+    let mut total_findings = 0usize;
+    let cases: Vec<Value> = child_cases
+        .iter()
+        .map(|(s, st)| {
+            let findings: Vec<Value> = s
+                .findings
+                .values()
+                .filter(|f| opts.includes_finding(f))
+                .map(|f| finding_for_json_export_with_store(f, Some(st), opts.include_secrets))
+                .collect();
+            total_findings += findings.len();
+            json!({
+                "case_id": s.case_id,
+                "objective": s.objective,
+                "findings": findings,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({
+        "schema": "holmes-v4-program-report",
+        "secrets_redacted": !opts.include_secrets,
+        "rejected_included": opts.include_rejected && !opts.verified_only,
+        "verified_only": opts.verified_only,
+        "total_findings": total_findings,
+        "program": program,
+        "cases": cases,
+    }))
+    .unwrap_or_else(|_| "{}".into())
+}
+
 pub fn json_report(state: &CaseState) -> String {
     json_report_with_options(state, ReportExportOptions::default())
 }
@@ -817,7 +873,7 @@ pub fn json_report_with_store_and_options(
     let findings: Vec<Value> = state
         .findings
         .values()
-        .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
+        .filter(|f| opts.includes_finding(f))
         .map(|f| finding_for_json_export_with_store(f, store, opts.include_secrets))
         .collect();
     let primitives: Vec<Value> = state
@@ -852,7 +908,8 @@ pub fn json_report_with_store_and_options(
         "revision": state.revision,
         "head_hash": state.head_hash,
         "secrets_redacted": !opts.include_secrets,
-        "rejected_included": opts.include_rejected,
+        "rejected_included": opts.include_rejected && !opts.verified_only,
+        "verified_only": opts.verified_only,
         "targets": state.targets,
         "findings": findings,
         "primitives": primitives,
@@ -920,7 +977,7 @@ pub fn sarif_report_with_store_and_options(
     let results: Vec<_> = state
         .findings
         .values()
-        .filter(|f| opts.include_rejected || f.status != FindingStatus::Rejected)
+        .filter(|f| opts.includes_finding(f))
         .map(|f| {
             let all_hashes = collect_all_finding_artifact_hashes(f);
             let harvested = if opts.include_secrets {

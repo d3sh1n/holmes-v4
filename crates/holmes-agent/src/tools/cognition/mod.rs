@@ -9,7 +9,7 @@ mod settlement;
 pub use coverage_view::build_risk_coverage_summary_json;
 pub use hygiene::{detect_semantic_duplicate_intent, is_prohibited_captcha_solver_text};
 
-pub(in crate::tools) use hygiene::detect_census_or_retest_churn_intent;
+pub(in crate::tools) use hygiene::{detect_retest_promote_churn_intent, is_census_or_sweep_intent};
 
 use crate::tools::browser_auth::is_native_browser_tool;
 use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor};

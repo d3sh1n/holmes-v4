@@ -1861,3 +1861,662 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
     target_srv.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn stage4_pending_hold_rest_routes_system1_telemetry_and_verified_only_reports() {
+    use holmes_kernel::{
+        ActorRole, CaseStore, Finding, FindingClass, FindingGranularity, FindingStatus, Intent,
+        IntentKind, IntentStatus, PendingChatHold, SeverityCandidate, VerificationOutcome,
+        VerificationReceipt, VerificationSpec, normalize_pending_chat_hold,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use tokio::io::AsyncReadExt;
+
+    // Minimal mock LLM server so Solo-mode `/mission/start` initializes live `system1_status`.
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = llm_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"id":"cmpl-s4","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "tok-stage4-server-holds-system1-verified-only-0123456789ab".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Create a Case bound to `prog-stage4`.
+    let created = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-stage4",
+            "program_id": "prog-stage4",
+            "program_name": "Stage 4 Security Program",
+            "objective": "Verify Stage 4 hold REST endpoints, system1_status, and verified_only exports",
+            "targets": [{ "kind": "web_origin", "origin": "https://portal.stage4.test" }],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 201);
+
+    // Before mission start, `system1_status` is present and null in both `/cases/{id}` and `/trace`.
+    let case_pre: Value = client
+        .get(format!("{base}/api/cases/case-stage4"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(case_pre.get("system1_status").is_some());
+    assert!(case_pre["system1_status"].is_null());
+
+    let trace_pre: Value = client
+        .get(format!("{base}/api/cases/case-stage4/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(trace_pre.get("system1_status").is_some());
+    assert!(trace_pre["system1_status"].is_null());
+
+    // Start and stop a Solo mission to verify live `system1_status` exposure (`16+8=24` caps + health).
+    assert_eq!(
+        client
+            .post(format!("{base}/api/settings/providers?create=1"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "prov-stage4",
+                "name": "Stage 4 Mock Provider",
+                "kind": "open_ai_compatible",
+                "base_url": format!("http://{llm_addr}/v1"),
+                "api_key": "sk-stage4-test",
+                "default_model": "mock-model"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-stage4/mission/start"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "provider_id": "prov-stage4",
+                "mission_mode": "solo",
+                "enable_sandbox_proxy": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let case_live: Value = client
+        .get(format!("{base}/api/cases/case-stage4"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        case_live["system1_status"]["provider_id"],
+        "Stage 4 Mock Provider"
+    );
+    assert_eq!(case_live["system1_status"]["general_calls_limit"], 16);
+    assert_eq!(case_live["system1_status"]["high_stakes_calls_limit"], 8);
+    assert_eq!(case_live["system1_status"]["health"], "healthy");
+
+    let trace_live: Value = client
+        .get(format!("{base}/api/cases/case-stage4/trace"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        trace_live["system1_status"]["provider_id"],
+        "Stage 4 Mock Provider"
+    );
+    assert_eq!(trace_live["system1_status"]["general_calls_limit"], 16);
+    assert_eq!(trace_live["system1_status"]["high_stakes_calls_limit"], 8);
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/cases/case-stage4/mission/stop"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let store = CaseStore::new(temp.path().join("case-stage4"));
+
+    // Unknown hold ID returns 404 on both confirm and release.
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/cases/case-stage4/holds/hold-does-not-exist/release"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/cases/case-stage4/holds/hold-does-not-exist/confirm"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+
+    // 1a. Seed `PendingChatHold` #1 + matching intent -> transitions to `HoldDeferred`, then
+    //     `POST /api/cases/{id}/holds/{hold_id}/release` (empty POST body) removes active hold
+    //     and deterministically reopens the `HoldDeferred` intent back to `IntentStatus::Open`!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-s4-release".into(),
+                title: "Probe /api/v1/sms endpoint".into(),
+                description: "Inspect SMS OTP response".into(),
+                kind: IntentKind::Explore,
+                target: Some("https://portal.stage4.test/api/v1/sms".into()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let hold1 = normalize_pending_chat_hold(PendingChatHold {
+        id: "hold-s4-sms".into(),
+        label: "portal.stage4.test/api/v1/sms".into(),
+        host: Some("portal.stage4.test".into()),
+        path_pattern: "/api/v1/sms".into(),
+        reason: "Operator mentioned /api/v1/sms in chat".into(),
+        msg_blake3: "msg_hash_stage4_sms".into(),
+        msg_path_count: 1,
+        is_broad_root_prefix: false,
+        created_at_ms: 100_000,
+        active: true,
+    });
+    let st_held1 = store
+        .add_pending_chat_hold_from_chat(store.current_revision(), hold1)
+        .unwrap()
+        .expect("hold1 must be appended");
+    assert_eq!(
+        st_held1.intents["int-s4-release"].status,
+        IntentStatus::HoldDeferred
+    );
+    assert!(
+        st_held1
+            .policy
+            .held_by("portal.stage4.test", "/api/v1/sms")
+            .is_some()
+    );
+
+    let rel_res = client
+        .post(format!(
+            "{base}/api/cases/case-stage4/holds/hold-s4-sms/release"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel_res.status().as_u16(), 200);
+    let rel_json: Value = rel_res.json().await.unwrap();
+    assert_eq!(rel_json["released_hold_id"], "hold-s4-sms");
+    let st_after_rel = store.read_arc().unwrap();
+    assert!(
+        st_after_rel
+            .policy
+            .held_by("portal.stage4.test", "/api/v1/sms")
+            .is_none(),
+        "released hold must no longer block held_by"
+    );
+    assert!(
+        !st_after_rel
+            .policy
+            .pending_chat_holds
+            .iter()
+            .any(|h| h.active && h.id == "hold-s4-sms"),
+        "released hold must be marked inactive"
+    );
+    assert_eq!(
+        st_after_rel.intents["int-s4-release"].status,
+        IntentStatus::Open,
+        "releasing hold must reopen HoldDeferred intent to Open"
+    );
+
+    // 1b. Seed `PendingChatHold` #2 + matching intent -> transitions to `HoldDeferred`, then
+    //     `POST /api/cases/{id}/holds/{hold_id}/confirm` (with JSON reason) promotes to an
+    //     active `DenyRule`, removes active hold, and transitions intent to `IntentStatus::Pruned`!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-s4-confirm".into(),
+                title: "Probe /api/admin/wipe endpoint".into(),
+                description: "Inspect destructive admin endpoint".into(),
+                kind: IntentKind::DeepDive,
+                target: Some("https://portal.stage4.test/api/admin/wipe".into()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let hold2 = normalize_pending_chat_hold(PendingChatHold {
+        id: "hold-s4-admin".into(),
+        label: "portal.stage4.test/api/admin".into(),
+        host: Some("portal.stage4.test".into()),
+        path_pattern: "/api/admin".into(),
+        reason: "Operator warned not to touch /api/admin".into(),
+        msg_blake3: "msg_hash_stage4_admin".into(),
+        msg_path_count: 1,
+        is_broad_root_prefix: false,
+        created_at_ms: 200_000,
+        active: true,
+    });
+    let st_held2 = store
+        .add_pending_chat_hold_from_chat(store.current_revision(), hold2)
+        .unwrap()
+        .expect("hold2 must be appended");
+    assert_eq!(
+        st_held2.intents["int-s4-confirm"].status,
+        IntentStatus::HoldDeferred
+    );
+
+    let conf_res = client
+        .post(format!(
+            "{base}/api/cases/case-stage4/holds/hold-s4-admin/confirm"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "reason": "Operator confirmed destructive /api/admin ban" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conf_res.status().as_u16(), 200);
+    let conf_json: Value = conf_res.json().await.unwrap();
+    assert_eq!(conf_json["confirmed_hold_id"], "hold-s4-admin");
+    let st_after_conf = store.read_arc().unwrap();
+    assert!(
+        !st_after_conf
+            .policy
+            .pending_chat_holds
+            .iter()
+            .any(|h| h.active && h.id == "hold-s4-admin"),
+        "confirmed hold must no longer remain active in pending_chat_holds"
+    );
+    assert!(
+        st_after_conf
+            .policy
+            .denied_by("portal.stage4.test", "/api/admin/wipe")
+            .is_some(),
+        "confirming hold must install an active DenyRule covering /api/admin/wipe"
+    );
+    assert_eq!(
+        st_after_conf.intents["int-s4-confirm"].status,
+        IntentStatus::Pruned,
+        "confirming hold must transition HoldDeferred intent to Pruned"
+    );
+
+    // 2. Seed 4 findings (`Candidate` with `Tier1ReplayedPendingReview`, `Verified`, `Signed`, `Rejected`)
+    //    and test `verified_only` across Case JSON/MD/SARIF and Program JSON/MD reports!
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "Stage 4 HTTP evidence",
+            br#"{"request":{"method":"GET","url":"https://portal.stage4.test/api/orders/1"},"response":{"status":200,"body":"ok"}}"#,
+        )
+        .unwrap();
+
+    let make_spec = |path: &str| VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("https://portal.stage4.test{path}"),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("ok".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+
+    for (fid, title, path, sev) in [
+        (
+            "f-s4-cand",
+            "Stage4 Candidate Pending Review",
+            "/api/cand",
+            SeverityCandidate::Medium,
+        ),
+        (
+            "f-s4-ver",
+            "Stage4 Verified IDOR",
+            "/api/orders/1",
+            SeverityCandidate::High,
+        ),
+        (
+            "f-s4-signed",
+            "Stage4 Signed Auth Bypass",
+            "/api/auth/bypass",
+            SeverityCandidate::Critical,
+        ),
+        (
+            "f-s4-rej",
+            "Stage4 Rejected False Positive",
+            "/api/public/ping",
+            SeverityCandidate::Low,
+        ),
+    ] {
+        let spec = make_spec(path);
+        store
+            .propose_finding(
+                ActorRole::Worker,
+                "w1",
+                Finding {
+                    id: fid.into(),
+                    title: title.into(),
+                    class: FindingClass::WebApi,
+                    severity_candidate: sev,
+                    cwe: Some("CWE-639".into()),
+                    target: format!("https://portal.stage4.test{path}"),
+                    summary: format!("Summary for {fid}"),
+                    impact: format!("Impact for {fid}"),
+                    remediation: Some("Enforce authorization".into()),
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verification: spec,
+                    status: FindingStatus::Candidate,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                    granularity: FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    base_severity_candidate: None,
+                    instances: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    // Attach `Tier1ReplayedPendingReview` receipt to `f-s4-cand` (remains `FindingStatus::Candidate`).
+    let cand_hash = make_spec("/api/cand").canonical_hash();
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "v1",
+            VerificationReceipt {
+                id: "vr-s4-cand-pending".into(),
+                finding_id: "f-s4-cand".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(cand_hash),
+                outcome: VerificationOutcome::Tier1ReplayedPendingReview,
+                summary: "Tier-1 replayed; BlindJudge budget exhausted".into(),
+                repair_hint: None,
+                artifact_hashes: [art.hash.clone()].into(),
+                verified_at_ms: 10,
+            },
+        )
+        .unwrap();
+
+    // Verify `f-s4-ver` and `f-s4-signed`, sign `f-s4-signed`, and reject `f-s4-rej`.
+    for (fid, path) in [
+        ("f-s4-ver", "/api/orders/1"),
+        ("f-s4-signed", "/api/auth/bypass"),
+    ] {
+        let h = make_spec(path).canonical_hash();
+        store
+            .verify_finding(
+                ActorRole::Verifier,
+                "v1",
+                VerificationReceipt {
+                    id: format!("vr-{fid}"),
+                    finding_id: fid.into(),
+                    verifier_id: "v1".into(),
+                    verifier_model: None,
+                    verification_hash: Some(h),
+                    outcome: VerificationOutcome::Verified,
+                    summary: "Independently verified".into(),
+                    repair_hint: None,
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verified_at_ms: 20,
+                },
+            )
+            .unwrap();
+    }
+    store
+        .sign_finding(
+            store.current_revision(),
+            "f-s4-signed",
+            true,
+            "Confirmed critical auth bypass",
+        )
+        .unwrap();
+    store
+        .sign_finding(
+            store.current_revision(),
+            "f-s4-rej",
+            false,
+            "Intended public health endpoint",
+        )
+        .unwrap();
+
+    let st_seeded = store.read_arc().unwrap();
+    assert_eq!(
+        st_seeded.findings["f-s4-cand"].status,
+        FindingStatus::Candidate
+    );
+    assert_eq!(
+        st_seeded.findings["f-s4-ver"].status,
+        FindingStatus::Verified
+    );
+    assert_eq!(
+        st_seeded.findings["f-s4-signed"].status,
+        FindingStatus::Signed
+    );
+    assert_eq!(
+        st_seeded.findings["f-s4-rej"].status,
+        FindingStatus::Rejected
+    );
+
+    // Default `verified_only=false` JSON report includes `Candidate`, `Verified`, and `Signed` (3 findings).
+    let default_json: Value = client
+        .get(format!("{base}/api/cases/case-stage4/report?format=json"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default_json["verified_only"], false);
+    let mut default_ids: Vec<String> = default_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap().to_string())
+        .collect();
+    default_ids.sort();
+    assert_eq!(
+        default_ids,
+        vec!["f-s4-cand", "f-s4-signed", "f-s4-ver"],
+        "default report must preserve Candidate + Verified + Signed"
+    );
+
+    // `verified_only=true` Case JSON report -> ONLY `Verified` and `Signed` (2 findings), even if `include_rejected=true`!
+    let vo_json: Value = client
+        .get(format!(
+            "{base}/api/cases/case-stage4/report?format=json&verified_only=true&include_rejected=true"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vo_json["verified_only"], true);
+    assert_eq!(vo_json["rejected_included"], false);
+    let mut vo_ids: Vec<String> = vo_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap().to_string())
+        .collect();
+    vo_ids.sort();
+    assert_eq!(vo_ids, vec!["f-s4-signed", "f-s4-ver"]);
+
+    // `verified_only=true` Case Markdown report -> ONLY `Verified` and `Signed` (stats show `2 findings`).
+    let vo_md = client
+        .get(format!(
+            "{base}/api/cases/case-stage4/report?format=md&verified_only=true"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        vo_md.contains("2 findings"),
+        "expected 2 findings in MD stats: {vo_md}"
+    );
+    assert!(vo_md.contains("f-s4-ver"));
+    assert!(vo_md.contains("f-s4-signed"));
+    assert!(!vo_md.contains("f-s4-cand"));
+    assert!(!vo_md.contains("[CANDIDATE]"));
+    assert!(!vo_md.contains("f-s4-rej"));
+    assert!(!vo_md.contains("[REJECTED]"));
+
+    // `verified_only=true` Case SARIF report -> ONLY `Verified` and `Signed` (2 results).
+    let vo_sarif: Value = client
+        .get(format!(
+            "{base}/api/cases/case-stage4/report?format=sarif&verified_only=true"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut sarif_ids: Vec<String> = vo_sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["properties"]["finding_id"].as_str().unwrap().to_string())
+        .collect();
+    sarif_ids.sort();
+    assert_eq!(sarif_ids, vec!["f-s4-signed", "f-s4-ver"]);
+
+    // `verified_only=true` Program JSON report -> ONLY `Verified` and `Signed` (2 findings).
+    let prog_vo_json: Value = client
+        .get(format!(
+            "{base}/api/programs/prog-stage4/report?format=json&verified_only=true"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prog_vo_json["verified_only"], true);
+    assert_eq!(prog_vo_json["total_findings"], 2);
+    let mut prog_ids: Vec<String> = prog_vo_json["cases"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap().to_string())
+        .collect();
+    prog_ids.sort();
+    assert_eq!(prog_ids, vec!["f-s4-signed", "f-s4-ver"]);
+
+    // `verified_only=true` Program Markdown report -> ONLY `Verified` and `Signed` (`Consolidated Findings (2)`).
+    let prog_vo_md = client
+        .get(format!(
+            "{base}/api/programs/prog-stage4/report?format=md&verified_only=true"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        prog_vo_md.contains("## Consolidated Findings (2)"),
+        "expected Consolidated Findings (2) in Program MD: {prog_vo_md}"
+    );
+    assert!(prog_vo_md.contains("f-s4-ver"));
+    assert!(prog_vo_md.contains("f-s4-signed"));
+    assert!(!prog_vo_md.contains("f-s4-cand"));
+    assert!(!prog_vo_md.contains("[CANDIDATE]"));
+    assert!(!prog_vo_md.contains("f-s4-rej"));
+    assert!(!prog_vo_md.contains("[REJECTED]"));
+
+    llm_srv.abort();
+    server.abort();
+}

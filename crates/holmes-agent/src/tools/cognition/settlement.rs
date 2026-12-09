@@ -236,6 +236,15 @@ impl ToolExecutor {
                     response_skeleton_hash,
                     root_cause_prefix,
                     suggested_profile,
+                    observed_status: args
+                        .get("observed_status")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u16::try_from(n).ok()),
+                    risk_area: opt_str(&args, "risk_area").map(|ra| {
+                        holmes_kernel::normalize_risk_area(&ra)
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| clip_utf8_bytes(ra.trim(), 64))
+                    }),
                     resolved: false,
                     recorded_at_revision: 0,
                 };

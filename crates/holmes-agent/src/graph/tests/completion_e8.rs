@@ -138,6 +138,7 @@ async fn wave4_deep_strike_claim_cap_mechanism_dedup_valves_and_worker_funnel() 
                 },
                 resolved: false,
                 recorded_at_revision: 20,
+                ..AnomalyLead::default()
             },
         );
     }

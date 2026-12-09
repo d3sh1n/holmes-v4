@@ -517,7 +517,7 @@ pub(super) async fn get_case(
     };
     let stale_references = case_state.stale_references();
     let graph = case_state.attack_graph();
-    let (mission_running, token_usage, active_mission) = {
+    let (mission_running, token_usage, active_mission, system1_status) = {
         let guard = state.live_cases.lock().await;
         match guard.get(&id) {
             Some(live) => match live.mission.as_ref() {
@@ -525,11 +525,12 @@ pub(super) async fn get_case(
                     true,
                     m.usage(),
                     serde_json::to_value(&live.active_profile).unwrap_or(Value::Null),
+                    Some(m.system1_status()),
                 ),
-                Some(m) => (false, m.usage(), Value::Null),
-                None => (false, UsageSnapshot::default(), Value::Null),
+                Some(m) => (false, m.usage(), Value::Null, Some(m.system1_status())),
+                None => (false, UsageSnapshot::default(), Value::Null, None),
             },
-            None => (false, UsageSnapshot::default(), Value::Null),
+            None => (false, UsageSnapshot::default(), Value::Null, None),
         }
     };
     let curator_status = holmes_agent::get_curator_status(&id);
@@ -544,6 +545,7 @@ pub(super) async fn get_case(
     Ok(Json(json!({
         "mission_running": mission_running,
         "active_mission": active_mission,
+        "system1_status": system1_status,
         "token_usage": token_usage,
         "telemetry_summary": telemetry_summary,
         "curator_status": curator_status,

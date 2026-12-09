@@ -484,6 +484,8 @@ pub(crate) async fn run_system1_wire_post_triage(
                     response_skeleton_hash: format!("s1-{}", &art_hash[..art_hash.len().min(16)]),
                     root_cause_prefix: format!("{surface_key}#{risk_area}"),
                     suggested_profile: SurfaceProfile::HttpCore,
+                    observed_status: obs.status,
+                    risk_area: Some(risk_area.to_string()),
                     resolved: false,
                     recorded_at_revision: latest_state.revision,
                 };

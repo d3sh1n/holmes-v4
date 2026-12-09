@@ -26,8 +26,8 @@ use crate::broker::risk_gate::{
     verifier_command_action_class,
 };
 use crate::broker::{
-    BlindJudgeVerdict, HttpProbeRequest, RuntimeBroker, ShellExecRequest,
-    normalize_workspace_rel_path,
+    BlindJudgePacket, BlindJudgeVerdict, HttpProbeRequest, PhysicalVerifySig, RuntimeBroker,
+    ShellExecRequest, SigmaJudgeEntry, SigmaJudgeState, normalize_workspace_rel_path,
 };
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
 
@@ -1422,87 +1422,160 @@ impl RuntimeBroker {
             // Skip Tier 2 when Tier 1 failed and there are zero on-wire original captures to rescue.
             let should_invoke_tier2 = tier1_passed || !packet.original_wire_artifacts.is_empty();
             if should_invoke_tier2 {
-                match judge.judge(&packet).await {
-                    Ok(decision) => {
-                        let judge_label = judge.judge_model_label();
-                        if verifier_model.is_none() && !judge_label.is_empty() {
-                            verifier_model = Some(judge_label.clone());
+                let sigma_opt = if tier1_passed {
+                    compute_physical_verify_sig(&finding, &target_spec, &packet)
+                } else {
+                    None
+                };
+                if let Some((sig, cur_path_tpl)) = sigma_opt {
+                    let sig_mutex = {
+                        let mut map = self
+                            .blind_judge_sigma_ledger
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        Arc::clone(map.entry(sig).or_insert_with(|| {
+                            Arc::new(tokio::sync::Mutex::new(SigmaJudgeState::default()))
+                        }))
+                    };
+                    let mut sig_state = sig_mutex.lock().await;
+                    let candidate_key = match instance_id {
+                        Some(iid) => format!("{finding_id}#{iid}"),
+                        None => finding_id.to_string(),
+                    };
+                    // 1. Positive (`Verified`) representative reuse: safe ONLY because this sibling
+                    //    already passed its own independent 0-token Tier-1 physical replay with
+                    //    matching `(origin, class, status, skeleton_hash, oracle_sig)`.
+                    let verified_rep = sig_state
+                        .entries
+                        .iter()
+                        .find(|e| e.verdict == BlindJudgeVerdict::Verified)
+                        .cloned();
+                    // 2. Asymmetric Negative Rule: `Falsified` is STRICTLY FORBIDDEN from
+                    //    cross-endpoint reuse (`e.path_template != cur_path_tpl`).
+                    let same_endpoint_falsified = sig_state
+                        .entries
+                        .iter()
+                        .find(|e| {
+                            e.verdict == BlindJudgeVerdict::Falsified
+                                && !cur_path_tpl.is_empty()
+                                && e.path_template == cur_path_tpl
+                        })
+                        .cloned();
+
+                    if let Some(rep) = verified_rep {
+                        if verifier_model.is_none() && !rep.judge_model.is_empty() {
+                            verifier_model = Some(rep.judge_model.clone());
                         }
-                        let mut clamped_from_verified = false;
-                        match (tier1_passed, decision.verdict) {
-                            (true, BlindJudgeVerdict::Verified) => {
-                                outcome = VerificationOutcome::Verified;
-                                summary.push_str(&format!(
-                                    "; [tier2_blind_judge=verified] {}",
-                                    clip_str_utf8(&decision.reason, 320)
-                                ));
-                            }
-                            (_, BlindJudgeVerdict::Falsified) => {
-                                outcome = VerificationOutcome::Falsified;
-                                summary.push_str(&format!(
-                                    "; [tier2_blind_judge=falsified] {}",
-                                    clip_str_utf8(&decision.reason, 360)
-                                ));
-                            }
-                            (true, BlindJudgeVerdict::NeedsRepair) => {
-                                outcome = VerificationOutcome::NeedsRepair;
-                                let hint = decision
-                                    .repair_hint
-                                    .clone()
-                                    .filter(|h| !h.trim().is_empty())
-                                    .unwrap_or_else(|| decision.reason.clone());
-                                repair_hint = Some(clip_str_utf8(&hint, 512));
-                                summary.push_str(&format!(
-                                    "; [tier2_blind_judge=needs_repair] {}",
-                                    clip_str_utf8(&decision.reason, 320)
-                                ));
-                            }
-                            (
-                                false,
-                                BlindJudgeVerdict::NeedsRepair | BlindJudgeVerdict::Verified,
-                            ) => {
-                                // Enforce Wire-First Axiom: failed Tier 1 physical replay can NEVER
-                                // become `Verified` directly; clamp to `NeedsRepair` for spec rewrite.
-                                clamped_from_verified =
-                                    decision.verdict == BlindJudgeVerdict::Verified;
-                                outcome = VerificationOutcome::NeedsRepair;
-                                let hint = decision
-                                    .repair_hint
-                                    .clone()
-                                    .filter(|h| !h.trim().is_empty())
-                                    .unwrap_or_else(|| decision.reason.clone());
-                                repair_hint = Some(clip_str_utf8(&hint, 512));
-                                summary.push_str(&format!(
-                                    "; [tier2_blind_judge=needs_repair{}] {}",
-                                    if clamped_from_verified {
-                                        " (clamped: tier1 physical replay required before Verified)"
-                                    } else {
-                                        ""
-                                    },
-                                    clip_str_utf8(&decision.reason, 320)
-                                ));
-                            }
-                        }
+                        outcome = VerificationOutcome::Verified;
+                        summary.push_str(&format!(
+                            "; [tier2_blind_judge=verified_representative:{}] {}",
+                            rep.finding_id,
+                            clip_str_utf8(&rep.reason, 280)
+                        ));
                         if let Some(obj) = raw_report.as_object_mut() {
                             obj.insert(
                                 "tier2_blind_judge".into(),
                                 serde_json::json!({
-                                    "model": judge_label,
-                                    "raw_verdict": decision.verdict,
-                                    "clamped_from_verified": clamped_from_verified,
+                                    "model": rep.judge_model,
+                                    "reused_verified_representative": rep.finding_id,
                                     "final_outcome": outcome,
-                                    "reason": decision.reason,
-                                    "repair_hint": repair_hint,
+                                    "reason": rep.reason,
                                 }),
                             );
                         }
+                    } else if sig_state.distinct_judged_findings.len() >= 2
+                        && !sig_state.distinct_judged_findings.contains(&candidate_key)
+                    {
+                        if let Some(same_ep) = same_endpoint_falsified {
+                            if verifier_model.is_none() && !same_ep.judge_model.is_empty() {
+                                verifier_model = Some(same_ep.judge_model.clone());
+                            }
+                            outcome = VerificationOutcome::Falsified;
+                            summary.push_str(&format!(
+                                "; [tier2_blind_judge=falsified_same_endpoint:{}] {}",
+                                same_ep.finding_id,
+                                clip_str_utf8(&same_ep.reason, 280)
+                            ));
+                        } else {
+                            // 3rd+ distinct-endpoint candidate sharing $\sigma_{\text{phys}}$ after
+                            // the 2-call BlindJudge cap: never reuse another endpoint's negative
+                            // `Falsified` verdict; record `Tier1ReplayedPendingReview` (`0` LLM tokens,
+                            // non-blocking for `E8`).
+                            outcome = VerificationOutcome::Tier1ReplayedPendingReview;
+                            summary.push_str(
+                                "; [tier2_blind_judge=throttled_pending_review] Tier-1 physical replay passed; BlindJudge 2-call cap reached for physical signature sigma_phys without cross-endpoint negative reuse",
+                            );
+                            if let Some(obj) = raw_report.as_object_mut() {
+                                obj.insert(
+                                    "tier2_blind_judge".into(),
+                                    serde_json::json!({
+                                        "throttled_by_sigma_phys": true,
+                                        "cap_per_sigma_phys": 2,
+                                        "final_outcome": outcome,
+                                    }),
+                                );
+                            }
+                        }
+                    } else {
+                        match judge.judge(&packet).await {
+                            Ok(decision) => {
+                                let judge_label = judge.judge_model_label();
+                                if verifier_model.is_none() && !judge_label.is_empty() {
+                                    verifier_model = Some(judge_label.clone());
+                                }
+                                sig_state
+                                    .distinct_judged_findings
+                                    .insert(candidate_key.clone());
+                                sig_state.entries.push(SigmaJudgeEntry {
+                                    finding_id: candidate_key,
+                                    path_template: cur_path_tpl,
+                                    verdict: decision.verdict,
+                                    judge_model: judge_label.clone(),
+                                    reason: decision.reason.clone(),
+                                });
+                                apply_tier2_judge_decision(
+                                    true,
+                                    &judge_label,
+                                    decision,
+                                    &mut outcome,
+                                    &mut repair_hint,
+                                    &mut summary,
+                                    &mut raw_report,
+                                );
+                            }
+                            Err(err) => {
+                                outcome = VerificationOutcome::Inconclusive;
+                                summary.push_str(&format!(
+                                    " [inconclusive: tier2_blind_judge error: {}]",
+                                    clip_str_utf8(&err.to_string(), 240)
+                                ));
+                            }
+                        }
                     }
-                    Err(err) => {
-                        outcome = VerificationOutcome::Inconclusive;
-                        summary.push_str(&format!(
-                            " [inconclusive: tier2_blind_judge error: {}]",
-                            clip_str_utf8(&err.to_string(), 240)
-                        ));
+                } else {
+                    match judge.judge(&packet).await {
+                        Ok(decision) => {
+                            let judge_label = judge.judge_model_label();
+                            if verifier_model.is_none() && !judge_label.is_empty() {
+                                verifier_model = Some(judge_label.clone());
+                            }
+                            apply_tier2_judge_decision(
+                                tier1_passed,
+                                &judge_label,
+                                decision,
+                                &mut outcome,
+                                &mut repair_hint,
+                                &mut summary,
+                                &mut raw_report,
+                            );
+                        }
+                        Err(err) => {
+                            outcome = VerificationOutcome::Inconclusive;
+                            summary.push_str(&format!(
+                                " [inconclusive: tier2_blind_judge error: {}]",
+                                clip_str_utf8(&err.to_string(), 240)
+                            ));
+                        }
                     }
                 }
             }
@@ -1668,4 +1741,223 @@ impl RuntimeBroker {
         });
         Ok(receipt)
     }
+}
+
+fn apply_tier2_judge_decision(
+    tier1_passed: bool,
+    judge_label: &str,
+    decision: crate::broker::BlindJudgeDecision,
+    outcome: &mut VerificationOutcome,
+    repair_hint: &mut Option<String>,
+    summary: &mut String,
+    raw_report: &mut serde_json::Value,
+) {
+    let mut clamped_from_verified = false;
+    match (tier1_passed, decision.verdict) {
+        (true, BlindJudgeVerdict::Verified) => {
+            *outcome = VerificationOutcome::Verified;
+            summary.push_str(&format!(
+                "; [tier2_blind_judge=verified] {}",
+                clip_str_utf8(&decision.reason, 320)
+            ));
+        }
+        (_, BlindJudgeVerdict::Falsified) => {
+            *outcome = VerificationOutcome::Falsified;
+            summary.push_str(&format!(
+                "; [tier2_blind_judge=falsified] {}",
+                clip_str_utf8(&decision.reason, 360)
+            ));
+        }
+        (true, BlindJudgeVerdict::NeedsRepair) => {
+            *outcome = VerificationOutcome::NeedsRepair;
+            let hint = decision
+                .repair_hint
+                .clone()
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| decision.reason.clone());
+            *repair_hint = Some(clip_str_utf8(&hint, 512));
+            summary.push_str(&format!(
+                "; [tier2_blind_judge=needs_repair] {}",
+                clip_str_utf8(&decision.reason, 320)
+            ));
+        }
+        (false, BlindJudgeVerdict::NeedsRepair | BlindJudgeVerdict::Verified) => {
+            // Enforce Wire-First Axiom: failed Tier 1 physical replay can NEVER
+            // become `Verified` directly; clamp to `NeedsRepair` for spec rewrite.
+            clamped_from_verified = decision.verdict == BlindJudgeVerdict::Verified;
+            *outcome = VerificationOutcome::NeedsRepair;
+            let hint = decision
+                .repair_hint
+                .clone()
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| decision.reason.clone());
+            *repair_hint = Some(clip_str_utf8(&hint, 512));
+            summary.push_str(&format!(
+                "; [tier2_blind_judge=needs_repair{}] {}",
+                if clamped_from_verified {
+                    " (clamped: tier1 physical replay required before Verified)"
+                } else {
+                    ""
+                },
+                clip_str_utf8(&decision.reason, 320)
+            ));
+        }
+    }
+    if let Some(obj) = raw_report.as_object_mut() {
+        obj.insert(
+            "tier2_blind_judge".into(),
+            serde_json::json!({
+                "model": judge_label,
+                "raw_verdict": decision.verdict,
+                "clamped_from_verified": clamped_from_verified,
+                "final_outcome": *outcome,
+                "reason": decision.reason,
+                "repair_hint": *repair_hint,
+            }),
+        );
+    }
+}
+
+fn canonicalize_json_skeleton_for_verify(v: &serde_json::Value, depth: usize, out: &mut String) {
+    if depth > 6 {
+        out.push_str("\"*\"");
+        return;
+    }
+    match v {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(_) => out.push('0'),
+        serde_json::Value::String(s) => {
+            if s.is_empty() {
+                out.push_str("\"\"");
+            } else {
+                out.push_str("\"S\"");
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            if let Some(first) = arr.first() {
+                canonicalize_json_skeleton_for_verify(first, depth + 1, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (idx, k) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(k);
+                out.push_str("\":");
+                let val = &map[k];
+                if depth == 0
+                    && matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "code" | "status" | "errcode" | "error_code" | "ret"
+                    )
+                    && (val.is_number() || val.is_boolean())
+                {
+                    out.push_str(&val.to_string());
+                } else {
+                    canonicalize_json_skeleton_for_verify(val, depth + 1, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn compute_verify_body_skeleton_hash(body: &str) -> String {
+    let trimmed = body.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let mut skel = String::with_capacity(256);
+        canonicalize_json_skeleton_for_verify(&val, 0, &mut skel);
+        return blake3::hash(skel.as_bytes()).to_hex().to_string()[..24].to_string();
+    }
+    let mut norm = String::with_capacity(trimmed.len().min(2048));
+    let mut prev_digit = false;
+    for ch in trimmed.chars().take(2048) {
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                norm.push('#');
+                prev_digit = true;
+            }
+        } else {
+            prev_digit = false;
+            if ch.is_whitespace() {
+                if !norm.ends_with(' ') {
+                    norm.push(' ');
+                }
+            } else {
+                norm.push(ch.to_ascii_lowercase());
+            }
+        }
+    }
+    blake3::hash(norm.as_bytes()).to_hex().to_string()[..24].to_string()
+}
+
+fn compute_physical_verify_sig(
+    finding: &holmes_kernel::Finding,
+    spec: &VerificationSpec,
+    packet: &BlindJudgePacket,
+) -> Option<(PhysicalVerifySig, String)> {
+    let origin = holmes_kernel::extract_single_finding_origin(finding)?;
+    let (oracle_sig, raw_url) = match spec {
+        VerificationSpec::HttpReplay {
+            url,
+            expect_status,
+            expect_body_contains,
+            expect_header_contains,
+            negative_control_url,
+            negative_control_headers,
+            object_id_location,
+            sentinel_object_id,
+            ..
+        } => (
+            format!(
+                "http_replay:st={:?}:b={}:h={}:nc={}:oid={}",
+                expect_status,
+                expect_body_contains.is_some(),
+                expect_header_contains.is_some(),
+                negative_control_url.is_some() || !negative_control_headers.is_empty(),
+                object_id_location.is_some() || sentinel_object_id.is_some(),
+            ),
+            Some(url.as_str()),
+        ),
+        VerificationSpec::HttpSequence { steps } => (
+            format!("http_sequence:steps={}", steps.len()),
+            steps.last().map(|s| s.url.as_str()),
+        ),
+        _ => return None,
+    };
+    let ev = packet.tier1_wire_evidence.last()?;
+    let status = ev
+        .pointer("/response/status")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())?;
+    let resp_body = ev
+        .pointer("/response/body")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let skeleton_hash = compute_verify_body_skeleton_hash(resp_body);
+    let path_template = raw_url
+        .and_then(|u| {
+            let clean = holmes_kernel::sanitize_sequence_template_url(u);
+            Url::parse(&clean).ok()
+        })
+        .map(|u| holmes_kernel::endpoint_path_template(u.path()))
+        .unwrap_or_default();
+    Some((
+        PhysicalVerifySig {
+            origin,
+            class: finding.class,
+            status,
+            skeleton_hash,
+            oracle_sig,
+        },
+        path_template,
+    ))
 }

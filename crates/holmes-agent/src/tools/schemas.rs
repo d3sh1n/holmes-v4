@@ -739,7 +739,11 @@ impl ToolExecutor {
                                 ],
                                 "description": "Optional explicit re-test change reason when revisiting a previously covered surface"
                             },
-                            "delta_reason": { "type": "string", "description": "Optional rationale or mechanism key for `delta`" }
+                            "delta_reason": { "type": "string", "description": "Optional rationale or mechanism key for `delta`" },
+                            "mutates_shared_session": {
+                                "type": "boolean",
+                                "description": "Set true when this intent invokes a custom RPC or action that invalidates shared auth sessions, rotates passwords/tokens, or kicks active logins on the origin."
+                            }
                         },
                         "required": ["id"]
                     }),
@@ -1017,6 +1021,14 @@ impl ToolExecutor {
                         "distinct_root_cause_rationale": {
                             "type": "string",
                             "description": "Optional rationale when reporting a genuinely independent second root cause of the same class on an Origin that already has an OriginConfig finding (i.e. fixing the existing primary does NOT fix this bug)."
+                        },
+                        "append_to_finding_id": {
+                            "type": "string",
+                            "description": "Explicit primary finding ID to append this vector onto as a child FindingInstance (or pending appends_to candidate if Signed) when sharing the exact same single-fix root cause."
+                        },
+                        "is_security_defect": {
+                            "type": "boolean",
+                            "description": "Default true. Must be true for real security vulnerabilities; never file enforced controls / negative test results via propose_finding."
                         },
                         "primitive_ids": { "type": "array", "items": { "type": "string" } },
                         "artifact_hashes": { "type": "array", "items": { "type": "string" } },
@@ -1318,7 +1330,9 @@ pub(super) fn record_anomaly_lead_tool_def() -> ToolDefinition {
                 "root_cause_prefix": {
                     "type": "string",
                     "description": "Optional deduplication prefix (e.g. 'ns://https://host/api/orders#cancel-authz')"
-                }
+                },
+                "observed_status": { "type": "integer" },
+                "risk_area": { "type": "string" }
             },
             "required": ["surface_key", "summary"]
         }),

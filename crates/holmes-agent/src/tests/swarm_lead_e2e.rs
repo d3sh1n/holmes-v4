@@ -969,8 +969,8 @@ async fn strategist_commit_turn_finding_dedup_lease_guard_and_workspace_symlink_
         .await;
     assert!(!f1.is_error, "first propose_finding failed: {}", f1.content);
 
-    // Second submission with a DIFFERENT slug ID (`finding-captcha-not-enforced`) and even a different
-    // class (`broken_access_control`) on the exact same `/sso/ajax/loginChecker` endpoint + CAPTCHA concept:
+    // Second submission with a DIFFERENT slug ID (`finding-captcha-not-enforced`) and byte-identical
+    // replay spec on the exact same `/sso/ajax/loginChecker` endpoint deduplicates idempotently:
     let f2 = exec
         .execute(
             &lead_ctx,
@@ -978,7 +978,7 @@ async fn strategist_commit_turn_finding_dedup_lease_guard_and_workspace_symlink_
             json!({
                 "id": "finding-captcha-not-enforced",
                 "title": "图形验证码未强制校验：loginChecker 可跳过验证码",
-                "class": "broken_access_control",
+                "class": "authentication_bypass",
                 "severity_candidate": "medium",
                 "target": "https://sso-uat.corp.test",
                 "summary": "Duplicate post-compaction submission.",
@@ -1192,7 +1192,24 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
             }),
         )
         .await;
-    assert!(census_out.is_error && census_out.content.contains("Anti-Census Gate"));
+    assert!(!census_out.is_error, "{}", census_out.content);
+    let census_val: Value = serde_json::from_str(&census_out.content).unwrap();
+    assert_eq!(census_val["effective_priority"], json!(25));
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-prod-bsc-bcrypt-cost-census"].priority,
+        25
+    );
+    let _ = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-prod-bsc-bcrypt-cost-census",
+                "status": "pruned",
+                "prune_reason": "verified post-clamp priority=25 demotion"
+            }),
+        )
+        .await;
 
     let retest_out = exec
         .execute(
@@ -1238,6 +1255,7 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
                 "title": "短信验证码登录腿确实被强校验（无 ATO）",
                 "class": "web_api",
                 "severity_candidate": "low",
+                "is_security_defect": false,
                 "target": origin.clone(),
                 "summary": "sms code enforced",
                 "impact": "none",

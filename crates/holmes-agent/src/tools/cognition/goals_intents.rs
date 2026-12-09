@@ -1,7 +1,7 @@
 use super::coverage_view::{check_closed_surface_intent_guard, normalize_risk_area};
 use super::hygiene::{
-    detect_census_or_retest_churn_intent, detect_semantic_duplicate_intent,
-    find_coalescable_active_intent, is_prohibited_captcha_solver_text,
+    detect_retest_promote_churn_intent, detect_semantic_duplicate_intent,
+    find_coalescable_active_intent, is_census_or_sweep_intent, is_prohibited_captcha_solver_text,
     zero_touch_seed_prune_violation,
 };
 use super::settlement::candidate_surface_keys_for_intent;
@@ -401,7 +401,7 @@ impl ToolExecutor {
                     if ctx.actor == ActorRole::Strategist
                         && text_mutated
                         && let Some(reason) =
-                            detect_census_or_retest_churn_intent(&intent_id, &title, &description)
+                            detect_retest_promote_churn_intent(&intent_id, &title, &description)
                     {
                         return Err(reason);
                     }
@@ -706,6 +706,14 @@ impl ToolExecutor {
                 } else {
                     raw_prio
                 };
+                let effective_prio = if !matches!(ctx.actor, ActorRole::Operator | ActorRole::Lead)
+                    && existing_p0_floor.is_none()
+                    && is_census_or_sweep_intent(&intent_id, &title, &description)
+                {
+                    effective_prio.min(25)
+                } else {
+                    effective_prio
+                };
                 // #100 Item 7.1: Spill > 4KB `Intent.description` losslessly to
                 // `workspace/intents/<sanitized_intent_id>/brief.md` via `broker.fs_write`!
                 let mut description = description;
@@ -853,6 +861,11 @@ impl ToolExecutor {
                     },
                     created_at_ms: existing.as_ref().map(|e| e.created_at_ms).unwrap_or(0),
                     updated_at_revision: 0,
+                    mutates_shared_session: args
+                        .get("mutates_shared_session")
+                        .and_then(Value::as_bool)
+                        .or_else(|| existing.as_ref().map(|e| e.mutates_shared_session))
+                        .unwrap_or(false),
                 };
                 if let Some(ref st) = cur_state_opt {
                     intent.tactical_phase = st.derive_tactical_phase(&intent);

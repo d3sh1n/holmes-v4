@@ -1,7 +1,6 @@
 use super::dedup::{
-    find_equivalent_existing_finding, find_matching_origin_wide_mechanism_primary,
-    find_matching_root_cause_primary, find_matching_surface_primary, instance_location_for_finding,
-    is_negative_non_vulnerability_finding, normalize_agent_root_cause_key,
+    extract_finding_surface_signature, finding_has_wire_crypto_token_forgery, finding_primary_rank,
+    instance_location_for_finding, normalize_agent_root_cause_key,
 };
 use super::normalize_spec::{
     dedup_only_probe, normalize_verification_spec_json, validate_http_replay_truth_gate_precheck,
@@ -16,20 +15,324 @@ use crate::tools::{
     resolve_artifact_hashes, sanitize_slug_id,
 };
 use holmes_kernel::{
-    ActorRole, Finding, FindingClass, FindingStatus, SeverityCandidate, VerificationSpec,
+    ActorRole, CaseState, Finding, FindingClass, FindingStatus, SeverityCandidate, VerificationSpec,
 };
 use holmes_runtime::RuntimeEvent;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+fn resolve_append_target_primary<'a>(
+    state: &'a CaseState,
+    raw_target_fid: &str,
+    self_finding_id: &str,
+) -> std::result::Result<&'a Finding, String> {
+    let trimmed = raw_target_fid.trim();
+    let mut cur_id = if state.findings.contains_key(trimmed) {
+        trimmed.to_string()
+    } else {
+        sanitize_slug_id(trimmed, "finding")
+    };
+    if !state.findings.contains_key(&cur_id) {
+        if cur_id == self_finding_id || trimmed == self_finding_id {
+            return Err(format!(
+                "invalid `append_to_finding_id`: target finding '{trimmed}' equals `id` ('{self_finding_id}') which has not been created yet. Omit `append_to_finding_id` when registering a new primary finding, or pass an existing active finding ID."
+            ));
+        }
+        return Err(format!(
+            "invalid `append_to_finding_id`: primary finding '{trimmed}' does not exist on the Case ledger. Omit `append_to_finding_id` to file a standalone finding, or pass an existing active primary finding ID."
+        ));
+    }
+    for _ in 0..=4 {
+        let Some(f) = state.findings.get(&cur_id) else {
+            break;
+        };
+        if f.status != FindingStatus::Rejected {
+            return Ok(f);
+        }
+        if let Some(next_id) = f
+            .signoff
+            .as_ref()
+            .and_then(|s| s.merged_into.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cur_id = next_id.to_string();
+        } else {
+            return Err(format!(
+                "invalid `append_to_finding_id`: finding '{trimmed}' is Rejected/archived without an active `merged_into` primary. Omit `append_to_finding_id` to register a new primary finding, or target an active primary finding ID."
+            ));
+        }
+    }
+    Err(format!(
+        "invalid `append_to_finding_id`: could not resolve '{trimmed}' to an active non-Rejected primary finding within 4 `merged_into` hops."
+    ))
+}
+
+fn ensure_non_colliding_standalone_id(state: &CaseState, candidate_id: &str) -> String {
+    if !state.findings.contains_key(candidate_id) {
+        return candidate_id.to_string();
+    }
+    let prefix = clip_utf8_bytes(candidate_id, 48)
+        .trim_end_matches('-')
+        .to_string();
+    loop {
+        let suffix = &Uuid::new_v4().simple().to_string()[..6];
+        let minted = sanitize_slug_id(&format!("{prefix}-{suffix}"), "finding");
+        if !state.findings.contains_key(&minted) {
+            return minted;
+        }
+    }
+}
+
 impl ToolExecutor {
+    async fn consolidate_finding_onto_primary(
+        &self,
+        ctx: &ToolContext,
+        store: &holmes_kernel::CaseStore,
+        cur_state: &CaseState,
+        primary: &Finding,
+        mut finding: Finding,
+        has_replayable_spec: bool,
+    ) -> std::result::Result<(Value, Option<String>), String> {
+        if primary.status == FindingStatus::Signed {
+            if !has_replayable_spec {
+                return Err(
+                    "verification is required when proposing an `appends_to` candidate for an Operator-Signed finding."
+                        .to_string(),
+                );
+            }
+            if let Some(existing_pending) = cur_state.findings.values().find(|ex| {
+                ex.status == FindingStatus::Candidate
+                    && ex.appends_to.as_deref() == Some(primary.id.as_str())
+                    && ex.target == finding.target
+                    && ((ex.root_cause_key.is_some()
+                        && ex.root_cause_key == finding.root_cause_key)
+                        || ex.verification.canonical_hash()
+                            == finding.verification.canonical_hash())
+            }) {
+                let existing_id = existing_pending.id.clone();
+                let add_hashes: BTreeSet<String> = finding
+                    .artifact_hashes
+                    .iter()
+                    .filter(|h| !existing_pending.artifact_hashes.contains(*h))
+                    .cloned()
+                    .collect();
+                let add_prims: BTreeSet<String> = finding
+                    .primitive_ids
+                    .iter()
+                    .filter(|p| !existing_pending.primitive_ids.contains(*p))
+                    .cloned()
+                    .collect();
+                let mut rev_out = cur_state.revision;
+                if !add_hashes.is_empty() || !add_prims.is_empty() {
+                    let patch = holmes_kernel::FindingCurationPatch {
+                        finding_id: existing_id.clone(),
+                        add_artifact_hashes: add_hashes,
+                        add_primitive_ids: add_prims,
+                        ..holmes_kernel::FindingCurationPatch::default()
+                    };
+                    if let Ok(st) = store.curate_finding_cas(
+                        cur_state.revision,
+                        ActorRole::Curator,
+                        "auto-dedup",
+                        patch,
+                    ) {
+                        rev_out = st.revision;
+                    }
+                }
+                return Ok((
+                    json!({
+                        "finding_id": existing_id,
+                        "status": "candidate",
+                        "deduplicated": true,
+                        "appends_to": primary.id,
+                        "revision": rev_out,
+                        "note": format!(
+                            "Deduplicated retry onto existing pending `appends_to` candidate '{}' for Signed root cause '{}'.",
+                            existing_id, primary.id
+                        )
+                    }),
+                    Some(existing_id),
+                ));
+            }
+            let pending_id = ensure_non_colliding_standalone_id(cur_state, &finding.id);
+            finding.id = pending_id.clone();
+            finding.appends_to = Some(primary.id.clone());
+            let state = store
+                .propose_finding(ctx.actor, &ctx.actor_id, finding)
+                .map_err(|e| e.to_string())?;
+            return Ok((
+                json!({
+                    "finding_id": pending_id,
+                    "status": "candidate",
+                    "appends_to": primary.id,
+                    "revision": state.revision,
+                    "note": format!(
+                        "Matched Operator-Signed root cause '{}'; preserved Signed finding untouched and registered pending `appends_to` candidate for Operator confirmation.",
+                        primary.id
+                    )
+                }),
+                Some(pending_id),
+            ));
+        }
+
+        if primary.instances.len() >= holmes_kernel::MAX_FINDING_INSTANCES {
+            if !has_replayable_spec {
+                return Err(
+                    "verification is required: pass an explicit `verification` spec (`http_replay` with a vulnerability-specific `expect_body_contains` on the same origin/target, `command_poc` with `expect_stdout_contains`, `static_code_proof`, `crash_trace`, or `browser_check`)."
+                        .to_string(),
+                );
+            }
+            let standalone_id = ensure_non_colliding_standalone_id(cur_state, &finding.id);
+            finding.id = standalone_id.clone();
+            let state = store
+                .propose_finding(ctx.actor, &ctx.actor_id, finding)
+                .map_err(|e| e.to_string())?;
+            return Ok((
+                json!({
+                    "finding_id": standalone_id,
+                    "status": "candidate",
+                    "revision": state.revision,
+                    "note": format!(
+                        "Primary finding '{}' reached the {}-instance cap; registered as standalone Candidate finding.",
+                        primary.id,
+                        holmes_kernel::MAX_FINDING_INSTANCES
+                    )
+                }),
+                Some(standalone_id),
+            ));
+        }
+
+        if !has_replayable_spec {
+            return Err(
+                "verification is required: pass an explicit `verification` spec so this consolidated child instance can be independently verified under Truth Gate #2."
+                    .to_string(),
+            );
+        }
+        let inst_location = instance_location_for_finding(&finding);
+        let primary_inst_location = instance_location_for_finding(primary);
+        let spec_hash = finding.verification.canonical_hash();
+        let already_covered = (primary.verification.canonical_hash() == spec_hash
+            && (primary.target == inst_location || primary_inst_location == inst_location))
+            || primary.instances.iter().any(|inst| {
+                inst.location == inst_location
+                    && inst
+                        .verification
+                        .as_ref()
+                        .is_some_and(|s| s.canonical_hash() == spec_hash)
+            });
+        if already_covered {
+            let add_hashes: BTreeSet<String> = finding
+                .artifact_hashes
+                .iter()
+                .filter(|h| !primary.artifact_hashes.contains(*h))
+                .cloned()
+                .collect();
+            let mut rev_out = cur_state.revision;
+            if !add_hashes.is_empty() {
+                let patch = holmes_kernel::FindingCurationPatch {
+                    finding_id: primary.id.clone(),
+                    add_artifact_hashes: add_hashes,
+                    ..holmes_kernel::FindingCurationPatch::default()
+                };
+                if let Ok(st) = store.curate_finding_cas(
+                    cur_state.revision,
+                    ActorRole::Curator,
+                    "auto-dedup",
+                    patch,
+                ) {
+                    rev_out = st.revision;
+                }
+            }
+            let reverify_id =
+                (primary.status == FindingStatus::Candidate).then(|| primary.id.clone());
+            return Ok((
+                json!({
+                    "finding_id": primary.id,
+                    "deduplicated": true,
+                    "status": primary.status,
+                    "revision": rev_out,
+                    "note": format!(
+                        "Exact same instance location & verification spec already recorded under finding '{}'.",
+                        primary.id
+                    )
+                }),
+                reverify_id,
+            ));
+        }
+        let inst_hashes: BTreeSet<String> = finding
+            .artifact_hashes
+            .iter()
+            .take(holmes_kernel::MAX_INSTANCE_ARTIFACTS)
+            .cloned()
+            .collect();
+        if inst_hashes.is_empty() {
+            return Err("finding must cite at least one registered artifact hash".into());
+        }
+        let slug_tail: String = sanitize_slug_id(&finding.id, "inst")
+            .chars()
+            .take(48)
+            .collect();
+        let mut inst_id = format!("inst-{}-{slug_tail}", primary.instances.len() + 1);
+        if primary.instances.iter().any(|i| i.id == inst_id) {
+            inst_id = format!(
+                "inst-{}-{}",
+                primary.instances.len() + 1,
+                &Uuid::new_v4().simple().to_string()[..8]
+            );
+        }
+        let instance = holmes_kernel::FindingInstance {
+            id: inst_id.clone(),
+            location: inst_location,
+            symptom: clip_utf8_bytes(&format!("{}: {}", finding.title, finding.summary), 500),
+            artifact_hashes: inst_hashes,
+            verification: Some(finding.verification.clone()),
+            status: holmes_kernel::InstanceVerificationStatus::Unverified,
+            severity_candidate: Some(finding.severity_candidate),
+            proposed_by: ctx.actor_id.clone(),
+            proposed_at_revision: 0,
+            proposed_at_ms: holmes_kernel::unix_millis(),
+            verifications: Vec::new(),
+        };
+        let state = store
+            .append_finding_instance(ctx.actor, &ctx.actor_id, &primary.id, instance)
+            .map_err(|e| e.to_string())?;
+        let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
+            case_id: state.case_id.clone(),
+            revision: state.revision,
+        });
+        let verify_token = format!("{}#{}", primary.id, inst_id);
+        Ok((
+            json!({
+                "finding_id": primary.id,
+                "instance_id": inst_id,
+                "consolidated": true,
+                "parent_status": primary.status,
+                "instance_status": "unverified",
+                "revision": state.revision,
+                "note": format!(
+                    "Appended as Unverified child instance '{}' onto primary finding '{}'; queued independent instance verification.",
+                    inst_id, primary.id
+                ),
+            }),
+            Some(verify_token),
+        ))
+    }
+
     pub(super) async fn execute_propose_finding(
         &self,
         ctx: &ToolContext,
         store: &holmes_kernel::CaseStore,
         args: Value,
     ) -> std::result::Result<(Value, Option<String>), String> {
+        if args.get("is_security_defect").and_then(Value::as_bool) == Some(false) {
+            return Err(
+                "Rejected by Negative-Result Gate: `is_security_defect=false` — non-vulnerabilities / enforced security controls MUST NOT be filed via `propose_finding`. Record negative test results via `record_dead_end`, `complete_intent(verified_surface_coverages=...)`, or `[OBSERVED]` notes in `RECON_STATE.md` instead!"
+                    .into(),
+            );
+        }
+
         let class: FindingClass = serde_json::from_value(
             args.get("class")
                 .cloned()
@@ -53,12 +356,9 @@ impl ToolExecutor {
         let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
         let finding_id = sanitize_slug_id(&req_str(&args, "id")?, "finding");
         let finding_title = clip_utf8_bytes(&req_str(&args, "title")?, 240);
-        if is_negative_non_vulnerability_finding(&finding_id, &finding_title) {
-            return Err(
-                        "Rejected by Negative-Result Gate: non-vulnerabilities / enforced security controls (e.g. `-negative`, `bounded-negative`, `无 ATO`, `确实被强校验`) MUST NOT be filed via `propose_finding`. Record negative test results via `record_dead_end` or `[OBSERVED]` notes in `RECON_STATE.md` instead!"
-                            .into(),
-                    );
-        }
+        let explicit_append_to = opt_str(&args, "append_to_finding_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let active_setup_chain: Vec<String> = ctx
             .active_intent_id
@@ -251,17 +551,16 @@ impl ToolExecutor {
                 && single_orig.is_none()
             {
                 return Err(
-                            "root_cause_key requires a single concrete Web Origin target (`target` cannot be `*`, a bare path, `org:`, `cidr:`, `repo:`, `binary:`, or a multi-host list)."
-                                .into(),
-                        );
+                    "root_cause_key requires a single concrete Web Origin target (`target` cannot be `*`, a bare path, `org:`, `cidr:`, `repo:`, `binary:`, or a multi-host list)."
+                        .into(),
+                );
             }
             let canonical_key =
                 normalize_agent_root_cause_key(raw_k, finding.granularity, single_orig.as_deref())?;
             finding.root_cause_key = Some(canonical_key);
         }
 
-        // 1. Exact ID retry deduplication (idempotent re-submission of the exact same finding ID
-        //    when no distinct replayable instance vector is introduced).
+        // Case 1 — Exact same `finding.id` already exists on ledger (`exact.status != Rejected`):
         if let Some(exact) = cur_state.findings.get(&finding.id)
             && exact.status != FindingStatus::Rejected
         {
@@ -288,273 +587,165 @@ impl ToolExecutor {
                     reverify_id,
                 ));
             }
+            if explicit_append_to.is_none() {
+                return self
+                    .consolidate_finding_onto_primary(
+                        ctx,
+                        store,
+                        &cur_state,
+                        exact,
+                        finding,
+                        has_replayable_spec,
+                    )
+                    .await;
+            }
         }
 
-        // 2. Proposal-Time Consolidation (`#84` + `#98`):
-        //    - Consolidates matching `root_cause_key` (including normalized `{id}` path templates
-        //      and same-app-family host aliases) AND same-vuln-concept findings across distinct
-        //      query/body parameters, concrete path IDs (`/items/101` vs `/items/202`), and
-        //      same-app-family host aliases (`https://app-a.corp.test/login` vs `https://app-b.corp.test/login`).
-        //    - Preserves `Signed` immutability (`appends_to = Some(signed_id)`) and `instances.len() < 64` cap.
-        let explicit_rck_primary = find_matching_root_cause_primary(&cur_state, &finding);
-        let surface_primary = if explicit_rck_primary.is_none() {
-            find_matching_surface_primary(&cur_state, &finding)
-        } else {
-            None
-        };
-        let origin_mechanism_primary =
-            if explicit_rck_primary.is_none() && surface_primary.is_none() {
-                find_matching_origin_wide_mechanism_primary(
+        // Case 2 — Explicit `append_to_finding_id` provided:
+        if let Some(ref raw_target_fid) = explicit_append_to {
+            let primary = resolve_append_target_primary(&cur_state, raw_target_fid, &finding.id)?;
+            return self
+                .consolidate_finding_onto_primary(
+                    ctx,
+                    store,
                     &cur_state,
-                    &finding,
-                    ctx.active_intent_id.as_deref(),
-                    distinct_root_cause_rationale.as_deref(),
+                    primary,
+                    finding,
+                    has_replayable_spec,
                 )
-            } else {
-                None
-            };
-        if let Some(primary) = explicit_rck_primary
-            .or(surface_primary)
-            .or(origin_mechanism_primary)
-        {
-            let matched_via_explicit_rck =
-                explicit_rck_primary.is_some() || origin_mechanism_primary.is_some();
-            if !has_replayable_spec && !matched_via_explicit_rck {
+                .await;
+        }
+
+        // Case 3 — `append_to_finding_id` OMITTED:
+        // 3(a). Byte-exact identical replay clone guard:
+        if distinct_root_cause_rationale.is_none() {
+            let cand_loc = instance_location_for_finding(&finding);
+            let cand_spec_hash = finding.verification.canonical_hash();
+            let cand_wire_forgery =
+                finding_has_wire_crypto_token_forgery(store, &cur_state, &finding);
+            let mut exact_clones: Vec<&Finding> = cur_state
+                .findings
+                .values()
+                .filter(|ex| {
+                    ex.status != FindingStatus::Rejected
+                        && ex.appends_to.is_none()
+                        && ex.class == finding.class
+                        && instance_location_for_finding(ex) == cand_loc
+                        && ex.root_cause_key == finding.root_cause_key
+                        && (!has_replayable_spec
+                            || ex.verification.canonical_hash() == cand_spec_hash)
+                        && (has_replayable_spec
+                            || finding_has_wire_crypto_token_forgery(store, &cur_state, ex)
+                                == cand_wire_forgery)
+                })
+                .collect();
+            exact_clones.sort_by(|a, b| {
+                finding_primary_rank(b)
+                    .cmp(&finding_primary_rank(a))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            if let Some(existing) = exact_clones.into_iter().next() {
                 let reverify_id =
-                    (primary.status == FindingStatus::Candidate).then(|| primary.id.clone());
+                    (existing.status == FindingStatus::Candidate).then(|| existing.id.clone());
                 return Ok((
                     json!({
-                        "finding_id": primary.id,
+                        "finding_id": existing.id,
                         "deduplicated": true,
-                        "status": primary.status,
+                        "status": existing.status,
                         "revision": cur_state.revision,
                         "note": format!(
                             "Equivalent finding '{}' is already registered on the ledger; skipped duplicate creation.",
-                            primary.id
+                            existing.id
                         ),
                     }),
                     reverify_id,
                 ));
             }
-            if primary.status == FindingStatus::Signed {
-                if !has_replayable_spec {
-                    return Err(
-                                "verification is required when proposing an `appends_to` candidate for an Operator-Signed finding."
-                                    .to_string(),
-                            );
-                }
-                if let Some(existing_pending) = cur_state.findings.values().find(|ex| {
-                    ex.status == FindingStatus::Candidate
-                        && ex.appends_to.as_deref() == Some(primary.id.as_str())
-                        && ex.target == finding.target
-                        && (ex.root_cause_key == finding.root_cause_key
-                            || ex.verification.canonical_hash()
-                                == finding.verification.canonical_hash())
-                }) {
-                    let existing_id = existing_pending.id.clone();
-                    let add_hashes: BTreeSet<String> = finding
-                        .artifact_hashes
-                        .iter()
-                        .filter(|h| !existing_pending.artifact_hashes.contains(*h))
-                        .cloned()
-                        .collect();
-                    let add_prims: BTreeSet<String> = finding
-                        .primitive_ids
-                        .iter()
-                        .filter(|p| !existing_pending.primitive_ids.contains(*p))
-                        .cloned()
-                        .collect();
-                    let mut rev_out = cur_state.revision;
-                    if !add_hashes.is_empty() || !add_prims.is_empty() {
-                        let patch = holmes_kernel::FindingCurationPatch {
-                            finding_id: existing_id.clone(),
-                            add_artifact_hashes: add_hashes,
-                            add_primitive_ids: add_prims,
-                            ..holmes_kernel::FindingCurationPatch::default()
-                        };
-                        if let Ok(st) = store.curate_finding_cas(
-                            cur_state.revision,
-                            ActorRole::Curator,
-                            "auto-dedup",
-                            patch,
-                        ) {
-                            rev_out = st.revision;
-                        }
-                    }
-                    return Ok((
-                        json!({
-                            "finding_id": existing_id,
-                            "status": "candidate",
-                            "deduplicated": true,
-                            "appends_to": primary.id,
-                            "revision": rev_out,
-                            "note": format!(
-                                "Deduplicated retry onto existing pending `appends_to` candidate '{}' for Signed root cause '{}'.",
-                                existing_id, primary.id
-                            )
-                        }),
-                        Some(existing_id),
-                    ));
-                }
-                finding.appends_to = Some(primary.id.clone());
-                let state = store
-                    .propose_finding(ctx.actor, &ctx.actor_id, finding)
-                    .map_err(|e| e.to_string())?;
-                return Ok((
-                    json!({
-                        "finding_id": finding_id,
-                        "status": "candidate",
-                        "appends_to": primary.id,
-                        "revision": state.revision,
-                        "note": format!(
-                            "Matched Operator-Signed root cause '{}'; preserved Signed finding untouched and registered pending `appends_to` candidate for Operator confirmation.",
-                            primary.id
-                        )
-                    }),
-                    Some(finding_id),
-                ));
-            }
-            if !has_replayable_spec {
-                return Err(
-                            "verification is required: pass an explicit `verification` spec so this consolidated child instance can be independently verified under Truth Gate #2."
-                                .to_string(),
-                        );
-            }
-            let inst_location = instance_location_for_finding(&finding);
-            let primary_inst_location = instance_location_for_finding(primary);
-            let spec_hash = finding.verification.canonical_hash();
-            let already_covered = (primary.verification.canonical_hash() == spec_hash
-                && (primary.target == inst_location || primary_inst_location == inst_location))
-                || primary.instances.iter().any(|inst| {
-                    inst.location == inst_location
-                        && inst
-                            .verification
-                            .as_ref()
-                            .is_some_and(|s| s.canonical_hash() == spec_hash)
-                });
-            if already_covered {
-                let add_hashes: BTreeSet<String> = finding
-                    .artifact_hashes
-                    .iter()
-                    .filter(|h| !primary.artifact_hashes.contains(*h))
-                    .cloned()
-                    .collect();
-                let mut rev_out = cur_state.revision;
-                if !add_hashes.is_empty() {
-                    let patch = holmes_kernel::FindingCurationPatch {
-                        finding_id: primary.id.clone(),
-                        add_artifact_hashes: add_hashes,
-                        ..holmes_kernel::FindingCurationPatch::default()
-                    };
-                    if let Ok(st) = store.curate_finding_cas(
-                        cur_state.revision,
-                        ActorRole::Curator,
-                        "auto-dedup",
-                        patch,
-                    ) {
-                        rev_out = st.revision;
-                    }
-                }
-                let reverify_id =
-                    (primary.status == FindingStatus::Candidate).then(|| primary.id.clone());
-                return Ok((
-                    json!({
-                        "finding_id": primary.id,
-                        "deduplicated": true,
-                        "status": primary.status,
-                        "revision": rev_out,
-                        "note": format!(
-                            "Exact same instance location & verification spec already recorded under finding '{}'.",
-                            primary.id
-                        )
-                    }),
-                    reverify_id,
-                ));
-            }
-            let inst_hashes: BTreeSet<String> = finding
-                .artifact_hashes
-                .iter()
-                .take(holmes_kernel::MAX_INSTANCE_ARTIFACTS)
-                .cloned()
-                .collect();
-            if inst_hashes.is_empty() {
-                return Err("finding must cite at least one registered artifact hash".into());
-            }
-            let slug_tail: String = sanitize_slug_id(&finding.id, "inst")
-                .chars()
-                .take(48)
-                .collect();
-            let mut inst_id = format!("inst-{}-{slug_tail}", primary.instances.len() + 1);
-            if primary.instances.iter().any(|i| i.id == inst_id) {
-                inst_id = format!(
-                    "inst-{}-{}",
-                    primary.instances.len() + 1,
-                    &Uuid::new_v4().simple().to_string()[..8]
-                );
-            }
-            let instance = holmes_kernel::FindingInstance {
-                id: inst_id.clone(),
-                location: inst_location,
-                symptom: clip_utf8_bytes(&format!("{}: {}", finding.title, finding.summary), 500),
-                artifact_hashes: inst_hashes,
-                verification: Some(finding.verification.clone()),
-                status: holmes_kernel::InstanceVerificationStatus::Unverified,
-                severity_candidate: Some(finding.severity_candidate),
-                proposed_by: ctx.actor_id.clone(),
-                proposed_at_revision: 0,
-                proposed_at_ms: holmes_kernel::unix_millis(),
-                verifications: Vec::new(),
-            };
-            let state = store
-                .append_finding_instance(ctx.actor, &ctx.actor_id, &primary.id, instance)
-                .map_err(|e| e.to_string())?;
-            let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
-                case_id: state.case_id.clone(),
-                revision: state.revision,
-            });
-            let verify_token = format!("{}#{}", primary.id, inst_id);
-            return Ok((
-                json!({
-                    "finding_id": primary.id,
-                    "instance_id": inst_id,
-                    "consolidated": true,
-                    "parent_status": primary.status,
-                    "instance_status": "unverified",
-                    "revision": state.revision,
-                    "note": format!(
-                        "Appended as Unverified child instance '{}' onto primary finding '{}'; queued independent instance verification.",
-                        inst_id, primary.id
-                    ),
-                }),
-                Some(verify_token),
-            ));
         }
 
-        if let Some(existing) = find_equivalent_existing_finding(&cur_state, &finding) {
-            let reverify_id =
-                (existing.status == FindingStatus::Candidate).then(|| existing.id.clone());
-            return Ok((
-                json!({
-                    "finding_id": existing.id,
-                    "deduplicated": true,
-                    "status": existing.status,
-                    "revision": cur_state.revision,
-                    "note": format!(
-                        "Equivalent finding '{}' is already registered on the ledger; skipped duplicate creation.",
-                        existing.id
-                    ),
-                }),
-                reverify_id,
-            ));
-        }
-        // Not a duplicate and nothing replayable was cited: refuse instead of filing an
+        // Not a byte-exact duplicate and nothing replayable was cited: refuse instead of filing an
         // unverifiable claim.
         if !has_replayable_spec {
             return Err(
-                        "verification is required: pass an explicit `verification` spec (`http_replay` with a vulnerability-specific `expect_body_contains` on the same origin/target, `command_poc` with `expect_stdout_contains`, `static_code_proof`, `crash_trace`, or `browser_check`). Generic auto-synthesis from captured artifacts is disabled so unverified captures cannot self-promote."
-                            .to_string(),
-                    );
+                "verification is required: pass an explicit `verification` spec (`http_replay` with a vulnerability-specific `expect_body_contains` on the same origin/target, `command_poc` with `expect_stdout_contains`, `static_code_proof`, `crash_trace`, or `browser_check`). Generic auto-synthesis from captured artifacts is disabled so unverified captures cannot self-promote."
+                    .to_string(),
+            );
         }
+
+        // 3(b). 1-Shot Endpoint / Root-Cause Collision Reminder (never silently merges!):
+        if !ctx.in_settlement_phase && distinct_root_cause_rationale.is_none() {
+            let cand_surface = extract_finding_surface_signature(&finding);
+            let cand_wire_forgery =
+                finding_has_wire_crypto_token_forgery(store, &cur_state, &finding);
+            let mut colliding: Vec<&Finding> =
+                cur_state
+                    .findings
+                    .values()
+                    .filter(|ex| {
+                        if ex.status == FindingStatus::Rejected
+                            || ex.id == finding.id
+                            || ex.appends_to.is_some()
+                        {
+                            return false;
+                        }
+                        let same_rck = ex.root_cause_key.is_some()
+                            && finding.root_cause_key.is_some()
+                            && holmes_kernel::matches_same_root_cause_in_state(
+                                Some(&cur_state),
+                                ex,
+                                &finding,
+                            );
+                        let same_surface = if ex.class == finding.class
+                            && let (
+                                Some((orig_a, meth_a, _, tpl_a)),
+                                Some((orig_b, meth_b, _, tpl_b)),
+                            ) = (extract_finding_surface_signature(ex), cand_surface.as_ref())
+                        {
+                            orig_a == *orig_b
+                                && meth_a == *meth_b
+                                && tpl_a == *tpl_b
+                                && finding_has_wire_crypto_token_forgery(store, &cur_state, ex)
+                                    == cand_wire_forgery
+                        } else {
+                            false
+                        };
+                        same_rck || same_surface
+                    })
+                    .collect();
+            if !colliding.is_empty() {
+                colliding.sort_by(|a, b| {
+                    finding_primary_rank(b)
+                        .cmp(&finding_primary_rank(a))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let nudge_key = format!("{}:{}", ctx.actor_id, finding.id);
+                let first_collision = self
+                    .finding_collision_nudges
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(nudge_key);
+                if first_collision {
+                    let listed: Vec<String> = colliding
+                        .iter()
+                        .take(5)
+                        .map(|ex| {
+                            format!(
+                                "- id=`{}` status={:?} class={:?} target=`{}` title=\"{}\"",
+                                ex.id, ex.status, ex.class, ex.target, ex.title
+                            )
+                        })
+                        .collect();
+                    let primary_hint = &colliding[0].id;
+                    return Err(format!(
+                        "Finding collision reminder (1-shot): existing active finding(s) already cover this endpoint or root cause:\n{}\nIf `{}` shares the exact same single-fix root cause, pass `\"append_to_finding_id\": \"{}\"` to append a child FindingInstance. If it is genuinely independent, pass `\"distinct_root_cause_rationale\": \"<1-sentence reason>\"` (or re-submit) to register an independent Candidate finding.",
+                        listed.join("\n"),
+                        finding.id,
+                        primary_hint
+                    ));
+                }
+            }
+        }
+
         let state = store
             .propose_finding(ctx.actor, &ctx.actor_id, finding)
             .map_err(|e| e.to_string())?;

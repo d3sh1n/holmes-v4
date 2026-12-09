@@ -678,6 +678,8 @@ pub struct Intent {
     pub settlement_verdict: Option<SettlementVerdict>,
     #[serde(default)]
     pub surface_profile: SurfaceProfile,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mutates_shared_session: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup_chain: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -722,6 +724,7 @@ impl Default for Intent {
             fast_settlement_only: false,
             settlement_verdict: None,
             surface_profile: SurfaceProfile::HttpCore,
+            mutates_shared_session: false,
             setup_chain: Vec::new(),
             created_at_ms: 0,
             updated_at_revision: 0,
@@ -1110,6 +1113,10 @@ pub struct AnomalyLead {
     pub root_cause_prefix: String,
     #[serde(default)]
     pub suggested_profile: SurfaceProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_area: Option<String>,
     #[serde(default)]
     pub resolved: bool,
     #[serde(default)]
@@ -1146,6 +1153,12 @@ impl AnomalyLead {
             ensure(
                 valid_text(role, 64),
                 "anomaly lead active_role must be non-empty and <= 64 bytes",
+            )?;
+        }
+        if let Some(ref ra) = self.risk_area {
+            ensure(
+                valid_text(ra, 64),
+                "anomaly lead risk_area must be non-empty and <= 64 bytes",
             )?;
         }
         for h in &self.evidence_artifact_hashes {

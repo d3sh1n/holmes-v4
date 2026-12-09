@@ -1,7 +1,8 @@
 """Panels ⑤–⑨: intent, attempt loop, risk gate, evidence, settlement."""
 import sys
+from pathlib import Path
 
-sys.path.insert(0, "/tmp/holmes-stateflow")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flowlib import Flow  # noqa: E402,F401
 
 X0, PW = 20, 1360
@@ -22,7 +23,7 @@ def p_intent(fl, y):
         return y
     T = y + 112
     h = 740
-    fl.panel(X0, y, PW, h, "⑤", "意图 Intent（7 态）", "事件：IntentUpserted / IntentClaimed（租约续约不写账本）", "intent")
+    fl.panel(X0, y, PW, h, "⑤", "意图 Intent（8 态）", "事件：IntentUpserted / IntentClaimed（租约续约不写账本）", "intent")
     s = fl.node("i_init", 56, T + 26, 28, 28, "", kind="start", layer="intent")
     op = fl.node("i_open", 150, T + 6, 180, 68, "Open", ["可领取：DAG 就绪 · 在聚焦内"])
     cl = fl.node("i_claimed", 440, T + 6, 190, 68, "Claimed", ["已领取 · 租约 300 s"])
@@ -34,10 +35,11 @@ def p_intent(fl, y):
     pg = fl.node("i_pg", 150, T + 254, 180, 68, "Parked 熔断挂起", ["parked_by_guard = true"], fs=12)
     pn = fl.node("i_pn", 440, T + 254, 190, 68, "Parked 普通", ["GateBlocked"])
     hub = fl.node("i_hub", 60, T + 400, 250, 84, "upsert_intent", ["规划面"], kind="decision", fs=12)
+    hd = fl.node("i_hd", 648, T + 378, 224, 68, "HoldDeferred", ["聊天暂挂 · 失焦暂缓（#7）"], fs=12, sub_fs=9.2)
     fl.node("i_srcp", 920, T + 222, 210, 132, "剪枝来源",
             ["· upsert status=pruned", "  Strategist 只能动未尝试、", "  非种子的 Open 意图",
-             "· 尝试中触发硬禁令", "· 同一意图连续 3 次 LLM 错误",
-             "· 队列卫生 / 死端 / 失焦", "· 源原语失效的链意图"], layer="ext", fs=11, sub_fs=9.0)
+             "· 尝试中触发硬禁令 / 确认暂挂", "· 同一意图连续 3 次 LLM 错误",
+             "· 队列卫生 / 死端", "· 源原语失效的链意图"], layer="ext", fs=11, sub_fs=9.0)
     fl.node("i_srcm", 920, T + 368, 210, 88, "合并来源",
             ["· 仅 upsert status=merged", "  merged_into 须指向", "  Open / Claimed 的意图",
              "· 没有专用合并工具"], layer="ext", fs=11, sub_fs=9.0)
@@ -53,7 +55,7 @@ def p_intent(fl, y):
     fl.edge(se.id, op.id, frm="t", to="t", ft=0.5, tt=0.3, cls="agent", via=[(855, T - 40), (204, T - 40)],
             label="Opaque 瞬时 且 attempt < 2 → 重试；T1 收尾无结算 → 升 T2 重排", lpos=(530, T - 46))
     fl.edge(cl.id, op.id, frm="t", to="t", ft=0.3, tt=0.75, cls="runtime", via=[(497, T - 18), (285, T - 18)],
-            label="取消 / 停止时重开；LLM 错误 < 3 次", lpos=(391, T - 24))
+            label="取消/停止重开 · 孤儿过期租约回收（#5）· LLM 错<3", lpos=(391, T - 24))
     # stall guard park / release
     fl.edge(op.id, pg.id, frm="b", to="t", ft=0.2, tt=0.2, cls="runtime", label="StallGuard 触发", lpos=(194, T + 150), lanchor="start")
     fl.edge(pg.id, op.id, frm="t", to="b", ft=0.8, tt=0.8, cls="runtime", label="操作员输入后释放（仅此一条出路）", lpos=(304, T + 206), lanchor="start")
@@ -63,9 +65,13 @@ def p_intent(fl, y):
     # planner hub
     fl.edge(hub.id, op.id, frm="l", to="l", ft=0.5, tt=0.85, cls="agent", via=[(44, T + 442), (44, T + 63.8)])
     fl.text(62, T + 136, "status=open：", color="#34d399", fs=9.8)
-    fl.text(62, T + 150, "终态也能改回，", color="#34d399", fs=9.8)
-    fl.text(62, T + 164, "活动租约自动保留", color="#34d399", fs=9.8)
+    fl.text(62, T + 150, "仅 Operator 可重开终态", color="#34d399", fs=9.8)
+    fl.text(62, T + 164, "（#6 禁 Agent 复活）", color="#34d399", fs=9.8)
     fl.edge(hub.id, pn.id, frm="r", to="b", ft=0.5, tt=0.5, cls="agent", via=[(535, T + 442)], label="status=parked", lpos=(422, T + 436))
+    fl.edge(hd.id, op.id, frm="b", to="l", ft=0.5, tt=0.12, cls="kernel", via=[(760, T + 500), (26, T + 500), (26, T + 14.2)],
+            label="PendingChatHold 暂挂 / 失焦暂缓 ↔ 释放或恢复聚焦自动重开 Open（#7）", lpos=(332, T + 496), lanchor="start")
+    fl.edge(hd.id, "i_srcp", frm="t", to="l", ft=0.8, tt=0.85, cls="block", via=[(827.2, T + 334.2)],
+            label="confirm_ban", lpos=(816, T + 354), lanchor="end")
     fl.edge("i_srcp", "i_prn", cls="block")
     fl.edge("i_srcm", "i_mrg", cls="agent")
     # bottom notes
@@ -78,16 +84,16 @@ def p_intent(fl, y):
     ], color="#94a3b8", fs=9.8, title="认领前提", bar="#34d399")
     fl.note(500, T + 524, [
         "• 300 s，每 60 s 续约（只写 sidecar，不进账本、不改版本号）",
-        "• 到期不写事件，只是变为可被接管（claim-over）",
+        "• 孤儿到期租约由 Reactor 自动回收重开为 Open，或被新认领接管（#5）",
         "• 任务停止 / 尝试被中止：统一重开为 Open",
         "• 续约失败且已易主：中止本次尝试，不写状态",
     ], color="#94a3b8", fs=9.8, title="租约", bar="#fb923c")
     fl.note(960, T + 524, [
-        "• Worker 不能调用 upsert_intent",
+        "• Worker / Strategist 禁止把 Completed / Pruned / Merged 复活（#6）",
         "• 不能经 upsert 直接写 Completed / Exhausted",
         "• merged / pruned 必须带 merged_into / prune_reason",
-        "• 证伪门关闭时：收尾可在无裁定下直接 Completed",
-    ], color="#94a3b8", fs=9.8, title="证伪门（默认开）", bar="#a78bfa")
+        "• 失焦或命中暂挂进可逆 HoldDeferred，不再误写成终态 Pruned（#7）",
+    ], color="#94a3b8", fs=9.8, title="证伪门与状态守卫（默认开）", bar="#a78bfa")
     return y + h + 20
 
 
@@ -140,8 +146,8 @@ def p_attempt(fl, y):
         "尝试中途离开 Claimed 的其他出口（都不经过结算）：",
         "• 触发硬禁令 → Pruned        • 任务取消 / 外部停止 → Open        • LLM 错误 < 3 次 → Open（退避 2 / 5 s）；≥ 3 次 → Pruned（退避 12 / 30 s）",
         "• 租约丢失 → 中止尝试，不写状态        • 案例暂停 → 睡眠轮询保租约，不推进",
-        "每次工具结果同时进入：证据账本 ⑧ · StallGuard 计数 ⑫ · 谱系轨迹 ⑬；收尾无有效裁定时：本次提过存活发现 → 自动 Broken，否则 T1 升 T2 重排、T2 记 Exhausted",
-        "GuardAction 三值：Proceed 放行 · Tripped 不认领（睡眠 400 ms）· Released 刚被操作员输入释放，照常认领",
+        "每次工具结果同时进入：证据账本 ⑧ · StallGuard 计数 ⑫ · 谱系轨迹 ⑬；收尾无有效裁定时：本次提过存活发现 → 自动 Broken，否则 T0/T1 升 T2 重排、T2 记 Exhausted",
+        "escalation_tier=1（原语唤醒重排 #11）：在常规模型上重置干净上下文并扩增回合预算；tier≥2 切强模型；GuardAction = Proceed · Tripped · Released",
     ], color="#94a3b8", fs=9.8)
     return y + h + 20
 
@@ -211,8 +217,8 @@ def p_evidence(fl, y):
     if not want("8"):
         return y
     T = y + 96
-    h = 776
-    fl.panel(X0, y, PW, h, "⑧", "证据层：端点信号 → 覆盖账本 → 5-D 渗透深度", "事件：ExecutionRecorded（带 endpoint）/ EndpointsObserved / TrafficImported / RiskCoverageRecorded", "exec")
+    h = 804
+    fl.panel(X0, y, PW, h, "⑧", "证据层：端点信号 → 业务信封校准 → 5-D 渗透深度", "事件：ExecutionRecorded · EndpointsObserved · OriginEnvelopeCalibrated · OperationAxesEvaluated · TrafficImported · RiskCoverageRecorded", "exec")
     fl.cluster(40, T - 12, 640, 296, "一次请求 → EndpointSignal（12 值）", "#fb923c", "4,4")
     rq = fl.node("e_req", 64, T + 112, 150, 60, "一次请求", layer="exec")
     wire = fl.node("e_wire", 330, T + 14, 330, 84, "上线路（有状态码）",
@@ -228,7 +234,7 @@ def p_evidence(fl, y):
     cov = fl.node("e_cov", 724, T + 22, 250, 80, "端点覆盖节点", ["origin + 路径模板 → 方法 → 向量", "→ 角色 → 结果"], layer="exec", fs=12, sub_fs=9.3)
     five = fl.node("e_five", 1070, T + 22, 250, 80, "5-D 操作键", ["origin · path · method · operation", "· credential_epoch"], layer="exec", fs=12, sub_fs=9.3)
     fl.edge(cov.id, five.id, label="同一份观测", cls="kernel")
-    base = fl.node("e_base", 724, T + 142, 250, 72, "故障基线", ["OriginBaselineCalibrated", "工具 calibrate_origin_baseline"], layer="exec", fs=12, sub_fs=9.2)
+    base = fl.node("e_base", 724, T + 142, 250, 76, "故障基线与业务信封", ["OriginBaselineCalibrated", "OriginEnvelopeCalibrated"], layer="exec", fs=11.5, sub_fs=9.0)
     fl.edge(base.id, cov.id, frm="t", to="b", ft=0.75, tt=0.75, cls="kernel", label="命中的 5xx / 2xx 记 Soft500", lpos=(916, T + 122), lanchor="start")
     fl.note(1000, T + 150, [
         "被拒 ≠ 已探测：只被拒过的端点仍算未探测，并进待办",
@@ -237,7 +243,7 @@ def p_evidence(fl, y):
         "基线：每个源最多 32 条（状态码，长度，指纹）；",
         "≥ 3 条路径同一 5xx 骨架也会自动聚出一条",
     ], color="#94a3b8", fs=9.8)
-    fl.cluster(40, T + 300, 1320, 254, "5-D 渗透深度 PenetrationDepth：一次观测直接给出它的深度，不要求逐级经过", "#fb923c", "4,4")
+    fl.cluster(40, T + 300, 1320, 272, "5-D 渗透深度 PenetrationDepth：一次观测直接给出它的深度，不要求逐级经过", "#fb923c", "4,4")
     dep = [
         ("e_u", 64, 170, "Unprobed", "未探测"),
         ("e_og", 320, 170, "OuterGated", "外层挡住"),
@@ -249,23 +255,23 @@ def p_evidence(fl, y):
         fl.node(nid, x, T + 336, w, 56, name, [sub], layer="exec", fs=11.5, sub_fs=9.5, kind="terminal" if nid == "e_ev" else "state")
     for a, b in zip(dep, dep[1:]):
         fl.edge(a[0], b[0], cls="kernel")
-    fl.note(64, T + 412, [
+    fl.note(64, T + 410, [
         "→ OuterGated：Soft404 · WafBlock · WWW-Authenticate · Soft500 · 429 · 3xx · 匿名 401 · ≥ 3 路由的匿名 401 簇（认证后的 403 不算）",
         "→ SchemaRejected：非外层拒绝的 400 / 422        → HandlerReached：2xx + 拒绝信封 · 2xx · 认证后 403 / 401 · 409 · 5xx",
-        "→ Evaluated：深度已到 HandlerReached，且必需轴 RequiredAxis（按方法 / 路径 / 参数名 / 请求体键 / 角色数推出）全部有结论",
+        "业务信封 OriginEnvelopeCalibrated → EnvelopeVerdict = BusinessSuccess · BusinessDenied · Ambiguous；校准源 CalibrationSource = PhysicalAnchor · CanaryBlacklist · System1Advisory",
+        "→ Evaluated：深度已到 HandlerReached，且必需轴 RequiredAxis（经 OperationAxesEvaluated 或风险覆盖落账）全部有结论",
         "  AuthzCrossRole · ParamErrorOracle · InputInjectionOrTraversal · OutboundUrlFetch · MassAssignmentEcho · NumericSignBoundary · TokenOrCryptoIntegrity",
-        "  深度只升不降（取最大值）；新增必需轴未评估时 Evaluated 退回 HandlerReached",
-        "凭证纪元 +1（新的已验证登录态）：Unprobed / OuterGated 记录清空重探，其余深度保留",
+        "  深度只升不降（取最大值）；新增必需轴未评估时 Evaluated 退回 HandlerReached；凭证纪元 +1 时 Unprobed / OuterGated 清空重探",
         "阀 1：SchemaRejected ≥ 3 种请求形状 → BlockedEdge(missing_contract)；到达处理器时移除，并给外层等价类记一次突破",
-        "外层等价类：成员操作到达处理器 → breakthrough_observed；意图以 Narrowed 或外层型 Opaque 结算、证据上没有突破 → evaluated_defended_count +1（给兄弟操作降权）",
-    ], color="#94a3b8", fs=9.8)
-    fl.note(56, T + 576, [
+        "外层等价类：成员操作到达处理器 → breakthrough_observed；意图以 Narrowed 或外层型 Opaque 结算且无突破 → evaluated_defended_count +1",
+    ], color="#94a3b8", fs=9.6)
+    fl.note(56, T + 592, [
         "风险覆盖 RiskCoverageOutcome（surface × risk_area）：Reported（提案 / 验证通过时自动写）· NoIssueObserved · RuledOut · NotApplicable · NeedsFollowUp",
         "NoIssueObserved / RuledOut 须有理由 + 至少一个目标实测工件（Operator 除外）；NeedsFollowUp 会挡住完成闸门",
-        "风险覆盖里的 NoIssueObserved / RuledOut / Reported 会把对应 5-D 操作的轴标为已评估",
-        "谁写：提案 / 验证通过时内核自动记 Reported · 模型经 record_risk_coverage 工具（可被开关关掉）· 结算回填 · 运行时 0 token 线路足迹",
-        "线路足迹从上线路 HTTP 工件里认出 ExercisedWireAxis：CrossRoleReplay · ObjectIdSubstitution · MassAssignmentEcho · HeaderOverride",
-        "  NumericSignBoundary · OutboundUrlFetch · InputInjectionOrTraversal · ContentTypeSwitch",
+        "风险覆盖里的 NoIssueObserved / RuledOut / Reported 与 OperationAxesEvaluated 会把对应 5-D 操作的必需轴标为已评估",
+        "谁写：提案 / 验证通过时内核自动记 Reported · 模型经 record_risk_coverage 工具 · 结算回填 · 运行时 0 token 纯物理线路足迹",
+        "纯物理线路足迹从上线路 HTTP 工件识别 ExercisedWireAxis（5 种，v4.2 去启发式）：",
+        "  CrossRoleReplay · ObjectIdSubstitution · HeaderOverride · ContentTypeSwitch · CorsOriginProbe",
     ], color="#94a3b8", fs=9.8, title="风险覆盖账本", bar="#fb923c")
     return y + h + 20
 

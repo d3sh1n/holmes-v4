@@ -3719,3 +3719,275 @@ async fn v42_stage2_signed_and_rejected_findings_freeze_verification_with_zero_h
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn v42_stage4_asymmetric_sigma_phys_blind_judge_throttling_and_tier1_pending_review() {
+    use crate::broker::{
+        BlindJudgeDecision, BlindJudgePacket, BlindJudgeVerdict, SemanticTruthJudge,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (code, body) = if first_line.contains("/api/fail") {
+                    (
+                        "200 OK",
+                        r#"{"code":200,"detail":"harmless_static_response"}"#.to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"code":200,"leak_secret":"SHARED_SKELETON_SECRET_TOKEN","table":"records"}"#
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    struct CountingSigmaJudge {
+        calls: Arc<AtomicUsize>,
+        verdict: BlindJudgeVerdict,
+    }
+    impl SemanticTruthJudge for CountingSigmaJudge {
+        fn judge_model_label(&self) -> String {
+            "mock-sigma-judge".into()
+        }
+        fn judge<'a>(
+            &'a self,
+            _packet: &'a BlindJudgePacket,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::Result<BlindJudgeDecision>> + Send + 'a>,
+        > {
+            let c = Arc::clone(&self.calls);
+            let v = self.verdict;
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(BlindJudgeDecision {
+                    verdict: v,
+                    reason: format!("mock sigma decision {v:?}"),
+                    repair_hint: None,
+                })
+            })
+        }
+    }
+
+    let mk_finding = |id: &str, path: &str, class: FindingClass, art_hash: &str| Finding {
+        id: id.into(),
+        title: format!("Leak on {path}"),
+        class,
+        severity_candidate: SeverityCandidate::High,
+        cwe: None,
+        target: format!("{origin}{path}"),
+        summary: "test".into(),
+        impact: "test".into(),
+        remediation: None,
+        hypothesis_id: None,
+        primitive_ids: BTreeSet::new(),
+        artifact_hashes: [art_hash.to_string()].into(),
+        verification: VerificationSpec::HttpReplay {
+            method: "GET".into(),
+            url: format!("{origin}{path}"),
+            headers: Default::default(),
+            body: None,
+            expect_status: Some(200),
+            expect_body_contains: Some("SHARED_SKELETON_SECRET_TOKEN".into()),
+            expect_header_contains: None,
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: Default::default(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        },
+        status: FindingStatus::Candidate,
+        proposed_by: "worker-1".into(),
+        proposed_at_revision: 1,
+        verifications: Vec::new(),
+        signoff: None,
+        granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+        root_cause_key: None,
+        appends_to: None,
+        instances: Vec::new(),
+        base_severity_candidate: None,
+    };
+
+    // Part A: Positive (`Verified`) representative reuse requires Tier-1 physical pass on every sibling!
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CaseStore::new(temp.path().join("case-sigma-pos"));
+        store
+            .open_case(
+                "case-sigma-pos",
+                "Sigma positive reuse",
+                vec![TargetSpec::WebOrigin {
+                    origin: origin.clone(),
+                    notes: None,
+                }],
+                BoundaryPolicy::authorized_assessment_default(),
+            )
+            .unwrap();
+        let (tx, _) = broadcast::channel(64);
+        let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+        let judge_calls = Arc::new(AtomicUsize::new(0));
+        broker.set_semantic_judge(Some(Arc::new(CountingSigmaJudge {
+            calls: Arc::clone(&judge_calls),
+            verdict: BlindJudgeVerdict::Verified,
+        })));
+        let art = store
+            .store_artifact(ActorRole::Worker, "worker-1", "text/plain", "ev", b"seed")
+            .unwrap();
+
+        for (fid, path) in [
+            ("f-pos-1", "/api/leak-one"),
+            ("f-pos-2", "/api/leak-two"),
+            ("f-pos-3", "/api/leak-three"),
+            ("f-pos-fail", "/api/fail"),
+        ] {
+            store
+                .propose_finding(
+                    ActorRole::Worker,
+                    "worker-1",
+                    mk_finding(fid, path, FindingClass::SensitiveDataExposure, &art.hash),
+                )
+                .unwrap();
+        }
+
+        let r1 = broker
+            .run_verification("v-1", None, "f-pos-1")
+            .await
+            .unwrap();
+        let r2 = broker
+            .run_verification("v-2", None, "f-pos-2")
+            .await
+            .unwrap();
+        let r3 = broker
+            .run_verification("v-3", None, "f-pos-3")
+            .await
+            .unwrap();
+        let r_fail = broker
+            .run_verification("v-4", None, "f-pos-fail")
+            .await
+            .unwrap();
+
+        assert_eq!(r1.outcome, VerificationOutcome::Verified);
+        assert_eq!(r2.outcome, VerificationOutcome::Verified);
+        assert_eq!(r3.outcome, VerificationOutcome::Verified);
+        assert!(r2.summary.contains("verified_representative:f-pos-1"));
+        assert!(r3.summary.contains("verified_representative:f-pos-1"));
+        assert_eq!(
+            judge_calls.load(Ordering::SeqCst),
+            1,
+            "Positive Verified representative must throttle siblings 2 & 3 to 0 extra BlindJudge calls!"
+        );
+        assert_eq!(
+            r_fail.outcome,
+            VerificationOutcome::Falsified,
+            "Failed Tier-1 physical replay must NEVER inherit positive representative Verified outcome!"
+        );
+    }
+
+    // Part B: Asymmetric Negative (`Falsified`) Anti-Reuse + 3rd+ `Tier1ReplayedPendingReview`!
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CaseStore::new(temp.path().join("case-sigma-neg"));
+        store
+            .open_case(
+                "case-sigma-neg",
+                "Sigma asymmetric negative anti-reuse",
+                vec![TargetSpec::WebOrigin {
+                    origin: origin.clone(),
+                    notes: None,
+                }],
+                BoundaryPolicy::authorized_assessment_default(),
+            )
+            .unwrap();
+        let (tx, _) = broadcast::channel(64);
+        let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+        let judge_calls = Arc::new(AtomicUsize::new(0));
+        broker.set_semantic_judge(Some(Arc::new(CountingSigmaJudge {
+            calls: Arc::clone(&judge_calls),
+            verdict: BlindJudgeVerdict::Falsified,
+        })));
+        let art = store
+            .store_artifact(ActorRole::Worker, "worker-1", "text/plain", "ev", b"seed")
+            .unwrap();
+
+        for (fid, path) in [
+            ("f-neg-1", "/api/route-alpha"),
+            ("f-neg-2", "/api/route-beta"),
+            ("f-neg-3", "/api/route-gamma"),
+        ] {
+            store
+                .propose_finding(
+                    ActorRole::Worker,
+                    "worker-1",
+                    mk_finding(fid, path, FindingClass::WebApi, &art.hash),
+                )
+                .unwrap();
+        }
+
+        let rn1 = broker
+            .run_verification("v-1", None, "f-neg-1")
+            .await
+            .unwrap();
+        assert_eq!(rn1.outcome, VerificationOutcome::Falsified);
+        assert_eq!(judge_calls.load(Ordering::SeqCst), 1);
+
+        // `f-neg-2` is on a DIFFERENT endpoint `/api/route-beta`: MUST NOT reuse `f-neg-1`'s Falsified!
+        let rn2 = broker
+            .run_verification("v-2", None, "f-neg-2")
+            .await
+            .unwrap();
+        assert_eq!(rn2.outcome, VerificationOutcome::Falsified);
+        assert_eq!(
+            judge_calls.load(Ordering::SeqCst),
+            2,
+            "2nd distinct endpoint must NOT reuse cross-endpoint Falsified; gets its own 2nd BlindJudge call"
+        );
+
+        // `f-neg-3` is the 3rd distinct endpoint `/api/route-gamma` after the 2-call BlindJudge cap:
+        // Tier-1 physical replay passed, cross-endpoint Falsified reuse is forbidden, and BlindJudge
+        // cap (2) is reached -> records `Tier1ReplayedPendingReview` without blocking `E8`!
+        let rn3 = broker
+            .run_verification("v-3", None, "f-neg-3")
+            .await
+            .unwrap();
+        assert_eq!(rn3.outcome, VerificationOutcome::Tier1ReplayedPendingReview);
+        assert_eq!(
+            judge_calls.load(Ordering::SeqCst),
+            2,
+            "3rd+ candidate sharing sigma_phys must burn 0 extra BlindJudge calls!"
+        );
+        let st = store.read_arc().unwrap();
+        let f3 = &st.findings["f-neg-3"];
+        assert_eq!(f3.status, FindingStatus::Candidate);
+        assert_eq!(
+            f3.needs_verification_for_current_spec(),
+            None,
+            "Tier1ReplayedPendingReview must be settled for current spec so E3/E8 never spin or block!"
+        );
+    }
+
+    srv.abort();
+}

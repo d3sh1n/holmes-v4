@@ -1,7 +1,8 @@
 """Panels ⑩–⑬: finding, verification / curation / signoff, guard rails, cross-case memory."""
 import sys
+from pathlib import Path
 
-sys.path.insert(0, "/tmp/holmes-stateflow")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flowlib import Flow  # noqa: E402,F401
 
 X0, PW = 20, 1360
@@ -51,9 +52,9 @@ def p_finding(fl, y):
     fl.edge(i_un.id, i_no.id, frm="b", to="b", ft=0.5, tt=0.5, cls="block", via=[(280, T + 322), (431, T + 322)])
     fl.edge(i_un.id, i_rep.id, label="", cls="op")
     fl.note(690, T + 104, [
-        "提案时的去重（重复项不新建）：追加为主发现的 Unverified 实例 · 只合并缺失的工件 · 对已签署的主发现生成 appends_to 候选",
+        "提案去重（或显式 append_to_finding_id）：追加为主发现的 Unverified 实例 · 合并缺失工件 · 对已签署主发现生成 appends_to 候选",
         "另有一遍 0 token 预合并：同根因 / 同端点的重复并入 Candidate 或 Verified 主发现，重复项 → Rejected",
-        "Negative-Result Gate：负面结论只能走 record_dead_end，不能提 find",
+        "Negative-Result Gate：负面结论只能走 record_dead_end，不能提 finding",
     ], color="#94a3b8", fs=9.8)
     fl.note(690, T + 162, [
         "FindingInstanceAppended 追加 · FindingInstanceVerified 改实例状态",
@@ -63,9 +64,9 @@ def p_finding(fl, y):
         "detach 把实例拆成新发现（Verified 或 Candidate）；Rejected 的发现不能再追加实例",
     ], color="#94a3b8", fs=9.8)
     fl.note(690, T + 238, [
-        "Signed 对 Agent 冻结（不能策展 / 追加实例 / 实例验证 / 升严重度 / 拆分）；但发现级验证回执仍会追加",
-        "Operator 仍可策展、追加已验证实例、合并、驳回；Signed 不能再签一次",
-        "签署时自动向 Mind Palace 发布脱敏卡片 ⑬；报告默认含 Candidate / Verified / Signed",
+        "Signed 与 Rejected 完全冻结发现级及实例级验证（#3，拒绝追加新验证回执与升严重度）",
+        "Operator 仍可对 Signed 策展、追加已验证实例、合并、驳回；Signed 不能再签一次",
+        "签署时自动向 Mind Palace 发布脱敏卡片 ⑬；报告支持 verified_only=true 仅导出 Verified / Signed（#15）",
     ], color="#94a3b8", fs=9.8)
     fl.note(690, T + 378, [
         "Curator / Lead / Operator 的 archive_reason 只能归档 Candidate；Verified 的归档、以及并进 Candidate 主发现，都要 Operator",
@@ -82,9 +83,9 @@ def p_verify(fl, y):
     if not want("11"):
         return y
     T = y + 96
-    h = 476
+    h = 492
     fl.panel(X0, y, PW, h, "⑪", "验证管线、自动策展、签署", "事件：FindingVerified / FindingCurated / FindingSigned（落点见 ⑩）", "truth")
-    trig = fl.node("v_trig", 56, T + 50, 180, 64, "E3 触发", ["Candidate 且当前", "规约还没有回执"], fs=12)
+    trig = fl.node("v_trig", 56, T + 50, 180, 64, "E3 触发", ["Candidate · 无终局回执", "瞬时 Inconclusive<2 重试"], fs=12, sub_fs=9.0)
     t1 = fl.node("v_t1", 300, T + 20, 180, 124, "Tier 1", ["确定性重放"], kind="decision")
     o_ok = fl.node("v_ok", 560, T - 3, 170, 50, "Verified", fs=11.5)
     o_no = fl.node("v_no", 560, T + 57, 170, 50, "Falsified", fs=11.5)
@@ -105,17 +106,16 @@ def p_verify(fl, y):
     fl.edge(rcpt.id, trig.id, frm="t", to="t", ft=0.5, tt=0.5, cls="op", via=[(1200, T - 16), (146, T - 16)],
             label="NeedsRepair → E4 微策展改写规约（每条发现 ≤ 2 次）→ 新哈希 → 重进 E3", lpos=(673, T - 22))
     fl.note(56, T + 194, [
-        "Tier 2 的钳制：Tier 1 未过时，盲评最多把结果救到 NeedsRepair，永远不能直接 Verified；盲评自己出错 → Inconclusive",
-        "Falsified / Inconclusive 的回执也带当前规约哈希 → 同一规约不会再自动重验：等策展改规约，或操作员手动触发",
+        "Tier 2 钳制与 σ_phys 盲评上限：Tier 1 未过时盲评最多救到 NeedsRepair；每案例非对称 2 次 BlindJudge 预算耗尽时记 Tier1ReplayedPendingReview",
+        "瞬时 Inconclusive（传输/超时且当前规约哈希 < 2 次）由 E3 自动重试一次（#4）；Falsified 或 ≥ 2 次 Inconclusive 停等改规约或手动触发",
         "Verifier 的重放也过 Risk Gate #1：仅幂等读免交互审批；写回放没人批 → Inconclusive；禁令先于一切",
-        "案例 Paused 时重放和记录都照常；Stopped 时直连出网的正向重放包仍会发出，但账本拒收执行记录与回执，验证在第一笔写入处中止",
-        "  走案例代理的流量在代理入口另有 Active 检查，没有 Verifier 例外",
+        "案例 Paused 时重放照常；Stopped 阻断全部直连/代理出网与发现级、实例级验证（#2）；Signed / Rejected 冻结一切验证（#3）",
     ], color="#94a3b8", fs=9.8, title="验证之后", bar="#34d399")
     fl.note(56, T + 282, [
         "自动策展 CuratorMode：UrgentMicro = E4 紧急（NeedsRepair / 候选洪泛 / 同源冲突）· DrainAuto = E6 全部空闲（每任务 ≤ 6 轮）· Manual = 手动 POST …/curate",
-        "策展能做：改字段 · 换规约（Verified 会退回 Candidate）· 合并重复 · 归档；不能动 Signed（Operator 除外）、不能归档 Verified、不能把 Verified 并进 Candidate",
-        "Operator 接口：verify（发现级：不查案例状态，也不查 Signed / Rejected；回执记为 Verifier 身份）· 实例 verify（查 Signed 与案例状态）",
-        "sign（仅 Verified → Signed）· confirm-append（候选须先 Verified）· detach",
+        "策展能做：改字段 · 换规约（Verified 会退回 Candidate）· 合并重复 · 归档；不能动 Signed / Rejected（#3）、不能归档 Verified",
+        "Operator 接口：发现/实例 verify（均校验案例非 Stopped 且发现非 Signed / Rejected）· sign（仅 Verified → Signed）· confirm-append · detach",
+        "报告导出（GET /cases/{id}/report 与 /programs/{id}/report）：verified_only=true 严格过滤为 Verified / Signed，零 Candidate 泄漏（#15）",
     ], color="#94a3b8", fs=9.8, title="策展与操作员", bar="#fbbf24")
     return y + h + 20
 

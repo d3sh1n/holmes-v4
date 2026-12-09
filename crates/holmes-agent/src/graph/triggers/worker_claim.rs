@@ -57,18 +57,21 @@ fn contains_session_mutating_path(raw: &str) -> bool {
     false
 }
 
-/// True when `intent.target` explicitly points at a session-invalidating / credential-mutating
-/// endpoint (`/logout`, `/signout`, `/password`, `/reset-password`, `/token/revoke`, `/revoke`,
-/// `/mfa`, `/deactivate`) requiring an exclusive origin `SessionMutationLease` (`v4.1.1`).
+/// True when `intent.mutates_shared_session` is declared OR `intent.target` explicitly points at a
+/// session-invalidating / credential-mutating endpoint (`/logout`, `/signout`, `/password`,
+/// `/reset-password`, `/token/revoke`, `/revoke`, `/mfa`, `/deactivate`) requiring an exclusive
+/// origin `SessionMutationLease` (`v4.2`).
 ///
-/// Note: Intentionally inspects `intent.target` (not free-form prose `title` / `description`) so
-/// broad origin-scoped recon or reset-token analysis intents mentioning `/logout` or `reset-password`
-/// in prose checklists do not inadvertently hold a whole-origin mutex.
+/// Note: Intentionally inspects `intent.mutates_shared_session` and `intent.target` (not free-form
+/// prose `title` / `description`) so broad origin-scoped recon or reset-token analysis intents
+/// mentioning `/logout` or `reset-password` in prose checklists do not inadvertently hold a
+/// whole-origin mutex.
 pub fn is_session_mutating_intent(intent: &Intent) -> bool {
-    intent
-        .target
-        .as_deref()
-        .is_some_and(contains_session_mutating_path)
+    intent.mutates_shared_session
+        || intent
+            .target
+            .as_deref()
+            .is_some_and(contains_session_mutating_path)
 }
 
 /// Resolve canonical web origin(s) touched by `intent` for `SessionMutationLease` mutual exclusion.
@@ -224,3 +227,4 @@ pub fn evaluate_e2_worker_intent_claim(
 }
 
 pub use evaluate_e2_worker_intent_claim as evaluate_e2_worker_claims;
+pub use evaluate_e2_worker_intent_claim as evaluate_e2_swarm_claims;

@@ -273,6 +273,32 @@ pub trait SemanticTruthJudge: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BlindJudgeDecision>> + Send + 'a>>;
 }
 
+/// Physical verification signature $\sigma_{\text{phys}}$ (`v4.2` Stage 4) bounding redundant
+/// `BlindJudge` LLM calls across N sibling endpoints returning the same structural response shape.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PhysicalVerifySig {
+    pub origin: String,
+    pub class: holmes_kernel::FindingClass,
+    pub status: u16,
+    pub skeleton_hash: String,
+    pub oracle_sig: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SigmaJudgeEntry {
+    pub finding_id: String,
+    pub path_template: String,
+    pub verdict: BlindJudgeVerdict,
+    pub judge_model: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SigmaJudgeState {
+    pub distinct_judged_findings: BTreeSet<String>,
+    pub entries: Vec<SigmaJudgeEntry>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ExactWireDedupCache {
     origin_mutation_epoch: HashMap<String, u64>,
@@ -288,6 +314,8 @@ pub struct RuntimeBroker {
     revision_tx: tokio::sync::watch::Sender<u64>,
     _revision_sub: Arc<holmes_kernel::RevisionSubscription>,
     verify_singleflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    blind_judge_sigma_ledger:
+        Arc<Mutex<HashMap<PhysicalVerifySig, Arc<tokio::sync::Mutex<SigmaJudgeState>>>>>,
     http_client: reqwest::Client,
     host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
     slot_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -384,6 +412,7 @@ impl RuntimeBroker {
             revision_tx,
             _revision_sub: revision_sub,
             verify_singleflight: Arc::new(Mutex::new(HashMap::new())),
+            blind_judge_sigma_ledger: Arc::new(Mutex::new(HashMap::new())),
             http_client,
             host_last_req: Arc::new(Mutex::new(HashMap::new())),
             slot_locks: Arc::new(Mutex::new(HashMap::new())),

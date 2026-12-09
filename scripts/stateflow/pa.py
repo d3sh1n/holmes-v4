@@ -1,7 +1,8 @@
 """Panels ⓪–④: overview, case, mission, scope, cognition."""
 import sys
+from pathlib import Path
 
-sys.path.insert(0, "/tmp/holmes-stateflow")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flowlib import Flow  # noqa: E402,F401
 
 X0, PW = 20, 1360
@@ -30,7 +31,7 @@ def p_overview(fl, y):
         ("① 建案", "CaseOpened → Active", "case"),
         ("② 任务运行", "MissionStarted", "case"),
         ("③④ 范围与认知", "资产·假设·缺口·原语", "cog"),
-        ("⑤ 意图队列", "Open · Claimed · Parked", "intent"),
+        ("⑤ 意图队列", "8 态 · 含 HoldDeferred", "intent"),
         ("⑥ 尝试循环", "领取 → 调用工具 → 结算", "intent"),
         ("⑦ Risk Gate #1", "Auto / Approve / Deny", "gate"),
     ]
@@ -39,7 +40,7 @@ def p_overview(fl, y):
         ("⑨ 结算裁定", "5 种裁定 → 意图落点", "intent"),
         ("⑩ 发现 Candidate", "Finding / 实例", "truth"),
         ("⑪ 验证 → 签署", "验证 · 策展 · 签署", "truth"),
-        ("报告", "默认含未驳回的全部发现", "ext"),
+        ("报告", "支持 verified_only 过滤", "ext"),
         ("⑫ ⑬ 护栏与记忆", "StallGuard · Mind Palace", "scope"),
     ]
     n1 = [fl.node(f"ov{i + 1}", xs[i], by, cw, ch, name, [sub], layer=layer) for i, (name, sub, layer) in enumerate(row1)]
@@ -89,7 +90,7 @@ def p_case(fl, y):
             label="CaseResumed（要求当前为 Paused；仅 Operator）", lpos=(422, T - 28))
     fl.edge(pau.id, sto.id, label="CaseStopped", cls="op", lpos=(508, T + 100), lanchor="start")
     fl.edge(act.id, sto.id, frm="b", to="l", ft=0.75, tt=0.5, cls="op", via=[(304, T + 154)],
-            label="CaseStopped（Operator 或 Lead）", lpos=(424, T + 172), lanchor="end")
+            label="CaseStopped（实时仅 Operator）", lpos=(424, T + 172), lanchor="end")
     fl.edge(sto.id, act.id, frm="b", to="b", ft=0.5, tt=0.2, cls="op", via=[(515, T + 224), (210, T + 224)],
             label="CaseReopened（要求当前为 Stopped；仅 Operator）", lpos=(362, T + 240))
     fl.cluster(680, T - 8, 660, 284, "派生执行阶段 CaseExecutionPhase（只读：每次投影时自上而下取第一条命中）", "#a78bfa", "6,4")
@@ -110,21 +111,18 @@ def p_case(fl, y):
     ], color="#aebdd0", fs=9.8)
     fl.edge(sto.id, (676, T + 154), frm="r", to="l", cls="kernel", label="投影", lpos=(638, T + 148))
     fl.note(56, T + 284, [
-        "• CaseOpened 只能是第一条事件",
-        "• Stopped 之后只放行 Operator 的管理类事件与 ProgramLinked",
-        "• CasePaused 不要求当前为 Active：对已 Paused 的案例再暂停，状态不变但仍追加一条事件",
-        "• Paused 可直接 CaseStopped；CaseResumed 要求 Paused",
-        "• CaseReopened 要求 Stopped 且仅 Operator",
-        "• CaseStopped 允许 Lead，但只有服务端以 Operator 身份写入",
+        "• CaseOpened 只能是第一条事件；Stopped 之后只放行 Operator 管理类事件与 ProgramLinked",
+        "• CasePaused 实时要求当前为 Active（#14）；control pause 对已 Paused 案例直接幂等返回",
+        "• Paused 可直接 CaseStopped；CaseResumed 要求 Paused；CaseReopened 要求 Stopped",
+        "• CaseStopped 实时写入仅允许 Operator（#13；冷重放兼容历史记录）",
     ], color="#94a3b8", fs=10, title="内核折叠里的守卫", bar="#22d3ee")
     fl.note(690, T + 284, [
-        "• pause：只中断代理连接并追加事件；任务句柄继续跑——Worker 睡眠保租约，Lead 让出",
-        "• pause 期间非 Verifier 的执行被拒；Verifier 回放不受案例状态限制",
-        "• control stop：先取消全部待审批（失败即拒）、关浏览器 / 代理 / 容器，再追加事件；追加被拒时返回 409，但资源已经拆掉",
-        "  它不停任务句柄：反应器还在，只是触发边与 Worker 都因案例非 Active 而不推进，直到 mission/stop 或下一次 start",
-        "• mission/stop：只停任务句柄并拆资源，不写 CaseStopped，案例仍是 Active",
-        "• start mission：对 Paused / Stopped 案例自动追加 CaseResumed / CaseReopened（失败被忽略）",
-    ], color="#94a3b8", fs=10, title="服务端控制面（routes.rs control_case / start_mission）", bar="#fbbf24")
+        "• pause：中断代理连接并追加 CasePaused（已 Paused 幂等返回）；Worker 睡眠保租约，Lead 让出",
+        "• Stopped 阻断全部运行时出网与发现级 / 实例级 Verifier 回放（#2，记 CaseNotRunnable）",
+        "• control stop（#9）：① 先停 MissionHandle → ② 落盘 CaseStopped → ③ 再拆审批/浏览器/代理/容器",
+        "• mission/stop：只停任务句柄并拆资源，案例仍为 Active",
+        "• start mission（#10）：对 Paused / Stopped 自动追加 CaseResumed / CaseReopened（失败返回 409）",
+    ], color="#94a3b8", fs=10, title="服务端控制面（control_case / start_mission）", bar="#fbbf24")
     return y + h + 20
 
 
@@ -194,8 +192,8 @@ def p_scope(fl, y):
     if not want("3"):
         return y
     T = y + 96
-    h = 448
-    fl.panel(X0, y, PW, h, "③", "范围、资产、禁令、情报污染", "事件：AssetDiscovered / AssetDecisionRecorded / TargetsUpdated / PolicyUpdated / IntelTaintPropagated", "scope")
+    h = 608
+    fl.panel(X0, y, PW, h, "③", "范围、资产、禁令、聊天暂挂与 System-1", "事件：AssetDiscovered / AssetDecisionRecorded / TargetsUpdated / PolicyUpdated / PendingChatHold* / IntelTaintPropagated", "scope")
     fl.cluster(40, T - 12, 540, 350, "资产 DiscoveredAsset（Pending / Promoted / Rejected）", "#a78bfa", "4,4")
     st = fl.node("a_init", 56, T + 126, 28, 28, "", kind="start", layer="scope")
     dec = fl.node("a_dec", 112, T + 102, 120, 76, "自动判定", kind="decision", layer="scope", fs=11.5)
@@ -246,6 +244,25 @@ def p_scope(fl, y):
         "• 白名单：搜索引用过的 URL 才允许 web_fetch；",
         "  重定向派生的 URL 不能再授予下一跳",
     ], color="#94a3b8", fs=9.8)
+    fl.cluster(40, T + 352, 740, 146, "聊天暂挂 PendingChatHold 与拒绝分类 DenialKind（v4.2）", "#fb7185", "4,4")
+    pch_on = fl.node("pch_on", 58, T + 378, 196, 50, "PendingChatHold", ["PendingChatHoldUpserted"], layer="gate", fs=11, sub_fs=8.8)
+    pch_ban = fl.node("pch_ban", 326, T + 378, 206, 50, "永久禁令 DenyRule", ["PendingChatHoldConfirmed"], layer="gate", fs=11, sub_fs=8.8)
+    pch_rel = fl.node("pch_rel", 558, T + 378, 204, 50, "释放 → 重开 Open", ["PendingChatHoldReleased"], layer="intent", fs=11, sub_fs=8.8)
+    fl.edge(pch_on.id, pch_ban.id, label="确认", cls="op", lpos=(290, T + 397))
+    fl.edge(pch_on.id, pch_rel.id, frm="b", to="b", ft=0.5, tt=0.5, cls="runtime", via=[(156, T + 444), (660, T + 444)],
+            label="REST release / Lead release_hold / C2 单路径只读自动释放", lpos=(408, T + 460))
+    fl.note(58, T + 470, [
+        "DenialKind（5 值）：HardDenyRule · PendingChatHold · OutOfScope · RiskGateDenied · CaseNotRunnable",
+    ], color="#94a3b8", fs=9.5)
+    fl.cluster(800, T + 352, 540, 146, "System-1 校准引擎（每案例 16+8=24 次预算）", "#22d3ee", "4,4")
+    fl.note(818, T + 376, [
+        "CalibrationTier：LogitPosterior（top_logprobs 后验 p≥0.95）",
+        "  · PermutationConsensus（正反置换双盲全票一致，高风险门禁）",
+        "System1HealthState：Healthy · Degraded（超时或回退超阈值，",
+        "  停用低优分诊并保留高风险门禁）· Unsupported",
+        "实时暴露于 GET /cases/{id} 与 /trace 的 system1_status；",
+        "REST：POST /cases/{id}/holds/{hold_id}/confirm | release",
+    ], color="#94a3b8", fs=9.5, lh_mult=1.35)
     return y + h + 20
 
 

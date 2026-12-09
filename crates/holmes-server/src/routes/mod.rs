@@ -46,8 +46,8 @@ use self::missions::{
     control_case, post_chat, post_hint, start_mission, stop_mission, upsert_case_goal,
 };
 use self::policy_bans::{
-    add_case_ban, decide_discovered_asset, lift_case_ban, patch_policy, post_targets,
-    resolve_approval,
+    add_case_ban, confirm_case_hold, decide_discovered_asset, lift_case_ban, patch_policy,
+    post_targets, release_case_hold, resolve_approval,
 };
 use self::programs::{
     create_program, decide_program_asset, delete_program, get_overview, get_program, list_programs,
@@ -114,6 +114,14 @@ pub fn router(state: AppState) -> Router {
         .route("/cases/{id}/policy", patch(patch_policy).put(patch_policy))
         .route("/cases/{id}/bans", post(add_case_ban))
         .route("/cases/{id}/bans/{rule_id}", delete(lift_case_ban))
+        .route(
+            "/cases/{id}/holds/{hold_id}/confirm",
+            post(confirm_case_hold),
+        )
+        .route(
+            "/cases/{id}/holds/{hold_id}/release",
+            post(release_case_hold),
+        )
         .route("/cases/{id}/targets", post(post_targets))
         .route("/cases/{id}/goals", post(upsert_case_goal))
         .route(

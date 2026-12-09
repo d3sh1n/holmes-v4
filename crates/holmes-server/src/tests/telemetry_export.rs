@@ -1871,6 +1871,7 @@ async fn wave5_v41_telemetry_summary_5d_penetration_wire_dedup_funnel_and_goals(
                 suggested_profile: SurfaceProfile::HttpCore,
                 resolved: true,
                 recorded_at_revision: 0,
+                ..AnomalyLead::default()
             },
         )
         .unwrap();
@@ -1891,6 +1892,7 @@ async fn wave5_v41_telemetry_summary_5d_penetration_wire_dedup_funnel_and_goals(
                 suggested_profile: SurfaceProfile::HttpCore,
                 resolved: false,
                 recorded_at_revision: 0,
+                ..AnomalyLead::default()
             },
         )
         .unwrap();

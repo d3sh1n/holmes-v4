@@ -479,6 +479,11 @@ pub enum VerificationOutcome {
     /// preserves `Candidate` / `Unverified` status and routes `repair_hint` to `Curator`/Worker
     /// to rewrite into a self-contained spec (`#88`).
     NeedsRepair,
+    /// Tier-1 deterministic physical replay succeeded on a 3rd+ sibling sharing the same physical
+    /// verification signature $\sigma_{\text{phys}}$ after the 2-call `BlindJudge` cap was reached
+    /// without a positive `Verified` representative (`v4.2` Stage 4); keeps `Candidate` status for
+    /// Curator/Operator review without burning redundant `BlindJudge` tokens or blocking `E8`.
+    Tier1ReplayedPendingReview,
 }
 
 /// Independent verification receipt produced by `ActorRole::Verifier` (or `Operator`).
@@ -503,7 +508,7 @@ pub struct VerificationReceipt {
 
 /// Comprehensive cross-domain security vulnerability taxonomy.
 #[derive(
-    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum FindingClass {

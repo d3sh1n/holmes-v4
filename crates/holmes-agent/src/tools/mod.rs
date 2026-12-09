@@ -146,6 +146,8 @@ pub struct ToolExecutor {
     pub(super) mandatory_axis_nudged_intents: Arc<Mutex<BTreeSet<String>>>,
     /// Tracks `(actor_id, finding_id)` pairs that already received the 1-shot dry-run body preview diagnostic.
     pub(super) dry_run_nudged_findings: Arc<Mutex<BTreeSet<String>>>,
+    /// Tracks `(actor_id, finding_id)` pairs that already received the 1-shot endpoint/root-cause collision reminder.
+    pub(super) finding_collision_nudges: Arc<Mutex<BTreeSet<String>>>,
 }
 
 pub const CANONICAL_RISK_AREAS: &[&str] = &[
@@ -178,6 +180,7 @@ impl ToolExecutor {
             anti_masking_nudged_intents: Arc::new(Mutex::new(BTreeSet::new())),
             mandatory_axis_nudged_intents: Arc::new(Mutex::new(BTreeSet::new())),
             dry_run_nudged_findings: Arc::new(Mutex::new(BTreeSet::new())),
+            finding_collision_nudges: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 

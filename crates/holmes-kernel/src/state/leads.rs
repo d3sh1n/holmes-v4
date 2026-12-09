@@ -23,6 +23,12 @@ impl CaseState {
             if existing.setup_chain.is_empty() && !incoming.setup_chain.is_empty() {
                 existing.setup_chain = incoming.setup_chain;
             }
+            if existing.observed_status.is_none() {
+                existing.observed_status = incoming.observed_status;
+            }
+            if existing.risk_area.is_none() {
+                existing.risk_area = incoming.risk_area;
+            }
             existing.resolved = incoming.resolved;
             if !incoming.summary.trim().is_empty() {
                 existing.summary = incoming.summary;
@@ -46,6 +52,12 @@ impl CaseState {
             }
             if existing.setup_chain.is_empty() && !incoming.setup_chain.is_empty() {
                 existing.setup_chain = incoming.setup_chain;
+            }
+            if existing.observed_status.is_none() {
+                existing.observed_status = incoming.observed_status;
+            }
+            if existing.risk_area.is_none() {
+                existing.risk_area = incoming.risk_area;
             }
             return false;
         }
@@ -242,6 +254,8 @@ impl CaseState {
                     response_skeleton_hash: skel,
                     root_cause_prefix: format!("{surface_key}#idor_bac"),
                     suggested_profile: SurfaceProfile::HttpCore,
+                    observed_status: Some(status),
+                    risk_area: Some("idor_bac".into()),
                     resolved: false,
                     recorded_at_revision: self.revision,
                 });
@@ -271,6 +285,8 @@ impl CaseState {
                     response_skeleton_hash: skel,
                     root_cause_prefix: format!("{surface_key}#idor_bac"),
                     suggested_profile: SurfaceProfile::HttpCore,
+                    observed_status: Some(status),
+                    risk_area: Some("idor_bac".into()),
                     resolved: false,
                     recorded_at_revision: self.revision,
                 });
@@ -319,6 +335,8 @@ impl CaseState {
                     response_skeleton_hash: skel,
                     root_cause_prefix: format!("{surface_key}#auth_5xx"),
                     suggested_profile: SurfaceProfile::HttpCore,
+                    observed_status: Some(status),
+                    risk_area: Some("business_logic".into()),
                     resolved: false,
                     recorded_at_revision: self.revision,
                 });
@@ -362,6 +380,8 @@ impl CaseState {
                     response_skeleton_hash: auth_skel,
                     root_cause_prefix: format!("{surface_key}#auth_5xx"),
                     suggested_profile: SurfaceProfile::HttpCore,
+                    observed_status: auth_5xx_obs.status.or(Some(500)),
+                    risk_area: Some("business_logic".into()),
                     resolved: false,
                     recorded_at_revision: self.revision,
                 });

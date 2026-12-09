@@ -105,6 +105,13 @@ fn extract_concrete_target_from_surface_key(
 
 fn infer_lead_risk_area(lead: &holmes_kernel::AnomalyLead) -> &'static str {
     use holmes_kernel::AnomalyLeadKind;
+    if let Some(ra) = lead
+        .risk_area
+        .as_deref()
+        .and_then(holmes_kernel::normalize_risk_area)
+    {
+        return ra;
+    }
     let rcp = lead.root_cause_prefix.to_ascii_lowercase();
     for canonical in [
         "idor_bac",
@@ -128,14 +135,7 @@ fn infer_lead_risk_area(lead: &holmes_kernel::AnomalyLead) -> &'static str {
     match lead.kind {
         AnomalyLeadKind::CrossRoleBusinessLeak => "idor_bac",
         AnomalyLeadKind::CapabilityUnlock => "authn_session",
-        AnomalyLeadKind::CrossModuleDataflow => {
-            let s = lead.summary.to_ascii_lowercase();
-            if s.contains("xss") || s.contains("render") {
-                "xss"
-            } else {
-                "ssrf"
-            }
-        }
+        AnomalyLeadKind::CrossModuleDataflow => "ssrf",
         AnomalyLeadKind::Auth5xxVsAnon4xx => "business_logic",
         AnomalyLeadKind::StateTransitionAnomaly | AnomalyLeadKind::HypothesisDriven => {
             "business_logic"
@@ -366,9 +366,11 @@ pub fn plan_post_worker_anomaly_triage(
 
         // Valve 3 (`5xx` `origin_degraded` / `module_degraded` coalescing) + Valve 2 (Mechanism dedup).
         let (origin_opt, module_prefix) = extract_lead_origin_and_module(&lead.surface_key);
-        let is_5xx_lead = lead.kind == holmes_kernel::AnomalyLeadKind::Auth5xxVsAnon4xx
-            || lead.root_cause_prefix.to_ascii_lowercase().contains("5xx")
-            || lead.summary.contains("HTTP 5");
+        let is_5xx_lead = lead
+            .observed_status
+            .is_some_and(|st| (500..600).contains(&st))
+            || lead.kind == holmes_kernel::AnomalyLeadKind::Auth5xxVsAnon4xx
+            || lead.root_cause_prefix.to_ascii_lowercase().contains("5xx");
         let strike_id = if is_5xx_lead
             && let Some(ref orig) = origin_opt
             && state.is_origin_degraded(orig)

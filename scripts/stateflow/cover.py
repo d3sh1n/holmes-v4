@@ -10,7 +10,9 @@ import sys
 from pathlib import Path
 
 repo, out = Path(sys.argv[1]), Path(sys.argv[2])
-text = html.unescape(re.sub(r"<[^>]+>", " ", out.read_text(encoding="utf-8")))
+raw_html = out.read_text(encoding="utf-8")
+svg_m = re.search(r"<svg\b.*?</svg>", raw_html, flags=re.S)
+text = html.unescape(re.sub(r"<[^>]+>", " ", svg_m.group(0) if svg_m else raw_html))
 
 
 def snake(name):
@@ -72,7 +74,10 @@ m += check("CaseExecutionPhase", variants(K, "CaseExecutionPhase"),
            {"BlockedOnPrerequisites": ["BlockedOn…"], "NeedsOperatorReview": ["NeedsOp…"]})
 m += check("AssetPromotionStatus", variants(K, "AssetPromotionStatus"))
 m += check("ExecutionStatus", variants(K, "ExecutionStatus"))
+m += check("DenialKind", variants(K, "DenialKind"))
 m += check("EndpointSignal", variants(K, "EndpointSignal"))
+m += check("EnvelopeVerdict", variants(K, "EnvelopeVerdict"))
+m += check("CalibrationSource", variants(K, "CalibrationSource"))
 m += check("ApprovalStatus", variants(K, "ApprovalStatus"))
 m += check("ApprovalDecision", variants(K, "ApprovalDecision"))
 m += check("RiskTier", variants(K, "RiskTier"))
@@ -98,7 +103,7 @@ m += check("ExercisedWireAxis", variants(R, "ExercisedWireAxis"))
 print("--- process-level control enums (agent crate) ---")
 for e in ("LoopPhase", "PhaseStopReason", "BeforeTurnFlow", "NoToolCallsDecision", "AfterToolAction", "AfterBatchAction",
           "OperationalGate", "GuardAction", "CompletionGateDecision", "ArchitectMilestone", "GraphCommand", "CuratorMode",
-          "LeadWakeupDecision", "StrategistDecision", "GraphTaskOutcome"):
+          "LeadWakeupDecision", "StrategistDecision", "GraphTaskOutcome", "CalibrationTier", "System1HealthState"):
     m += check(e, variants(A, e))
 m += check("FetchOutcome", variants(R, "FetchOutcome"))
 m += check("Vault profile status", ["active", "expired"])

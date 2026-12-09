@@ -1,7 +1,7 @@
 //! Operator natural-language ban enforcement, external web intel (`#90`), Mind Palace, and Estate Graph.
 
 use super::browser_auth::merge_and_normalize_auth_profiles_value;
-use super::cognition::detect_census_or_retest_churn_intent;
+use super::cognition::{detect_retest_promote_churn_intent, is_census_or_sweep_intent};
 use super::{
     ToolContext, ToolExecutor, clip_utf8_bytes, now_ms, opt_str, opt_str_vec, req_str,
     sanitize_slug_id,
@@ -2104,7 +2104,7 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
             it.title, it.description
         ));
         let permanent_prune_reason = if was_open {
-            detect_census_or_retest_churn_intent(&it.id, &it.title, &it.description)
+            detect_retest_promote_churn_intent(&it.id, &it.title, &it.description)
                 .or_else(|| operator_ban_reason_for_intent(&state, &it))
         } else {
             operator_ban_reason_for_intent(&state, &it)
@@ -2157,6 +2157,15 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
             })
         {
             it.priority = 450;
+            let _ = broker
+                .store()
+                .upsert_intent(ActorRole::Runtime, "queue-hygiene", it);
+        } else if was_open
+            && it.priority > 25
+            && it.priority < 400
+            && is_census_or_sweep_intent(&it.id, &it.title, &it.description)
+        {
+            it.priority = 25;
             let _ = broker
                 .store()
                 .upsert_intent(ActorRole::Runtime, "queue-hygiene", it);

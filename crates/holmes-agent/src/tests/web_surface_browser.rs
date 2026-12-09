@@ -1946,6 +1946,7 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
             "propose_finding",
             json!({
                 "id": "finding-cors-refresh",
+                "append_to_finding_id": "finding-cors-login",
                 "title": "CORS leaks refresh_token on /auth/refresh",
                 "class": "sensitive_data_exposure",
                 "severity_candidate": "high",
@@ -2018,6 +2019,7 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
             "propose_finding",
             json!({
                 "id": "finding-cors-projects",
+                "append_to_finding_id": "finding-cors-login",
                 "title": "CORS reflection on /v1/projects",
                 "class": "web_api",
                 "severity_candidate": "medium",
