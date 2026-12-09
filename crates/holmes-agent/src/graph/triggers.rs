@@ -629,16 +629,18 @@ fn contains_session_mutating_path(raw: &str) -> bool {
     false
 }
 
-/// True when `intent` targets or describes a session-invalidating / credential-mutating endpoint
-/// (`/logout`, `/signout`, `/password`, `/reset-password`, `/token/revoke`, `/revoke`, `/mfa`, `/deactivate`)
-/// requiring an exclusive origin `SessionMutationLease` (`v4.1` Wave 4).
+/// True when `intent.target` explicitly points at a session-invalidating / credential-mutating
+/// endpoint (`/logout`, `/signout`, `/password`, `/reset-password`, `/token/revoke`, `/revoke`,
+/// `/mfa`, `/deactivate`) requiring an exclusive origin `SessionMutationLease` (`v4.1.1`).
+///
+/// Note: Intentionally inspects `intent.target` (not free-form prose `title` / `description`) so
+/// broad origin-scoped recon or reset-token analysis intents mentioning `/logout` or `reset-password`
+/// in prose checklists do not inadvertently hold a whole-origin mutex.
 pub fn is_session_mutating_intent(intent: &Intent) -> bool {
     intent
         .target
         .as_deref()
         .is_some_and(contains_session_mutating_path)
-        || contains_session_mutating_path(&intent.title)
-        || contains_session_mutating_path(&intent.description)
 }
 
 /// Resolve canonical web origin(s) touched by `intent` for `SessionMutationLease` mutual exclusion.
@@ -679,20 +681,11 @@ pub fn max_concurrent_deep_strikes(state: &CaseState) -> usize {
     (state.policy.max_concurrent_workers.clamp(1, 16) as usize).div_ceil(2)
 }
 
-fn is_claimable_under_valves_and_session_lease(
+fn passes_session_mutation_lease(
     state: &CaseState,
     candidate: &Intent,
     active_inflight: &[&Intent],
 ) -> bool {
-    if candidate.kind == IntentKind::DeepStrike {
-        let inflight_strikes = active_inflight
-            .iter()
-            .filter(|i| i.kind == IntentKind::DeepStrike)
-            .count();
-        if inflight_strikes >= max_concurrent_deep_strikes(state) {
-            return false;
-        }
-    }
     if active_inflight.is_empty() {
         return true;
     }
@@ -713,7 +706,8 @@ fn is_claimable_under_valves_and_session_lease(
 }
 
 /// `E2 (WorkerIntentClaim)`: selects best claimable `(Intent, revision)` for an idle worker,
-/// enforcing Valve 4 (`DeepStrike <= ceil(max_workers / 2)`) and `SessionMutationLease`.
+/// enforcing work-conserving Valve 4 (`DeepStrike <= ceil(max_workers / 2)` when non-`DeepStrike`
+/// work is waiting, else up to full `max_workers`) and `SessionMutationLease`.
 pub fn evaluate_e2_worker_intent_claim(
     state: &CaseState,
     worker_id: &str,
@@ -733,10 +727,26 @@ pub fn evaluate_e2_worker_intent_claim(
                 && i.lease_expires_at_ms.is_none_or(|exp| exp > now_ms)
         })
         .collect();
-    let candidates: Vec<&Intent> = state
+    let lease_eligible: Vec<&Intent> = state
         .next_claimable_intents(worker_id, now_ms, 32)
         .into_iter()
-        .filter(|c| is_claimable_under_valves_and_session_lease(state, c, &active_inflight))
+        .filter(|c| passes_session_mutation_lease(state, c, &active_inflight))
+        .collect();
+    let has_non_deep_strike_waiting = lease_eligible
+        .iter()
+        .any(|c| c.kind != IntentKind::DeepStrike);
+    let inflight_strikes = active_inflight
+        .iter()
+        .filter(|i| i.kind == IntentKind::DeepStrike)
+        .count();
+    let strike_cap = if has_non_deep_strike_waiting {
+        max_concurrent_deep_strikes(state)
+    } else {
+        state.policy.max_concurrent_workers.clamp(1, 16) as usize
+    };
+    let candidates: Vec<&Intent> = lease_eligible
+        .into_iter()
+        .filter(|c| c.kind != IntentKind::DeepStrike || inflight_strikes < strike_cap)
         .collect();
     if candidates.is_empty() {
         return None;

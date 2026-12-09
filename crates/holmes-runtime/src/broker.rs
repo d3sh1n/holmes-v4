@@ -7726,6 +7726,43 @@ impl RuntimeBroker {
             ) {
                 return None;
             }
+            // Deduplicate passive login-enumeration churn (`v4.1.1`): if an active `auto_login_2xx`
+            // profile already exists for the same principal `role_hint` on `origin`, or `>= 4`
+            // distinct `auto_login_2xx` principals are already persisted for `origin`, skip minting
+            // throwaway auto-profiles (explicit `save_auth_profile` calls remain unrestricted).
+            let same_origin_auto_count = existing
+                .iter()
+                .filter(|item| {
+                    item.get("source").and_then(|v| v.as_str()) == Some("auto_login_2xx")
+                        && item
+                            .get("allowed_origins")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|o| {
+                                    o.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&origin))
+                                })
+                            })
+                })
+                .count();
+            if same_origin_auto_count >= 4 {
+                return None;
+            }
+            if let Some(ref hint) = role_hint
+                && !hint.is_empty()
+            {
+                let prefix = format!("auto_session_{hint}_");
+                let same_principal_exists = existing.iter().any(|item| {
+                    item.get("source").and_then(|v| v.as_str()) == Some("auto_login_2xx")
+                        && item
+                            .get("role")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|r| r.starts_with(&prefix))
+                });
+                if same_principal_exists {
+                    return None;
+                }
+            }
             let entry_json = serde_json::json!({
                 "id": profile_id,
                 "role": profile_id,
@@ -10175,17 +10212,38 @@ impl RuntimeBroker {
             "application/vnd.holmes.http+json" => {
                 let mut req_hdrs = serde_json::Map::new();
                 if let Some(hmap) = val.pointer("/request/headers").and_then(|v| v.as_object()) {
+                    let vault_lits = self.vault_secret_literals();
                     for (k, v) in hmap {
                         if is_credential_header_name(k) {
                             let mut claims = BTreeSet::new();
+                            let mut crypto_tags: Vec<&'static str> = Vec::new();
                             if let Some(s) = v.as_str() {
                                 extract_jwt_identity_claims(s, &mut claims);
+                                let in_vault = vault_lits
+                                    .iter()
+                                    .any(|lit| lit.len() >= 12 && s.contains(lit.as_str()));
+                                if !in_vault && s.contains("eyJ") {
+                                    crypto_tags.push("in_vault=false");
+                                }
+                                let (is_alg_none, is_empty_hs256) =
+                                    detect_unkeyed_or_empty_secret_jwt(s);
+                                if is_alg_none {
+                                    crypto_tags.push("alg_none_unsigned=true");
+                                }
+                                if is_empty_hs256 {
+                                    crypto_tags.push("empty_secret_hs256_forged=true");
+                                }
                             }
+                            let tag_prefix = if crypto_tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", crypto_tags.join(" "))
+                            };
                             let redacted = if claims.is_empty() {
-                                "[REDACTED_CREDENTIAL]".to_string()
+                                format!("[REDACTED_CREDENTIAL{tag_prefix}]")
                             } else {
                                 format!(
-                                    "[REDACTED_CREDENTIAL claims={}]",
+                                    "[REDACTED_CREDENTIAL{tag_prefix} claims={}]",
                                     claims.into_iter().collect::<Vec<_>>().join(",")
                                 )
                             };
@@ -10541,6 +10599,51 @@ fn decode_b64url_bytes(segment: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn hmac_sha256_empty_key(msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut inner = Sha256::new();
+    inner.update([0x36u8; 64]);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update([0x5cu8; 64]);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn detect_unkeyed_or_empty_secret_jwt(raw: &str) -> (bool, bool) {
+    let mut alg_none = false;
+    let mut empty_hs256 = false;
+    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '=' | '"')) {
+        let parts: Vec<&str> = tok.split('.').collect();
+        if parts.len() == 3
+            && parts[0].starts_with("eyJ")
+            && let Some(hdr_bytes) = decode_b64url_bytes(parts[0])
+            && let Ok(hdr_json) = serde_json::from_slice::<serde_json::Value>(&hdr_bytes)
+        {
+            let alg = hdr_json
+                .get("alg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if alg.eq_ignore_ascii_case("none") || parts[2].is_empty() {
+                alg_none = true;
+            } else if alg.eq_ignore_ascii_case("HS256")
+                && let Some(sig_bytes) = decode_b64url_bytes(parts[2])
+            {
+                let signing_input = format!("{}.{}", parts[0], parts[1]);
+                if sig_bytes.as_slice() == hmac_sha256_empty_key(signing_input.as_bytes()) {
+                    empty_hs256 = true;
+                }
+            }
+        }
+    }
+    (alg_none, empty_hs256)
 }
 
 fn extract_jwt_identity_claims(raw: &str, out: &mut BTreeSet<String>) {

@@ -873,22 +873,17 @@ impl GraphReactor {
     fn run_post_worker_zero_token_triage(
         &self,
         intent_id: &str,
-        intent_kind: holmes_kernel::IntentKind,
+        _intent_kind: holmes_kernel::IntentKind,
     ) {
-        if matches!(
-            intent_kind,
-            holmes_kernel::IntentKind::ModuleMap | holmes_kernel::IntentKind::DeepStrike
-        ) {
-            let _ = self.broker.apply_session_wire_footprint(
-                holmes_kernel::ActorRole::Runtime,
-                "wire-footprint",
-                intent_id,
-            );
-        }
-        if !matches!(
-            intent_kind,
-            holmes_kernel::IntentKind::ModuleMap | holmes_kernel::IntentKind::Explore
-        ) {
+        let _ = self.broker.apply_session_wire_footprint(
+            holmes_kernel::ActorRole::Runtime,
+            "wire-footprint",
+            intent_id,
+        );
+        // Prevent recursive `int-strike-* -> int-strike-*` chains while allowing `ModuleMap`,
+        // `Explore`, `Chain`, and Lead/Strategist-authored `DeepStrike` intents to promote
+        // unresolved `anomaly_leads` and backend `error_oracles` (`v4.1.1`).
+        if intent_id.starts_with("int-strike-") {
             return;
         }
         let footprint = self.broker.extract_session_wire_footprint(intent_id).ok();

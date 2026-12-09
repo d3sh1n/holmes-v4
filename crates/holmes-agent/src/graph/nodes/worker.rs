@@ -505,6 +505,17 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                 )
             };
             messages.push(LlmMessage::User { content });
+        } else if tctx.phase == LoopPhase::Settlement
+            && tctx.empty_retries == 0
+            && tctx.turn_budget >= 2
+            && tctx.turn_index + 1 == tctx.turn_budget
+        {
+            messages.push(LlmMessage::User {
+                content: format!(
+                    "[HOLMES-CTRL:{}] [FINAL SETTLEMENT TURN] This is your LAST settlement turn — call `complete_intent` (plus `propose_finding` / `record_anomaly_lead` if needed) in this response NOW; do NOT spend this turn on read-only lookups alone.",
+                    self.control_nonce
+                ),
+            });
         }
         ToolChoicePolicy::Auto
     }

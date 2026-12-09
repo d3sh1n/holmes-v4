@@ -171,16 +171,16 @@ impl ToolExecutor {
                     explicit_granularity,
                     raw_root_cause_key.as_deref().map(str::trim),
                 ) {
-                    (Some(g), _) => g,
-                    (None, Some(k)) if k.starts_with("origin://") => {
+                    (_, Some(k)) if k.starts_with("origin://") => {
                         holmes_kernel::FindingGranularity::OriginConfig
                     }
-                    (None, Some(k)) if k.starts_with("ns://") => {
+                    (_, Some(k)) if k.starts_with("ns://") => {
                         holmes_kernel::FindingGranularity::NamespacePolicy
                     }
-                    (None, Some(k)) if k.starts_with("asset://") => {
+                    (_, Some(k)) if k.starts_with("asset://") => {
                         holmes_kernel::FindingGranularity::SharedAsset
                     }
+                    (Some(g), _) => g,
                     (None, _)
                         if brace_expansion
                             .as_ref()
@@ -233,7 +233,23 @@ impl ToolExecutor {
                     base_severity_candidate: Some(severity),
                 };
                 if let Some(ref raw_k) = raw_root_cause_key {
-                    let single_orig = holmes_kernel::extract_single_finding_origin(&finding);
+                    let mut single_orig = holmes_kernel::extract_single_finding_origin(&finding);
+                    if single_orig.is_none() {
+                        let key_body = raw_k
+                            .trim()
+                            .strip_prefix("origin://")
+                            .or_else(|| raw_k.trim().strip_prefix("ns://"))
+                            .or_else(|| raw_k.trim().strip_prefix("asset://"))
+                            .and_then(|r| r.split_once('#').map(|(u, _)| u));
+                        if let Some(kb) = key_body
+                            && let Some(norm) = holmes_kernel::normalize_web_origin_url(kb)
+                        {
+                            single_orig = Some(norm.clone());
+                            if holmes_kernel::extract_single_finding_origin(&finding).is_none() {
+                                finding.target = norm;
+                            }
+                        }
+                    }
                     if finding.granularity != holmes_kernel::FindingGranularity::EndpointLogic
                         && single_orig.is_none()
                     {
@@ -1030,6 +1046,31 @@ pub(super) fn extract_finding_surface_signature(
     None
 }
 
+fn is_crypto_token_forgery_finding(f: &Finding) -> bool {
+    let hay = format!("{} {} {}", f.id, f.title, f.summary).to_ascii_lowercase();
+    const FORGERY_MARKERS: &[&str] = &[
+        "empty-secret",
+        "empty secret",
+        "empty hs256",
+        "weak-secret",
+        "weak secret",
+        "alg:none",
+        "alg\":\"none",
+        "token forgery",
+        "forged token",
+        "forged jwt",
+        "signature forgery",
+        "signature bypass",
+        "unsigned jwt",
+        "空密钥",
+        "空字符串",
+        "签名伪造",
+        "伪造令牌",
+        "离线伪造",
+    ];
+    FORGERY_MARKERS.iter().any(|kw| hay.contains(kw))
+}
+
 pub(super) fn matches_surface_consolidation(
     state: &holmes_kernel::CaseState,
     primary: &Finding,
@@ -1039,6 +1080,9 @@ pub(super) fn matches_surface_consolidation(
         || primary.appends_to.is_some()
         || primary.instances.len() >= holmes_kernel::MAX_FINDING_INSTANCES
     {
+        return false;
+    }
+    if is_crypto_token_forgery_finding(primary) != is_crypto_token_forgery_finding(cand) {
         return false;
     }
     let Some((orig_p, meth_p, exact_p, tpl_p)) = extract_finding_surface_signature(primary) else {
@@ -1176,17 +1220,17 @@ pub(super) fn shares_concept_keyword_group(a: &Finding, b: &Finding) -> bool {
         &["redirect", "重定向"],
         &["aes", "key", "硬编码", "密钥", "httpencrypt"],
         &[
-            "jwt",
-            "jws",
-            "hs256",
-            "rs256",
             "alg:none",
             "hmac",
             "empty-secret",
             "empty secret",
             "weak-secret",
+            "weak secret",
+            "token forgery",
+            "forged jwt",
             "空密钥",
             "空字符串",
+            "签名伪造",
         ],
         &["cors", "跨域"],
         &["idor", "越权", "bola", "unauthorized", "未授权"],
@@ -1215,16 +1259,22 @@ pub(super) fn shares_high_specificity_origin_mechanism(a: &Finding, b: &Finding)
     let hay_b = format!("{} {} {}", b.id, b.title, b.summary).to_ascii_lowercase();
     const MECHANISMS: &[&[&str]] = &[
         &[
-            "jwt",
-            "jws",
-            "hs256",
-            "rs256",
             "alg:none",
+            "alg\":\"none",
             "empty-secret",
             "empty secret",
             "weak-secret",
+            "weak secret",
+            "jwt_secret",
+            "forged jwt",
+            "forged token",
+            "token forgery",
+            "signature bypass",
+            "unsigned jwt",
             "空密钥",
             "空字符串",
+            "签名伪造",
+            "伪造令牌",
         ],
         &["cors", "access-control-allow-origin", "跨域"],
         &["sourcemap", "source map", ".js.map", "源码映射"],
@@ -1258,11 +1308,12 @@ pub(super) fn is_forged_or_bypass_primitive(
         return false;
     }
     if lc.contains("forge")
-        || lc.contains("jwt")
-        || lc.contains("jws")
         || lc.contains("bypass")
         || lc.contains("empty-secret")
+        || lc.contains("weak-secret")
         || lc.contains("weaksecret")
+        || lc.contains("unsigned")
+        || lc.contains("alg-none")
     {
         return true;
     }
@@ -1346,6 +1397,9 @@ pub(super) fn matches_origin_wide_mechanism_consolidation(
     }
     // Guard 2: Hard red line — never absorb across distinct vulnerability classes!
     if primary.class != cand.class {
+        return false;
+    }
+    if is_crypto_token_forgery_finding(primary) != is_crypto_token_forgery_finding(cand) {
         return false;
     }
     // Guard 1: Same Web Origin / same-app-family host alias.
@@ -1477,6 +1531,15 @@ pub(super) fn find_equivalent_existing_finding<'a>(
         if ex.status == FindingStatus::Rejected {
             return false;
         }
+        if is_crypto_token_forgery_finding(ex) != is_crypto_token_forgery_finding(cand) {
+            return false;
+        }
+        if ex.root_cause_key.is_some()
+            && cand.root_cause_key.is_some()
+            && ex.root_cause_key != cand.root_cause_key
+        {
+            return false;
+        }
         if let Some(ref ep) = cand_ep
             && extract_specific_finding_endpoint(ex).as_ref() == Some(ep)
             && shares_vuln_concept(ex, cand)
@@ -1487,12 +1550,95 @@ pub(super) fn find_equivalent_existing_finding<'a>(
     })
 }
 
+fn coerce_json_string_map(raw: &Value) -> Option<serde_json::Map<String, Value>> {
+    match raw {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let s = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Null => continue,
+                    other => other.to_string(),
+                };
+                out.insert(k.clone(), Value::String(s));
+            }
+            Some(out)
+        }
+        Value::Array(arr) => {
+            let mut out = serde_json::Map::new();
+            for item in arr {
+                match item {
+                    Value::Array(pair) if pair.len() == 2 => {
+                        if let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) {
+                            out.insert(k.to_string(), Value::String(v.to_string()));
+                        }
+                    }
+                    Value::Object(o) => {
+                        let key = o
+                            .get("name")
+                            .or_else(|| o.get("key"))
+                            .or_else(|| o.get("var"))
+                            .or_else(|| o.get("variable"))
+                            .or_else(|| o.get("header"))
+                            .and_then(Value::as_str);
+                        let val = o
+                            .get("value")
+                            .or_else(|| o.get("pointer"))
+                            .or_else(|| o.get("json_pointer"))
+                            .or_else(|| o.get("path"))
+                            .and_then(Value::as_str);
+                        if let (Some(k), Some(v)) = (key, val) {
+                            out.insert(k.to_string(), Value::String(v.to_string()));
+                        } else if o.len() == 1
+                            && let Some((k, Value::String(v))) = o.iter().next()
+                        {
+                            out.insert(k.clone(), Value::String(v.clone()));
+                        }
+                    }
+                    Value::String(s) => {
+                        if let Some((k, v)) = s.split_once(':') {
+                            out.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                        } else if s.starts_with('/') {
+                            let var = s.trim_start_matches('/').replace('/', "_");
+                            if !var.is_empty() {
+                                out.insert(var, Value::String(s.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn coerce_body_field_to_string(obj: &mut serde_json::Map<String, Value>, field: &str) {
+    if let Some(bval) = obj.get(field)
+        && (bval.is_object() || bval.is_array())
+        && let Ok(s) = serde_json::to_string(bval)
+    {
+        obj.insert(field.into(), Value::String(s));
+    }
+}
+
 pub(super) fn normalize_verification_spec_json(
     broker: &RuntimeBroker,
     cur_state: &CaseState,
     mut v: Value,
     target_raw: &str,
 ) -> std::result::Result<VerificationSpec, String> {
+    if let Some(arr) = v.as_array().cloned() {
+        if arr.len() == 1 && arr[0].is_object() {
+            v = arr.into_iter().next().unwrap_or(Value::Null);
+        } else if !arr.is_empty() && arr.iter().all(Value::is_object) {
+            v = json!({
+                "kind": "http_sequence",
+                "steps": arr,
+            });
+        }
+    }
     let Some(obj) = v.as_object_mut() else {
         return serde_json::from_value(v).map_err(|e| format!("invalid verification spec: {e}"));
     };
@@ -1502,6 +1648,26 @@ pub(super) fn normalize_verification_spec_json(
                 .into(),
         );
     }
+    if let Some(steps_obj) = obj.get("steps").and_then(Value::as_object).cloned() {
+        let converted: Vec<Value> =
+            if steps_obj.contains_key("url") || steps_obj.contains_key("method") {
+                vec![Value::Object(steps_obj)]
+            } else {
+                steps_obj.into_values().filter(Value::is_object).collect()
+            };
+        if !converted.is_empty() {
+            obj.insert("steps".into(), Value::Array(converted));
+        }
+    }
+    for hkey in ["headers", "negative_control_headers"] {
+        if let Some(raw_h) = obj.get(hkey)
+            && let Some(norm_h) = coerce_json_string_map(raw_h)
+        {
+            obj.insert(hkey.into(), Value::Object(norm_h));
+        }
+    }
+    coerce_body_field_to_string(obj, "body");
+    coerce_body_field_to_string(obj, "negative_control_body");
     let has_object_steps = obj
         .get("steps")
         .and_then(Value::as_array)
@@ -1629,6 +1795,14 @@ pub(super) fn normalize_verification_spec_json(
                     let Some(sobj) = step_val.as_object_mut() else {
                         continue;
                     };
+                    for map_key in ["headers", "extract_json_pointers"] {
+                        if let Some(raw_m) = sobj.get(map_key)
+                            && let Some(norm_m) = coerce_json_string_map(raw_m)
+                        {
+                            sobj.insert(map_key.into(), Value::Object(norm_m));
+                        }
+                    }
+                    coerce_body_field_to_string(sobj, "body");
                     let method_up = sobj
                         .get("method")
                         .and_then(Value::as_str)
@@ -2213,18 +2387,10 @@ fn auto_synthesize_verification_from_artifacts(
         (!url_match, !good_status)
     });
     let primary_ex = exchanges.first()?.clone();
-    if primary_ex.resp_status >= 400
-        && matches!(
-            class,
-            FindingClass::BrokenAccessControl | FindingClass::PrivilegeEscalation
-        )
-    {
-        return None;
-    }
-    let needle = extract_distinctive_body_needle(&primary_ex.resp_body, class)?;
 
-    // Multi-step `HttpSequence` synthesis when `setup_chain` has `>= 1` prerequisite step (+ primary = `>= 2` steps).
-    if !setup_chain.is_empty() {
+    // Multi-step `HttpSequence` synthesis (`v4.1.1`: evaluated BEFORE single-step body-needle bailout
+    // so 2..=4 step state-transition sequences whose mutating step returns `"OK"` / `204` still synthesize!).
+    if !setup_chain.is_empty() || exchanges.len() >= 2 {
         let mut seq_exchanges: Vec<CapturedWireHttpArtifact> = Vec::new();
         for sh in setup_chain {
             let resolved_sh = super::resolve_single_artifact_hash(state, sh);
@@ -2234,7 +2400,13 @@ fn auto_synthesize_verification_from_artifacts(
                 seq_exchanges.push(ex);
             }
         }
-        if seq_exchanges
+        if seq_exchanges.is_empty() && exchanges.len() >= 2 {
+            for ex in &exchanges {
+                if seq_exchanges.iter().all(|prev| prev.hash != ex.hash) {
+                    seq_exchanges.push(ex.clone());
+                }
+            }
+        } else if seq_exchanges
             .iter()
             .all(|prev| prev.hash != primary_ex.hash)
         {
@@ -2248,7 +2420,7 @@ fn auto_synthesize_verification_from_artifacts(
             let last_idx = seq_exchanges.len() - 1;
             let last_needle =
                 extract_distinctive_body_needle(&seq_exchanges[last_idx].resp_body, class)
-                    .unwrap_or_else(|| needle.clone());
+                    .or_else(|| extract_distinctive_body_needle(&primary_ex.resp_body, class));
             let resp_snapshots: Vec<(u16, String)> = seq_exchanges
                 .iter()
                 .map(|ex| (ex.resp_status, ex.resp_body.clone()))
@@ -2263,7 +2435,11 @@ fn auto_synthesize_verification_from_artifacts(
                     headers: ex.req_headers,
                     body: ex.req_body,
                     expect_status: Some(ex.resp_status),
-                    expect_body_contains: (idx == last_idx).then(|| last_needle.clone()),
+                    expect_body_contains: if idx == last_idx {
+                        last_needle.clone()
+                    } else {
+                        None
+                    },
                     expect_body_not_contains: None,
                     expect_header_contains: None,
                     extract_json_pointers: BTreeMap::new(),
@@ -2278,6 +2454,16 @@ fn auto_synthesize_verification_from_artifacts(
             }
         }
     }
+
+    if primary_ex.resp_status >= 400
+        && matches!(
+            class,
+            FindingClass::BrokenAccessControl | FindingClass::PrivilegeEscalation
+        )
+    {
+        return None;
+    }
+    let needle = extract_distinctive_body_needle(&primary_ex.resp_body, class)?;
 
     let replay_spec = VerificationSpec::HttpReplay {
         method: primary_ex.method,
@@ -2928,14 +3114,26 @@ pub(super) fn is_deterministic_duplicate_finding_in_state(
     primary: &Finding,
     cand: &Finding,
 ) -> bool {
+    if is_crypto_token_forgery_finding(primary) != is_crypto_token_forgery_finding(cand) {
+        return false;
+    }
     if holmes_kernel::matches_same_root_cause_in_state(Some(state), primary, cand) {
         return true;
+    }
+    if primary.root_cause_key.is_some()
+        && cand.root_cause_key.is_some()
+        && primary.root_cause_key != cand.root_cause_key
+    {
+        return false;
     }
     if matches_surface_consolidation(state, primary, cand) {
         return true;
     }
     if matches_origin_wide_mechanism_consolidation(state, primary, cand, None, None) {
         return true;
+    }
+    if primary.root_cause_key.is_some() != cand.root_cause_key.is_some() {
+        return false;
     }
     let Some(ep_a) = extract_specific_finding_endpoint(primary) else {
         return false;

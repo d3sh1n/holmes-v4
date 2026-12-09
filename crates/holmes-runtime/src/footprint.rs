@@ -479,6 +479,7 @@ pub(crate) fn extract_wire_footprint_from_store(
             all_exchanges.push(ex);
         }
     }
+    all_exchanges.sort_by_key(|ex| ex.obs.observed_at_ms);
 
     let session_indices: Vec<usize> = all_exchanges
         .iter()
@@ -1305,27 +1306,13 @@ fn try_push_validated_candidate(
 
 fn reconstruct_setup_chain(all_exchanges: &[ParsedWireExchange]) -> Vec<String> {
     // Map each distinct minted entity ID / flow handle / token -> earliest `(seq_idx, artifact_hash)`.
+    // Two-pass over chronologically sorted `all_exchanges` handles both out-of-order UUID keys
+    // and sub-millisecond loopback `observed_at_ms` ties (`lock -> apply` within the same 1ms tick).
     let mut producers: HashMap<String, (usize, String)> = HashMap::new();
-    let mut parent_prereqs: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    let mut session_prereq_roots: BTreeSet<usize> = BTreeSet::new();
+    let mut consumed_by_idx: Vec<BTreeSet<String>> = Vec::with_capacity(all_exchanges.len());
 
     for (idx, ex) in all_exchanges.iter().enumerate() {
-        // 1. Check which values consumed by request `idx` were minted by an earlier response `< idx`.
         let consumed = extract_request_consumed_tokens(ex);
-        for tok in &consumed {
-            if let Some(&(prod_idx, _)) = producers.get(tok)
-                && prod_idx < idx
-                && all_exchanges[prod_idx].artifact_hash != ex.artifact_hash
-            {
-                parent_prereqs.entry(idx).or_default().insert(prod_idx);
-                if ex.in_session {
-                    session_prereq_roots.insert(prod_idx);
-                }
-            }
-        }
-
-        // 2. Harvest handles/IDs/tokens freshly minted/returned by response `idx` (`2xx` / `3xx`),
-        //    excluding tokens that request `idx` already supplied as its own input (echoes).
         if ex.obs.status.is_some_and(|s| (200..400).contains(&s))
             && ex.obs.signal != EndpointSignal::Soft404
             && !ex.obs.response_envelope_deny_hint
@@ -1336,6 +1323,28 @@ fn reconstruct_setup_chain(all_exchanges: &[ParsedWireExchange]) -> Vec<String> 
                     producers
                         .entry(minted)
                         .or_insert_with(|| (idx, art_hash.clone()));
+                }
+            }
+        }
+        consumed_by_idx.push(consumed);
+    }
+
+    let mut parent_prereqs: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    let mut session_prereq_roots: BTreeSet<usize> = BTreeSet::new();
+
+    for (idx, ex) in all_exchanges.iter().enumerate() {
+        for tok in &consumed_by_idx[idx] {
+            if let Some(&(prod_idx, _)) = producers.get(tok)
+                && prod_idx != idx
+                && all_exchanges[prod_idx].obs.observed_at_ms <= ex.obs.observed_at_ms
+                && all_exchanges[prod_idx].artifact_hash != ex.artifact_hash
+                && !parent_prereqs
+                    .get(&prod_idx)
+                    .is_some_and(|anc| anc.contains(&idx))
+            {
+                parent_prereqs.entry(idx).or_default().insert(prod_idx);
+                if ex.in_session {
+                    session_prereq_roots.insert(prod_idx);
                 }
             }
         }

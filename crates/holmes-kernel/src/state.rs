@@ -5456,8 +5456,9 @@ impl CaseState {
     // -----------------------------------------------------------------------
 
     /// Advance `credential_epoch` when a newly verified `auth_session` primitive or credential
-    /// profile enters the Case, carrying forward non-`Evaluated` operations as `Unprobed` under
-    /// the new epoch so previously `OuterGated` surfaces become immediately eligible for re-probing.
+    /// profile enters the Case, re-opening previously `OuterGated`/`Unprobed` operations as
+    /// `Unprobed` under the new epoch while preserving `SchemaRejected` / `HandlerReached` /
+    /// `Evaluated` progress and accumulated multi-role `roles_2xx` parity (`v4.1.1`).
     pub fn bump_credential_epoch(&mut self, revision: u64) -> u64 {
         let prev_epoch = self.credential_epoch;
         let next_epoch = prev_epoch.saturating_add(1);
@@ -5467,9 +5468,7 @@ impl CaseState {
         let carry: Vec<OperationPenetrationRecord> = self
             .penetration_ledger
             .values()
-            .filter(|rec| {
-                rec.key.credential_epoch == prev_epoch && rec.depth != PenetrationDepth::Evaluated
-            })
+            .filter(|rec| rec.key.credential_epoch == prev_epoch)
             .cloned()
             .collect();
         for old_rec in carry {
@@ -5477,26 +5476,59 @@ impl CaseState {
             next_key.credential_epoch = next_epoch;
             self.penetration_ledger
                 .entry(next_key.clone())
-                .or_insert_with(|| OperationPenetrationRecord {
-                    required_axes: derive_required_axes(
+                .or_insert_with(|| {
+                    let next_required = derive_required_axes(
                         &next_key.method,
                         &next_key.path_template,
                         &old_rec.param_names,
                         &old_rec.body_keys,
                         auth_roles_count,
-                    ),
-                    key: next_key,
-                    depth: PenetrationDepth::Unprobed,
-                    outer_gate_class_id: None,
-                    param_names: old_rec.param_names,
-                    body_keys: old_rec.body_keys,
-                    req_shape_hashes: BTreeSet::new(),
-                    evaluated_axes: BTreeSet::new(),
-                    roles_probed: BTreeSet::new(),
-                    roles_2xx: BTreeSet::new(),
-                    saw_soft_404: false,
-                    wire_attempts: 0,
-                    last_updated_revision: revision,
+                    );
+                    match old_rec.depth {
+                        PenetrationDepth::Unprobed | PenetrationDepth::OuterGated => {
+                            OperationPenetrationRecord {
+                                required_axes: next_required,
+                                key: next_key,
+                                depth: PenetrationDepth::Unprobed,
+                                outer_gate_class_id: None,
+                                param_names: old_rec.param_names,
+                                body_keys: old_rec.body_keys,
+                                req_shape_hashes: BTreeSet::new(),
+                                evaluated_axes: BTreeSet::new(),
+                                roles_probed: BTreeSet::new(),
+                                roles_2xx: BTreeSet::new(),
+                                saw_soft_404: false,
+                                wire_attempts: 0,
+                                last_updated_revision: revision,
+                            }
+                        }
+                        PenetrationDepth::SchemaRejected
+                        | PenetrationDepth::HandlerReached
+                        | PenetrationDepth::Evaluated => {
+                            let next_depth = if old_rec.depth == PenetrationDepth::Evaluated
+                                && !next_required.is_subset(&old_rec.evaluated_axes)
+                            {
+                                PenetrationDepth::HandlerReached
+                            } else {
+                                old_rec.depth
+                            };
+                            OperationPenetrationRecord {
+                                required_axes: next_required,
+                                key: next_key,
+                                depth: next_depth,
+                                outer_gate_class_id: None,
+                                param_names: old_rec.param_names,
+                                body_keys: old_rec.body_keys,
+                                req_shape_hashes: old_rec.req_shape_hashes,
+                                evaluated_axes: old_rec.evaluated_axes,
+                                roles_probed: old_rec.roles_probed,
+                                roles_2xx: old_rec.roles_2xx,
+                                saw_soft_404: old_rec.saw_soft_404,
+                                wire_attempts: old_rec.wire_attempts,
+                                last_updated_revision: revision,
+                            }
+                        }
+                    }
                 });
         }
         next_epoch

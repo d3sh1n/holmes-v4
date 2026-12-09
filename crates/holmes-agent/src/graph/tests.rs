@@ -3223,3 +3223,273 @@ async fn wave4_milestone_architect_wakeups_and_e8_two_set_honest_blocked_edge_co
             .collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_valve4() {
+    use crate::tools::{ToolContext, ToolExecutor};
+    use holmes_kernel::{
+        CaseStore, FiveDimOperationKey, OperationPenetrationRecord, PenetrationDepth, RequiredAxis,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let case_dir = tmp.path().join("case-v411-regress");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-v411-regress",
+            "Verify v4.1.1 live-combat hardening fixes",
+            vec![TargetSpec::WebOrigin {
+                origin: "http://127.0.0.1:3333".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+
+    // 1. `propose_finding` bare `[steps]` array + array `extract_json_pointers` & `headers` coercion,
+    //    AND `JWT_SECRET=""` forgery NOT absorbed into an existing "open signup mints HS256 JWT" primary!
+    let exec = ToolExecutor::new(broker.clone(), crate::mcp::McpRegistry::new());
+    let ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-test".into(),
+        surface_profile: Some(holmes_kernel::SurfaceProfile::HttpCore),
+        ..ToolContext::default()
+    };
+
+    // Store two wire HTTP artifacts so `propose_finding` provenance guard passes.
+    let art1 = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "POST /auth/signup",
+            serde_json::to_vec(&serde_json::json!({
+                "request": { "method": "POST", "url": "http://127.0.0.1:3333/auth/signup", "headers": {}, "body": "{}" },
+                "response": { "status": 200, "headers": {}, "body": "{\"token\":\"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.sig\",\"user\":{\"id\":\"u1\"}}" }
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    let art2 = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET /v1/users/me",
+            serde_json::to_vec(&serde_json::json!({
+                "request": { "method": "GET", "url": "http://127.0.0.1:3333/v1/users/me", "headers": {}, "body": null },
+                "response": { "status": 200, "headers": {}, "body": "{\"id\":\"victim-org-admin\",\"orgId\":\"org-victim-99\"}" }
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    for (idx, h) in [&art1.hash, &art2.hash].iter().enumerate() {
+        store
+            .record_execution(holmes_kernel::ExecutionRecord {
+                id: format!("exec-v411-{idx}"),
+                actor: ActorRole::Worker,
+                actor_id: "worker-test".into(),
+                tool: "http_request".into(),
+                target: Some("127.0.0.1".into()),
+                args_preview: "http://127.0.0.1:3333".into(),
+                status: holmes_kernel::ExecutionStatus::Succeeded,
+                exit_code: Some(200),
+                artifact_hashes: [(*h).clone()].into(),
+                started_at_ms: 100,
+                finished_at_ms: Some(120),
+                intent_id: None,
+                error: None,
+                endpoint: None,
+                intel_usage: None,
+            })
+            .unwrap();
+    }
+
+    // Primary finding: Origin-wide open signup minting an HS256 JWT without email verification.
+    let out_primary = exec
+        .execute(
+            &ctx,
+            "propose_finding",
+            serde_json::json!({
+                "id": "finding-open-signup-hs256",
+                "title": "Open signup mints immediately usable HS256 JWT without email verification",
+                "class": "authentication_bypass",
+                "severity_candidate": "medium",
+                "granularity": "endpoint_logic",
+                "root_cause_key": "origin://http://127.0.0.1:3333#open-signup-preverified",
+                "target": "http://127.0.0.1:3333/auth/signup",
+                "summary": "POST /auth/signup returns a valid HS256 JWT session immediately.",
+                "impact": "Unverified email accounts obtain active sessions.",
+                "artifact_hashes": [art1.hash],
+                "verification": [
+                    {
+                        "method": "POST",
+                        "url": "http://127.0.0.1:3333/auth/signup",
+                        "body": { "email": "a@b.test" },
+                        "headers": [["Content-Type", "application/json"]],
+                        "expect_status": 200,
+                        "extract_json_pointers": [{"var": "tok", "pointer": "/token"}]
+                    },
+                    {
+                        "method": "GET",
+                        "url": "http://127.0.0.1:3333/v1/users/me",
+                        "headers": [{"name": "Authorization", "value": "Bearer {{tok}}"}],
+                        "expect_status": 200,
+                        "expect_body_contains": "victim-org-admin"
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert!(
+        !out_primary.is_error,
+        "Bare sequence + array pointers/headers + mismatched granularity/root_cause_key must succeed: {}",
+        out_primary.content
+    );
+
+    // Distinct Critical finding: Empty-secret HS256 JWT forgery (`JWT_SECRET=""`) — MUST NOT be absorbed!
+    let out_forgery = exec
+        .execute(
+            &ctx,
+            "propose_finding",
+            serde_json::json!({
+                "id": "finding-jwt-empty-secret-forgery",
+                "title": "Empty HS256 JWT secret allows arbitrary cross-tenant token forgery",
+                "class": "authentication_bypass",
+                "severity_candidate": "critical",
+                "target": "http://127.0.0.1:3333/v1/users/me",
+                "summary": "Backend verifies HS256 JWTs with empty string secret, enabling arbitrary cross-tenant ATO.",
+                "impact": "Full cross-tenant account takeover.",
+                "artifact_hashes": [art2.hash],
+                "verification": {
+                    "method": "GET",
+                    "url": "http://127.0.0.1:3333/v1/users/me",
+                    "expect_status": 200,
+                    "expect_body_contains": "org-victim-99",
+                    "negative_control_url": "http://127.0.0.1:3333/v1/users/me",
+                    "negative_control_must_not_contain": "org-victim-99"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !out_forgery.is_error,
+        "Empty-secret JWT forgery proposal failed: {}",
+        out_forgery.content
+    );
+    let st_after = store.read_arc().unwrap();
+    assert!(
+        st_after
+            .findings
+            .contains_key("finding-jwt-empty-secret-forgery"),
+        "Critical JWT empty-secret forgery must stand as its own primary finding rather than being swallowed into open-signup HS256 finding!"
+    );
+    assert!(
+        st_after.findings["finding-open-signup-hs256"]
+            .instances
+            .is_empty(),
+        "Open-signup finding must have 0 absorbed instances"
+    );
+
+    // 2. `bump_credential_epoch` preserves `HandlerReached` / `Evaluated` + `roles_2xx` while re-opening `OuterGated`.
+    let mut st_ep = CaseState::default();
+    let k_eval = FiveDimOperationKey::new("http://127.0.0.1:3333", "/v1/public", "GET", "*", 0);
+    st_ep.penetration_ledger.insert(
+        k_eval.clone(),
+        OperationPenetrationRecord {
+            key: k_eval,
+            depth: PenetrationDepth::Evaluated,
+            outer_gate_class_id: None,
+            param_names: BTreeSet::new(),
+            body_keys: BTreeSet::new(),
+            req_shape_hashes: BTreeSet::from([42u64]),
+            required_axes: BTreeSet::from([RequiredAxis::ParamErrorOracle]),
+            evaluated_axes: BTreeSet::from([RequiredAxis::ParamErrorOracle]),
+            roles_probed: BTreeSet::from(["user_a".into()]),
+            roles_2xx: BTreeSet::from(["user_a".into()]),
+            saw_soft_404: false,
+            wire_attempts: 2,
+            last_updated_revision: 5,
+        },
+    );
+    let k_gated = FiveDimOperationKey::new("http://127.0.0.1:3333", "/v1/projects", "GET", "*", 0);
+    st_ep.penetration_ledger.insert(
+        k_gated.clone(),
+        OperationPenetrationRecord {
+            key: k_gated,
+            depth: PenetrationDepth::OuterGated,
+            outer_gate_class_id: Some("401:unauth".into()),
+            param_names: BTreeSet::new(),
+            body_keys: BTreeSet::new(),
+            req_shape_hashes: BTreeSet::new(),
+            required_axes: BTreeSet::from([RequiredAxis::ParamErrorOracle]),
+            evaluated_axes: BTreeSet::new(),
+            roles_probed: BTreeSet::from(["none".into()]),
+            roles_2xx: BTreeSet::new(),
+            saw_soft_404: false,
+            wire_attempts: 1,
+            last_updated_revision: 5,
+        },
+    );
+    assert_eq!(st_ep.bump_credential_epoch(10), 1);
+    let eval_e1 = &st_ep.penetration_ledger
+        [&FiveDimOperationKey::new("http://127.0.0.1:3333", "/v1/public", "GET", "*", 1)];
+    assert_eq!(eval_e1.depth, PenetrationDepth::Evaluated);
+    assert!(eval_e1.roles_2xx.contains("user_a"));
+    let gated_e1 = &st_ep.penetration_ledger
+        [&FiveDimOperationKey::new("http://127.0.0.1:3333", "/v1/projects", "GET", "*", 1)];
+    assert_eq!(gated_e1.depth, PenetrationDepth::Unprobed);
+
+    // 3. Work-conserving Valve 4 + prose-safe `SessionMutationLease`:
+    let prose_auth_intent = Intent {
+        id: "int-authn-contract".into(),
+        title: "Reset-password token state machine: mint and forge".into(),
+        description: "Discover signup/login/logout/password-reset endpoints".into(),
+        target: Some("http://127.0.0.1:3333".into()),
+        kind: IntentKind::DeepStrike,
+        priority: 120,
+        status: IntentStatus::Open,
+        ..Intent::default()
+    };
+    assert!(
+        !is_session_mutating_intent(&prose_auth_intent),
+        "Origin-level intent mentioning /logout or reset-password in title/description must not lock whole origin"
+    );
+
+    let mut st_wc = CaseState {
+        revision: 30,
+        ..CaseState::default()
+    };
+    st_wc.policy.max_concurrent_workers = 4;
+    for idx in 1..=2 {
+        st_wc.intents.insert(
+            format!("int-ds-{idx}"),
+            Intent {
+                id: format!("int-ds-{idx}"),
+                title: format!("DeepStrike {idx}"),
+                kind: IntentKind::DeepStrike,
+                target: Some(format!("http://127.0.0.1:3333/v1/r{idx}")),
+                priority: 100,
+                status: IntentStatus::Claimed,
+                claimed_by: Some(format!("worker-{idx}")),
+                lease_expires_at_ms: Some(90_000),
+                ..Intent::default()
+            },
+        );
+    }
+    st_wc
+        .intents
+        .insert("int-authn-contract".into(), prose_auth_intent);
+    assert_eq!(
+        evaluate_e2_worker_intent_claim(&st_wc, "worker-3", None, true, 1_000)
+            .unwrap()
+            .0
+            .id,
+        "int-authn-contract",
+        "When 0 non-DeepStrike intents are waiting, work-conserving Valve 4 must allow worker-3 to claim DeepStrike!"
+    );
+}
