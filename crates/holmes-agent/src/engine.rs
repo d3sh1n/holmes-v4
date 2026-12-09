@@ -34,7 +34,7 @@ pub(crate) use crate::loop_engine::{
 };
 use crate::mcp::McpRegistry;
 pub use crate::prompts::*;
-use crate::provider::LlmProvider;
+use crate::provider::{HolmesSystem1Engine, LlmProvider, System1StatusSnapshot};
 use crate::tools::ExtraToolHandler;
 pub use crate::trace::*;
 
@@ -181,6 +181,7 @@ pub struct MissionHandle {
     cancel_guard: Arc<CancelOnDrop>,
     verifier_model_label: Option<String>,
     usage: Arc<UsageTracker>,
+    system1: Arc<HolmesSystem1Engine>,
     lead_inflight: Arc<AtomicUsize>,
     strategist_inflight: Arc<AtomicUsize>,
     worker_inflight: Arc<AtomicUsize>,
@@ -296,6 +297,9 @@ impl MissionHandle {
     pub fn usage(&self) -> UsageSnapshot {
         self.usage.snapshot()
     }
+    pub fn system1_status(&self) -> System1StatusSnapshot {
+        self.system1.status_snapshot()
+    }
     pub fn is_lead_busy(&self) -> bool {
         self.lead_inflight.load(Ordering::SeqCst) > 0
     }
@@ -344,6 +348,7 @@ impl MissionEngine {
             cancel_guard: Arc::new(CancelOnDrop(launched.cancel_tx)),
             verifier_model_label,
             usage: launched.usage,
+            system1: launched.system1,
             lead_inflight: launched.lead_inflight,
             strategist_inflight: launched.strategist_inflight,
             worker_inflight: launched.worker_inflight,

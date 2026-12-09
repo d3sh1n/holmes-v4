@@ -7,6 +7,7 @@ mod anthropic;
 mod gemini;
 mod openai_compat;
 mod streaming_retry;
+pub mod system1;
 
 pub use anthropic::{AnthropicProvider, AnthropicStreamAccumulator};
 pub use gemini::{GeminiProvider, GeminiStreamAccumulator};
@@ -19,6 +20,12 @@ pub use openai_compat::{
 #[cfg(test)]
 pub(crate) use streaming_retry::{
     format_stream_error_json, parse_tool_args_json_with_reason, should_retry_stream_error,
+};
+pub use system1::{
+    AmbiguousEnvelopeClass, AmbiguousEnvelopeEvaluation, CalibrationTier, ChatHoldEvaluation,
+    ChoiceOption, DecisionProgram, HolmesSystem1Engine, OperatorChatHoldIntent, System1CacheKey,
+    System1Confidence, System1HealthState, System1StatusSnapshot, TrustDomain,
+    WireAnomalyTriageResult, WireDistillInput, compute_wire_skeleton_blake3,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -102,6 +109,12 @@ fn current_llm_project_id() -> Option<String> {
 /// queued background Swarm Worker permits on FIFO provider semaphores in 0ms.
 pub async fn with_vip_llm_priority<F: std::future::Future>(fut: F) -> F::Output {
     VIP_LLM_CALL.scope(true, fut).await
+}
+
+/// Explicitly clear `VIP_LLM_CALL` task-local inheritance so background/System-1 micro-calls
+/// invoked from a foreground Lead turn NEVER steal the 1-permit `VIP_SEMAPHORES` lane (`C3`).
+pub async fn without_vip_llm_priority<F: std::future::Future>(fut: F) -> F::Output {
+    VIP_LLM_CALL.scope(false, fut).await
 }
 
 /// True when the current async task is executing inside [`with_vip_llm_priority`].
@@ -305,6 +318,31 @@ pub struct LlmResponse {
     pub reasoning_exhausted: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct System1RawRequest {
+    pub model: String,
+    pub system: String,
+    pub prompt: String,
+    pub max_tokens: u32,
+    pub timeout_ms: u64,
+    /// Request top-logprobs when supported by the wire protocol (NEVER sends `logit_bias`!).
+    pub want_logprobs: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct System1TokenLogprob {
+    pub token: String,
+    pub top_logprobs: Vec<(String, f64)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct System1RawResponse {
+    pub text: String,
+    /// `Some(positions)` when the gateway returned real token logprobs; `None` on non-logprobs gateways.
+    pub token_logprobs: Option<Vec<System1TokenLogprob>>,
+    pub usage: TokenUsage,
+}
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     fn provider_name(&self) -> &str;
@@ -315,6 +353,23 @@ pub trait LlmProvider: Send + Sync {
     /// so scripted turn indices are never shifted unexpectedly unless opted in.
     fn supports_blind_truth_judge(&self) -> bool {
         false
+    }
+
+    fn supports_system1_decider(&self) -> bool {
+        false
+    }
+
+    /// Regular non-VIP provider concurrency semaphore (acquired with a bounded `150ms` timeout by `HolmesSystem1Engine`).
+    /// Implementations of `complete_system1` MUST NOT re-acquire `self.semaphore` internally so `HolmesSystem1Engine`
+    /// can hold a single acquired permit across Tier-B dual-permutation probes without self-deadlock on `concurrency=1`.
+    fn provider_regular_semaphore(&self) -> Option<Arc<Semaphore>> {
+        None
+    }
+
+    async fn complete_system1(&self, _request: System1RawRequest) -> Result<System1RawResponse> {
+        Err(crate::AgentError::Provider(
+            "System-1 raw completion not supported by this provider".into(),
+        ))
     }
 
     /// Streaming variant: pushes text chunks to `on_delta` as they arrive.

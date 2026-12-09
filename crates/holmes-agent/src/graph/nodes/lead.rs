@@ -25,7 +25,8 @@ use crate::loop_engine::{
 };
 use crate::prompts::{build_lead_system_prompt, render_deferred_directions_sitrep_section};
 use crate::provider::{
-    DeltaCallback, LlmMessage, LlmResponse, ToolCall, ToolChoicePolicy, ToolDefinition,
+    CalibrationTier, DeltaCallback, HolmesSystem1Engine, LlmMessage, LlmResponse,
+    OperatorChatHoldIntent, ToolCall, ToolChoicePolicy, ToolDefinition,
 };
 use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor};
 use crate::trace::{MAX_LEDGER_CHAT_BYTES, TraceRecorder, UsageTracker, clip_chat_for_ledger};
@@ -138,6 +139,381 @@ pub(crate) async fn record_operator_chat_with_bans(
         }
     }
     Ok(msg)
+}
+
+fn percent_decode_ascii_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded != 0 {
+                out.push(decoded);
+            }
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_hold_path_for_match(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_qf = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let without_glob = without_qf.trim_end_matches('*');
+    let decoded = percent_decode_ascii_path(without_glob);
+    let mut collapsed = String::with_capacity(decoded.len() + 1);
+    if !decoded.starts_with('/') {
+        collapsed.push('/');
+    }
+    let mut prev_slash = collapsed.ends_with('/');
+    for ch in decoded.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch.to_ascii_lowercase());
+            prev_slash = false;
+        }
+    }
+    while collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    collapsed
+}
+
+fn normalize_hold_host_for_match(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    {
+        s = rest.split('/').next().unwrap_or(rest);
+    }
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((ipv6, _)) = rest.split_once(']')
+    {
+        return ipv6.trim_end_matches('.').to_ascii_lowercase();
+    }
+    if let Some((h, port_s)) = s.rsplit_once(':')
+        && !h.contains(':')
+        && port_s.parse::<u16>().is_ok()
+    {
+        s = h;
+    }
+    s.trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn split_http_url_host_and_path(text: &str) -> Option<(String, String)> {
+    for tok in text.split_whitespace() {
+        let clean = tok.trim_matches(['"', '\'', '`', '(', ')', '[', ']', '<', '>', ',', ';']);
+        let Some(after_scheme) = clean
+            .strip_prefix("https://")
+            .or_else(|| clean.strip_prefix("http://"))
+        else {
+            continue;
+        };
+        let (authority, path_rest) = match after_scheme.find('/') {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, "/"),
+        };
+        let host_part = authority.rsplit('@').next().unwrap_or(authority);
+        let norm_host = normalize_hold_host_for_match(host_part);
+        if norm_host.is_empty() {
+            continue;
+        }
+        return Some((norm_host, normalize_hold_path_for_match(path_rest)));
+    }
+    None
+}
+
+fn host_matches_hold(target_host: &str, rule_host: &str) -> bool {
+    target_host == rule_host
+        || (target_host.len() > rule_host.len()
+            && target_host.ends_with(rule_host)
+            && target_host.as_bytes()[target_host.len() - rule_host.len() - 1] == b'.')
+}
+
+fn path_matches_hold_prefix(hold_pat: &str, candidate_path: &str) -> bool {
+    if hold_pat == "/" {
+        return true;
+    }
+    candidate_path == hold_pat
+        || (candidate_path.len() > hold_pat.len()
+            && candidate_path.starts_with(hold_pat)
+            && candidate_path.as_bytes()[hold_pat.len()] == b'/')
+}
+
+fn text_mentions_hold_path(text: &str, norm_pat: &str) -> bool {
+    if norm_pat.is_empty() || norm_pat == "/" {
+        return norm_pat == "/" && text.contains('/');
+    }
+    let decoded_lc = percent_decode_ascii_path(text).to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = decoded_lc[search_from..].find(norm_pat) {
+        let idx = search_from + rel;
+        let prev_ok = idx == 0
+            || (!decoded_lc.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && decoded_lc.as_bytes()[idx - 1] != b'_');
+        let after_idx = idx + norm_pat.len();
+        let next_ok = after_idx >= decoded_lc.len()
+            || matches!(
+                decoded_lc.as_bytes()[after_idx],
+                b'/' | b'?'
+                    | b'#'
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b')'
+                    | b']'
+                    | b','
+                    | b';'
+            );
+        if prev_ok && next_ok {
+            return true;
+        }
+        search_from = idx + 1;
+    }
+    false
+}
+
+fn intent_targets_held_path(
+    intent: &holmes_kernel::Intent,
+    hold_host: Option<&str>,
+    hold_path_pattern: &str,
+) -> bool {
+    let norm_pat = normalize_hold_path_for_match(hold_path_pattern);
+    let norm_rule_host = hold_host
+        .map(normalize_hold_host_for_match)
+        .filter(|h| !h.is_empty());
+
+    let mut target_matched_bare_origin = false;
+    if let Some(ref raw_tgt) = intent.target {
+        if let Some((t_host, t_path)) = split_http_url_host_and_path(raw_tgt) {
+            if let Some(ref rh) = norm_rule_host
+                && !host_matches_hold(&t_host, rh)
+            {
+                return false;
+            }
+            if path_matches_hold_prefix(&norm_pat, &t_path) {
+                return true;
+            }
+            if t_path == "/" {
+                target_matched_bare_origin = true;
+            }
+        } else if raw_tgt.trim().starts_with('/') && norm_rule_host.is_none() {
+            let bare_tok = raw_tgt.split_whitespace().next().unwrap_or(raw_tgt.trim());
+            let norm_t = normalize_hold_path_for_match(bare_tok);
+            if path_matches_hold_prefix(&norm_pat, &norm_t) {
+                return true;
+            }
+        }
+    }
+
+    for prose in [&intent.title, &intent.description] {
+        if let Some((u_host, u_path)) = split_http_url_host_and_path(prose)
+            && norm_rule_host
+                .as_deref()
+                .is_none_or(|rh| host_matches_hold(&u_host, rh))
+            && path_matches_hold_prefix(&norm_pat, &u_path)
+        {
+            return true;
+        }
+    }
+
+    let allow_prose = match &norm_rule_host {
+        None => true,
+        Some(rh) => {
+            target_matched_bare_origin
+                || (intent.target.is_none()
+                    && (intent.title.to_ascii_lowercase().contains(rh)
+                        || intent.description.to_ascii_lowercase().contains(rh)))
+        }
+    };
+    allow_prose
+        && (intent
+            .target
+            .as_deref()
+            .is_some_and(|t| text_mentions_hold_path(t, &norm_pat))
+            || text_mentions_hold_path(&intent.title, &norm_pat)
+            || text_mentions_hold_path(&intent.description, &norm_pat))
+}
+
+fn text_has_mutating_http_verb(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if matches!(word, "POST" | "PUT" | "PATCH" | "DELETE") {
+            return true;
+        }
+        if matches!(
+            word.to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        ) {
+            let rest = text[i..].trim_start();
+            let rest_lc = rest.to_ascii_lowercase();
+            if rest.starts_with('/')
+                || rest_lc.starts_with("http://")
+                || rest_lc.starts_with("https://")
+                || rest.starts_with("`/")
+                || rest_lc.starts_with("`http://")
+                || rest_lc.starts_with("`https://")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_write_or_exploit_intent_for_hold_guard(intent: &holmes_kernel::Intent) -> bool {
+    matches!(
+        intent.kind,
+        holmes_kernel::IntentKind::DeepStrike | holmes_kernel::IntentKind::Verify
+    ) || intent
+        .target
+        .as_deref()
+        .is_some_and(text_has_mutating_http_verb)
+        || text_has_mutating_http_verb(&intent.title)
+        || text_has_mutating_http_verb(&intent.description)
+}
+
+/// Evaluate single-path read-only provisional `PendingChatHold`s created by `raw_chat_message`
+/// via `HolmesSystem1Engine` (`C2`) and auto-release calibrated `TacticalGuidance` false-positives.
+pub async fn maybe_auto_release_single_path_chat_holds(
+    broker: &RuntimeBroker,
+    system1: &HolmesSystem1Engine,
+    raw_chat_message: &str,
+) -> Vec<String> {
+    if !system1.is_supported() || raw_chat_message.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(state) = broker.store().read_arc() else {
+        return Vec::new();
+    };
+    let msg_blake3 = blake3::hash(raw_chat_message.as_bytes())
+        .to_hex()
+        .to_string();
+    let trimmed_blake3 = blake3::hash(raw_chat_message.trim().as_bytes())
+        .to_hex()
+        .to_string();
+    let clipped = clip_chat_for_ledger(raw_chat_message, MAX_LEDGER_CHAT_BYTES);
+    let clipped_blake3 = blake3::hash(clipped.as_bytes()).to_hex().to_string();
+
+    let candidates: Vec<holmes_kernel::PendingChatHold> = state
+        .policy
+        .pending_chat_holds
+        .iter()
+        .filter(|hold| {
+            hold.active
+                && (hold.msg_blake3.eq_ignore_ascii_case(&msg_blake3)
+                    || hold.msg_blake3.eq_ignore_ascii_case(&trimmed_blake3)
+                    || hold.msg_blake3.eq_ignore_ascii_case(&clipped_blake3))
+        })
+        .cloned()
+        .collect();
+
+    let mut released_paths = Vec::new();
+    for hold in candidates {
+        // Hard Gate 1: strictly single-path (`msg_path_count == 1`) and never a broad root prefix!
+        if hold.msg_path_count != 1
+            || hold.is_broad_root_prefix
+            || holmes_kernel::is_broad_root_ban_prefix(&hold.path_pattern)
+        {
+            continue;
+        }
+        // Hard Gate 2: pre-check that zero active (`Open | Claimed | HoldDeferred`) write/exploit
+        // intents target `hold.path_pattern`.
+        let has_active_write_intent = state.intents.values().any(|i| {
+            matches!(
+                i.status,
+                IntentStatus::Open | IntentStatus::Claimed | IntentStatus::HoldDeferred
+            ) && intent_targets_held_path(i, hold.host.as_deref(), &hold.path_pattern)
+                && is_write_or_exploit_intent_for_hold_guard(i)
+        });
+        if has_active_write_intent {
+            continue;
+        }
+
+        let eval = system1
+            .evaluate_operator_chat_hold(&hold, raw_chat_message, state.credential_epoch)
+            .await;
+        if eval.should_auto_release
+            && eval.intent == OperatorChatHoldIntent::TacticalGuidance
+            && eval.calibrated
+            && eval.confidence.meets_high_stakes_gate(true)
+        {
+            let tier_label = match eval.tier {
+                CalibrationTier::LogitPosterior => "logit_posterior",
+                CalibrationTier::PermutationConsensus => "permutation_consensus",
+            };
+            let conf_label = eval.confidence.as_ledger_label();
+            if let Ok(updated) = broker.store().release_pending_chat_hold(
+                holmes_kernel::ActorRole::Runtime,
+                "system1-hold-guard",
+                &hold.path_pattern,
+                hold.host.clone(),
+                &hold.msg_blake3,
+                state.revision,
+                tier_label,
+                conf_label.clone(),
+            ) {
+                let norm_hold_pat = normalize_hold_path_for_match(&hold.path_pattern);
+                let still_held = updated
+                    .policy
+                    .pending_chat_holds
+                    .iter()
+                    .any(|h| h.active && h.id == hold.id);
+                let confirmed_banned = updated.policy.deny_rules.iter().any(|r| {
+                    r.active
+                        && r.host == hold.host
+                        && normalize_hold_path_for_match(&r.path_pattern) == norm_hold_pat
+                });
+                let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                    case_id: updated.case_id.clone(),
+                    revision: updated.revision,
+                });
+                if !still_held && !confirmed_banned {
+                    released_paths.push(hold.path_pattern.clone());
+                    record_system_reply(
+                        broker,
+                        format!(
+                            "⚡ System-1 已自动识别单路径只读战术指引并解除暂挂: `{}` ({tier_label}, {conf_label})",
+                            hold.path_pattern
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    released_paths
 }
 
 /// Persistent Lead Investigator conversational state across reactive `GraphReactor` turns.

@@ -24,6 +24,10 @@ pub struct UsageSnapshot {
     #[serde(default)]
     pub cache_write_input_tokens: u64,
     pub llm_calls: u64,
+    #[serde(default)]
+    pub system1_calls: u64,
+    #[serde(default)]
+    pub system1_high_stakes_calls: u64,
 }
 
 #[derive(Default)]
@@ -33,6 +37,8 @@ pub struct UsageTracker {
     cached_input_tokens: AtomicU64,
     cache_write_input_tokens: AtomicU64,
     llm_calls: AtomicU64,
+    system1_calls: AtomicU64,
+    system1_high_stakes_calls: AtomicU64,
 }
 
 impl UsageTracker {
@@ -60,6 +66,48 @@ impl UsageTracker {
             cached_input_tokens: cached_input,
             cache_write_input_tokens: cache_write,
             llm_calls: calls,
+            system1_calls: self.system1_calls.load(Ordering::Relaxed),
+            system1_high_stakes_calls: self.system1_high_stakes_calls.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record an underlying Layer-1 System-1 HTTP call. Increments BOTH total `llm_calls`/tokens
+    /// AND `system1_calls` (`+ system1_high_stakes_calls` when `is_high_stakes == true`) so Layer-1
+    /// budget consumption is never hidden from mission totals (`<= +5%` redline).
+    pub fn record_system1(&self, usage: &TokenUsage, is_high_stakes: bool) -> UsageSnapshot {
+        let input = self
+            .input_tokens
+            .fetch_add(usage.input_tokens, Ordering::Relaxed)
+            + usage.input_tokens;
+        let output = self
+            .output_tokens
+            .fetch_add(usage.output_tokens, Ordering::Relaxed)
+            + usage.output_tokens;
+        let cached_input = self
+            .cached_input_tokens
+            .fetch_add(usage.cached_input_tokens, Ordering::Relaxed)
+            + usage.cached_input_tokens;
+        let cache_write = self
+            .cache_write_input_tokens
+            .fetch_add(usage.cache_write_input_tokens, Ordering::Relaxed)
+            + usage.cache_write_input_tokens;
+        let calls = self.llm_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let s1_calls = self.system1_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let s1_high = if is_high_stakes {
+            self.system1_high_stakes_calls
+                .fetch_add(1, Ordering::Relaxed)
+                + 1
+        } else {
+            self.system1_high_stakes_calls.load(Ordering::Relaxed)
+        };
+        UsageSnapshot {
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: cached_input,
+            cache_write_input_tokens: cache_write,
+            llm_calls: calls,
+            system1_calls: s1_calls,
+            system1_high_stakes_calls: s1_high,
         }
     }
 
@@ -70,6 +118,8 @@ impl UsageTracker {
             cached_input_tokens: self.cached_input_tokens.load(Ordering::Relaxed),
             cache_write_input_tokens: self.cache_write_input_tokens.load(Ordering::Relaxed),
             llm_calls: self.llm_calls.load(Ordering::Relaxed),
+            system1_calls: self.system1_calls.load(Ordering::Relaxed),
+            system1_high_stakes_calls: self.system1_high_stakes_calls.load(Ordering::Relaxed),
         }
     }
 }

@@ -43,6 +43,7 @@ pub use engine::{
     MissionEngine, MissionHandle, TieredModels, ensure_origin_baseline_intents, get_curator_status,
     run_curator_pass, run_curator_pass_tracked, try_claim_curator_job,
 };
+pub use graph::nodes::lead::maybe_auto_release_single_path_chat_holds;
 pub use graph::{
     CuratorWatermark, GraphCommand, GraphCursors, GraphReactor, TopologyInflight,
     load_curator_watermark, load_graph_cursors, save_curator_watermark, save_graph_cursors,
@@ -55,11 +56,12 @@ pub use loop_engine::{
 pub use mcp::{McpClient, McpRegistry, McpServerConfig, McpToolInfo};
 pub use prompts::{parse_blind_judge_json, render_deferred_directions_sitrep_section};
 pub use provider::{
-    AnthropicProvider, AnthropicStreamAccumulator, ChatRequest, DeltaCallback, GeminiProvider,
-    GeminiStreamAccumulator, LlmMessage, LlmProvider, LlmResponse, OpenAiCompatibleProvider,
-    OpenAiStreamAccumulator, ProviderConfig, ProviderKind, ResponsesStreamAccumulator, TokenUsage,
-    ToolCall, ToolDefinition, build_provider, current_llm_session_id, is_vip_llm_call,
-    with_llm_session_id, with_vip_llm_priority,
+    AnthropicProvider, AnthropicStreamAccumulator, CalibrationTier, ChatRequest, DeltaCallback,
+    GeminiProvider, GeminiStreamAccumulator, HolmesSystem1Engine, LlmMessage, LlmProvider,
+    LlmResponse, OpenAiCompatibleProvider, OpenAiStreamAccumulator, ProviderConfig, ProviderKind,
+    ResponsesStreamAccumulator, System1Confidence, System1HealthState, System1StatusSnapshot,
+    TokenUsage, ToolCall, ToolDefinition, TrustDomain, build_provider, current_llm_session_id,
+    is_vip_llm_call, with_llm_session_id, with_vip_llm_priority, without_vip_llm_priority,
 };
 pub use stall_guard::{DEFAULT_WORKSTREAM_STALL_NOTIFY_MS, detect_and_notify_stalled_workstreams};
 pub use tools::{

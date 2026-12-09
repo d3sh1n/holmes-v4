@@ -17,9 +17,10 @@ use super::streaming_retry::{
     should_retry_stream_error, split_url_path_and_query, wrap_delta_tracker,
 };
 use super::{
-    ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, LruCallStore, TokenUsage,
-    ToolCall, ToolChoicePolicy, active_llm_session_id, select_provider_semaphore,
-    shared_provider_semaphore, shared_vip_provider_semaphore,
+    ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, LruCallStore,
+    System1RawRequest, System1RawResponse, System1TokenLogprob, TokenUsage, ToolCall,
+    ToolChoicePolicy, active_llm_session_id, select_provider_semaphore, shared_provider_semaphore,
+    shared_vip_provider_semaphore,
 };
 use crate::{AgentError, Result};
 
@@ -1036,6 +1037,99 @@ impl OpenAiCompatibleProvider {
         }
     }
 
+    pub fn build_system1_chat_payload(req: &System1RawRequest) -> Value {
+        let max_tok = req.max_tokens.clamp(1, 16);
+        let reasoning_model = is_openai_reasoning_model(&req.model);
+        let mut payload = json!({
+            "model": req.model,
+            "messages": [
+                { "role": "system", "content": req.system },
+                { "role": "user", "content": req.prompt }
+            ],
+            "stream": false,
+        });
+        if reasoning_model {
+            payload["max_completion_tokens"] = json!(max_tok);
+        } else {
+            payload["temperature"] = json!(0.0);
+            payload["max_tokens"] = json!(max_tok);
+        }
+        let model_lc = req.model.to_ascii_lowercase();
+        if model_lc.contains("glm") || model_lc.contains("qwen") || model_lc.contains("deepseek") {
+            payload["thinking"] = json!({ "type": "disabled" });
+        }
+        if req.want_logprobs && !reasoning_model {
+            payload["logprobs"] = json!(true);
+            payload["top_logprobs"] = json!(8);
+        }
+        payload
+    }
+
+    pub fn build_system1_payload_for_protocol(
+        &self,
+        req: &System1RawRequest,
+        proto: OpenAiWireProtocol,
+    ) -> Value {
+        match proto {
+            OpenAiWireProtocol::ChatCompletions => Self::build_system1_chat_payload(req),
+            OpenAiWireProtocol::AnthropicMessages => AnthropicProvider::build_system1_payload(req),
+            OpenAiWireProtocol::Responses => {
+                let max_tok = req.max_tokens.clamp(1, 16);
+                let mut payload = json!({
+                    "model": req.model,
+                    "input": [{
+                        "type": "message",
+                        "role": "user",
+                        "content": req.prompt,
+                    }],
+                    "max_output_tokens": max_tok,
+                });
+                if !req.system.is_empty() {
+                    payload["instructions"] = Value::String(req.system.clone());
+                }
+                if !is_openai_reasoning_model(&req.model) {
+                    payload["temperature"] = json!(0.0);
+                }
+                payload
+            }
+        }
+    }
+
+    pub fn parse_system1_chat_logprobs(val: &Value) -> Option<Vec<System1TokenLogprob>> {
+        let content = val
+            .pointer("/choices/0/logprobs/content")
+            .and_then(Value::as_array)?;
+        if content.is_empty() {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(content.len());
+        for item in content {
+            let token = item
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let top_arr = item.get("top_logprobs").and_then(Value::as_array)?;
+            let mut top_logprobs = Vec::with_capacity(top_arr.len());
+            for cand in top_arr {
+                if let (Some(tok), Some(lp)) = (
+                    cand.get("token").and_then(Value::as_str),
+                    cand.get("logprob").and_then(Value::as_f64),
+                ) {
+                    top_logprobs.push((tok.to_string(), lp));
+                }
+            }
+            if top_logprobs.is_empty() {
+                return None;
+            }
+            positions.push(System1TokenLogprob {
+                token,
+                top_logprobs,
+            });
+        }
+        Some(positions)
+    }
+
     fn parse_body_for_protocol(body: &Value, proto: OpenAiWireProtocol) -> Result<LlmResponse> {
         match proto {
             OpenAiWireProtocol::ChatCompletions => Self::parse_response(body),
@@ -1053,6 +1147,100 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
     fn supports_blind_truth_judge(&self) -> bool {
         true
+    }
+
+    fn supports_system1_decider(&self) -> bool {
+        true
+    }
+
+    fn provider_regular_semaphore(&self) -> Option<Arc<Semaphore>> {
+        Some(Arc::clone(&self.semaphore))
+    }
+
+    async fn complete_system1(&self, req: System1RawRequest) -> Result<System1RawResponse> {
+        let (url, proto) =
+            resolve_openai_wire_route(&self.base_url, &req.model, self.opencode_mode);
+        let mut payload = self.build_system1_payload_for_protocol(&req, proto);
+        let deadline = std::time::Instant::now() + Duration::from_millis(req.timeout_ms.max(100));
+        let mut stripped_optional = false;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(AgentError::Provider(format!(
+                    "{} System-1 call timed out after {}ms",
+                    self.name,
+                    req.timeout_ms.max(100)
+                )));
+            }
+            let (status, text) = tokio::time::timeout(remaining, async {
+                let builder = self.client.post(&url).json(&payload);
+                let resp = self.decorate_request(builder, proto).send().await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                Ok::<(reqwest::StatusCode, String), reqwest::Error>((status, text))
+            })
+            .await
+            .map_err(|_| {
+                AgentError::Provider(format!(
+                    "{} System-1 call timed out after {}ms",
+                    self.name,
+                    req.timeout_ms.max(100)
+                ))
+            })??;
+
+            if !status.is_success() {
+                if status == reqwest::StatusCode::BAD_REQUEST
+                    && proto == OpenAiWireProtocol::ChatCompletions
+                    && !stripped_optional
+                    && deadline.saturating_duration_since(std::time::Instant::now())
+                        >= Duration::from_millis(80)
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    let lc = text.to_ascii_lowercase();
+                    let mut changed = false;
+                    if lc.contains("logprob")
+                        || (!lc.contains("thinking") && obj.contains_key("logprobs"))
+                    {
+                        changed |= obj.remove("logprobs").is_some();
+                        changed |= obj.remove("top_logprobs").is_some();
+                    }
+                    if lc.contains("thinking")
+                        || (!lc.contains("logprob") && obj.contains_key("thinking"))
+                    {
+                        changed |= obj.remove("thinking").is_some();
+                    }
+                    if changed {
+                        stripped_optional = true;
+                        continue;
+                    }
+                }
+                let preview: String = text.chars().take(400).collect();
+                return Err(AgentError::Provider(format!(
+                    "{} System-1 returned HTTP {status}: {preview}",
+                    self.name
+                )));
+            }
+
+            let body: Value = serde_json::from_str(&text).map_err(|e| {
+                let preview: String = text.chars().take(240).collect();
+                AgentError::Provider(format!(
+                    "invalid System-1 JSON from {} ({status}): {e} | body={preview}",
+                    self.name
+                ))
+            })?;
+            let parsed = Self::parse_body_for_protocol(&body, proto)?;
+            let token_logprobs = if proto == OpenAiWireProtocol::ChatCompletions {
+                Self::parse_system1_chat_logprobs(&body)
+            } else {
+                None
+            };
+            return Ok(System1RawResponse {
+                text: parsed.text,
+                token_logprobs,
+                usage: parsed.usage,
+            });
+        }
     }
 
     async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {

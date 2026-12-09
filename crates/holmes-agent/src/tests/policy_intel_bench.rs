@@ -1580,6 +1580,8 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
             input_tokens: 100,
             output_tokens: 50,
             llm_calls: 4,
+            system1_calls: 0,
+            system1_high_stakes_calls: 0,
             ..UsageSnapshot::default()
         },
         tool_calls: 6,
@@ -3884,4 +3886,483 @@ async fn stage2_targetless_emergency_pause_single_segment_hold_and_worker_transi
     );
 
     tgt_task.abort();
+}
+
+#[tokio::test]
+async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_promotion() {
+    use crate::provider::{
+        HolmesSystem1Engine, System1RawRequest, System1RawResponse, System1TokenLogprob,
+    };
+    use crate::trace::UsageTracker;
+    use holmes_kernel::{
+        CalibrationSource, EndpointObservation, EndpointSignal, EnvelopeVerdict, ExecutionRecord,
+        ExecutionStatus,
+    };
+    use std::collections::{BTreeSet, VecDeque};
+
+    type OnCallHook = Box<dyn FnOnce() + Send>;
+
+    struct QueuedS1Step {
+        resp: System1RawResponse,
+        on_call: Option<OnCallHook>,
+    }
+
+    struct MockStage3System1Provider {
+        steps: Mutex<VecDeque<QueuedS1Step>>,
+        seen_requests: Mutex<Vec<System1RawRequest>>,
+    }
+
+    impl MockStage3System1Provider {
+        fn new() -> Self {
+            Self {
+                steps: Mutex::new(VecDeque::new()),
+                seen_requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn push_calibrated_choice(
+            &self,
+            letter: &str,
+            prob: f64,
+            input_tokens: u64,
+            on_call: Option<OnCallHook>,
+        ) {
+            let rem = ((1.0 - prob).max(1e-6)) / 2.0;
+            let alt = if letter == "A" { "B" } else { "A" };
+            self.steps.lock().unwrap().push_back(QueuedS1Step {
+                resp: System1RawResponse {
+                    text: letter.to_string(),
+                    token_logprobs: Some(vec![System1TokenLogprob {
+                        token: letter.to_string(),
+                        top_logprobs: vec![
+                            (letter.to_string(), prob.ln()),
+                            (alt.to_string(), rem.ln()),
+                            ("U".to_string(), rem.ln()),
+                        ],
+                    }]),
+                    usage: TokenUsage {
+                        input_tokens,
+                        output_tokens: 1,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                },
+                on_call,
+            });
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for MockStage3System1Provider {
+        fn provider_name(&self) -> &str {
+            "mock-stage3-system1"
+        }
+
+        fn supports_system1_decider(&self) -> bool {
+            true
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> Result<LlmResponse> {
+            Ok(LlmResponse {
+                text: "ok".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+
+        async fn complete_system1(&self, request: System1RawRequest) -> Result<System1RawResponse> {
+            self.seen_requests.lock().unwrap().push(request);
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra System-1 call in Stage 3 test");
+            if let Some(hook) = step.on_call {
+                hook();
+            }
+            Ok(step.resp)
+        }
+    }
+
+    let origin = "http://127.0.0.1:18089".to_string();
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-stage3-system1"));
+    store
+        .open_case(
+            "case-stage3-system1",
+            "Stage 3 System-1 single-path hold fast release, TOCTOU guard, and one-way envelope calibration",
+            vec![loopback_origin_target(&origin)],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let op_ctx = ToolContext::new(ActorRole::Operator, "operator", None);
+
+    let usage = Arc::new(UsageTracker::default());
+    let mock_prov = Arc::new(MockStage3System1Provider::new());
+    let system1 = HolmesSystem1Engine::new(
+        "case-stage3-system1",
+        Arc::clone(&mock_prov) as Arc<dyn LlmProvider>,
+        "mock-fast-s1",
+        Arc::clone(&usage),
+    );
+    assert!(system1.is_supported());
+    let _: crate::System1StatusSnapshot = system1.status_snapshot();
+
+    // Hard Gate 1a: Multi-path chat (`msg_path_count == 2`) MUST NOT invoke System-1 or auto-release!
+    let multi_msg = "不要碰 /sms 和 /pay";
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ban_chat("msg-s3-multi", multi_msg, 1_000),
+        )
+        .unwrap();
+    let reg_multi = crate::sync_operator_ban_rules(&broker);
+    assert!(reg_multi.contains(&"/sms".to_string()) && reg_multi.contains(&"/pay".to_string()));
+    let rel_multi =
+        crate::maybe_auto_release_single_path_chat_holds(&broker, &system1, multi_msg).await;
+    assert!(rel_multi.is_empty());
+    assert_eq!(usage.snapshot().system1_calls, 0);
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .policy
+            .held_by("127.0.0.1", "/sms")
+            .is_some()
+    );
+
+    // Hard Gate 1b: Broad root prefix (`/api`) MUST NOT invoke System-1 or auto-release!
+    let broad_msg = "不要碰 /api";
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ban_chat("msg-s3-broad", broad_msg, 1_100),
+        )
+        .unwrap();
+    let _ = crate::sync_operator_ban_rules(&broker);
+    let rel_broad =
+        crate::maybe_auto_release_single_path_chat_holds(&broker, &system1, broad_msg).await;
+    assert!(rel_broad.is_empty());
+    assert_eq!(usage.snapshot().system1_calls, 0);
+    // Lift `/api` as Operator so `/api/orders` & `/api/invoices` below are not covered by `/api`.
+    let lift_broad = exec
+        .execute(
+            &op_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "release_hold",
+                "hold_id_or_path": "/api",
+                "reason": "Clear broad /api test hold"
+            }),
+        )
+        .await;
+    assert!(!lift_broad.is_error, "{}", lift_broad.content);
+
+    // 1. Single-path read-only tactical guidance (`p = 0.98`) emits `Event::PendingChatHoldReleased`,
+    //    reopening `HoldDeferred -> Open`, and bills `UsageTracker.system1_calls` + `llm_calls`!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-s3-orders-ro".into(),
+                title: "GET /api/orders list metadata".into(),
+                description: "Read-only order listing check".into(),
+                kind: IntentKind::Explore,
+                target: Some(format!("{origin}/api/orders")),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let single_tactical_msg = "先不要测 /api/orders，先看登录链路";
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ban_chat("msg-s3-orders", single_tactical_msg, 2_000),
+        )
+        .unwrap();
+    let reg_orders = crate::sync_operator_ban_rules(&broker);
+    assert!(reg_orders.contains(&"/api/orders".to_string()));
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-s3-orders-ro"].status,
+        IntentStatus::HoldDeferred
+    );
+
+    mock_prov.push_calibrated_choice("B", 0.98, 44, None);
+    let released_orders =
+        crate::maybe_auto_release_single_path_chat_holds(&broker, &system1, single_tactical_msg)
+            .await;
+    assert_eq!(released_orders, vec!["/api/orders".to_string()]);
+    {
+        let st = store.read_arc().unwrap();
+        assert!(st.policy.held_by("127.0.0.1", "/api/orders").is_none());
+        assert_eq!(st.intents["int-s3-orders-ro"].status, IntentStatus::Open);
+        assert!(st.chat_messages.iter().any(|m| {
+            m.role == ChatRole::System
+                && m.content
+                    .contains("System-1 已自动识别单路径只读战术指引并解除暂挂")
+        }));
+    }
+    let snap_after_rel = usage.snapshot();
+    assert_eq!(snap_after_rel.llm_calls, 1);
+    assert_eq!(snap_after_rel.system1_calls, 1);
+    assert_eq!(snap_after_rel.system1_high_stakes_calls, 1);
+    assert_eq!(
+        (snap_after_rel.input_tokens, snap_after_rel.output_tokens),
+        (44, 1)
+    );
+
+    // 2. TOCTOU race: if `store.confirm_pending_chat_hold(...)` confirms `/api/invoices` into
+    //    `DenyRule` (`IntentStatus::Pruned`) while System-1 evaluation is in flight,
+    //    `Event::PendingChatHoldReleased` is a strict No-op and NEVER reopens the `Pruned` intent!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-s3-invoices-ro".into(),
+                title: "GET /api/invoices summary".into(),
+                description: "Read-only invoice query".into(),
+                kind: IntentKind::Explore,
+                target: Some(format!("{origin}/api/invoices")),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let race_msg = "不要碰 /api/invoices";
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ban_chat("msg-s3-invoices", race_msg, 3_000),
+        )
+        .unwrap();
+    let reg_inv = crate::sync_operator_ban_rules(&broker);
+    assert!(reg_inv.contains(&"/api/invoices".to_string()));
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-s3-invoices-ro"].status,
+        IntentStatus::HoldDeferred
+    );
+
+    let store_race = store.clone();
+    mock_prov.push_calibrated_choice(
+        "B",
+        0.98,
+        40,
+        Some(Box::new(move || {
+            store_race
+                .confirm_pending_chat_hold(
+                    ActorRole::Operator,
+                    "operator",
+                    "/api/invoices",
+                    "Operator confirmed permanent ban mid-flight",
+                )
+                .unwrap();
+        })),
+    );
+    let race_released =
+        crate::maybe_auto_release_single_path_chat_holds(&broker, &system1, race_msg).await;
+    assert!(
+        race_released.is_empty(),
+        "TOCTOU-confirmed ban must NOT report auto-released path"
+    );
+    {
+        let st = store.read_arc().unwrap();
+        assert!(st.policy.denied_by("127.0.0.1", "/api/invoices").is_some());
+        assert_eq!(
+            st.intents["int-s3-invoices-ro"].status,
+            IntentStatus::Pruned,
+            "Late PendingChatHoldReleased must NOT reopen a Pruned intent"
+        );
+    }
+    assert_eq!(usage.snapshot().system1_calls, 2);
+
+    // 3. One-way `Ambiguous -> BusinessSuccess` calibration promotes `{"code": 1, "data": {"order_id": 88}}`
+    //    via `CalibrationSource::System1Advisory`, while a Canary-blacklisted `denied_codes` code (`"9999"`)
+    //    is NEVER sent to System-1 and NEVER overridden!
+    let ambig_body = r#"{"code": 1, "data": {"order_id": 88}}"#;
+    let ambig_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET /api/v1/order_detail",
+            &serde_json::to_vec(&json!({
+                "request": { "method": "GET", "url": format!("{origin}/api/v1/order_detail") },
+                "response": {
+                    "status": 200,
+                    "headers": { "content-type": "application/json" },
+                    "is_binary": false,
+                    "body": ambig_body
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let ambig_obs = EndpointObservation {
+        method: "GET".into(),
+        origin: origin.clone(),
+        path: "/api/v1/order_detail".into(),
+        path_template: "/api/v1/order_detail".into(),
+        operation: "*".into(),
+        role: "user_a".into(),
+        vector: String::new(),
+        status: Some(200),
+        signal: EndpointSignal::Allowed,
+        content_type: Some("application/json".into()),
+        body_len: ambig_body.len() as u64,
+        actor: ActorRole::Worker,
+        execution_id: Some("exec-s3-ambig-1".into()),
+        artifact_hash: Some(ambig_art.hash.clone()),
+        intent_id: Some("int-s3-wire-1".into()),
+        on_wire: true,
+        observed_at_ms: 10_000,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
+        envelope_verdict: Some(EnvelopeVerdict::Ambiguous),
+        business_code: Some("1".into()),
+    };
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-s3-ambig-1".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: "http_request".into(),
+            target: Some(origin.clone()),
+            args_preview: format!("GET {origin}/api/v1/order_detail"),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: BTreeSet::from([ambig_art.hash.clone()]),
+            started_at_ms: 9_990,
+            finished_at_ms: Some(10_000),
+            intent_id: Some("int-s3-wire-1".into()),
+            error: None,
+            endpoint: Some(ambig_obs.clone()),
+            intel_usage: None,
+            denial_kind: None,
+        })
+        .unwrap();
+
+    mock_prov.push_calibrated_choice("A", 0.98, 62, None);
+    crate::GraphReactor::run_system1_wire_post_triage(&broker, &system1, "int-s3-wire-1").await;
+    {
+        let st = store.read_arc().unwrap();
+        let cal = &st.origin_envelope_calibrations[&origin];
+        assert_eq!(
+            cal.success_codes.get("1"),
+            Some(&CalibrationSource::System1Advisory)
+        );
+        assert_eq!(
+            st.effective_obs_envelope_verdict(&ambig_obs),
+            EnvelopeVerdict::BusinessSuccess
+        );
+    }
+    assert_eq!(usage.snapshot().system1_calls, 3);
+    assert_eq!(usage.snapshot().system1_high_stakes_calls, 3);
+    assert_eq!(usage.snapshot().llm_calls, 3);
+
+    // Canary-blacklisted `"9999"` in `denied_codes` MUST NOT be overridden or even queried!
+    let canary_body = r#"{"code": 9999, "data": {"order_id": 99}}"#;
+    let canary_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET /api/v1/canary_shadow",
+            &serde_json::to_vec(&json!({
+                "request": { "method": "GET", "url": format!("{origin}/api/v1/canary_shadow") },
+                "response": {
+                    "status": 200,
+                    "headers": { "content-type": "application/json" },
+                    "is_binary": false,
+                    "body": canary_body
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    store
+        .record_origin_envelope_calibrated(
+            ActorRole::Runtime,
+            "canary-probe",
+            &origin,
+            "9999",
+            EnvelopeVerdict::BusinessDenied,
+            CalibrationSource::CanaryBlacklist,
+            BTreeSet::from([canary_art.hash.clone()]),
+        )
+        .unwrap();
+    let canary_obs = EndpointObservation {
+        method: "GET".into(),
+        origin: origin.clone(),
+        path: "/api/v1/canary_shadow".into(),
+        path_template: "/api/v1/canary_shadow".into(),
+        operation: "*".into(),
+        role: "user_a".into(),
+        vector: String::new(),
+        status: Some(200),
+        signal: EndpointSignal::Allowed,
+        content_type: Some("application/json".into()),
+        body_len: canary_body.len() as u64,
+        actor: ActorRole::Worker,
+        execution_id: Some("exec-s3-canary-9999".into()),
+        artifact_hash: Some(canary_art.hash.clone()),
+        intent_id: Some("int-s3-wire-canary".into()),
+        on_wire: true,
+        observed_at_ms: 11_000,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
+        envelope_verdict: Some(EnvelopeVerdict::Ambiguous),
+        business_code: Some("9999".into()),
+    };
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-s3-canary-9999".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: "http_request".into(),
+            target: Some(origin.clone()),
+            args_preview: format!("GET {origin}/api/v1/canary_shadow"),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: BTreeSet::from([canary_art.hash.clone()]),
+            started_at_ms: 10_990,
+            finished_at_ms: Some(11_000),
+            intent_id: Some("int-s3-wire-canary".into()),
+            error: None,
+            endpoint: Some(canary_obs.clone()),
+            intel_usage: None,
+            denial_kind: None,
+        })
+        .unwrap();
+
+    crate::GraphReactor::run_system1_wire_post_triage(&broker, &system1, "int-s3-wire-canary")
+        .await;
+    {
+        let st = store.read_arc().unwrap();
+        let cal = &st.origin_envelope_calibrations[&origin];
+        assert!(cal.denied_codes.contains("9999"));
+        assert!(!cal.success_codes.contains_key("9999"));
+        assert_eq!(
+            st.effective_obs_envelope_verdict(&canary_obs),
+            EnvelopeVerdict::BusinessDenied
+        );
+    }
+    assert_eq!(
+        usage.snapshot().system1_calls,
+        3,
+        "Canary-blacklisted code must skip System-1 evaluation completely"
+    );
 }

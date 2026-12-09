@@ -16,9 +16,9 @@ use super::streaming_retry::{
     send_with_retry, should_retry_stream_error, split_url_path_and_query, wrap_delta_tracker,
 };
 use super::{
-    ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, TokenUsage, ToolCall,
-    ToolChoicePolicy, select_provider_semaphore, shared_provider_semaphore,
-    shared_vip_provider_semaphore,
+    ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, System1RawRequest,
+    System1RawResponse, TokenUsage, ToolCall, ToolChoicePolicy, select_provider_semaphore,
+    shared_provider_semaphore, shared_vip_provider_semaphore,
 };
 use crate::{AgentError, Result};
 
@@ -508,6 +508,21 @@ impl AnthropicProvider {
             reasoning_exhausted,
         })
     }
+    pub fn build_system1_payload(req: &System1RawRequest) -> Value {
+        let mut payload = json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens.clamp(1, 16),
+            "temperature": 0.0,
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "text", "text": req.prompt }]
+            }],
+        });
+        if !req.system.is_empty() {
+            payload["system"] = Value::String(req.system.clone());
+        }
+        payload
+    }
 }
 
 #[async_trait]
@@ -518,6 +533,58 @@ impl LlmProvider for AnthropicProvider {
 
     fn supports_blind_truth_judge(&self) -> bool {
         true
+    }
+
+    fn supports_system1_decider(&self) -> bool {
+        true
+    }
+
+    fn provider_regular_semaphore(&self) -> Option<Arc<Semaphore>> {
+        Some(Arc::clone(&self.semaphore))
+    }
+
+    async fn complete_system1(&self, req: System1RawRequest) -> Result<System1RawResponse> {
+        let url = resolve_anthropic_messages_url(&self.base_url);
+        let payload = Self::build_system1_payload(&req);
+        let budget = Duration::from_millis(req.timeout_ms.max(100));
+        let (status, text) = tokio::time::timeout(budget, async {
+            let resp = self
+                .decorate_request(self.client.post(&url).json(&payload))
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            Ok::<(reqwest::StatusCode, String), reqwest::Error>((status, text))
+        })
+        .await
+        .map_err(|_| {
+            AgentError::Provider(format!(
+                "{} System-1 call timed out after {}ms",
+                self.name,
+                budget.as_millis()
+            ))
+        })??;
+
+        if !status.is_success() {
+            let preview: String = text.chars().take(400).collect();
+            return Err(AgentError::Provider(format!(
+                "{} System-1 returned HTTP {status}: {preview}",
+                self.name
+            )));
+        }
+        let body: Value = serde_json::from_str(&text).map_err(|e| {
+            let preview: String = text.chars().take(240).collect();
+            AgentError::Provider(format!(
+                "invalid System-1 JSON from {} ({status}): {e} | body={preview}",
+                self.name
+            ))
+        })?;
+        let parsed = Self::parse_response(&body)?;
+        Ok(System1RawResponse {
+            text: parsed.text,
+            token_logprobs: None,
+            usage: parsed.usage,
+        })
     }
 
     async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {

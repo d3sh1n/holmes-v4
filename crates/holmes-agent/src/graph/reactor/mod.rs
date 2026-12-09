@@ -13,6 +13,7 @@ use crate::engine::MissionConfig;
 use crate::graph::cursors::{
     GraphCursors, load_or_init_graph_cursors, save_curator_progress, save_graph_cursors,
 };
+use crate::graph::nodes::lead::maybe_auto_release_single_path_chat_holds;
 use crate::graph::nodes::{
     CuratorRunSummary, LeadRunOutcome, LeadSession, LlmSemanticTruthJudge, RESUME_SIGNAL_TOKEN,
     StrategistRunOutcome, WorkerAttemptOutcome, abort_claimed_curator_job,
@@ -23,6 +24,7 @@ use crate::graph::nodes::{
 use crate::graph::triggers::{
     TopologyInflight, evaluate_e7_estate_delta_project, has_semantic_estate_delta,
 };
+use crate::provider::HolmesSystem1Engine;
 use crate::stall_guard::GuardCache;
 use crate::tools::{ToolExecutor, enforce_hygiene_and_operator_bans_on_open_queue};
 use crate::trace::{UsageTracker, append_case_trace};
@@ -94,6 +96,7 @@ pub struct GraphReactorInit {
     pub cmd_rx: mpsc::UnboundedReceiver<GraphCommand>,
     pub cancel_rx: watch::Receiver<bool>,
     pub usage: Arc<UsageTracker>,
+    pub system1: Option<Arc<HolmesSystem1Engine>>,
     pub lead_inflight: Arc<AtomicUsize>,
     pub strategist_inflight: Arc<AtomicUsize>,
     pub worker_inflight: Arc<AtomicUsize>,
@@ -117,6 +120,7 @@ pub struct GraphReactor {
     cmd_rx: mpsc::UnboundedReceiver<GraphCommand>,
     cancel_rx: watch::Receiver<bool>,
     usage: Arc<UsageTracker>,
+    pub(super) system1: Arc<HolmesSystem1Engine>,
     lead_inflight: Arc<AtomicUsize>,
     strategist_inflight: Arc<AtomicUsize>,
     worker_inflight: Arc<AtomicUsize>,
@@ -165,6 +169,7 @@ pub struct LaunchedGraphMission {
     pub cmd_tx: mpsc::UnboundedSender<GraphCommand>,
     pub cancel_tx: watch::Sender<bool>,
     pub usage: Arc<UsageTracker>,
+    pub system1: Arc<HolmesSystem1Engine>,
     pub lead_inflight: Arc<AtomicUsize>,
     pub strategist_inflight: Arc<AtomicUsize>,
     pub worker_inflight: Arc<AtomicUsize>,
@@ -279,6 +284,12 @@ impl GraphReactor {
         let curator_busy = Arc::new(AtomicBool::new(false));
         let auto_repair_counts = Arc::new(Mutex::new(BTreeMap::new()));
         let resume_pending = Arc::new(AtomicBool::new(false));
+        let system1 = Arc::new(HolmesSystem1Engine::new(
+            mission_case_id.clone(),
+            Arc::clone(&config.models.fast_provider),
+            config.models.fast_model.clone(),
+            Arc::clone(&usage),
+        ));
 
         let reactor = Self::new(GraphReactorInit {
             broker,
@@ -290,6 +301,7 @@ impl GraphReactor {
             cmd_rx,
             cancel_rx,
             usage: Arc::clone(&usage),
+            system1: Some(Arc::clone(&system1)),
             lead_inflight: Arc::clone(&lead_inflight),
             strategist_inflight: Arc::clone(&strategist_inflight),
             worker_inflight: Arc::clone(&worker_inflight),
@@ -309,6 +321,7 @@ impl GraphReactor {
             cmd_tx,
             cancel_tx,
             usage,
+            system1,
             lead_inflight,
             strategist_inflight,
             worker_inflight,
@@ -365,6 +378,14 @@ impl GraphReactor {
             lead_chat_rx,
             lead_steer_rx,
         );
+        let system1 = init.system1.unwrap_or_else(|| {
+            Arc::new(HolmesSystem1Engine::new(
+                init.mission_case_id.clone(),
+                Arc::clone(&init.config.models.fast_provider),
+                init.config.models.fast_model.clone(),
+                Arc::clone(&init.usage),
+            ))
+        });
 
         Self {
             broker: init.broker,
@@ -378,6 +399,7 @@ impl GraphReactor {
             cmd_rx: init.cmd_rx,
             cancel_rx: init.cancel_rx,
             usage: init.usage,
+            system1,
             lead_inflight: init.lead_inflight,
             strategist_inflight: init.strategist_inflight,
             worker_inflight: init.worker_inflight,
@@ -529,7 +551,7 @@ impl GraphReactor {
                     match maybe_cmd {
                         Some(GraphCommand::Stop) | None => break,
                         Some(cmd) => {
-                            self.handle_command(cmd);
+                            self.handle_command(cmd).await;
                             self.evaluate_and_dispatch();
                         }
                     }
@@ -666,10 +688,40 @@ impl GraphReactor {
         }
     }
 
-    fn handle_command(&mut self, cmd: GraphCommand) {
-        let cur_rev = self.broker.store().current_revision();
+    async fn handle_command(&mut self, cmd: GraphCommand) {
+        let mut cur_rev = self.broker.store().current_revision();
         match cmd {
-            GraphCommand::SendChat(content) | GraphCommand::DispatchUnrecorded(content) => {
+            GraphCommand::SendChat(content) => {
+                if content != RESUME_SIGNAL_TOKEN {
+                    let _ = maybe_auto_release_single_path_chat_holds(
+                        &self.broker,
+                        &self.system1,
+                        &content,
+                    )
+                    .await;
+                    cur_rev = self.broker.store().current_revision();
+                }
+                if let Ok(st) = self.broker.store().read_arc() {
+                    self.last_completion_gate_op_cursor = self
+                        .last_completion_gate_op_cursor
+                        .max(operator_chat_cursor(&st));
+                    self.last_completion_gate_op_action_rev = self
+                        .last_completion_gate_op_action_rev
+                        .max(st.last_operator_action_revision);
+                }
+                self.reset_completion_gate_cycle();
+                if content == RESUME_SIGNAL_TOKEN {
+                    self.resume_pending.store(false, Ordering::SeqCst);
+                }
+                if self.lead_session.is_some() {
+                    self.dispatch_lead(content, false, "cmd:chat", cur_rev);
+                } else if let Err(mpsc::error::TrySendError::Full(c)) =
+                    self.lead_chat_tx.try_send(content)
+                {
+                    self.lead_overflow_chats.push_back(c);
+                }
+            }
+            GraphCommand::DispatchUnrecorded(content) => {
                 if let Ok(st) = self.broker.store().read_arc() {
                     self.last_completion_gate_op_cursor = self
                         .last_completion_gate_op_cursor
@@ -713,6 +765,10 @@ impl GraphReactor {
                 }
             }
             GraphCommand::Steer(steer) => {
+                let _ =
+                    maybe_auto_release_single_path_chat_holds(&self.broker, &self.system1, &steer)
+                        .await;
+                cur_rev = self.broker.store().current_revision();
                 if let Ok(st) = self.broker.store().read_arc() {
                     self.last_completion_gate_op_cursor = self
                         .last_completion_gate_op_cursor

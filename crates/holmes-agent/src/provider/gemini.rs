@@ -15,8 +15,9 @@ use super::streaming_retry::{
     send_with_retry, should_retry_stream_error, wrap_delta_tracker,
 };
 use super::{
-    ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, LruCallStore, TokenUsage,
-    ToolCall, ToolChoicePolicy, select_provider_semaphore, shared_provider_semaphore,
+    ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, LruCallStore,
+    System1RawRequest, System1RawResponse, System1TokenLogprob, TokenUsage, ToolCall,
+    ToolChoicePolicy, select_provider_semaphore, shared_provider_semaphore,
     shared_vip_provider_semaphore,
 };
 use crate::{AgentError, Result};
@@ -414,6 +415,64 @@ impl GeminiProvider {
             reasoning_exhausted,
         })
     }
+    pub fn build_system1_payload(req: &System1RawRequest) -> Value {
+        let mut gen_cfg = json!({
+            "temperature": 0.0,
+            "maxOutputTokens": req.max_tokens.clamp(1, 16),
+            "thinkingConfig": { "thinkingBudget": 0 },
+        });
+        if req.want_logprobs {
+            gen_cfg["responseLogprobs"] = json!(true);
+            gen_cfg["logprobs"] = json!(8);
+        }
+        let mut payload = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": req.prompt }]
+            }],
+            "generationConfig": gen_cfg,
+        });
+        if !req.system.is_empty() {
+            payload["systemInstruction"] = json!({ "parts": [{ "text": req.system }] });
+        }
+        payload
+    }
+
+    pub fn parse_system1_logprobs(val: &Value) -> Option<Vec<System1TokenLogprob>> {
+        let lp_res = val.pointer("/candidates/0/logprobsResult")?;
+        let top_arr = lp_res.get("topCandidates")?.as_array()?;
+        if top_arr.is_empty() {
+            return None;
+        }
+        let chosen_arr = lp_res.get("chosenCandidates").and_then(Value::as_array);
+        let mut positions = Vec::with_capacity(top_arr.len());
+        for (idx, pos_val) in top_arr.iter().enumerate() {
+            let cands = pos_val.get("candidates").and_then(Value::as_array)?;
+            let mut top_logprobs = Vec::with_capacity(cands.len());
+            for cand in cands {
+                if let (Some(tok), Some(lp)) = (
+                    cand.get("token").and_then(Value::as_str),
+                    cand.get("logProbability").and_then(Value::as_f64),
+                ) {
+                    top_logprobs.push((tok.to_string(), lp));
+                }
+            }
+            if top_logprobs.is_empty() {
+                return None;
+            }
+            let chosen_tok = chosen_arr
+                .and_then(|arr| arr.get(idx))
+                .and_then(|v| v.get("token"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| top_logprobs[0].0.clone());
+            positions.push(System1TokenLogprob {
+                token: chosen_tok,
+                top_logprobs,
+            });
+        }
+        Some(positions)
+    }
 }
 
 #[async_trait]
@@ -424,6 +483,91 @@ impl LlmProvider for GeminiProvider {
 
     fn supports_blind_truth_judge(&self) -> bool {
         true
+    }
+
+    fn supports_system1_decider(&self) -> bool {
+        true
+    }
+
+    fn provider_regular_semaphore(&self) -> Option<Arc<Semaphore>> {
+        Some(Arc::clone(&self.semaphore))
+    }
+
+    async fn complete_system1(&self, req: System1RawRequest) -> Result<System1RawResponse> {
+        let url = if self.base_url.contains(":generateContent") {
+            self.base_url.clone()
+        } else {
+            format!("{}/models/{}:generateContent", self.base_url, req.model)
+        };
+        let mut payload = Self::build_system1_payload(&req);
+        let deadline = std::time::Instant::now() + Duration::from_millis(req.timeout_ms.max(100));
+        let mut stripped_optional = false;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(AgentError::Provider(format!(
+                    "{} System-1 call timed out after {}ms",
+                    self.name,
+                    req.timeout_ms.max(100)
+                )));
+            }
+            let (status, text) = tokio::time::timeout(remaining, async {
+                let resp = self
+                    .decorate_request(self.client.post(&url).json(&payload))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                Ok::<(reqwest::StatusCode, String), reqwest::Error>((status, text))
+            })
+            .await
+            .map_err(|_| {
+                AgentError::Provider(format!(
+                    "{} System-1 call timed out after {}ms",
+                    self.name,
+                    req.timeout_ms.max(100)
+                ))
+            })??;
+
+            if !status.is_success() {
+                if status == reqwest::StatusCode::BAD_REQUEST
+                    && !stripped_optional
+                    && deadline.saturating_duration_since(std::time::Instant::now())
+                        >= Duration::from_millis(80)
+                    && let Some(gen_obj) = payload
+                        .get_mut("generationConfig")
+                        .and_then(Value::as_object_mut)
+                {
+                    let removed_resp_lp = gen_obj.remove("responseLogprobs").is_some();
+                    let removed_top_lp = gen_obj.remove("logprobs").is_some();
+                    let removed_th = gen_obj.remove("thinkingConfig").is_some();
+                    if removed_resp_lp || removed_top_lp || removed_th {
+                        stripped_optional = true;
+                        continue;
+                    }
+                }
+                let preview: String = text.chars().take(400).collect();
+                return Err(AgentError::Provider(format!(
+                    "{} System-1 returned HTTP {status}: {preview}",
+                    self.name
+                )));
+            }
+            let body: Value = serde_json::from_str(&text).map_err(|e| {
+                let preview: String = text.chars().take(240).collect();
+                AgentError::Provider(format!(
+                    "invalid System-1 JSON from {} ({status}): {e} | body={preview}",
+                    self.name
+                ))
+            })?;
+            let parsed = Self::parse_response(&body)?;
+            let token_logprobs = Self::parse_system1_logprobs(&body);
+            return Ok(System1RawResponse {
+                text: parsed.text,
+                token_logprobs,
+                usage: parsed.usage,
+            });
+        }
     }
 
     async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {
