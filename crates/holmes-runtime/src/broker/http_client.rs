@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use holmes_kernel::{
-    ActorRole, ArtifactMeta, CaseState, EndpointObservation, EndpointSignal, Event,
-    ExecutionRecord, ExecutionStatus, RiskTier, endpoint_path_template, endpoint_vector,
+    ActorRole, ArtifactMeta, CaseState, DenialKind, EndpointObservation, EndpointSignal, Event,
+    ExecutionRecord, ExecutionStatus, RiskActionClass, RiskTier, endpoint_path_template,
+    endpoint_vector,
 };
 use reqwest::Method;
 use url::Url;
@@ -17,8 +18,8 @@ use super::{
     HttpBatchItemOutcome, HttpBatchResponse, HttpProbeRequest, HttpProbeResponse,
     MAX_HTTP_BATCH_CONCURRENCY, MAX_HTTP_BATCH_ITEMS, MAX_HTTP_CAPTURE_BYTES,
     MAX_JS_BUNDLE_CAPTURE_BYTES, MAX_REDIRECT_HOPS, RuntimeBroker, check_sms_flood_guard,
-    classify_http_action, commit_sms_dispatch, operator_ban_error,
-    resolve_and_validate_target_addrs_with_proxy,
+    classify_http_action, commit_sms_dispatch, is_case_not_runnable_error, operator_ban_error,
+    pending_chat_hold_error, resolve_and_validate_target_addrs_with_proxy,
 };
 use crate::sandbox::LocalWorkspaceSandbox;
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
@@ -83,6 +84,39 @@ impl RuntimeBroker {
                 error: Some(err.to_string()),
                 endpoint,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::HardDenyRule),
+            });
+            return Err(err);
+        }
+        if let Some(hold) = state.policy.held_by(&host, parsed.path()) {
+            let err = pending_chat_hold_error(hold);
+            let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let endpoint = denied_observation(
+                &denied_id,
+                &method_upper,
+                &parsed,
+                req.auth_role.as_deref(),
+                req.body.as_deref(),
+                req.intent_id.clone(),
+                actor,
+            );
+            let _ = self.store.record_execution(ExecutionRecord {
+                id: denied_id,
+                actor,
+                actor_id: actor_id.to_string(),
+                tool: "http_request".into(),
+                target: Some(host),
+                args_preview: pattern_key,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: now_ms(),
+                finished_at_ms: Some(now_ms()),
+                intent_id: req.intent_id,
+                error: Some(err.to_string()),
+                endpoint,
+                intel_usage: None,
+                denial_kind: Some(DenialKind::PendingChatHold),
             });
             return Err(err);
         }
@@ -123,6 +157,7 @@ impl RuntimeBroker {
                 error: Some(err.to_string()),
                 endpoint,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             });
             return Err(err);
         }
@@ -198,6 +233,11 @@ impl RuntimeBroker {
                 req.intent_id.clone(),
                 actor,
             );
+            let denial_kind = if action_class == RiskActionClass::OutOfScopeEgress {
+                DenialKind::OutOfScope
+            } else {
+                DenialKind::RiskGateDenied
+            };
             let _ = self.store.record_execution(ExecutionRecord {
                 id: exec_id,
                 actor,
@@ -214,24 +254,39 @@ impl RuntimeBroker {
                 error: Some(err.to_string()),
                 endpoint,
                 intel_usage: None,
+                denial_kind: Some(denial_kind),
             });
             return Err(err);
         }
 
         // Re-read fresh Case state after slot-lock and approval wait (#53.6).
-        let state = match self.ensure_runnable(actor).and_then(|fresh| {
-            if let Some(rule) = fresh.policy.denied_by(&host, parsed.path()) {
-                return Err(operator_ban_error(rule));
-            }
-            if !fresh.is_network_in_scope(&host, port) && !fresh.policy.is_osint_host(&host) {
-                return Err(RuntimeError::Denied(format!(
-                    "target '{host}' is no longer in Case Scope"
-                )));
-            }
-            Ok(fresh)
-        }) {
+        let state = match self
+            .ensure_runnable(actor)
+            .map_err(|e| {
+                let kind = if is_case_not_runnable_error(&e) {
+                    DenialKind::CaseNotRunnable
+                } else {
+                    DenialKind::RiskGateDenied
+                };
+                (e, kind)
+            })
+            .and_then(|fresh| {
+                if let Some(rule) = fresh.policy.denied_by(&host, parsed.path()) {
+                    return Err((operator_ban_error(rule), DenialKind::HardDenyRule));
+                }
+                if let Some(hold) = fresh.policy.held_by(&host, parsed.path()) {
+                    return Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold));
+                }
+                if !fresh.is_network_in_scope(&host, port) && !fresh.policy.is_osint_host(&host) {
+                    return Err((
+                        RuntimeError::Denied(format!("target '{host}' is no longer in Case Scope")),
+                        DenialKind::OutOfScope,
+                    ));
+                }
+                Ok(fresh)
+            }) {
             Ok(fresh) => fresh,
-            Err(err) => {
+            Err((err, denial_kind)) => {
                 let endpoint = denied_observation(
                     &exec_id,
                     &method_upper,
@@ -257,6 +312,7 @@ impl RuntimeBroker {
                     error: Some(err.to_string()),
                     endpoint,
                     intel_usage: None,
+                    denial_kind: Some(denial_kind),
                 });
                 return Err(err);
             }
@@ -301,6 +357,7 @@ impl RuntimeBroker {
                 error: Some(msg.clone()),
                 endpoint,
                 intel_usage: None,
+                denial_kind: None,
             });
             return Err(RuntimeError::Http(msg));
         }
@@ -349,6 +406,7 @@ impl RuntimeBroker {
                     error: Some(err.to_string()),
                     endpoint,
                     intel_usage: None,
+                    denial_kind: Some(DenialKind::RiskGateDenied),
                 });
                 return Err(err);
             }
@@ -381,6 +439,7 @@ impl RuntimeBroker {
                     error: Some(err.to_string()),
                     endpoint,
                     intel_usage: None,
+                    denial_kind: None,
                 });
                 return Err(err);
             }
@@ -551,6 +610,7 @@ impl RuntimeBroker {
                         error: Some(err_msg.clone()),
                         endpoint,
                         intel_usage: None,
+                        denial_kind: None,
                     });
                     return Err(RuntimeError::Http(err_msg));
                 }
@@ -624,6 +684,40 @@ impl RuntimeBroker {
                         error: Some(err.to_string()),
                         endpoint,
                         intel_usage: None,
+                        denial_kind: Some(DenialKind::HardDenyRule),
+                    });
+                    return Err(err);
+                }
+                if let Some(hold) = fresh_state.policy.held_by(&next_host, next_url.path()) {
+                    let err = pending_chat_hold_error(hold);
+                    let hop_denied_id =
+                        format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                    let endpoint = denied_observation(
+                        &hop_denied_id,
+                        current_method.as_str(),
+                        &next_url,
+                        req.auth_role.as_deref(),
+                        current_body.as_deref(),
+                        req.intent_id.clone(),
+                        actor,
+                    );
+                    let _ = self.store.record_execution(ExecutionRecord {
+                        id: hop_denied_id,
+                        actor,
+                        actor_id: actor_id.to_string(),
+                        tool: "http_request".into(),
+                        target: Some(next_host),
+                        args_preview: format!("{} {}", current_method.as_str(), next_url.as_str()),
+                        status: ExecutionStatus::Denied,
+                        exit_code: None,
+                        artifact_hashes: BTreeSet::new(),
+                        started_at_ms: now_ms(),
+                        finished_at_ms: Some(now_ms()),
+                        intent_id: req.intent_id,
+                        error: Some(err.to_string()),
+                        endpoint,
+                        intel_usage: None,
+                        denial_kind: Some(DenialKind::PendingChatHold),
                     });
                     return Err(err);
                 }
@@ -689,7 +783,7 @@ impl RuntimeBroker {
                     // Drop redirect response stream immediately without buffering unbounded body (#7).
                     drop(resp);
 
-                    let record_hop_denied = |err_msg: String| {
+                    let record_hop_denied = |err_msg: String, kind: DenialKind| {
                         let endpoint = denied_observation(
                             &exec_id,
                             &next_method_upper,
@@ -715,6 +809,7 @@ impl RuntimeBroker {
                             error: Some(err_msg),
                             endpoint,
                             intel_usage: None,
+                            denial_kind: Some(kind),
                         });
                     };
 
@@ -728,7 +823,7 @@ impl RuntimeBroker {
                     ) {
                         Ok(k) => k,
                         Err(err) => {
-                            record_hop_denied(err.to_string());
+                            record_hop_denied(err.to_string(), DenialKind::RiskGateDenied);
                             return Err(err);
                         }
                     };
@@ -763,7 +858,12 @@ impl RuntimeBroker {
                         )
                         .await
                     {
-                        record_hop_denied(err.to_string());
+                        let hop_kind = if next_action_class == RiskActionClass::OutOfScopeEgress {
+                            DenialKind::OutOfScope
+                        } else {
+                            DenialKind::RiskGateDenied
+                        };
+                        record_hop_denied(err.to_string(), hop_kind);
                         return Err(err);
                     }
 
@@ -790,7 +890,7 @@ impl RuntimeBroker {
                     {
                         Ok(addrs) => addrs,
                         Err(err) => {
-                            record_hop_denied(err.to_string());
+                            record_hop_denied(err.to_string(), DenialKind::RiskGateDenied);
                             return Err(err);
                         }
                     };
@@ -803,7 +903,7 @@ impl RuntimeBroker {
                             next_url.path(),
                         )
                     {
-                        record_hop_denied(err.to_string());
+                        record_hop_denied(err.to_string(), DenialKind::RiskGateDenied);
                         return Err(err);
                     }
 
@@ -877,6 +977,7 @@ impl RuntimeBroker {
                             error: Some(e.to_string()),
                             endpoint,
                             intel_usage: None,
+                            denial_kind: None,
                         });
                         return Err(RuntimeError::Http(e.to_string()));
                     }
@@ -971,6 +1072,22 @@ impl RuntimeBroker {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.chars().take(128).collect::<String>());
+        let eff_url_for_sig = final_url
+            .as_deref()
+            .and_then(|u| Url::parse(u).ok())
+            .unwrap_or_else(|| parsed.clone());
+        let eff_origin_for_sig = holmes_kernel::normalize_web_origin_url(eff_url_for_sig.as_str())
+            .unwrap_or_else(|| eff_url_for_sig.origin().ascii_serialization());
+        let latest_state_for_sig = self.store.read_arc().unwrap_or_else(|_| state.clone());
+        let hard_soft_404 = !is_binary
+            && crate::telemetry::is_calibrated_hard_spa_soft_404(
+                &latest_state_for_sig,
+                &eff_origin_for_sig,
+                status_code,
+                eff_url_for_sig.path(),
+                &resp_headers,
+                &resp_bytes,
+            );
         let endpoint = wire_observation(
             &exec_id,
             &method_upper,
@@ -984,7 +1101,7 @@ impl RuntimeBroker {
             EndpointSignal::classify(
                 Some(status_code),
                 telemetry.waf_warning.is_some(),
-                telemetry.soft_404_hint.is_some(),
+                hard_soft_404,
             ),
             content_type,
             body_len as u64,
@@ -1009,6 +1126,7 @@ impl RuntimeBroker {
             error: None,
             endpoint,
             intel_usage: None,
+            denial_kind: None,
         })?;
 
         if in_scope
@@ -1216,7 +1334,9 @@ impl RuntimeBroker {
             return None;
         }
         let host = parsed.host_str()?.to_string();
-        if state.policy.denied_by(&host, parsed.path()).is_some() {
+        if state.policy.denied_by(&host, parsed.path()).is_some()
+            || state.policy.held_by(&host, parsed.path()).is_some()
+        {
             return None;
         }
         let canonical_url = parsed.as_str().to_string();
@@ -1430,6 +1550,54 @@ impl RuntimeBroker {
                     error: Some(reason.clone()),
                     endpoint,
                     intel_usage: None,
+                    denial_kind: Some(DenialKind::HardDenyRule),
+                });
+                first_reject_err.get_or_insert(err);
+                partitioned_outcomes.push(HttpBatchItemOutcome {
+                    index,
+                    label,
+                    method: method_upper,
+                    url: item.url,
+                    role,
+                    status: None,
+                    signal: EndpointSignal::Denied,
+                    body_len: 0,
+                    artifact_hash: None,
+                    execution_id: Some(denied_id),
+                    error: Some(reason),
+                });
+                continue;
+            }
+            if let Some(hold) = state.policy.held_by(host, parsed.path()) {
+                let err = pending_chat_hold_error(hold);
+                let reason = err.to_string();
+                let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                let endpoint = denied_observation(
+                    &denied_id,
+                    &method_upper,
+                    &parsed,
+                    item.auth_role.as_deref(),
+                    item.body.as_deref(),
+                    item.intent_id.clone(),
+                    actor,
+                );
+                let _ = self.store.record_execution(ExecutionRecord {
+                    id: denied_id.clone(),
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "http_batch".into(),
+                    target: Some(host.to_string()),
+                    args_preview: format!("{method_upper} {}", parsed.as_str()),
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms: now_ms(),
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: item.intent_id,
+                    error: Some(reason.clone()),
+                    endpoint,
+                    intel_usage: None,
+                    denial_kind: Some(DenialKind::PendingChatHold),
                 });
                 first_reject_err.get_or_insert(err);
                 partitioned_outcomes.push(HttpBatchItemOutcome {
@@ -1594,23 +1762,55 @@ impl RuntimeBroker {
                 break;
             };
             let outcome = match result {
-                Ok(resp) => HttpBatchItemOutcome {
-                    index,
-                    label,
-                    method: method_upper,
-                    url,
-                    role,
-                    status: Some(resp.status),
-                    signal: EndpointSignal::classify(
-                        Some(resp.status),
-                        resp.waf_warning.is_some(),
-                        resp.soft_404_hint.is_some(),
-                    ),
-                    body_len: resp.body_len,
-                    artifact_hash: Some(resp.artifact_hash),
-                    execution_id: Some(resp.execution_id),
-                    error: None,
-                },
+                Ok(resp) => {
+                    let signal = self
+                        .store
+                        .read_arc()
+                        .ok()
+                        .and_then(|st| {
+                            st.executions
+                                .get(&resp.execution_id)
+                                .and_then(|ex| ex.endpoint.as_ref())
+                                .map(|ep| ep.signal)
+                        })
+                        .unwrap_or_else(|| {
+                            let hard_s404 = if let (Ok(st), Ok(u)) =
+                                (self.store.read_arc(), Url::parse(&url))
+                            {
+                                let orig = holmes_kernel::normalize_web_origin_url(u.as_str())
+                                    .unwrap_or_else(|| u.origin().ascii_serialization());
+                                !resp.is_binary
+                                    && crate::telemetry::is_calibrated_hard_spa_soft_404(
+                                        &st,
+                                        &orig,
+                                        resp.status,
+                                        u.path(),
+                                        &resp.headers,
+                                        resp.body_preview.as_bytes(),
+                                    )
+                            } else {
+                                false
+                            };
+                            EndpointSignal::classify(
+                                Some(resp.status),
+                                resp.waf_warning.is_some(),
+                                hard_s404,
+                            )
+                        });
+                    HttpBatchItemOutcome {
+                        index,
+                        label,
+                        method: method_upper,
+                        url,
+                        role,
+                        status: Some(resp.status),
+                        signal,
+                        body_len: resp.body_len,
+                        artifact_hash: Some(resp.artifact_hash),
+                        execution_id: Some(resp.execution_id),
+                        error: None,
+                    }
+                }
                 Err(err) => HttpBatchItemOutcome {
                     index,
                     label,
@@ -2056,6 +2256,17 @@ pub(crate) fn wire_observation(
             resp_body_bytes,
         )
     });
+    let (envelope_verdict, business_code) = match status {
+        Some(st) if (200..300).contains(&st) => {
+            let (v, code) = EndpointObservation::classify_envelope_physical(
+                st,
+                content_type.as_deref(),
+                resp_body_bytes,
+            );
+            (Some(v), code)
+        }
+        _ => (None, None),
+    };
     let observation = EndpointObservation {
         method: method_upper.to_string(),
         origin: parsed.origin().ascii_serialization(),
@@ -2077,6 +2288,8 @@ pub(crate) fn wire_observation(
         req_header_names,
         req_body_keys,
         response_envelope_deny_hint,
+        envelope_verdict,
+        business_code,
     };
     observation.validate().ok()?;
     Some(observation)
@@ -2109,6 +2322,8 @@ pub(crate) fn denied_observation(
         None,
     )?;
     obs.on_wire = false;
+    obs.envelope_verdict = None;
+    obs.business_code = None;
     Some(obs)
 }
 

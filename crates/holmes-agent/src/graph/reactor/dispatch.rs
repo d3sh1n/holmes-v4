@@ -136,6 +136,7 @@ impl GraphReactor {
         rev: u64,
     ) {
         self.inflight.active_verifiers.insert(key.clone());
+        self.cursors.verifier_retry_not_before_ms.remove(&key);
         if let Some(h) = spec_hash {
             self.cursors
                 .dispatched_verifier_specs
@@ -495,6 +496,14 @@ impl GraphReactor {
 
         // E3: Reactive clean-context Verifier dispatch
         if !is_quiescent_operator_review {
+            let cur_ms = now_ms();
+            let prev_retry_len = self.cursors.verifier_retry_not_before_ms.len();
+            self.cursors
+                .verifier_retry_not_before_ms
+                .retain(|_, &mut due| due > cur_ms);
+            if self.cursors.verifier_retry_not_before_ms.len() != prev_retry_len {
+                self.mark_cursors_dirty();
+            }
             let ver_targets = evaluate_e3_pending_verification(
                 &state,
                 self.config.auto_verify_findings,
@@ -795,8 +804,9 @@ impl GraphReactor {
             }
         }
 
-        // E6: Queue-drain Auto-Curator (requires ALL actors idle)
+        // E6: Queue-drain Auto-Curator (requires ALL actors idle and no pending verifier retry backoff)
         if !is_quiescent_operator_review
+            && self.cursors.verifier_retry_not_before_ms.is_empty()
             && let Some(trigger_rev) = evaluate_e6_drain_auto_curator(
                 &state,
                 self.config.ablation.auto_curator,
@@ -840,7 +850,8 @@ impl GraphReactor {
             let has_pending_wakeup_timer = self.lead_checkpoint_timer.is_some()
                 || self.strategist_cooldown_timer.is_some()
                 || self.strategist_error_backoff_until.is_some()
-                || self.cursors.pending_recon_fanout_due_ms.is_some();
+                || self.cursors.pending_recon_fanout_due_ms.is_some()
+                || !self.cursors.verifier_retry_not_before_ms.is_empty();
             let endpoint_or_risk_ledger_enabled =
                 self.config.ablation.endpoint_ledger || self.config.ablation.risk_coverage_ledger;
             let tuning = self.executor.effective_tuning();

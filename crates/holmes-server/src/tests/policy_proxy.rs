@@ -316,21 +316,32 @@ async fn bans_api_is_operator_only_and_wired_into_the_runtime() {
         .await
         .unwrap();
     let rules = case["state"]["policy"]["deny_rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 2, "{rules:?}");
-    let chat_rule = rules.iter().filter(|r| r["source"] == "api").count();
-    assert_eq!(chat_rule, 1);
+    assert_eq!(rules.len(), 1, "{rules:?}");
+    assert_eq!(rules[0]["source"], "api");
+    let holds = case["state"]["policy"]["pending_chat_holds"]
+        .as_array()
+        .unwrap();
+    assert_eq!(holds.len(), 1, "{holds:?}");
     assert!(
-        rules
+        holds
             .iter()
-            .any(|r| r["path_pattern"] == "/api/orders/detail"
-                && r["source"] == "chat"
-                && r["active"] == true),
-        "{rules:?}"
+            .any(|h| h["path_pattern"] == "/api/orders/detail" && h["active"] == true),
+        "{holds:?}"
     );
     assert!(
-        !rules.iter().any(|r| r["path_pattern"] == "/api/orders"),
-        "the clause without a negation cue is not banned"
+        !holds.iter().any(|h| h["path_pattern"] == "/api/orders"),
+        "the clause without a negation cue is not held"
     );
+    let held_replay = client
+        .post(format!("{case_url}/http"))
+        .bearer_auth(&token)
+        .json(&replay(format!(
+            "http://127.0.0.1:{tgt_port}/api/orders/detail"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(held_replay.status().as_u16(), 409);
 
     // Lift: the rule stays as inactive history and access is restored.
     let rule_id = added["rule"]["id"].as_str().unwrap().to_string();

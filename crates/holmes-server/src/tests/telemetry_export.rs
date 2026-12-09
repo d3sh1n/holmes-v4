@@ -1831,6 +1831,8 @@ async fn wave5_v41_telemetry_summary_5d_penetration_wire_dedup_funnel_and_goals(
                     req_header_names: BTreeSet::new(),
                     req_body_keys: BTreeSet::new(),
                     response_envelope_deny_hint: false,
+                    envelope_verdict: None,
+                    business_code: None,
                 }],
                 source: "discovered".into(),
             },

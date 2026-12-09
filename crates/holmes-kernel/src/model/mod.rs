@@ -11,10 +11,11 @@ pub mod policy;
 pub mod target;
 
 pub use endpoint::{
-    EndpointCoverageNode, EndpointMethodCoverage, EndpointObservation, EndpointRoleOutcome,
-    EndpointSignal, EndpointVectorCoverage, MAX_ENDPOINT_NODES,
-    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_SELF_REPORTED_ENDPOINT_NODES, endpoint_path_template,
-    endpoint_vector, graphql_root_field, is_static_asset_path, is_synthetic_role,
+    CalibrationSource, EndpointCoverageNode, EndpointMethodCoverage, EndpointObservation,
+    EndpointRoleOutcome, EndpointSignal, EndpointVectorCoverage, EnvelopeVerdict,
+    MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_SELF_REPORTED_ENDPOINT_NODES,
+    OriginEnvelopeCalibration, endpoint_path_template, endpoint_vector, graphql_root_field,
+    is_static_asset_path, is_synthetic_role,
 };
 pub(crate) use endpoint::{
     MAX_ENDPOINT_INTENTS, MAX_ENDPOINT_ROLES_PER_VECTOR, MAX_ENDPOINT_STATUSES,
@@ -22,7 +23,7 @@ pub(crate) use endpoint::{
 };
 pub use execution::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, ChatMessage, ChatRole,
-    CrystallizedTool, ExecutionRecord, ExecutionStatus, ImportedTrafficSummary,
+    CrystallizedTool, DenialKind, ExecutionRecord, ExecutionStatus, ImportedTrafficSummary,
     MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_RISK_COVERAGE_ENTRIES, OriginFaultSignature,
     RiskCoverageEntry, RiskCoverageOutcome, WebIntelUsage, normalize_risk_area,
 };
@@ -46,14 +47,16 @@ pub use hypergraph::{
     RequiredAxis, compute_request_shape_hash, derive_physical_required_axes, derive_required_axes,
     derive_suggested_axes, is_self_scoped_operation,
 };
-#[cfg(test)]
-pub(crate) use policy::path_pattern_matches;
 pub use policy::{
-    BoundaryPolicy, DenyRule, MissionMode, RiskActionClass, RiskTier, SandboxMode,
+    BoundaryPolicy, DenyRule, MissionMode, PendingChatHold, RiskActionClass, RiskTier, SandboxMode,
     UpstreamProxyAuthMode, UpstreamProxyConfig, WebIntelPolicy, canonical_path_variants,
     default_intel_fetch_allowed_hosts, default_osint_allowed_hosts, default_risk_rules,
-    is_valid_http_approval_pattern, mask_proxy_url_credentials, normalize_deny_rule,
-    normalize_rule_path, wildcard_matches,
+    is_broad_root_ban_prefix, is_valid_http_approval_pattern, mask_proxy_url_credentials,
+    normalize_deny_rule, normalize_pending_chat_hold, normalize_rule_path, wildcard_matches,
+};
+pub(crate) use policy::{
+    normalize_rule_host, normalized_mention_haystacks, path_pattern_matches,
+    validate_single_deny_rule, validate_single_pending_chat_hold,
 };
 pub use target::{
     ActorRole, AssetConfidence, AssetPromotionStatus, COMPLETION_GATE_SETTLED_NOTE_ID,

@@ -1225,6 +1225,21 @@ impl RuntimeBroker {
                 ));
                 continue;
             }
+            let held_rule = state
+                .policy
+                .held_by(host, raw_unparsed_path)
+                .or_else(|| state.policy.held_by(host, parsed.path()))
+                .or_else(|| state.policy.held_by(host, &norm_path));
+            if let Some(hold) = held_rule {
+                stripped_denied_count += 1;
+                stripped_reasons.push(format!(
+                    "entry #{idx} ({method_upper} {}): {} ({})",
+                    parsed.as_str(),
+                    crate::broker::pending_chat_hold_error(hold),
+                    hold.path_pattern
+                ));
+                continue;
+            }
 
             if !matches!(
                 method_upper.as_str(),

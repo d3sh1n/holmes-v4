@@ -9,6 +9,7 @@ description = "Holmes v4 native multi-model AI agent engine: OpenAI/Anthropic/Ge
 holmes-kernel = { path = "../holmes-kernel" }
 holmes-runtime = { path = "../holmes-runtime" }
 async-trait = "0.1"
+blake3 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "stream"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }

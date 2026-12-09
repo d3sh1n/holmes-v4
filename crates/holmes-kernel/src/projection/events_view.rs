@@ -488,6 +488,50 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
                 format!("[axes: {}] {surface}", axis_names.join(", ")),
             )
         }
+        Event::PendingChatHoldUpserted { hold } => (
+            hold.id.clone(),
+            hold.host.clone(),
+            format!(
+                "[hold{}] {} ({})",
+                if hold.active { "" } else { "/inactive" },
+                hold.label,
+                hold.reason
+            ),
+        ),
+        Event::PendingChatHoldConfirmed {
+            hold_id,
+            rule,
+            reason,
+        } => (
+            hold_id.clone(),
+            rule.host.clone(),
+            format!("confirmed hold -> ban `{}`: {reason}", rule.label),
+        ),
+        Event::PendingChatHoldReleased {
+            path_pattern,
+            host,
+            tier,
+            confidence,
+            ..
+        } => (
+            path_pattern.clone(),
+            host.clone(),
+            format!("released pending chat hold `{path_pattern}` ({tier}/{confidence})"),
+        ),
+        Event::OriginEnvelopeCalibrated {
+            origin,
+            business_code,
+            verdict,
+            source,
+            evidence_hashes,
+        } => {
+            artifacts.extend(evidence_hashes.iter().cloned());
+            (
+                origin.clone(),
+                Some(origin.clone()),
+                format!("calibrated code `{business_code}` -> {verdict:?} ({source:?})"),
+            )
+        }
         Event::Unknown => (
             String::new(),
             None,

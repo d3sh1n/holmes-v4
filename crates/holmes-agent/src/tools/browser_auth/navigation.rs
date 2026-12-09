@@ -79,6 +79,7 @@ impl ToolExecutor {
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: None,
             });
             return ToolExecutionOutput {
                 content: json!({ "error": reason }).to_string(),
@@ -782,6 +783,7 @@ impl ToolExecutor {
                         error: None,
                         endpoint: None,
                         intel_usage: None,
+                        denial_kind: None,
                     });
                     return ToolExecutionOutput {
                         content: serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -840,6 +842,7 @@ impl ToolExecutor {
                     error: None,
                     endpoint: None,
                     intel_usage: None,
+                    denial_kind: None,
                 });
                 ToolExecutionOutput {
                     content: serde_json::to_string_pretty(&result).unwrap_or_default(),

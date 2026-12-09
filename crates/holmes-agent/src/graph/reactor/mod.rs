@@ -833,6 +833,10 @@ impl GraphReactor {
         for &until in self.worker_backoff_until.values() {
             consider(until);
         }
+        for &due_ms in self.cursors.verifier_retry_not_before_ms.values() {
+            let wait_ms = due_ms.saturating_sub(now_ms()).max(5);
+            consider(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
+        }
 
         if let Ok(state) = self.broker.store().read_arc()
             && state.operational_state == CaseOperationalState::Active

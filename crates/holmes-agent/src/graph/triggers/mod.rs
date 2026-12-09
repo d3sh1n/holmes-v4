@@ -28,8 +28,9 @@ pub use seed_lead::{
 pub use verify_curate::{
     UrgentCuratorTargets, collect_urgent_micro_curator_targets, evaluate_e3_pending_verification,
     evaluate_e4_urgent_micro_curator, evaluate_e6_drain_auto_curator,
-    finding_has_urgent_needs_repair_with_hint, max_case_finding_or_instance_rev,
-    should_trigger_auto_curator, total_finding_verification_receipts,
+    finding_has_urgent_needs_repair_with_hint, inconclusive_receipt_count_for_spec,
+    max_case_finding_or_instance_rev, should_trigger_auto_curator,
+    total_finding_verification_receipts, verifier_dispatch_token,
 };
 pub use worker_claim::{
     evaluate_e2_worker_claims, evaluate_e2_worker_intent_claim, extract_intent_lease_origins,
@@ -43,6 +44,7 @@ use std::time::Duration;
 pub const MAX_AUTO_CURATOR_RUNS_PER_MISSION: usize = 6;
 pub const MAX_AUTO_REPAIRS_PER_FINDING: u8 = 2;
 pub const MAX_CONCURRENT_VERIFIERS: usize = 4;
+pub const VERIFIER_INCONCLUSIVE_RETRY_BACKOFF_MS: u64 = 250;
 pub const LEAD_AUTO_WAKEUP_COOLDOWN: Duration = Duration::from_millis(1600);
 pub const ESTATE_PROJECTION_DEBOUNCE: Duration = Duration::from_secs(3);
 pub const MAX_AUTO_DEEP_STRIKES_PER_CASE: usize = 16;

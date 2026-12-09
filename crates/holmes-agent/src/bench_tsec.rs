@@ -518,6 +518,7 @@ pub fn benchmark_boundary_policy(max_concurrent_workers: u32) -> BoundaryPolicy 
         upstream_proxy: None,
         upstream_proxy_config: None,
         deny_rules: Vec::new(),
+        pending_chat_holds: Vec::new(),
         web_intel: holmes_kernel::WebIntelPolicy::default(),
         ignore_risk_approvals: false,
         mission_mode: holmes_kernel::MissionMode::Autonomous,

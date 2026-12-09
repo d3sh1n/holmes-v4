@@ -29,11 +29,24 @@ pub struct ArtifactMeta {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStatus {
+    /// Retained for historical ledger deserialization compatibility (`#1`); live runtime records terminal receipts only.
     Running,
+    /// Retained for historical ledger deserialization compatibility (`#1`); live approval waits use `ApprovalRequested`.
     PendingApproval,
     Succeeded,
     Failed,
     Denied,
+}
+
+/// Structured classification when an execution is blocked (`status == ExecutionStatus::Denied`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DenialKind {
+    HardDenyRule,
+    PendingChatHold,
+    OutOfScope,
+    RiskGateDenied,
+    CaseNotRunnable,
 }
 
 /// Runtime-captured execution record (zero boilerplate required from the LLM).
@@ -68,6 +81,8 @@ pub struct ExecutionRecord {
     /// later `web_fetch` calls (search citations, validated cross-host redirect targets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intel_usage: Option<WebIntelUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_kind: Option<DenialKind>,
 }
 
 /// Usage and derived permissions of one `web_search` / `web_fetch` execution (`#90`).
@@ -509,6 +524,8 @@ impl ImportedTrafficSummary {
             req_header_names: BTreeSet::new(),
             req_body_keys: BTreeSet::new(),
             response_envelope_deny_hint: false,
+            envelope_verdict: None,
+            business_code: None,
         }
     }
 }

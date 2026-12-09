@@ -761,6 +761,28 @@ pub fn load_shared_workspace_snapshot(broker: &RuntimeBroker) -> String {
                 bans.join(", ")
             ));
         }
+        let holds: Vec<String> = st
+            .policy
+            .pending_chat_holds
+            .iter()
+            .filter(|hold| hold.active)
+            .map(|hold| {
+                if hold.is_broad_root_prefix {
+                    format!(
+                        "{} (id={}, broad_root_prefix=true — Operator confirm required)",
+                        hold.label, hold.id
+                    )
+                } else {
+                    format!("{} (id={})", hold.label, hold.id)
+                }
+            })
+            .collect();
+        if !holds.is_empty() {
+            sections.push(format!(
+                "[OPERATOR PENDING BAN HOLDS (TRANSIENT — DO NOT TOUCH UNTIL CONFIRMED OR RELEASED)]\n{}",
+                holds.join(", ")
+            ));
+        }
         if !st.intents.is_empty()
             || !st.primitives.is_empty()
             || !st.gaps.is_empty()
@@ -961,6 +983,19 @@ pub fn build_lead_incremental_delta_snapshot(
         .collect();
     if !bans.is_empty() {
         sections.push(format!("[Operator Scope Exclusions] {}", bans.join(", ")));
+    }
+    let holds: Vec<String> = state
+        .policy
+        .pending_chat_holds
+        .iter()
+        .filter(|h| h.active)
+        .map(|h| format!("{} (id={})", h.label, h.id))
+        .collect();
+    if !holds.is_empty() {
+        sections.push(format!(
+            "[OPERATOR PENDING BAN HOLDS (TRANSIENT — DO NOT TOUCH UNTIL CONFIRMED OR RELEASED)] {}",
+            holds.join(", ")
+        ));
     }
 
     let wb = state.war_board_summary();

@@ -65,6 +65,8 @@ pub struct GraphCursors {
     pub last_completion_sweep_epoch: Option<u64>,
     #[serde(default)]
     pub last_completion_sweep_rev: Option<u64>,
+    #[serde(default)]
+    pub verifier_retry_not_before_ms: BTreeMap<String, u64>,
 }
 
 fn read_private_file_to_string(path: &Path) -> Option<String> {
@@ -178,17 +180,25 @@ pub fn compute_lead_signatures(state: &CaseState) -> (usize, usize) {
 fn seed_preexisting_verifier_specs(cursors: &mut GraphCursors, state: &CaseState) {
     for f in state.findings.values() {
         if f.proposed_at_revision <= cursors.mission_started_rev {
-            cursors
-                .dispatched_verifier_specs
-                .insert(f.id.clone(), f.verification.canonical_hash());
+            let h = f.verification.canonical_hash();
+            let inc_cnt =
+                super::triggers::inconclusive_receipt_count_for_spec(&f.verifications, &h);
+            cursors.dispatched_verifier_specs.insert(
+                f.id.clone(),
+                super::triggers::verifier_dispatch_token(&h, inc_cnt),
+            );
         }
         for inst in &f.instances {
             if inst.proposed_at_revision <= cursors.mission_started_rev
                 && let Some(ref spec) = inst.verification
             {
-                cursors
-                    .dispatched_verifier_specs
-                    .insert(format!("{}#{}", f.id, inst.id), spec.canonical_hash());
+                let h = spec.canonical_hash();
+                let inc_cnt =
+                    super::triggers::inconclusive_receipt_count_for_spec(&inst.verifications, &h);
+                cursors.dispatched_verifier_specs.insert(
+                    format!("{}#{}", f.id, inst.id),
+                    super::triggers::verifier_dispatch_token(&h, inc_cnt),
+                );
             }
         }
     }

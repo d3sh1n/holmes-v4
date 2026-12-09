@@ -23,9 +23,11 @@ use crate::cognition::{
 use crate::events::{Event, LedgerEntry};
 use crate::mind_palace::{EpisodicCard, MindPalaceStore};
 use crate::model::{
-    ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, ChatMessage,
-    CrystallizedTool, DenyRule, ExecutionRecord, Finding, FiveDimOperationKey, RequiredAxis,
-    TargetSpec, VerificationReceipt,
+    ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, CalibrationSource,
+    ChatMessage, CrystallizedTool, DenyRule, EnvelopeVerdict, ExecutionRecord, Finding,
+    FiveDimOperationKey, PendingChatHold, RequiredAxis, TargetSpec, VerificationReceipt,
+    host_matches_domain_rule, normalize_deny_rule, normalize_pending_chat_hold,
+    normalize_rule_path, path_pattern_matches,
 };
 use crate::projection::{
     AnchorView, AttackGraphView, BlackboardView, CaseOverview, EndpointCoverageFilter,
@@ -824,6 +826,130 @@ impl CaseStore {
         )
     }
 
+    /// Derived from an operator chat message: registers a provisional `PendingChatHold`
+    /// (transitioning matching `Open` intents to `HoldDeferred`) unless already covered
+    /// by an active `DenyRule` or a lifted/released rule/hold with `created_at_ms >= hold.created_at_ms`.
+    pub fn add_pending_chat_hold_from_chat(
+        &self,
+        expected_revision: u64,
+        hold: PendingChatHold,
+    ) -> Result<Option<Arc<CaseState>>> {
+        let state = self.read_arc()?;
+        let hold = normalize_pending_chat_hold(hold);
+        let covered_by_active_deny = state.policy.deny_rules.iter().any(|r| {
+            if !r.active {
+                return false;
+            }
+            let r_pat = normalize_rule_path(&r.path_pattern);
+            let host_covers = match (&r.host, &hold.host) {
+                (None, _) => true,
+                (Some(rh), Some(hh)) => host_matches_domain_rule(hh, rh) || rh == hh,
+                (Some(_), None) => false,
+            };
+            host_covers && path_pattern_matches(&r_pat, &hold.path_pattern)
+        });
+        let covered_by_lifted_deny = state.policy.deny_rules.iter().any(|r| {
+            !r.active
+                && r.host == hold.host
+                && normalize_rule_path(&r.path_pattern) == hold.path_pattern
+                && r.created_at_ms >= hold.created_at_ms
+        });
+        let covered_by_existing_hold = state.policy.pending_chat_holds.iter().any(|h| {
+            h.host == hold.host
+                && normalize_rule_path(&h.path_pattern) == hold.path_pattern
+                && h.created_at_ms >= hold.created_at_ms
+        });
+        if covered_by_active_deny || covered_by_lifted_deny || covered_by_existing_hold {
+            return Ok(None);
+        }
+        self.append_event(
+            expected_revision,
+            ActorRole::Operator,
+            "operator",
+            Event::PendingChatHoldUpserted { hold },
+        )
+        .map(Some)
+    }
+
+    /// Confirm a `PendingChatHold` (matched by `id`, `label`, or normalized `path_pattern`)
+    /// into a permanent `DenyRule`, pruning matching `Open` / `HoldDeferred` intents.
+    pub fn confirm_pending_chat_hold(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        hold_id_or_path: &str,
+        reason: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        let state = self.read_arc()?;
+        let needle = hold_id_or_path.trim();
+        let norm_needle_path = normalize_rule_path(needle);
+        let matches_hold = |h: &&PendingChatHold| {
+            h.id == needle
+                || h.label.eq_ignore_ascii_case(needle)
+                || normalize_rule_path(&h.path_pattern) == norm_needle_path
+        };
+        let hold = state
+            .policy
+            .pending_chat_holds
+            .iter()
+            .find(|h| h.active && matches_hold(h))
+            .or_else(|| state.policy.pending_chat_holds.iter().find(matches_hold))
+            .cloned()
+            .ok_or_else(|| Error::Denied(format!("unknown pending chat hold '{needle}'")))?;
+        let reason = reason.into();
+        let raw_ban_id = format!("ban-{}", hold.id.trim_start_matches("hold-"));
+        let rule_id = if valid_id(&raw_ban_id) {
+            raw_ban_id
+        } else {
+            format!("ban-{}", unix_millis())
+        };
+        let rule = normalize_deny_rule(DenyRule {
+            id: rule_id,
+            label: hold.label.clone(),
+            host: hold.host.clone(),
+            path_pattern: hold.path_pattern.clone(),
+            reason: reason.clone(),
+            source: "chat_confirmed".into(),
+            created_at_ms: hold.created_at_ms,
+            active: true,
+        });
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::PendingChatHoldConfirmed {
+                hold_id: hold.id,
+                rule,
+                reason,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_pending_chat_hold(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        path_pattern: &str,
+        host: Option<String>,
+        msg_blake3: impl Into<String>,
+        checked_at_revision: u64,
+        tier: impl Into<String>,
+        confidence: impl Into<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::PendingChatHoldReleased {
+                path_pattern: path_pattern.to_string(),
+                host,
+                msg_blake3: msg_blake3.into(),
+                checked_at_revision,
+                tier: tier.into(),
+                confidence: confidence.into(),
+            },
+        )
+    }
+
     pub fn record_execution(&self, record: ExecutionRecord) -> Result<Arc<CaseState>> {
         self.append_latest(
             ActorRole::Runtime,
@@ -1618,6 +1744,30 @@ impl CaseStore {
             Event::OperationAxesEvaluated {
                 operation,
                 axes,
+                evidence_hashes,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_origin_envelope_calibrated(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        origin: impl Into<String>,
+        business_code: impl Into<String>,
+        verdict: EnvelopeVerdict,
+        source: CalibrationSource,
+        evidence_hashes: BTreeSet<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OriginEnvelopeCalibrated {
+                origin: origin.into(),
+                business_code: business_code.into(),
+                verdict,
+                source,
                 evidence_hashes,
             },
         )

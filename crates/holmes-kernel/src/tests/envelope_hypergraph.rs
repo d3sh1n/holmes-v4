@@ -512,6 +512,8 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         req_header_names: BTreeSet::new(),
         req_body_keys: BTreeSet::new(),
         response_envelope_deny_hint: false,
+        envelope_verdict: None,
+        business_code: None,
     };
     store
         .append_latest(
@@ -557,6 +559,8 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         req_header_names: BTreeSet::new(),
         req_body_keys: BTreeSet::new(),
         response_envelope_deny_hint: false,
+        envelope_verdict: None,
+        business_code: None,
     };
     store
         .append_latest(
@@ -612,6 +616,8 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         req_header_names: BTreeSet::new(),
         req_body_keys: BTreeSet::new(),
         response_envelope_deny_hint: false,
+        envelope_verdict: None,
+        business_code: None,
     };
     store
         .append_latest(
@@ -919,6 +925,8 @@ fn wave1_extract_operation_and_5d_penetration_ledger() {
             req_header_names: BTreeSet::new(),
             req_body_keys: EndpointObservation::extract_json_body_keys(body),
             response_envelope_deny_hint: false,
+            envelope_verdict: None,
+            business_code: None,
         }
     };
 
@@ -1313,6 +1321,8 @@ fn wave1_outer_gate_safety_anomaly_filter_valves_ids_and_completion_audit() {
         req_header_names: BTreeSet::new(),
         req_body_keys: body_keys.iter().map(|s| (*s).to_string()).collect(),
         response_envelope_deny_hint: false,
+        envelope_verdict: None,
+        business_code: None,
     };
 
     // 2. Authenticated `403` across 4 distinct routes MUST reach `HandlerReached` and NEVER cluster in `OuterGateEquivalenceClass`!
@@ -1839,6 +1849,7 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
                         error: None,
                         endpoint: None,
                         intel_usage: None,
+                        denial_kind: None,
                     },
                 },
             )
@@ -1882,6 +1893,8 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
             req_header_names: BTreeSet::new(),
             req_body_keys: EndpointObservation::extract_json_body_keys(Some(query_body)),
             response_envelope_deny_hint: false,
+            envelope_verdict: None,
+            business_code: None,
         }
     };
 
@@ -2082,6 +2095,8 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
         req_header_names: BTreeSet::new(),
         req_body_keys: BTreeSet::new(),
         response_envelope_deny_hint: false,
+        envelope_verdict: None,
+        business_code: None,
     };
     let gate_art_a = store
         .store_artifact(
@@ -2334,6 +2349,8 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
                     req_header_names: BTreeSet::new(),
                     req_body_keys: ["callback_url".to_string()].into(),
                     response_envelope_deny_hint: false,
+                    envelope_verdict: None,
+                    business_code: None,
                 }],
             },
         )
@@ -2730,6 +2747,8 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
                     req_header_names: BTreeSet::new(),
                     req_body_keys: BTreeSet::new(),
                     response_envelope_deny_hint: false,
+                    envelope_verdict: None,
+                    business_code: None,
                 }],
             },
         )
@@ -2802,5 +2821,938 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
         cloned_state.completion_audit().phase,
         CaseExecutionPhase::Active,
         "bump_credential_epoch must advance last_operator_action_revision and wake NeedsOperatorReview to Active!"
+    );
+}
+
+#[test]
+fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
+    use super::common::intel_finding;
+    use crate::{
+        AssetConfidence, AssetPromotionStatus, CalibrationSource, CaseOperationalState, DenialKind,
+        DiscoveredAsset, EnvelopeVerdict, Error, ExecutionRecord, ExecutionStatus, FindingInstance,
+        InstanceVerificationStatus, LedgerEntry, PendingChatHold, SeverityCandidate,
+        VerificationOutcome, VerificationReceipt, is_broad_root_ban_prefix,
+        normalize_pending_chat_hold,
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. `classify_envelope_physical`: structural zero-keyword JSON envelope verdicts
+    // -------------------------------------------------------------------------
+    assert_eq!(
+        EndpointObservation::classify_envelope_physical(
+            200,
+            Some("application/json"),
+            br#"{"code": 1, "data": {"id": 9}}"#,
+        ),
+        (EnvelopeVerdict::Ambiguous, Some("1".into()))
+    );
+    assert_eq!(
+        EndpointObservation::classify_envelope_physical(
+            200,
+            Some("application/json"),
+            br#"{"code": "S0000", "data": {"token": "abc"}}"#,
+        ),
+        (EnvelopeVerdict::Ambiguous, Some("S0000".into()))
+    );
+    assert_eq!(
+        EndpointObservation::classify_envelope_physical(
+            200,
+            Some("application/json"),
+            br#"{"code": 0, "msg": "ok"}"#,
+        ),
+        (EnvelopeVerdict::BusinessSuccess, Some("0".into()))
+    );
+    assert_eq!(
+        EndpointObservation::classify_envelope_physical(
+            200,
+            Some("application/json"),
+            br#"{"ok": false, "code": 1, "msg": "denied"}"#,
+        ),
+        (EnvelopeVerdict::BusinessDenied, Some("1".into()))
+    );
+    assert_eq!(
+        EndpointObservation::classify_envelope_physical(
+            200,
+            Some("application/json"),
+            br#"{"code": -1, "msg": "bad request"}"#,
+        ),
+        (EnvelopeVerdict::BusinessDenied, Some("-1".into()))
+    );
+    assert_eq!(
+        EndpointObservation::classify_envelope_physical(
+            200,
+            Some("application/json"),
+            br#"{"error": "denied"}"#,
+        ),
+        (EnvelopeVerdict::BusinessDenied, None)
+    );
+    assert_eq!(
+        EndpointObservation::classify_envelope_physical(
+            200,
+            Some("application/json"),
+            br#"{"msg": "processed"}"#,
+        ),
+        (EnvelopeVerdict::Ambiguous, None)
+    );
+    assert_eq!(
+        EndpointObservation::classify_envelope_physical(
+            403,
+            Some("application/json"),
+            br#"{"code": 0}"#,
+        ),
+        (EnvelopeVerdict::BusinessDenied, None)
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Anchor B, Anchor A, Canary Blacklist & `System1Advisory` invariants
+    // -------------------------------------------------------------------------
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-stage2");
+    let store = CaseStore::new(&case_dir);
+    let origin = "https://portal.acme.test";
+    store
+        .open_case(
+            "case-stage2",
+            "Holmes v4.2 Stage 2 kernel invariants",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // Uncalibrated custom positive code `1` starts `Ambiguous` (not yet `BusinessSuccess`).
+    let auth_ambig_hash = record_wire_http_exchange(
+        &store,
+        "exec-s2-usera-1",
+        origin,
+        "GET",
+        "/api/v1/profile",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        &["authorization"],
+        None,
+        br#"{"code": 1, "data": {"id": 9}}"#,
+    );
+    {
+        let st = store.read_arc().unwrap();
+        let obs = st
+            .resolve_observation_by_artifact(&auth_ambig_hash)
+            .unwrap();
+        assert_eq!(obs.envelope_verdict, Some(EnvelopeVerdict::Ambiguous));
+        assert_eq!(obs.business_code.as_deref(), Some("1"));
+        assert_eq!(
+            st.effective_obs_envelope_verdict(&obs),
+            EnvelopeVerdict::Ambiguous
+        );
+        assert!(!st.is_obs_default_business_success(&obs));
+    }
+
+    // Anchor B: `anon` gets `401` on `/api/v1/profile` -> promotes `"1"` to `PhysicalAnchor` `BusinessSuccess`!
+    let _ = record_wire_http_exchange(
+        &store,
+        "exec-s2-anon-401",
+        origin,
+        "GET",
+        "/api/v1/profile",
+        "anon",
+        Some(401),
+        EndpointSignal::AuthWall,
+        &[],
+        None,
+        br#"{"error": "login required"}"#,
+    );
+    {
+        let st = store.read_arc().unwrap();
+        let cal = &st.origin_envelope_calibrations[origin];
+        assert_eq!(
+            cal.success_codes.get("1"),
+            Some(&CalibrationSource::PhysicalAnchor)
+        );
+        let obs = st
+            .resolve_observation_by_artifact(&auth_ambig_hash)
+            .unwrap();
+        assert_eq!(
+            st.effective_obs_envelope_verdict(&obs),
+            EnvelopeVerdict::BusinessSuccess
+        );
+        assert!(st.is_obs_default_business_success(&obs));
+    }
+
+    // Anchor A: `POST /api/login` returns `200 {"code":"S0000","token":"t"}` -> promoted once auth role hits protected route.
+    let login_hash = record_wire_http_exchange(
+        &store,
+        "exec-s2-login",
+        origin,
+        "POST",
+        "/api/login",
+        "anon",
+        Some(200),
+        EndpointSignal::Allowed,
+        &["content-type"],
+        Some(r#"{"user":"alice"}"#),
+        br#"{"code":"S0000","token":"jwt-xyz"}"#,
+    );
+    let _ = record_wire_http_exchange(
+        &store,
+        "exec-s2-protected",
+        origin,
+        "GET",
+        "/api/v1/orders",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        &["authorization"],
+        None,
+        br#"{"id":"ord-9"}"#,
+    );
+    {
+        let st = store.read_arc().unwrap();
+        let login_obs = st.resolve_observation_by_artifact(&login_hash).unwrap();
+        assert_eq!(
+            st.effective_obs_envelope_verdict(&login_obs),
+            EnvelopeVerdict::BusinessSuccess
+        );
+    }
+
+    // Layer 1 `System1Advisory` is physically forbidden from calibrating any code to `BusinessDenied`.
+    let sys1_deny_err = store
+        .record_origin_envelope_calibrated(
+            ActorRole::Runtime,
+            "system1-advisory",
+            origin,
+            "2001",
+            EnvelopeVerdict::BusinessDenied,
+            CalibrationSource::System1Advisory,
+            BTreeSet::from([auth_ambig_hash.clone()]),
+        )
+        .unwrap_err();
+    assert!(matches!(sys1_deny_err, Error::Denied(_)));
+
+    // `System1Advisory` can advise `BusinessSuccess` on `"9999"`, but `CanaryBlacklist` overrides it permanently!
+    store
+        .record_origin_envelope_calibrated(
+            ActorRole::Runtime,
+            "system1-advisory",
+            origin,
+            "9999",
+            EnvelopeVerdict::BusinessSuccess,
+            CalibrationSource::System1Advisory,
+            BTreeSet::from([auth_ambig_hash.clone()]),
+        )
+        .unwrap();
+    let canary_body = br#"{"code": 9999, "msg": "route missing"}"#;
+    store
+        .calibrate_origin_baseline(
+            ActorRole::Runtime,
+            "canary-probe",
+            origin,
+            200,
+            canary_body.len() as u64,
+            Some("route missing".into()),
+            Some("200 soft-fault canary".into()),
+        )
+        .unwrap();
+    let canary_obs_hash = record_wire_http_exchange(
+        &store,
+        "exec-s2-canary-hit",
+        origin,
+        "GET",
+        "/api/v1/nonexistent_canary",
+        "anon",
+        Some(200),
+        EndpointSignal::Allowed,
+        &[],
+        None,
+        canary_body,
+    );
+    // Re-sending `System1Advisory` `BusinessSuccess` on `"9999"` must NOT override Canary blacklist!
+    store
+        .record_origin_envelope_calibrated(
+            ActorRole::Runtime,
+            "system1-advisory",
+            origin,
+            "9999",
+            EnvelopeVerdict::BusinessSuccess,
+            CalibrationSource::System1Advisory,
+            BTreeSet::from([canary_obs_hash.clone()]),
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let cal = &st.origin_envelope_calibrations[origin];
+        assert!(cal.denied_codes.contains("9999"));
+        assert!(!cal.success_codes.contains_key("9999"));
+        let c_obs = st
+            .resolve_observation_by_artifact(&canary_obs_hash)
+            .unwrap();
+        assert_eq!(
+            st.effective_obs_envelope_verdict(&c_obs),
+            EnvelopeVerdict::BusinessDenied
+        );
+    }
+
+    // Also verify `DenialKind` round-trips cleanly on denied `ExecutionRecord`.
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-s2-denied-hold".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: "http_request".into(),
+            target: Some(origin.into()),
+            args_preview: "GET https://portal.acme.test/api/v1/sms".into(),
+            status: ExecutionStatus::Denied,
+            exit_code: None,
+            artifact_hashes: BTreeSet::new(),
+            started_at_ms: 5_000,
+            finished_at_ms: Some(5_001),
+            intent_id: None,
+            error: Some("held by pending chat hold".into()),
+            endpoint: None,
+            intel_usage: None,
+            denial_kind: Some(DenialKind::PendingChatHold),
+        })
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().executions["exec-s2-denied-hold"].denial_kind,
+        Some(DenialKind::PendingChatHold)
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. `PendingChatHold` -> `HoldDeferred`, C2 TOCTOU auto-release, and broad `/api` guard
+    // -------------------------------------------------------------------------
+    assert!(is_broad_root_ban_prefix("/"));
+    assert!(is_broad_root_ban_prefix("/*"));
+    assert!(is_broad_root_ban_prefix("/API/*"));
+    assert!(is_broad_root_ban_prefix("/v1"));
+    assert!(!is_broad_root_ban_prefix("/api/v1/sms"));
+
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-s2-sms-ro".into(),
+                title: "Inspect output /api/v1/sms metadata".into(),
+                description: "Read-only GET check on /api/v1/sms".into(),
+                kind: IntentKind::Explore,
+                target: Some(format!("{origin}/api/v1/sms")),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let rev_before_hold = store.current_revision();
+    let hold_sms = normalize_pending_chat_hold(PendingChatHold {
+        id: "hold-sms".into(),
+        label: "/api/v1/sms".into(),
+        host: Some("portal.acme.test".into()),
+        path_pattern: "/api/v1/sms/".into(),
+        reason: "Operator mentioned /api/v1/sms in chat".into(),
+        msg_blake3: "MSG_HASH_SMS_1".into(),
+        msg_path_count: 1,
+        is_broad_root_prefix: false,
+        created_at_ms: 10_000,
+        active: true,
+    });
+    let st_held = store
+        .add_pending_chat_hold_from_chat(rev_before_hold, hold_sms)
+        .unwrap()
+        .expect("fresh PendingChatHold must be appended");
+    assert!(
+        st_held
+            .policy
+            .held_by("portal.acme.test", "/api/v1/%73ms")
+            .is_some(),
+        "held_by must enforce percent-decoding anti-bypass parity with denied_by"
+    );
+    assert_eq!(
+        st_held.intents["int-s2-sms-ro"].status,
+        IntentStatus::HoldDeferred
+    );
+    assert!(!st_held.intents["int-s2-sms-ro"].deferred_by_focus);
+
+    // TOCTOU Guard A: concurrent write intent (`POST`) targeting `/api/v1/sms` blocks `Runtime` auto-release!
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strat-1",
+            Intent {
+                id: "int-s2-sms-write".into(),
+                title: "Trigger POST /api/v1/sms".into(),
+                description: "Send SMS OTP".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(format!("POST {origin}/api/v1/sms")),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let st_blocked_rel = store
+        .release_pending_chat_hold(
+            ActorRole::Runtime,
+            "chat-classifier",
+            "/api/v1/sms",
+            Some("portal.acme.test".into()),
+            "msg_hash_sms_1",
+            st_held.revision,
+            "tier1",
+            "high",
+        )
+        .unwrap();
+    assert!(
+        st_blocked_rel
+            .policy
+            .held_by("portal.acme.test", "/api/v1/sms")
+            .is_some(),
+        "C2 TOCTOU guard must refuse Runtime auto-release when an active write intent targets the held path"
+    );
+    assert_eq!(
+        st_blocked_rel.intents["int-s2-sms-ro"].status,
+        IntentStatus::HoldDeferred
+    );
+
+    // Prune the write intent -> now single-path read-only `Runtime` auto-release succeeds (`HoldDeferred -> Open`)!
+    let mut pruned_write = st_blocked_rel.intents["int-s2-sms-write"].clone();
+    pruned_write.status = IntentStatus::Pruned;
+    pruned_write.prune_reason = Some("cancelled write probe".into());
+    store
+        .upsert_intent(ActorRole::Operator, "operator", pruned_write)
+        .unwrap();
+
+    let st_released = store
+        .release_pending_chat_hold(
+            ActorRole::Runtime,
+            "chat-classifier",
+            "/api/v1/sms",
+            Some("portal.acme.test".into()),
+            "msg_hash_sms_1",
+            store.current_revision(),
+            "tier1",
+            "high",
+        )
+        .unwrap();
+    assert!(
+        st_released
+            .policy
+            .held_by("portal.acme.test", "/api/v1/sms")
+            .is_none()
+    );
+    assert_eq!(
+        st_released.intents["int-s2-sms-ro"].status,
+        IntentStatus::Open
+    );
+    assert!(st_released.intents["int-s2-sms-ro"].hold_reason.is_none());
+
+    // TOCTOU Guard B: multi-path chat message (`msg_path_count == 2`) blocks `Runtime` auto-release,
+    // and once confirmed into a `DenyRule`, a late `Runtime` release is a strict idempotent No-op!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-s2-multi".into(),
+                title: "GET /api/v1/export".into(),
+                description: "Read export".into(),
+                kind: IntentKind::Explore,
+                target: Some(format!("{origin}/api/v1/export")),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .add_pending_chat_hold_from_chat(
+            store.current_revision(),
+            PendingChatHold {
+                id: "hold-export".into(),
+                label: "/api/v1/export".into(),
+                host: None,
+                path_pattern: "/api/v1/export".into(),
+                reason: "Multi-path chat mention".into(),
+                msg_blake3: "msg_multi_2".into(),
+                msg_path_count: 2,
+                is_broad_root_prefix: false,
+                created_at_ms: 12_000,
+                active: true,
+            },
+        )
+        .unwrap();
+    let st_multi_noop = store
+        .release_pending_chat_hold(
+            ActorRole::Runtime,
+            "chat-classifier",
+            "/api/v1/export",
+            None,
+            "msg_multi_2",
+            store.current_revision(),
+            "tier1",
+            "high",
+        )
+        .unwrap();
+    assert!(
+        st_multi_noop
+            .policy
+            .held_by("portal.acme.test", "/api/v1/export")
+            .is_some()
+    );
+    let st_confirmed = store
+        .confirm_pending_chat_hold(
+            ActorRole::Lead,
+            "lead-1",
+            "hold-export",
+            "Confirmed ban on bulk export",
+        )
+        .unwrap();
+    assert!(
+        st_confirmed
+            .policy
+            .denied_by("portal.acme.test", "/api/v1/export")
+            .is_some()
+    );
+    assert_eq!(
+        st_confirmed.intents["int-s2-multi"].status,
+        IntentStatus::Pruned
+    );
+    // Late release arriving AFTER confirmation must be a strict No-op (never reopening Pruned intents!).
+    let st_after_late_rel = store
+        .release_pending_chat_hold(
+            ActorRole::Runtime,
+            "chat-classifier",
+            "/api/v1/export",
+            None,
+            "msg_multi_2",
+            st_multi_noop.revision,
+            "tier1",
+            "high",
+        )
+        .unwrap();
+    assert_eq!(
+        st_after_late_rel.intents["int-s2-multi"].status,
+        IntentStatus::Pruned
+    );
+
+    // Broad root prefix (`/api`) confirmation requires `ActorRole::Operator` (`Lead` is rejected!).
+    store
+        .add_pending_chat_hold_from_chat(
+            store.current_revision(),
+            PendingChatHold {
+                id: "hold-broad-api".into(),
+                label: "/api".into(),
+                host: Some("portal.acme.test".into()),
+                path_pattern: "/api".into(),
+                reason: "Broad /api mention".into(),
+                msg_blake3: "msg_broad_api".into(),
+                msg_path_count: 1,
+                is_broad_root_prefix: true,
+                created_at_ms: 15_000,
+                active: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        store
+            .confirm_pending_chat_hold(
+                ActorRole::Lead,
+                "lead-1",
+                "hold-broad-api",
+                "Lead trying to ban entire /api"
+            )
+            .is_err()
+    );
+    store
+        .confirm_pending_chat_hold(
+            ActorRole::Operator,
+            "operator",
+            "hold-broad-api",
+            "Operator explicitly banned /api",
+        )
+        .unwrap();
+
+    // -------------------------------------------------------------------------
+    // 4. State-Flow Audit Hardening (`#3`, `#4`, `#8`, `#13`, `#14`)
+    // -------------------------------------------------------------------------
+    // `#4`: `Inconclusive` 1-retry cap + `has_exhausted_inconclusive_retries()`
+    let poc_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "text/x-python",
+            "poc.py",
+            b"print('CONFIRMED')",
+        )
+        .unwrap();
+    let mut f_inc = intel_finding(
+        "f-s2-inc",
+        std::slice::from_ref(&auth_ambig_hash),
+        &poc_art.hash,
+    );
+    f_inc.target = origin.into();
+    let spec_hash = f_inc.verification.canonical_hash();
+    store
+        .propose_finding(ActorRole::Worker, "worker-1", f_inc)
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let f = &st.findings["f-s2-inc"];
+        assert_eq!(
+            f.needs_verification_for_current_spec().as_deref(),
+            Some(spec_hash.as_str())
+        );
+        assert!(!f.has_exhausted_inconclusive_retries());
+    }
+    for idx in 1..=2 {
+        store
+            .append_latest(
+                ActorRole::Verifier,
+                "verifier-1",
+                Event::FindingVerified {
+                    receipt: VerificationReceipt {
+                        id: format!("vr-inc-{idx}"),
+                        finding_id: "f-s2-inc".into(),
+                        verifier_id: "verifier-1".into(),
+                        outcome: VerificationOutcome::Inconclusive,
+                        summary: format!("Transient timeout #{idx}"),
+                        artifact_hashes: [auth_ambig_hash.clone()].into(),
+                        verified_at_ms: 20_000 + idx,
+                        verification_hash: Some(spec_hash.clone()),
+                        repair_hint: None,
+                        verifier_model: None,
+                    },
+                },
+            )
+            .unwrap();
+        let st = store.read_arc().unwrap();
+        let f = &st.findings["f-s2-inc"];
+        if idx == 1 {
+            assert_eq!(
+                f.needs_verification_for_current_spec().as_deref(),
+                Some(spec_hash.as_str()),
+                "1st Inconclusive receipt must allow 1 automatic retry"
+            );
+            assert!(!f.has_exhausted_inconclusive_retries());
+        } else {
+            assert!(
+                f.needs_verification_for_current_spec().is_none(),
+                "2nd Inconclusive receipt must stop infinite verification retries"
+            );
+            assert!(f.has_exhausted_inconclusive_retries());
+        }
+    }
+
+    // `#3`: `Signed` and `Rejected` findings are frozen against post-terminal verification / escalation!
+    let mut f_freeze = intel_finding(
+        "f-s2-freeze",
+        std::slice::from_ref(&auth_ambig_hash),
+        &poc_art.hash,
+    );
+    f_freeze.target = origin.into();
+    let inst_spec = f_freeze.verification.clone();
+    f_freeze.instances.push(FindingInstance {
+        id: "inst-1".into(),
+        location: format!("{origin}/api/v1/orders/2"),
+        symptom: "sibling endpoint".into(),
+        artifact_hashes: [auth_ambig_hash.clone()].into(),
+        verification: Some(inst_spec.clone()),
+        status: InstanceVerificationStatus::Unverified,
+        severity_candidate: Some(SeverityCandidate::Critical),
+        proposed_by: "worker-1".into(),
+        proposed_at_revision: 0,
+        proposed_at_ms: 0,
+        verifications: Vec::new(),
+    });
+    store
+        .propose_finding(ActorRole::Worker, "worker-1", f_freeze)
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Verifier,
+            "verifier-1",
+            Event::FindingVerified {
+                receipt: VerificationReceipt {
+                    id: "vr-freeze-ok".into(),
+                    finding_id: "f-s2-freeze".into(),
+                    verifier_id: "verifier-1".into(),
+                    outcome: VerificationOutcome::Verified,
+                    summary: "Confirmed".into(),
+                    artifact_hashes: [auth_ambig_hash.clone()].into(),
+                    verified_at_ms: 21_000,
+                    verification_hash: Some(inst_spec.canonical_hash()),
+                    repair_hint: None,
+                    verifier_model: None,
+                },
+            },
+        )
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Verifier,
+            "verifier-1",
+            Event::FindingInstanceVerified {
+                finding_id: "f-s2-freeze".into(),
+                instance_id: "inst-1".into(),
+                receipt: VerificationReceipt {
+                    id: "vr-inst-ok".into(),
+                    finding_id: "f-s2-freeze".into(),
+                    verifier_id: "verifier-1".into(),
+                    outcome: VerificationOutcome::Verified,
+                    summary: "Instance confirmed".into(),
+                    artifact_hashes: [auth_ambig_hash.clone()].into(),
+                    verified_at_ms: 21_010,
+                    verification_hash: Some(inst_spec.canonical_hash()),
+                    repair_hint: None,
+                    verifier_model: None,
+                },
+            },
+        )
+        .unwrap();
+    store
+        .sign_finding_latest("f-s2-freeze", true, "Operator signed")
+        .unwrap();
+
+    // `FindingVerified` on `Signed` is frozen for both Verifier and Operator;
+    // `FindingInstanceVerified` and `FindingSeverityEscalated` on `Signed` are frozen for non-Operator.
+    for actor in [ActorRole::Verifier, ActorRole::Operator] {
+        assert!(
+            store
+                .append_latest(
+                    actor,
+                    "verifier-2",
+                    Event::FindingVerified {
+                        receipt: VerificationReceipt {
+                            id: "vr-after-sign".into(),
+                            finding_id: "f-s2-freeze".into(),
+                            verifier_id: "verifier-2".into(),
+                            outcome: VerificationOutcome::Falsified,
+                            summary: "Attempt mutate signed".into(),
+                            artifact_hashes: [auth_ambig_hash.clone()].into(),
+                            verified_at_ms: 22_000,
+                            verification_hash: Some(inst_spec.canonical_hash()),
+                            repair_hint: None,
+                            verifier_model: None,
+                        },
+                    },
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Verifier,
+                "verifier-2",
+                Event::FindingInstanceVerified {
+                    finding_id: "f-s2-freeze".into(),
+                    instance_id: "inst-1".into(),
+                    receipt: VerificationReceipt {
+                        id: "vr-inst-after-sign".into(),
+                        finding_id: "f-s2-freeze".into(),
+                        verifier_id: "verifier-2".into(),
+                        outcome: VerificationOutcome::Falsified,
+                        summary: "Attempt mutate signed instance".into(),
+                        artifact_hashes: [auth_ambig_hash.clone()].into(),
+                        verified_at_ms: 22_005,
+                        verification_hash: Some(inst_spec.canonical_hash()),
+                        repair_hint: None,
+                        verifier_model: None,
+                    },
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Curator,
+                "curator-1",
+                Event::FindingSeverityEscalated {
+                    finding_id: "f-s2-freeze".into(),
+                    instance_id: "inst-1".into(),
+                    from: SeverityCandidate::High,
+                    to: SeverityCandidate::Critical,
+                    reason: "Agent escalate signed".into(),
+                },
+            )
+            .is_err()
+    );
+
+    // Reject `f-s2-inc` -> `FindingVerified`, `FindingInstanceVerified`, and `FindingSeverityEscalated` are frozen for ALL actors!
+    store
+        .sign_finding_latest("f-s2-inc", false, "False positive")
+        .unwrap();
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Operator,
+                "operator",
+                Event::FindingVerified {
+                    receipt: VerificationReceipt {
+                        id: "vr-after-rej".into(),
+                        finding_id: "f-s2-inc".into(),
+                        verifier_id: "operator".into(),
+                        outcome: VerificationOutcome::Verified,
+                        summary: "Verify rejected".into(),
+                        artifact_hashes: [auth_ambig_hash.clone()].into(),
+                        verified_at_ms: 23_000,
+                        verification_hash: None,
+                        repair_hint: None,
+                        verifier_model: None,
+                    },
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Operator,
+                "operator",
+                Event::FindingInstanceVerified {
+                    finding_id: "f-s2-inc".into(),
+                    instance_id: "missing".into(),
+                    receipt: VerificationReceipt {
+                        id: "vr-inst-after-rej".into(),
+                        finding_id: "f-s2-inc".into(),
+                        verifier_id: "operator".into(),
+                        outcome: VerificationOutcome::Verified,
+                        summary: "Verify rejected inst".into(),
+                        artifact_hashes: [auth_ambig_hash.clone()].into(),
+                        verified_at_ms: 23_001,
+                        verification_hash: None,
+                        repair_hint: None,
+                        verifier_model: None,
+                    },
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .append_latest(
+                ActorRole::Operator,
+                "operator",
+                Event::FindingSeverityEscalated {
+                    finding_id: "f-s2-inc".into(),
+                    instance_id: "missing".into(),
+                    from: SeverityCandidate::High,
+                    to: SeverityCandidate::Critical,
+                    reason: "Escalate rejected".into(),
+                },
+            )
+            .is_err()
+    );
+
+    // `#8`: Rejecting the sole remaining authorized target via `AssetDecisionRecorded` is denied!
+    let sole_key = store
+        .read_arc()
+        .unwrap()
+        .targets
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    store
+        .record_discovered_asset(
+            ActorRole::Worker,
+            "worker-1",
+            DiscoveredAsset {
+                id: "asset-sole-origin".into(),
+                target: TargetSpec::WebOrigin {
+                    origin: origin.into(),
+                    notes: None,
+                },
+                source: "ct_log".into(),
+                confidence: AssetConfidence::Medium,
+                attribution_evidence: "same origin".into(),
+                artifact_hashes: BTreeSet::new(),
+                status: AssetPromotionStatus::Pending,
+                discovered_by: "worker-1".into(),
+                discovered_at_revision: 0,
+                decision_reason: None,
+                source_target_key: sole_key,
+            },
+        )
+        .unwrap();
+    let sole_reject_err = store
+        .decide_discovered_asset_latest("asset-sole-origin", false, "try removing sole target")
+        .unwrap_err();
+    assert!(matches!(sole_reject_err, Error::Denied(_)));
+    assert_eq!(store.read_arc().unwrap().targets.len(), 1);
+
+    // `#14`: Duplicate `CasePaused` is denied when Case is not `Active`.
+    store
+        .append_latest(
+            ActorRole::Operator,
+            "operator",
+            Event::CasePaused {
+                reason: "Pause #1".into(),
+            },
+        )
+        .unwrap();
+    let dup_pause_err = store
+        .append_latest(
+            ActorRole::Operator,
+            "operator",
+            Event::CasePaused {
+                reason: "Duplicate pause".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(dup_pause_err, Error::Denied(_)));
+    store
+        .append_latest(
+            ActorRole::Operator,
+            "operator",
+            Event::CaseResumed {
+                reason: "Resume".into(),
+            },
+        )
+        .unwrap();
+
+    // `#13`: `Lead` `CaseStopped` is denied live, but accepted on historical `apply_replay`!
+    let lead_stop_err = store
+        .append_latest(
+            ActorRole::Lead,
+            "lead-1",
+            Event::CaseStopped {
+                reason: "Lead trying to stop case".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(lead_stop_err, Error::Denied(_)));
+
+    let mut replay_state = (*store.read_arc().unwrap()).clone();
+    let stop_ev = Event::CaseStopped {
+        reason: "Historical Lead stop".into(),
+    };
+    let next_rev = replay_state.revision + 1;
+    let hash = LedgerEntry::compute_hash(
+        next_rev,
+        30_000,
+        &replay_state.head_hash,
+        ActorRole::Lead,
+        "lead-1",
+        &stop_ev,
+    )
+    .unwrap();
+    let hist_entry = LedgerEntry {
+        revision: next_rev,
+        timestamp_ms: 30_000,
+        prev_hash: replay_state.head_hash.clone(),
+        hash,
+        actor: ActorRole::Lead,
+        actor_id: "lead-1".into(),
+        event: stop_ev,
+    };
+    assert!(replay_state.apply(&hist_entry).is_err());
+    replay_state
+        .apply_replay(&hist_entry)
+        .expect("historical Lead CaseStopped must replay cleanly");
+    assert_eq!(
+        replay_state.operational_state,
+        CaseOperationalState::Stopped
     );
 }

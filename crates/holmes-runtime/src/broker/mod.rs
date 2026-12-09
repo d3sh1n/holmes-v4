@@ -40,13 +40,18 @@ pub(crate) use http_client::{detect_binary_response, read_bounded_response_body}
 #[cfg(test)]
 pub(crate) use risk_gate::verifier_command_action_class;
 pub(crate) use risk_gate::{
-    check_sms_flood_guard, commit_sms_dispatch, load_persisted_sms_dispatches, operator_ban_error,
+    check_sms_flood_guard, commit_sms_dispatch, is_case_not_runnable_error,
+    load_persisted_sms_dispatches, operator_ban_error, pending_chat_hold_error,
     resolve_and_validate_target_addrs_with_proxy,
 };
 pub use risk_gate::{
     classify_http_action, classify_non_operator_command, is_account_destruction_endpoint,
     is_forbidden_non_public_ip, max_risk_action_class, reclassify_shell_action_class,
     try_split_readonly_offline_argv,
+};
+pub use verifier::{
+    JwtCryptoFacts, detect_unkeyed_or_empty_secret_jwt, extract_jwt_identity_claims,
+    inspect_credential_header_crypto_facts,
 };
 #[cfg(test)]
 pub(crate) use verifier::{
@@ -645,6 +650,9 @@ impl RuntimeBroker {
         let port = parsed.port_or_known_default();
         if let Some(rule) = state.policy.denied_by(host, parsed.path()) {
             return Err(operator_ban_error(rule));
+        }
+        if let Some(hold) = state.policy.held_by(host, parsed.path()) {
+            return Err(pending_chat_hold_error(hold));
         }
         if !state.is_network_in_scope(host, port) {
             return Err(RuntimeError::Denied(format!(

@@ -163,24 +163,40 @@ pub(super) async fn start_mission(
         old.stop_and_wait(Duration::from_secs(3)).await;
     }
 
-    // Auto-resume a Paused/Stopped Case when Operator explicitly clicks Start Mission!
+    // Auto-resume a Paused/Stopped Case when Operator explicitly clicks Start Mission (#10)!
     if let Ok(st_pre) = broker.store().read_arc() {
         if st_pre.operational_state == holmes_kernel::CaseOperationalState::Paused {
-            let _ = broker.store().append_latest(
-                ActorRole::Operator,
-                "operator",
-                Event::CaseResumed {
-                    reason: "Auto-resumed on Start Mission".into(),
-                },
-            );
+            broker
+                .store()
+                .append_latest(
+                    ActorRole::Operator,
+                    "operator",
+                    Event::CaseResumed {
+                        reason: "Auto-resumed on Start Mission".into(),
+                    },
+                )
+                .map_err(|e| {
+                    api_err(
+                        StatusCode::CONFLICT,
+                        format!("failed to resume Case before mission start: {e}"),
+                    )
+                })?;
         } else if st_pre.operational_state == holmes_kernel::CaseOperationalState::Stopped {
-            let _ = broker.store().append_latest(
-                ActorRole::Operator,
-                "operator",
-                Event::CaseReopened {
-                    reason: "Auto-reopened on Start Mission".into(),
-                },
-            );
+            broker
+                .store()
+                .append_latest(
+                    ActorRole::Operator,
+                    "operator",
+                    Event::CaseReopened {
+                        reason: "Auto-reopened on Start Mission".into(),
+                    },
+                )
+                .map_err(|e| {
+                    api_err(
+                        StatusCode::CONFLICT,
+                        format!("failed to reopen Case before mission start: {e}"),
+                    )
+                })?;
         }
     }
 
@@ -493,8 +509,29 @@ pub(super) async fn post_chat(
             message: msg,
         });
     }
-    // "不要碰 /sso/sendSms" becomes a hard deny rule now, not at the next Lead turn.
+    // Target-less pause chat ("先停一下") pauses immediately; path-bearing negative chat ("不要碰 /sso/sendSms")
+    // registers a `0ms` `PendingChatHold` now, without waiting for the next Lead turn.
     holmes_agent::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    if let Ok(cur) = broker.store().read_arc() {
+        if cur.operational_state == holmes_kernel::CaseOperationalState::Paused {
+            broker.abort_proxy_connections().await;
+        }
+        for hold in &cur.policy.pending_chat_holds {
+            if hold.active {
+                let proxy_rule = holmes_kernel::DenyRule {
+                    id: hold.id.clone(),
+                    label: hold.label.clone(),
+                    host: hold.host.clone(),
+                    path_pattern: hold.path_pattern.clone(),
+                    reason: hold.reason.clone(),
+                    source: "chat_hold".into(),
+                    created_at_ms: hold.created_at_ms,
+                    active: true,
+                };
+                broker.abort_proxy_for_ban(&proxy_rule).await;
+            }
+        }
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -546,48 +583,116 @@ pub(super) async fn control_case(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
-    let is_pause = req.action == "pause";
-    let is_stop = req.action == "stop";
-    let is_resume = matches!(req.action.as_str(), "resume" | "reopen");
-    let ev = match req.action.as_str() {
-        "pause" => Event::CasePaused { reason: req.reason },
-        "resume" => Event::CaseResumed { reason: req.reason },
-        "stop" => Event::CaseStopped { reason: req.reason },
-        "reopen" => Event::CaseReopened { reason: req.reason },
-        other => {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                format!("unknown action '{other}'"),
-            ));
-        }
-    };
-    if is_pause {
-        broker.abort_proxy_connections().await;
-    }
-    if is_stop {
-        broker.approvals().cancel_all();
-        broker.shutdown_browser().await;
-        broker.shutdown_proxy().await;
-        let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&id).await;
-    }
-    let updated = broker
+    let cur_state = broker
         .store()
-        .append_latest(ActorRole::Operator, "operator", ev)
-        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
-    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
-        case_id: updated.case_id.clone(),
-        revision: updated.revision,
-    });
-    if is_resume {
-        let handle = {
-            let guard = state.live_cases.lock().await;
-            guard.get(&id).and_then(|l| l.mission.clone())
-        };
-        if let Some(h) = handle.filter(|m| !m.is_stopped()) {
-            h.notify_resumed().await;
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    match req.action.as_str() {
+        "pause" => {
+            broker.abort_proxy_connections().await;
+            if cur_state.operational_state == holmes_kernel::CaseOperationalState::Paused {
+                return Ok(Json(json!({
+                    "revision": cur_state.revision,
+                    "idempotent": true,
+                })));
+            }
+            let updated = broker
+                .store()
+                .append_latest(
+                    ActorRole::Operator,
+                    "operator",
+                    Event::CasePaused { reason: req.reason },
+                )
+                .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+            let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                case_id: updated.case_id.clone(),
+                revision: updated.revision,
+            });
+            Ok(Json(json!({ "revision": updated.revision })))
         }
+        "stop" => {
+            // Step 1 (#9): Stop and wait for any live mission handle FIRST.
+            let prev_handle = {
+                let mut guard = state.live_cases.lock().await;
+                guard.get_mut(&id).and_then(|live| {
+                    live.active_profile = None;
+                    live.mission.take()
+                })
+            };
+            if let Some(old) = prev_handle {
+                old.stop_and_wait(Duration::from_secs(3)).await;
+            }
+
+            // Step 2 (#9): Durably commit `CaseStopped` to the ledger (or treat already-Stopped as
+            // idempotent) BEFORE tearing down approvals, browser, proxy, or containers!
+            let post_drain_state = broker
+                .store()
+                .read_arc()
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let (final_case_id, final_rev, idempotent) = if post_drain_state.operational_state
+                == holmes_kernel::CaseOperationalState::Stopped
+            {
+                (
+                    post_drain_state.case_id.clone(),
+                    post_drain_state.revision,
+                    true,
+                )
+            } else {
+                let updated = broker
+                    .store()
+                    .append_latest(
+                        ActorRole::Operator,
+                        "operator",
+                        Event::CaseStopped { reason: req.reason },
+                    )
+                    .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+                (updated.case_id.clone(), updated.revision, false)
+            };
+
+            // Step 3 (#9): ONLY AFTER `CaseStopped` is durably on disk, run resource teardown!
+            broker.approvals().cancel_all();
+            broker.shutdown_browser().await;
+            broker.shutdown_proxy().await;
+            let _ = holmes_runtime::DockerSandbox::cleanup_case_containers(&id).await;
+            let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                case_id: final_case_id,
+                revision: final_rev,
+            });
+            if idempotent {
+                Ok(Json(json!({ "revision": final_rev, "idempotent": true })))
+            } else {
+                Ok(Json(json!({ "revision": final_rev })))
+            }
+        }
+        "resume" | "reopen" => {
+            let ev = if req.action == "resume" {
+                Event::CaseResumed { reason: req.reason }
+            } else {
+                Event::CaseReopened { reason: req.reason }
+            };
+            let updated = broker
+                .store()
+                .append_latest(ActorRole::Operator, "operator", ev)
+                .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+            let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                case_id: updated.case_id.clone(),
+                revision: updated.revision,
+            });
+            let handle = {
+                let guard = state.live_cases.lock().await;
+                guard.get(&id).and_then(|l| l.mission.clone())
+            };
+            if let Some(h) = handle.filter(|m| !m.is_stopped()) {
+                h.notify_resumed().await;
+            }
+            Ok(Json(json!({ "revision": updated.revision })))
+        }
+        other => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown action '{other}'"),
+        )),
     }
-    Ok(Json(json!({ "revision": updated.revision })))
 }
 
 #[derive(Deserialize)]

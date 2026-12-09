@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use holmes_kernel::{
-    ActorRole, ArtifactMeta, CaseState, CaseStore, ExecutionRecord, ExecutionStatus, TargetSpec,
-    WEB_INTEL_SEARCH_MEDIA_TYPE, WEB_SEARCH_TOOL, WebIntelUsage,
+    ActorRole, ArtifactMeta, CaseState, CaseStore, DenialKind, ExecutionRecord, ExecutionStatus,
+    TargetSpec, WEB_INTEL_SEARCH_MEDIA_TYPE, WEB_SEARCH_TOOL, WebIntelUsage,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -1066,6 +1066,22 @@ impl RuntimeBroker {
         error: Option<String>,
         usage: Option<WebIntelUsage>,
     ) {
+        let denial_kind = if status == ExecutionStatus::Denied {
+            let msg = error.as_deref().unwrap_or("");
+            Some(if msg.contains("Denied by operator ban hold") {
+                DenialKind::PendingChatHold
+            } else if msg.contains("operator ban") {
+                DenialKind::HardDenyRule
+            } else if msg.contains("; execution blocked")
+                && (msg.contains(" is Paused") || msg.contains(" is Stopped"))
+            {
+                DenialKind::CaseNotRunnable
+            } else {
+                DenialKind::RiskGateDenied
+            })
+        } else {
+            None
+        };
         let _ = self.store().record_execution(ExecutionRecord {
             id: exec_id.to_string(),
             actor,
@@ -1086,6 +1102,7 @@ impl RuntimeBroker {
             error,
             endpoint: None,
             intel_usage: usage,
+            denial_kind,
         });
     }
 

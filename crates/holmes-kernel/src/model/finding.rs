@@ -882,22 +882,35 @@ impl Finding {
     }
 
     /// When `self.status == FindingStatus::Candidate`, returns `Some(spec_hash)` iff the latest
-    /// verification receipt is absent or does not match `self.verification.canonical_hash()` (`#101`).
+    /// verification receipt is absent, does not match `self.verification.canonical_hash()`, or is
+    /// `VerificationOutcome::Inconclusive` with `< 2` `Inconclusive` attempts on the current spec (`#101`, `#4`).
     pub fn needs_verification_for_current_spec(&self) -> Option<String> {
         if self.status != FindingStatus::Candidate {
             return None;
         }
         let h = self.verification.canonical_hash();
-        let already_verified = self
-            .verifications
-            .last()
-            .is_some_and(|last| last.verification_hash.as_deref() == Some(h.as_str()));
-        (!already_verified).then_some(h)
+        match self.verifications.last() {
+            None => Some(h),
+            Some(last) if last.verification_hash.as_deref() != Some(h.as_str()) => Some(h),
+            Some(last) if last.outcome == VerificationOutcome::Inconclusive => {
+                let count = self
+                    .verifications
+                    .iter()
+                    .filter(|r| {
+                        r.verification_hash.as_deref() == Some(h.as_str())
+                            && r.outcome == VerificationOutcome::Inconclusive
+                    })
+                    .count();
+                (count < 2).then_some(h)
+            }
+            Some(_) => None,
+        }
     }
 
     /// Returns `(instance_id, spec_hash)` for every non-`Verified` child instance carrying a
-    /// `VerificationSpec` whose latest receipt is absent or does not match `spec.canonical_hash()`,
-    /// provided the parent finding is neither `Rejected` nor `Signed` (`#101`).
+    /// `VerificationSpec` whose latest receipt is absent, does not match `spec.canonical_hash()`,
+    /// or is `Inconclusive` with `< 2` `Inconclusive` attempts on the current spec, provided the
+    /// parent finding is neither `Rejected` nor `Signed` (`#101`, `#4`).
     pub fn instances_needing_verification(&self) -> Vec<(String, String)> {
         if matches!(self.status, FindingStatus::Rejected | FindingStatus::Signed) {
             return Vec::new();
@@ -908,16 +921,76 @@ impl Finding {
                 && let Some(ref spec) = inst.verification
             {
                 let h = spec.canonical_hash();
-                let already_verified = inst
-                    .verifications
-                    .last()
-                    .is_some_and(|last| last.verification_hash.as_deref() == Some(h.as_str()));
-                if !already_verified {
+                let needs = match inst.verifications.last() {
+                    None => true,
+                    Some(last) if last.verification_hash.as_deref() != Some(h.as_str()) => true,
+                    Some(last) if last.outcome == VerificationOutcome::Inconclusive => {
+                        let count = inst
+                            .verifications
+                            .iter()
+                            .filter(|r| {
+                                r.verification_hash.as_deref() == Some(h.as_str())
+                                    && r.outcome == VerificationOutcome::Inconclusive
+                            })
+                            .count();
+                        count < 2
+                    }
+                    Some(_) => false,
+                };
+                if needs {
                     out.push((inst.id.clone(), h));
                 }
             }
         }
         out
+    }
+
+    /// True when a `Candidate` finding has `>= 2` `Inconclusive` verification receipts on its
+    /// current `spec_hash` (with the latest receipt `Inconclusive`), OR any non-`Verified` child
+    /// instance has `>= 2` `Inconclusive` receipts on its current `spec_hash` (with latest `Inconclusive`).
+    pub fn has_exhausted_inconclusive_retries(&self) -> bool {
+        if matches!(self.status, FindingStatus::Rejected | FindingStatus::Signed) {
+            return false;
+        }
+        if self.status == FindingStatus::Candidate {
+            let h = self.verification.canonical_hash();
+            if self.verifications.last().is_some_and(|last| {
+                last.verification_hash.as_deref() == Some(h.as_str())
+                    && last.outcome == VerificationOutcome::Inconclusive
+            }) && self
+                .verifications
+                .iter()
+                .filter(|r| {
+                    r.verification_hash.as_deref() == Some(h.as_str())
+                        && r.outcome == VerificationOutcome::Inconclusive
+                })
+                .count()
+                >= 2
+            {
+                return true;
+            }
+        }
+        self.instances.iter().any(|inst| {
+            if inst.status == InstanceVerificationStatus::Verified {
+                return false;
+            }
+            let Some(ref spec) = inst.verification else {
+                return false;
+            };
+            let h = spec.canonical_hash();
+            inst.verifications.last().is_some_and(|last| {
+                last.verification_hash.as_deref() == Some(h.as_str())
+                    && last.outcome == VerificationOutcome::Inconclusive
+            }) && inst
+                .verifications
+                .iter()
+                .filter(|r| {
+                    r.verification_hash.as_deref() == Some(h.as_str())
+                        && r.outcome == VerificationOutcome::Inconclusive
+                })
+                .count()
+                >= 2
+        })
     }
 }
 

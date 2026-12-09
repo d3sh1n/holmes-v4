@@ -160,8 +160,11 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                     req_header_names: std::collections::BTreeSet::new(),
                     req_body_keys: std::collections::BTreeSet::new(),
                     response_envelope_deny_hint: false,
+                    envelope_verdict: None,
+                    business_code: None,
                 }),
                 intel_usage: None,
+                denial_kind: None,
             },
         },
     );
@@ -207,8 +210,11 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                     req_header_names: std::collections::BTreeSet::new(),
                     req_body_keys: std::collections::BTreeSet::new(),
                     response_envelope_deny_hint: false,
+                    envelope_verdict: None,
+                    business_code: None,
                 }),
                 intel_usage: None,
+                denial_kind: None,
             },
         },
     );

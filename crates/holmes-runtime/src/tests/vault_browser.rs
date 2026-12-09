@@ -181,6 +181,7 @@ async fn slice_a1_vault_isolation_legacy_migration_origin_pinning_intel_leak_gua
     assert!(!projected.contains("alice@corp.test"), "{projected}");
     let proj_val: serde_json::Value = serde_json::from_str(&projected).unwrap();
     assert_eq!(proj_val[0]["role"], "portal_user");
+    assert_eq!(proj_val[0]["role_tier"], "unknown");
     assert_eq!(proj_val[0]["auth_kind"], "bearer");
     assert_eq!(proj_val[0]["has_login_credentials"], true);
     assert_eq!(proj_val[0]["username_hint"], "al***@corp.test");

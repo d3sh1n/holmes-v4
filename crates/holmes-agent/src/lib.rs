@@ -64,8 +64,8 @@ pub use provider::{
 pub use stall_guard::{DEFAULT_WORKSTREAM_STALL_NOTIFY_MS, detect_and_notify_stalled_workstreams};
 pub use tools::{
     CANONICAL_RISK_AREAS, ExtraToolHandler, ToolContext, ToolExecutor,
-    build_risk_coverage_summary_json, enforce_hygiene_and_operator_bans_on_open_queue,
-    sync_operator_ban_rules,
+    build_risk_coverage_summary_json, detect_targetless_emergency_pause_chat,
+    enforce_hygiene_and_operator_bans_on_open_queue, sync_operator_ban_rules,
 };
 pub use trace::{
     TraceRecorder, UsageSnapshot, UsageTracker, append_case_trace_to_dir,

@@ -1628,6 +1628,8 @@ fn issue_106_completion_audit_write_debt_and_needs_operator_review() {
         req_header_names: BTreeSet::new(),
         req_body_keys: BTreeSet::new(),
         response_envelope_deny_hint: false,
+        envelope_verdict: None,
+        business_code: None,
     };
     store
         .append_latest(
@@ -2006,8 +2008,11 @@ fn wave1_module_map_recon_mapped_and_narrowed_csrf_strictness() {
                 req_header_names: ["Content-Type".to_string(), "X-CSRF-Token".to_string()].into(),
                 req_body_keys: ["reason".to_string()].into(),
                 response_envelope_deny_hint: false,
+                envelope_verdict: None,
+                business_code: None,
             }),
             intel_usage: None,
+            denial_kind: None,
         })
         .unwrap();
 
@@ -2047,8 +2052,11 @@ fn wave1_module_map_recon_mapped_and_narrowed_csrf_strictness() {
                 req_header_names: ["Content-Type".to_string()].into(),
                 req_body_keys: ["reason".to_string()].into(),
                 response_envelope_deny_hint: false,
+                envelope_verdict: None,
+                business_code: None,
             }),
             intel_usage: None,
+            denial_kind: None,
         })
         .unwrap();
 

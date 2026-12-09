@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use holmes_kernel::{
-    ActorRole, CaseState, DNS_LOOKUP_MEDIA_TYPE, ExecutionRecord, ExecutionStatus,
+    ActorRole, CaseState, DNS_LOOKUP_MEDIA_TYPE, DenialKind, ExecutionRecord, ExecutionStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -287,6 +287,7 @@ impl RuntimeBroker {
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -298,6 +299,58 @@ impl RuntimeBroker {
             let norm = normalize_dns_hostname(raw_name).map_err(RuntimeError::Denied)?;
             if seen_names.insert(norm.clone()) {
                 norm_names.push(norm);
+            }
+        }
+        for name in &norm_names {
+            if let Some(rule) = state.policy.denies_host(name) {
+                let err = crate::broker::operator_ban_error(rule);
+                let _ = self.store().record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "dns_lookup".into(),
+                    target: Some(name.clone()),
+                    args_preview: format!("DNS_LOOKUP {}", norm_names.join(","))
+                        .chars()
+                        .take(400)
+                        .collect(),
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms,
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: req.intent_id,
+                    error: Some(err.to_string()),
+                    endpoint: None,
+                    intel_usage: None,
+                    denial_kind: Some(DenialKind::HardDenyRule),
+                });
+                return Err(err);
+            }
+            if let Some(hold) = state.policy.holds_host(name) {
+                let err = crate::broker::pending_chat_hold_error(hold);
+                let _ = self.store().record_execution(ExecutionRecord {
+                    id: exec_id,
+                    actor,
+                    actor_id: actor_id.to_string(),
+                    tool: "dns_lookup".into(),
+                    target: Some(name.clone()),
+                    args_preview: format!("DNS_LOOKUP {}", norm_names.join(","))
+                        .chars()
+                        .take(400)
+                        .collect(),
+                    status: ExecutionStatus::Denied,
+                    exit_code: None,
+                    artifact_hashes: BTreeSet::new(),
+                    started_at_ms,
+                    finished_at_ms: Some(now_ms()),
+                    intent_id: req.intent_id,
+                    error: Some(err.to_string()),
+                    endpoint: None,
+                    intel_usage: None,
+                    denial_kind: Some(DenialKind::PendingChatHold),
+                });
+                return Err(err);
             }
         }
 
@@ -358,6 +411,7 @@ impl RuntimeBroker {
                 error: Some(err.to_string()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             });
             return Err(err);
         }
@@ -637,6 +691,7 @@ impl RuntimeBroker {
             error: None,
             endpoint: None,
             intel_usage: None,
+            denial_kind: None,
         })?;
 
         let _ = self.events().send(RuntimeEvent::ExecutionFinished {
@@ -684,6 +739,7 @@ impl RuntimeBroker {
                 continue;
             };
             if state.policy.denied_by(host, endpoint.path()).is_some()
+                || state.policy.held_by(host, endpoint.path()).is_some()
                 || !state.policy.is_osint_host(host)
             {
                 continue;

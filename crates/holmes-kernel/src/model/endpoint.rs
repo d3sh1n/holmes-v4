@@ -61,6 +61,30 @@ impl EndpointSignal {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvelopeVerdict {
+    BusinessSuccess,
+    BusinessDenied,
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationSource {
+    PhysicalAnchor,
+    CanaryBlacklist,
+    System1Advisory,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct OriginEnvelopeCalibration {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub denied_codes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub success_codes: BTreeMap<String, CalibrationSource>,
+}
+
 /// One request's worth of endpoint evidence, folded into the coverage ledger.
 ///
 /// `role` is who the request ran as (`none`, `verifier`, `proxy`, or a credential-vault
@@ -106,6 +130,10 @@ pub struct EndpointObservation {
     pub req_body_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub response_envelope_deny_hint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_verdict: Option<EnvelopeVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_code: Option<String>,
 }
 
 impl EndpointObservation {
@@ -127,8 +155,16 @@ impl EndpointObservation {
                     && !self.on_wire
                     && self.req_header_names.is_empty()
                     && self.req_body_keys.is_empty()
-                    && !self.response_envelope_deny_hint),
+                    && !self.response_envelope_deny_hint
+                    && self.envelope_verdict.is_none()
+                    && self.business_code.is_none()),
             "the '*' method is reserved for discovered-but-unrequested routes",
+        )?;
+        ensure(
+            self.business_code
+                .as_ref()
+                .is_none_or(|c| !c.is_empty() && c.len() <= 64),
+            "endpoint observation business_code must be 1..=64 bytes when set",
         )?;
         ensure(
             self.req_header_names.len() <= 64
@@ -419,63 +455,208 @@ impl EndpointObservation {
         PenetrationDepth::OuterGated
     }
 
-    /// Detect application-level denial envelopes masked inside `2xx` JSON responses (`#106` FN2).
-    pub fn detect_response_envelope_deny_hint(
+    pub fn effective_envelope_verdict(&self) -> EnvelopeVerdict {
+        if let Some(v) = self.envelope_verdict {
+            v
+        } else if self.response_envelope_deny_hint {
+            EnvelopeVerdict::BusinessDenied
+        } else {
+            EnvelopeVerdict::BusinessSuccess
+        }
+    }
+
+    /// Physical structural JSON response envelope classifier (zero natural-language prose guessing).
+    pub fn classify_envelope_physical(
         status: u16,
         content_type: Option<&str>,
         body: &[u8],
-    ) -> bool {
+    ) -> (EnvelopeVerdict, Option<String>) {
+        const CODE_KEYS: [&str; 5] = ["code", "errcode", "errCode", "error_code", "status_code"];
+        const POSITIVE_PAYLOAD_KEYS: [&str; 10] = [
+            "data",
+            "result",
+            "items",
+            "list",
+            "rows",
+            "records",
+            "user",
+            "token",
+            "access_token",
+            "payload",
+        ];
+        const ERROR_KEYS: [&str; 4] = ["error", "err_msg", "errmsg", "errors"];
+        const ENVELOPE_META_KEYS: [&str; 9] = [
+            "code",
+            "errcode",
+            "errCode",
+            "error_code",
+            "status_code",
+            "status",
+            "msg",
+            "message",
+            "detail",
+        ];
+
         if !(200..300).contains(&status) {
-            return false;
+            return (EnvelopeVerdict::BusinessDenied, None);
         }
         let clean = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
         let trimmed = clean.trim_ascii();
         if trimmed.is_empty() || trimmed.len() > 512 * 1024 {
-            return false;
+            return (EnvelopeVerdict::BusinessSuccess, None);
         }
         let ct_is_json = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
         if !ct_is_json && !trimmed.starts_with(b"{") {
-            return false;
+            return (EnvelopeVerdict::BusinessSuccess, None);
         }
         let Ok(serde_json::Value::Object(map)) =
             serde_json::from_slice::<serde_json::Value>(trimmed)
         else {
-            return false;
+            return (EnvelopeVerdict::BusinessSuccess, None);
         };
-        for bool_key in ["ok", "success", "authorized"] {
-            if map.get(bool_key) == Some(&serde_json::Value::Bool(false)) {
-                return true;
-            }
-        }
-        for code_key in ["code", "errcode", "errCode", "error_code", "status_code"] {
-            if let Some(val) = map.get(code_key) {
-                if let Some(n) = val.as_i64() {
-                    if !matches!(n, 0 | 200 | 201 | 204) {
-                        return true;
-                    }
-                } else if val.is_u64() {
-                    return true;
-                } else if let Some(s) = val.as_str() {
-                    let lc = s.trim().to_ascii_lowercase();
-                    if !matches!(
-                        lc.as_str(),
-                        "0" | "200" | "ok" | "success" | "0000" | "00000"
-                    ) {
-                        return true;
-                    }
+
+        let mut raw_code_i64: Option<i64> = None;
+        let mut business_code: Option<String> = None;
+        for key in CODE_KEYS {
+            let Some(val) = map.get(key) else {
+                continue;
+            };
+            if let Some(n) = val.as_i64() {
+                raw_code_i64 = Some(n);
+                business_code = Some(n.to_string());
+                break;
+            } else if let Some(u) = val.as_u64() {
+                business_code = Some(u.to_string());
+                break;
+            } else if let Some(s) = val.as_str() {
+                let t = s.trim();
+                if !t.is_empty() && t.len() <= 64 {
+                    raw_code_i64 = t.parse::<i64>().ok();
+                    business_code = Some(t.to_string());
+                    break;
                 }
             }
         }
+
+        // 1. Explicit boolean denial.
+        for bool_key in ["ok", "success", "authorized", "status"] {
+            if map.get(bool_key) == Some(&serde_json::Value::Bool(false)) {
+                return (EnvelopeVerdict::BusinessDenied, business_code);
+            }
+        }
+
+        // 2. Explicit structural `status` denial token.
         if let Some(s) = map.get("status").and_then(|v| v.as_str()) {
             let lc = s.trim().to_ascii_lowercase();
             if matches!(
                 lc.as_str(),
                 "error" | "fail" | "failed" | "denied" | "forbidden" | "unauthorized"
             ) {
-                return true;
+                return (EnvelopeVerdict::BusinessDenied, business_code);
             }
         }
-        false
+
+        // 3. Explicit negative or HTTP-error numeric/string code (`< 0`, `400..=599`, `40000..=59999`, or structural deny token).
+        if let Some(n) = raw_code_i64
+            && (n < 0 || (400..=599).contains(&n) || (40_000..=59_999).contains(&n))
+        {
+            return (EnvelopeVerdict::BusinessDenied, business_code);
+        }
+        if let Some(ref code_str) = business_code {
+            let lc = code_str.to_ascii_lowercase();
+            if matches!(
+                lc.as_str(),
+                "error" | "fail" | "failed" | "denied" | "forbidden" | "unauthorized"
+            ) {
+                return (EnvelopeVerdict::BusinessDenied, business_code);
+            }
+        }
+
+        let has_positive_payload = POSITIVE_PAYLOAD_KEYS
+            .iter()
+            .any(|k| map.get(*k).is_some_and(|v| !v.is_null()));
+
+        // 4. Dedicated error keys non-null & non-empty without positive non-null payload.
+        let has_dedicated_error = ERROR_KEYS.iter().any(|k| {
+            map.get(*k).is_some_and(|v| match v {
+                serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+                serde_json::Value::Bool(true) => true,
+                serde_json::Value::Number(n) => n.as_i64() != Some(0) && n.as_u64() != Some(0),
+                serde_json::Value::String(s) => !s.trim().is_empty(),
+                serde_json::Value::Array(a) => !a.is_empty(),
+                serde_json::Value::Object(o) => !o.is_empty(),
+            })
+        });
+        if has_dedicated_error && !has_positive_payload {
+            return (EnvelopeVerdict::BusinessDenied, business_code);
+        }
+
+        // 5. Explicit boolean success.
+        for bool_key in ["ok", "success", "authorized"] {
+            if map.get(bool_key) == Some(&serde_json::Value::Bool(true)) {
+                return (EnvelopeVerdict::BusinessSuccess, business_code);
+            }
+        }
+
+        // 6. Standard success code (`0 | 200 | 201 | 204` or `"0" | "200" | "201" | "204" | "ok" | "success" | "0000" | "00000"`).
+        let is_standard_success_code = raw_code_i64
+            .is_some_and(|n| matches!(n, 0 | 200 | 201 | 204))
+            || business_code.as_deref().is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "0" | "200" | "201" | "204" | "ok" | "success" | "0000" | "00000"
+                )
+            });
+        if is_standard_success_code {
+            return (EnvelopeVerdict::BusinessSuccess, business_code);
+        }
+
+        // 7. Any other custom positive/alphanumeric business code (`code: 1`, `code: 10000`, `"S0000"`) -> Ambiguous.
+        if business_code.is_some() {
+            return (EnvelopeVerdict::Ambiguous, business_code);
+        }
+
+        // 8. No `code` and no `ok`/`success`/`authorized`:
+        //    - Explicit `status: true | "ok" | "success"` -> BusinessSuccess.
+        if let Some(st_val) = map.get("status")
+            && (st_val == &serde_json::Value::Bool(true)
+                || st_val.as_str().is_some_and(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "ok" | "success" | "200" | "0"
+                    )
+                }))
+        {
+            return (EnvelopeVerdict::BusinessSuccess, None);
+        }
+        //    - Empty JSON object `{}` or positive payload or any non-envelope domain key -> BusinessSuccess.
+        if map.is_empty() || has_positive_payload {
+            return (EnvelopeVerdict::BusinessSuccess, None);
+        }
+        let has_domain_key = map.keys().any(|k| {
+            !ENVELOPE_META_KEYS.contains(&k.as_str())
+                && !POSITIVE_PAYLOAD_KEYS.contains(&k.as_str())
+                && !ERROR_KEYS.contains(&k.as_str())
+        });
+        if has_domain_key {
+            return (EnvelopeVerdict::BusinessSuccess, None);
+        }
+
+        //    - Neutral prose-only envelope (`{"msg": "..."}`, `{"message": "..."}`, `{"detail": "..."}`, or with null `data`) -> Ambiguous.
+        (EnvelopeVerdict::Ambiguous, None)
+    }
+
+    /// Detect application-level denial envelopes masked inside `2xx` JSON responses (`#106` FN2).
+    pub fn detect_response_envelope_deny_hint(
+        status: u16,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> bool {
+        (200..300).contains(&status)
+            && matches!(
+                Self::classify_envelope_physical(status, content_type, body).0,
+                EnvelopeVerdict::BusinessDenied
+            )
     }
 
     /// Extract up to 32 sorted top-level JSON object keys from a request body (`#106`).

@@ -37,12 +37,13 @@ use serde::{Deserialize, Serialize};
 pub use approval::ApprovalHub;
 pub use broker::{
     BlindJudgeDecision, BlindJudgePacket, BlindJudgeVerdict, FileSearchHit, HttpBatchItemOutcome,
-    HttpBatchResponse, HttpProbeRequest, HttpProbeResponse, MAX_HTTP_BATCH_ITEMS, RuntimeBroker,
-    SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge, SharedGlobalProxy,
-    ShellExecRequest, ShellExecResponse, classify_http_action, classify_non_operator_command,
-    endpoint_role, is_account_destruction_endpoint, is_forbidden_non_public_ip,
-    max_risk_action_class, normalize_workspace_rel_path, reclassify_shell_action_class,
-    try_split_readonly_offline_argv,
+    HttpBatchResponse, HttpProbeRequest, HttpProbeResponse, JwtCryptoFacts, MAX_HTTP_BATCH_ITEMS,
+    RuntimeBroker, SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge,
+    SharedGlobalProxy, ShellExecRequest, ShellExecResponse, classify_http_action,
+    classify_non_operator_command, detect_unkeyed_or_empty_secret_jwt, endpoint_role,
+    extract_jwt_identity_claims, inspect_credential_header_crypto_facts,
+    is_account_destruction_endpoint, is_forbidden_non_public_ip, max_risk_action_class,
+    normalize_workspace_rel_path, reclassify_shell_action_class, try_split_readonly_offline_argv,
 };
 pub use browser::{
     BrowserActionRequest, BrowserDoctorCheck, BrowserDoctorReport, BrowserInstallOptions,
@@ -77,7 +78,7 @@ pub use sandbox::{
 };
 pub use telemetry::{
     HttpTelemetryOutcome, detect_spa_soft_404, detect_waf_or_ratelimit, harvest_http_telemetry,
-    is_anonymous_or_failed_auth_response,
+    is_anonymous_or_failed_auth_response, is_calibrated_hard_spa_soft_404,
 };
 pub use traffic::{
     DEFAULT_TRAFFIC_SEARCH_LIMIT, MAX_BODY_SEARCH_TEXT_BYTES, MAX_HAR_ENTRY_BYTES,

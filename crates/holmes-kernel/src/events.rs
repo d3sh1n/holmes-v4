@@ -10,10 +10,11 @@ use crate::cognition::{
 };
 use crate::mind_palace::EpisodicCard;
 use crate::model::{
-    ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, ChatMessage,
-    CrystallizedTool, DeferredDirection, DiscoveredAsset, DomainFixture, EndpointObservation,
-    ExecutionRecord, Finding, FindingCurationPatch, FiveDimOperationKey, ImportedTrafficSummary,
-    RequiredAxis, RiskCoverageEntry, TargetSpec, VerificationReceipt,
+    ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, CalibrationSource,
+    ChatMessage, CrystallizedTool, DeferredDirection, DenyRule, DiscoveredAsset, DomainFixture,
+    EndpointObservation, EnvelopeVerdict, ExecutionRecord, Finding, FindingCurationPatch,
+    FiveDimOperationKey, ImportedTrafficSummary, PendingChatHold, RequiredAxis, RiskCoverageEntry,
+    TargetSpec, VerificationReceipt,
 };
 
 /// One tamper-evident line in `events.jsonl`.
@@ -341,6 +342,32 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         evidence_hashes: BTreeSet<String>,
     },
+    // --- Holmes v4.2 Stage 2: Pending Chat Holds & Per-Origin Envelope Calibration ---
+    PendingChatHoldUpserted {
+        hold: PendingChatHold,
+    },
+    PendingChatHoldConfirmed {
+        hold_id: String,
+        rule: DenyRule,
+        reason: String,
+    },
+    PendingChatHoldReleased {
+        path_pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        msg_blake3: String,
+        checked_at_revision: u64,
+        tier: String,
+        confidence: String,
+    },
+    OriginEnvelopeCalibrated {
+        origin: String,
+        business_code: String,
+        verdict: EnvelopeVerdict,
+        source: CalibrationSource,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        evidence_hashes: BTreeSet<String>,
+    },
     /// Replay-only forward-compatibility catch-all (`#83`): strictly rejected with `Error::Denied`
     /// on live `CaseState::apply`, tolerated cleanly during cold replay (`apply_replay`).
     #[serde(other)]
@@ -400,6 +427,10 @@ impl Event {
             Self::DomainFixturesUpdated { .. } => "domain_fixtures_updated",
             Self::BlockedEdgeUpserted { .. } => "blocked_edge_upserted",
             Self::OperationAxesEvaluated { .. } => "operation_axes_evaluated",
+            Self::PendingChatHoldUpserted { .. } => "pending_chat_hold_upserted",
+            Self::PendingChatHoldConfirmed { .. } => "pending_chat_hold_confirmed",
+            Self::PendingChatHoldReleased { .. } => "pending_chat_hold_released",
+            Self::OriginEnvelopeCalibrated { .. } => "origin_envelope_calibrated",
             Self::Unknown => "unknown",
         }
     }

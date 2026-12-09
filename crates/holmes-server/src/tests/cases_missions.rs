@@ -2467,3 +2467,196 @@ async fn issue_107_mission_modes_persistence_active_profile_and_hot_web_intel_to
     server.abort();
     llm_srv.abort();
 }
+
+#[tokio::test]
+async fn stage2_control_plane_idempotent_pause_atomic_stop_and_start_mission_resume() {
+    use std::time::Duration;
+
+    // Minimal mock LLM server so `/mission/start` in Solo mode validates provider config cleanly.
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = llm_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "tok-stage2-control-plane-hardening-0123456789abcdef".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let prov_res = client
+        .post(format!("{base}/api/settings/providers?create=1"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "prov-stage2",
+            "name": "Stage 2 Mock Provider",
+            "kind": "open_ai_compatible",
+            "base_url": format!("http://{llm_addr}/v1"),
+            "api_key": "sk-stage2-test",
+            "default_model": "mock-model"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prov_res.status().as_u16(), 200);
+
+    let create_res = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-stage2-ctrl",
+            "objective": "Verify #9, #10, #14 control-plane hardening",
+            "targets": [{ "kind": "web_origin", "origin": "https://ctrl.stage2.test" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status().as_u16(), 201);
+
+    let start_res = client
+        .post(format!("{base}/api/cases/case-stage2-ctrl/mission/start"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "provider_id": "prov-stage2",
+            "mission_mode": "solo",
+            "enable_sandbox_proxy": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_res.status().as_u16(), 200);
+
+    // 1. `#14`: `control_case("pause")` pauses Active Case, and duplicate `"pause"` is idempotent (same revision)!
+    let pause1: Value = client
+        .post(format!("{base}/api/cases/case-stage2-ctrl/control"))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "pause", "reason": "first pause" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_paused = pause1["revision"].as_u64().unwrap();
+
+    let pause2_res = client
+        .post(format!("{base}/api/cases/case-stage2-ctrl/control"))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "pause", "reason": "duplicate pause click" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause2_res.status().as_u16(), 200);
+    let pause2: Value = pause2_res.json().await.unwrap();
+    assert_eq!(
+        pause2["revision"].as_u64().unwrap(),
+        rev_paused,
+        "Duplicate pause must NOT append a duplicate CasePaused event"
+    );
+    assert_eq!(pause2["idempotent"], Value::Bool(true));
+
+    // 2. `#9`: `control_case("stop")` stops the live MissionHandle FIRST, commits `CaseStopped`,
+    //    and clears `mission_running` / `active_mission` (and duplicate stop is also idempotent)!
+    let stop1_res = client
+        .post(format!("{base}/api/cases/case-stage2-ctrl/control"))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "stop", "reason": "operator stop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop1_res.status().as_u16(), 200);
+    let stop1: Value = stop1_res.json().await.unwrap();
+    let rev_stopped = stop1["revision"].as_u64().unwrap();
+    assert!(rev_stopped > rev_paused);
+
+    let snap_stopped: Value = client
+        .get(format!("{base}/api/cases/case-stage2-ctrl"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!snap_stopped["mission_running"].as_bool().unwrap());
+    assert!(snap_stopped["active_mission"].is_null());
+    assert_eq!(snap_stopped["state"]["operational_state"], "stopped");
+
+    let stop2: Value = client
+        .post(format!("{base}/api/cases/case-stage2-ctrl/control"))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "stop", "reason": "duplicate stop" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop2["revision"].as_u64().unwrap(), rev_stopped);
+    assert_eq!(stop2["idempotent"], Value::Bool(true));
+
+    // Pausing an already-Stopped Case still returns 409 Conflict from kernel guard.
+    let pause_on_stopped = client
+        .post(format!("{base}/api/cases/case-stage2-ctrl/control"))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "pause", "reason": "cannot pause stopped" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_on_stopped.status().as_u16(), 409);
+
+    // 3. `#10`: Starting a mission on a Stopped Case checks and persists `CaseReopened` cleanly!
+    let restart_res = client
+        .post(format!("{base}/api/cases/case-stage2-ctrl/mission/start"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "provider_id": "prov-stage2",
+            "mission_mode": "solo",
+            "enable_sandbox_proxy": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restart_res.status().as_u16(), 200);
+
+    let snap_reopened: Value = client
+        .get(format!("{base}/api/cases/case-stage2-ctrl"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(snap_reopened["mission_running"].as_bool().unwrap());
+    assert_eq!(snap_reopened["state"]["operational_state"], "active");
+
+    let _ = client
+        .post(format!("{base}/api/cases/case-stage2-ctrl/mission/stop"))
+        .bearer_auth(&token)
+        .send()
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    server.abort();
+    llm_srv.abort();
+}

@@ -123,6 +123,7 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
             error: None,
             endpoint: None,
             intel_usage: None,
+            denial_kind: None,
         })
         .unwrap();
 
@@ -189,6 +190,7 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
                 error: None,
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: None,
             })
             .is_err()
     );
@@ -966,6 +968,8 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         req_header_names: BTreeSet::new(),
                         req_body_keys: BTreeSet::new(),
                         response_envelope_deny_hint: false,
+                        envelope_verdict: None,
+                        business_code: None,
                     },
                     EndpointObservation {
                         origin: "https://app.acme.test".into(),
@@ -988,6 +992,8 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         req_header_names: BTreeSet::new(),
                         req_body_keys: BTreeSet::new(),
                         response_envelope_deny_hint: false,
+                        envelope_verdict: None,
+                        business_code: None,
                     },
                     EndpointObservation {
                         origin: "https://app.acme.test".into(),
@@ -1010,6 +1016,8 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         req_header_names: BTreeSet::new(),
                         req_body_keys: BTreeSet::new(),
                         response_envelope_deny_hint: false,
+                        envelope_verdict: None,
+                        business_code: None,
                     },
                 ],
             },

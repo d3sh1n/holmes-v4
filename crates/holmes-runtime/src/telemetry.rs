@@ -9,7 +9,8 @@
 //!    returned on non-HTML/API paths so agents never mistake Vue/React fallback
 //!    routing for exposed admin endpoints or sensitive files.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 use base64::Engine as _;
 use holmes_kernel::{ActorRole, CaseStore, DeadEnd, Gap, GapStatus, Primitive};
@@ -115,8 +116,205 @@ pub fn detect_waf_or_ratelimit(
     })
 }
 
+fn contains_html_tag(body_lc: &str, tag: &str) -> bool {
+    let needle = format!("<{tag}");
+    let mut rest = body_lc;
+    while let Some(idx) = rest.find(&needle) {
+        let after = &rest[idx + needle.len()..];
+        if after.is_empty()
+            || after.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_ssr_interactive_elements(body_lc: &str) -> bool {
+    contains_html_tag(body_lc, "form")
+        || contains_html_tag(body_lc, "input")
+        || contains_html_tag(body_lc, "table")
+}
+
+fn is_explicit_empty_spa_mount_shell(body_lc: &str) -> bool {
+    if has_ssr_interactive_elements(body_lc) {
+        return false;
+    }
+    let has_spa_mount_marker = body_lc.contains("id=\"app\"")
+        || body_lc.contains("id='app'")
+        || body_lc.contains("id=\"root\"")
+        || body_lc.contains("id='root'")
+        || body_lc.contains("id=\"__nuxt\"")
+        || body_lc.contains("id='__nuxt'")
+        || body_lc.contains("you need to enable javascript to run this app")
+        || (body_lc.contains("we're sorry but") && body_lc.contains("javascript"));
+    if !has_spa_mount_marker {
+        return false;
+    }
+    if contains_html_tag(body_lc, "script")
+        || body_lc.contains("you need to enable javascript to run this app")
+        || (body_lc.contains("we're sorry but") && body_lc.contains("javascript"))
+    {
+        return true;
+    }
+    let compact: String = body_lc
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    compact.contains("<divid=\"app\"></div>")
+        || compact.contains("<divid='app'></div>")
+        || compact.contains("<divid=\"root\"></div>")
+        || compact.contains("<divid='root'></div>")
+        || compact.contains("<divid=\"__nuxt\"></div>")
+        || compact.contains("<divid='__nuxt'></div>")
+}
+
+fn compute_html_skeleton_hash(body_lc: &str) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"holmes-html-skel-v42\0");
+    let bytes = body_lc.as_bytes();
+    let mut i = 0;
+    let mut tags = 0usize;
+    while i < bytes.len() && tags < 256 {
+        if bytes[i] == b'<' {
+            let start = i + 1;
+            let mut j = start;
+            if j < bytes.len() && matches!(bytes[j], b'/' | b'!') {
+                hasher.update(&[bytes[j]]);
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                j += 1;
+            }
+            if j > name_start {
+                hasher.update(&bytes[name_start..j]);
+                hasher.update(b"\n");
+                tags += 1;
+            }
+            while j < bytes.len() && bytes[j] != b'>' {
+                j += 1;
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(out)
+}
+
+type RootSkeletonMap = HashMap<(String, String), (u64, usize)>;
+
+fn origin_root_skeletons() -> &'static Mutex<RootSkeletonMap> {
+    static CACHE: OnceLock<Mutex<RootSkeletonMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_origin_root_skeleton(case_id: &str, norm_origin: &str, skel: u64, body_len: usize) {
+    if case_id.is_empty() || norm_origin.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = origin_root_skeletons().lock() {
+        if guard.len() >= 512
+            && !guard.contains_key(&(case_id.to_string(), norm_origin.to_string()))
+        {
+            guard.clear();
+        }
+        guard.insert(
+            (case_id.to_string(), norm_origin.to_string()),
+            (skel, body_len),
+        );
+    }
+}
+
+fn matches_origin_root_skeleton(
+    case_id: &str,
+    norm_origin: &str,
+    body_lc: &str,
+    body_len: usize,
+) -> bool {
+    let Ok(guard) = origin_root_skeletons().lock() else {
+        return false;
+    };
+    let Some(&(root_skel, root_len)) = guard.get(&(case_id.to_string(), norm_origin.to_string()))
+    else {
+        return false;
+    };
+    if root_len == 0 || body_len.abs_diff(root_len) * 20 > root_len {
+        return false;
+    }
+    compute_html_skeleton_hash(body_lc) == root_skel
+}
+
+/// Strict physical predicate for stamping hard `EndpointSignal::Soft404` on `200 OK` HTML responses.
+///
+/// Returns `true` ONLY when:
+/// 1. `(origin, 200, body_bytes.len())` matches the Origin's calibrated nonexistent-route Canary baseline, OR
+/// 2. The body is an explicit SPA empty root mount shell (`id="app"` / `id="root"` / `id="__nuxt"` /
+///    JS-required shell) with `<script` bundle tags (or empty mount container) and NO server-rendered
+///    interactive `<form>` / `<input>` / `<table>` elements, OR
+/// 3. The body has NO SSR interactive elements and matches the cached root `GET /` HTML tag skeleton
+///    hash and byte length (`±5%`) recorded for `(case_id, origin)`.
+pub fn is_calibrated_hard_spa_soft_404(
+    state: &holmes_kernel::CaseState,
+    origin: &str,
+    status: u16,
+    req_path: &str,
+    headers: &BTreeMap<String, String>,
+    body_bytes: &[u8],
+) -> bool {
+    if status != 200 {
+        return false;
+    }
+    let is_html_ct = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .is_some_and(|(_, v)| v.to_ascii_lowercase().contains("text/html"));
+    let sample_end = body_bytes.len().min(16_384);
+    let body_lc = String::from_utf8_lossy(&body_bytes[..sample_end]).to_ascii_lowercase();
+    let looks_html = is_html_ct || body_lc.contains("<!doctype html") || body_lc.contains("<html");
+    if !looks_html {
+        return false;
+    }
+
+    let norm_origin = holmes_kernel::normalize_web_origin_url(origin)
+        .unwrap_or_else(|| origin.trim().trim_end_matches('/').to_string());
+    let path_trimmed = req_path.trim();
+    let is_root = path_trimmed.is_empty()
+        || path_trimmed == "/"
+        || path_trimmed.eq_ignore_ascii_case("/index.html")
+        || path_trimmed.eq_ignore_ascii_case("/index.htm");
+    let has_ssr_interactive = has_ssr_interactive_elements(&body_lc);
+    if is_root {
+        if !has_ssr_interactive && !norm_origin.is_empty() {
+            let skel = compute_html_skeleton_hash(&body_lc);
+            record_origin_root_skeleton(&state.case_id, &norm_origin, skel, body_bytes.len());
+        }
+        return false;
+    }
+
+    let body_len_u64 = body_bytes.len() as u64;
+    if state.matches_origin_fault_baseline(&norm_origin, 200, body_len_u64)
+        || (norm_origin != origin && state.matches_origin_fault_baseline(origin, 200, body_len_u64))
+    {
+        return true;
+    }
+    if has_ssr_interactive {
+        return false;
+    }
+    if is_explicit_empty_spa_mount_shell(&body_lc) {
+        return true;
+    }
+    !norm_origin.is_empty()
+        && matches_origin_root_skeleton(&state.case_id, &norm_origin, &body_lc, body_bytes.len())
+}
+
 /// Detect SPA frontend catch-all `200 OK` HTML shells (`<div id="app">`, `<div id="root">`, etc.)
-/// returned on non-root / API / sensitive-file probe paths.
+/// returned on non-root / API / sensitive-file probe paths (non-blocking advisory hint).
 pub fn detect_spa_soft_404(
     status: u16,
     req_path: &str,
@@ -145,17 +343,12 @@ pub fn detect_spa_soft_404(
         .collect::<String>()
         .to_ascii_lowercase();
     let looks_html = is_html_ct || body_lc.contains("<!doctype html") || body_lc.contains("<html");
-    if !looks_html {
+    if !looks_html || has_ssr_interactive_elements(&body_lc) {
         return None;
     }
 
-    let is_spa_shell = body_lc.contains("id=\"app\"")
-        || body_lc.contains("id='app'")
-        || body_lc.contains("id=\"root\"")
-        || body_lc.contains("id='root'")
-        || body_lc.contains("id=\"__nuxt\"")
-        || body_lc.contains("we're sorry but")
-        || body_lc.contains("you need to enable javascript to run this app");
+    let is_spa_shell =
+        is_explicit_empty_spa_mount_shell(&body_lc) || body_lc.contains("we're sorry but");
 
     let looks_api_or_secret_probe = [
         "/api",

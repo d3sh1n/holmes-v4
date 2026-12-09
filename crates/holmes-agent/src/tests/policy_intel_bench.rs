@@ -667,7 +667,25 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
             .collect::<Vec<_>>()
     };
 
-    // A message that merely mentions a path is not a ban ...
+    let active_holds = || {
+        store
+            .read_arc()
+            .unwrap()
+            .policy
+            .pending_chat_holds
+            .iter()
+            .filter(|h| h.active)
+            .map(|h| h.path_pattern.clone())
+            .collect::<Vec<_>>()
+    };
+    let lead_ctx = ToolContext {
+        actor: ActorRole::Lead,
+        actor_id: "lead-1".into(),
+        active_intent_id: None,
+        ..Default::default()
+    };
+
+    // A message that merely mentions a path is not a ban or hold ...
     store
         .record_chat(
             ActorRole::Operator,
@@ -675,8 +693,12 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
             ban_chat("m1", "请重点看 /api/orders", 1_000),
         )
         .unwrap();
-    // ... and a casual remark about a single-segment scope must not close a whole surface:
-    // "/api" can only be banned explicitly (console / API), never off the back of one remark.
+    crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    assert!(active_holds().is_empty() && active_rules().is_empty());
+
+    // ... while a single-segment negative remark ("/api") creates a transient broad-root
+    // `PendingChatHold` (never an auto-permanent `DenyRule`), which Lead cannot confirm into
+    // a permanent ban without Operator confirmation, and can release cleanly if false-positive.
     store
         .record_chat(
             ActorRole::Operator,
@@ -687,10 +709,44 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
     crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
     assert!(
         active_rules().is_empty(),
-        "no negation cue => no ban; single segment => no auto-ban"
+        "single-segment /api must NOT jump directly to permanent deny_rules"
     );
+    assert_eq!(active_holds(), vec!["/api".to_string()]);
+    assert!(
+        store.read_arc().unwrap().policy.pending_chat_holds[0].is_broad_root_prefix,
+        "/api must be flagged is_broad_root_prefix"
+    );
+    let lead_confirm_broad = exec
+        .execute(
+            &lead_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "confirm_ban",
+                "hold_id_or_path": "/api",
+                "reason": "attempt broad confirm as lead"
+            }),
+        )
+        .await;
+    assert!(
+        lead_confirm_broad.is_error,
+        "Lead must not be able to confirm broad root prefix /api: {}",
+        lead_confirm_broad.content
+    );
+    let released_api = exec
+        .execute(
+            &lead_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "release_hold",
+                "hold_id_or_path": "/api",
+                "reason": "operator only meant IDOR angle on /api, not banning all /api routes"
+            }),
+        )
+        .await;
+    assert!(!released_api.is_error, "{}", released_api.content);
+    assert!(active_holds().is_empty());
 
-    // "Keep testing A, but do not touch B": only the negated clause's path is banned.
+    // "Keep testing A, but do not touch B": only the negated clause's path enters `PendingChatHold`.
     store
         .record_chat(
             ActorRole::Operator,
@@ -700,30 +756,38 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
         .unwrap();
     crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
     assert_eq!(
-        active_rules(),
+        active_holds(),
         vec!["/sso/sendsms".to_string()],
         "/api/orders must stay allowed"
     );
+    assert!(active_rules().is_empty());
     {
         let st = store.read_arc().unwrap();
-        let rule = &st.policy.deny_rules[0];
-        assert_eq!(rule.source, "chat");
-        assert_eq!(rule.created_at_ms, 2_000);
+        let hold = st
+            .policy
+            .held_by("127.0.0.1", "/sso/sendSms")
+            .expect("/sso/sendSms must be held at 0ms");
+        assert_eq!(hold.created_at_ms, 2_000);
+        assert!(!hold.is_broad_root_prefix);
         assert!(
-            rule.reason.contains("不要碰"),
-            "the rule cites the operator's words"
+            hold.reason.contains("不要碰"),
+            "the hold cites the operator's words"
         );
-        // The operator is told a HARD ban now exists (it binds their own replays too).
         assert!(st.chat_messages.iter().any(|m| m.role == ChatRole::System
             && m.content.contains("/sso/sendsms")
-            && m.content.contains("硬禁令")));
+            && m.content.contains("PendingChatHold")));
     }
     // Re-scanning the same chat neither duplicates nor re-announces.
+    let holds_count_before = store.read_arc().unwrap().policy.pending_chat_holds.len();
     crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
     crate::sync_operator_ban_rules(&broker);
-    assert_eq!(store.read_arc().unwrap().policy.deny_rules.len(), 1);
+    assert_eq!(
+        store.read_arc().unwrap().policy.pending_chat_holds.len(),
+        holds_count_before
+    );
 
-    // Queued work on the banned path is pruned, and the planner cannot schedule more.
+    // Queued Open work on a held path moves to `HoldDeferred` (never Pruned while still a transient hold),
+    // and the planner cannot schedule new Open intents on it.
     store
         .upsert_intent(
             ActorRole::Strategist,
@@ -741,11 +805,12 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
     {
         let st = store.read_arc().unwrap();
         let it = &st.intents["int-sms"];
-        assert_eq!(it.status, IntentStatus::Pruned);
+        assert_eq!(it.status, IntentStatus::HoldDeferred);
+        assert!(!it.deferred_by_focus);
         assert!(
-            it.prune_reason
+            it.hold_reason
                 .as_deref()
-                .is_some_and(|r| r.contains("Operator Endpoint Ban"))
+                .is_some_and(|r| r.contains("Operator Endpoint Ban Hold"))
         );
     }
     let strategist = ToolContext {
@@ -767,17 +832,79 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
         refused.content
     );
 
-    // Every agent sees the ban in the shared snapshot it is given each turn.
+    // Every agent sees the pending hold in the shared snapshot before confirmation.
+    let hold_snapshot = crate::load_shared_workspace_snapshot(&broker);
+    assert!(
+        hold_snapshot.contains(
+            "OPERATOR PENDING BAN HOLDS (TRANSIENT — DO NOT TOUCH UNTIL CONFIRMED OR RELEASED)"
+        ) && hold_snapshot.contains("/sso/sendsms"),
+        "{hold_snapshot}"
+    );
+
+    // Releasing the hold reopens `HoldDeferred -> Open`; a subsequent ban chat + `confirm_ban`
+    // promotes it to permanent `OPERATOR HARD BANS` (`policy.deny_rules`) and `IntentStatus::Pruned`!
+    let rel_sms = exec
+        .execute(
+            &lead_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "release_hold",
+                "hold_id_or_path": "/sso/sendsms",
+                "reason": "verify release reopens HoldDeferred intent"
+            }),
+        )
+        .await;
+    assert!(!rel_sms.is_error, "{}", rel_sms.content);
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-sms"].status,
+        IntentStatus::Open
+    );
+
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ban_chat("m2-confirm", "绝对禁止碰 /SSO/SendSms", 2_500),
+        )
+        .unwrap();
+    crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-sms"].status,
+        IntentStatus::HoldDeferred
+    );
+    let conf_sms = exec
+        .execute(
+            &lead_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "confirm_ban",
+                "hold_id_or_path": "/sso/sendsms",
+                "reason": "operator explicitly banned SMS endpoint"
+            }),
+        )
+        .await;
+    assert!(!conf_sms.is_error, "{}", conf_sms.content);
+    assert_eq!(active_rules(), vec!["/sso/sendsms".to_string()]);
+    {
+        let st = store.read_arc().unwrap();
+        let it = &st.intents["int-sms"];
+        assert_eq!(it.status, IntentStatus::Pruned);
+        assert!(
+            it.prune_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Operator Endpoint Ban"))
+        );
+    }
     let snapshot = crate::load_shared_workspace_snapshot(&broker);
     assert!(snapshot.contains("OPERATOR HARD BANS") && snapshot.contains("/sso/sendsms"));
 
-    // Lifting is final for old chat, but a fresh ban message re-activates the rule.
+    // Lifting is final for old chat, while a fresh ban message registers a new hold (and confirms cleanly).
     let rule_id = store.read_arc().unwrap().policy.deny_rules[0].id.clone();
     let rev = store.read_arc().unwrap().revision;
     store.lift_deny_rule(rev, &rule_id).unwrap();
     crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
     assert!(
-        active_rules().is_empty(),
+        active_rules().is_empty() && active_holds().is_empty(),
         "a lifted ban is not resurrected by old messages"
     );
     store
@@ -788,6 +915,15 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
         )
         .unwrap();
     crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    assert_eq!(active_holds(), vec!["/sso/sendsms".to_string()]);
+    store
+        .confirm_pending_chat_hold(
+            ActorRole::Operator,
+            "operator",
+            "/sso/sendsms",
+            "re-confirm",
+        )
+        .unwrap();
     {
         let st = store.read_arc().unwrap();
         assert_eq!(
@@ -797,7 +933,6 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
         );
         let rule = &st.policy.deny_rules[0];
         assert!(rule.active);
-        assert_eq!(rule.created_at_ms, 3_000);
     }
 }
 
@@ -923,7 +1058,7 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
         let st = store.read_arc().unwrap();
-        if st.intents["int-sms"].status == IntentStatus::Pruned
+        if st.intents["int-sms"].status == IntentStatus::HoldDeferred
             || tokio::time::Instant::now() > deadline
         {
             break;
@@ -937,36 +1072,62 @@ async fn operator_ban_stops_an_in_flight_worker_at_the_runtime_boundary() {
     let it = &st.intents["int-sms"];
     assert_eq!(
         it.status,
-        IntentStatus::Pruned,
-        "a banned intent is pruned, never completed"
+        IntentStatus::HoldDeferred,
+        "an in-flight intent hitting a chat hold is deferred at 0ms, never completed"
     );
+    assert!(!it.deferred_by_focus);
     assert!(
-        it.prune_reason
+        it.hold_reason
             .as_deref()
-            .is_some_and(|r| r.contains("Operator Endpoint Ban"))
+            .is_some_and(|r| r.contains("PendingChatHold"))
     );
-    // Exactly the one pre-ban request reached the target; the post-ban one was refused.
+    // Exactly the one pre-hold request reached the target; the post-hold one was refused at 0ms.
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let refused = st
         .executions
         .values()
         .filter(|e| {
             e.tool == "http_request"
-                && e.error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("operator ban"))
+                && e.denial_kind == Some(holmes_kernel::DenialKind::PendingChatHold)
         })
         .count();
-    assert_eq!(refused, 1, "the post-ban request was denied by the runtime");
+    assert_eq!(
+        refused, 1,
+        "the post-hold request was denied by the runtime with DenialKind::PendingChatHold"
+    );
     assert_eq!(
         llm_calls.load(Ordering::SeqCst),
         2,
-        "no LLM turn is spent after the ban is noticed"
+        "no LLM turn is spent after the hold is noticed"
     );
+    assert!(st.chat_messages.iter().any(|m| {
+        m.role == ChatRole::System
+            && m.content
+                .contains("deferred intent `int-sms` under PendingChatHold")
+    }));
+
+    // Promoting via `manage_scope_ban(confirm_ban)` transitions `HoldDeferred -> Pruned` and `denied_by`.
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+    let lead_ctx = ToolContext::new(ActorRole::Lead, "lead-1", None);
+    let conf_out = exec
+        .execute(
+            &lead_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "confirm_ban",
+                "hold_id_or_path": "/sso/sendsms",
+                "reason": "Confirmed permanent SMS ban"
+            }),
+        )
+        .await;
+    assert!(!conf_out.is_error, "{}", conf_out.content);
+    let st_after = store.read_arc().unwrap();
+    assert_eq!(st_after.intents["int-sms"].status, IntentStatus::Pruned);
     assert!(
-        st.chat_messages
-            .iter()
-            .any(|m| m.role == ChatRole::System && m.content.contains("stopped intent `int-sms`"))
+        st_after
+            .policy
+            .denied_by("127.0.0.1", "/sso/sendSms")
+            .is_some()
     );
     tgt_task.abort();
 }
@@ -2059,32 +2220,54 @@ async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_ab
                 },
             )
             .unwrap();
-        let _ = crate::tools::sync_operator_ban_rules(&broker);
+        let reg = crate::tools::sync_operator_ban_rules(&broker);
+        assert!(
+            !reg.is_empty(),
+            "expected hold registration for '{sentence}'"
+        );
         let st_chk = store.read_arc().unwrap();
         let probe_host = exp_host.unwrap_or("app.acme.test");
         assert!(
-            st_chk.policy.denied_by(probe_host, exp_path).is_some(),
-            "expected '{sentence}' to ban ({exp_host:?}, {exp_path}); rules={:?}",
-            st_chk.policy.deny_rules
+            st_chk.policy.held_by(probe_host, exp_path).is_some(),
+            "expected '{sentence}' to hold ({exp_host:?}, {exp_path}); holds={:?}",
+            st_chk.policy.pending_chat_holds
         );
         if let Some(specific_h) = exp_host {
             assert!(
                 st_chk
                     .policy
-                    .denied_by("unrelated.acme.test", exp_path)
+                    .held_by("unrelated.acme.test", exp_path)
                     .is_none(),
-                "host-scoped ban '{sentence}' on {specific_h} must NOT widen to all hosts!"
+                "host-scoped hold '{sentence}' on {specific_h} must NOT widen to all hosts!"
             );
         }
+        store
+            .confirm_pending_chat_hold(ActorRole::Operator, "operator", &reg[0], "confirm matrix")
+            .unwrap();
+        let st_confirmed = store.read_arc().unwrap();
+        assert!(
+            st_confirmed
+                .policy
+                .denied_by(probe_host, exp_path)
+                .is_some(),
+            "expected confirmed '{sentence}' to ban ({exp_host:?}, {exp_path}); rules={:?}",
+            st_confirmed.policy.deny_rules
+        );
     }
     assert!(
         store
             .read_arc()
             .unwrap()
             .policy
-            .denied_by("app.acme.test", "/api/pay/query")
-            .is_none(),
-        "'也不要忘了 /api/pay/query' half of compound sentence must NOT be banned!"
+            .held_by("app.acme.test", "/api/pay/query")
+            .is_none()
+            && store
+                .read_arc()
+                .unwrap()
+                .policy
+                .denied_by("app.acme.test", "/api/pay/query")
+                .is_none(),
+        "'也不要忘了 /api/pay/query' half of compound sentence must NOT be held or banned!"
     );
 
     // 3. #68.3: Lineage capsule budget boundary (`20 calls * ~150 bytes`) never overflows `MAX_PROMPT_CHARS`!
@@ -2318,19 +2501,19 @@ async fn wave3_round3_chat_ban_lists_trailing_colon_stream_retry_whitelist_and_t
         "/api/v39/b",
     ] {
         assert!(
-            pol.denied_by("app.acme.test", path).is_some(),
-            "expected '{path}' to be banned; rules={:?}",
-            pol.deny_rules
+            pol.held_by("app.acme.test", path).is_some(),
+            "expected '{path}' to be held; holds={:?}",
+            pol.pending_chat_holds
         );
     }
-    assert!(pol.denied_by("127.0.0.1", "/api/export").is_some());
-    assert!(pol.denied_by("app.acme.test", "/api/glued").is_some());
-    assert!(pol.denied_by("localhost", "/api/v38/send").is_some());
+    assert!(pol.held_by("127.0.0.1", "/api/export").is_some());
+    assert!(pol.held_by("app.acme.test", "/api/glued").is_some());
+    assert!(pol.held_by("localhost", "/api/v38/send").is_some());
     assert!(
-        pol.denied_by("app.acme.test", "/api/v38/send").is_none(),
+        pol.held_by("app.acme.test", "/api/v38/send").is_none(),
         "localhost:8080/api/v38/send must NOT widen to app.acme.test"
     );
-    assert!(pol.denied_by("evil.acme.test", "/anything").is_some());
+    assert!(pol.held_by("evil.acme.test", "/anything").is_some());
 
     // 3. #81.5 & #81.6: Lead `fs_read` rejects `app.bundle.js/`, empty `{}` verification rejected,
     //    and CIDR Scope accepts hostname URL!
@@ -3442,4 +3625,263 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
 
     free_srv.abort();
     prov_srv.abort();
+}
+
+#[tokio::test]
+async fn stage2_targetless_emergency_pause_single_segment_hold_and_worker_transient_deferral() {
+    let (port, hits, tgt_task) = spawn_counting_target().await;
+    let origin = format!("http://127.0.0.1:{port}");
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-stage2-holds"));
+    store
+        .open_case(
+            "case-stage2-holds",
+            "Stage 2 emergency pause, single-segment holds, and transient worker deferral",
+            vec![loopback_origin_target(&origin)],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+
+    // 1. Negative / interrogative / path-bearing messages MUST NOT trigger target-less emergency pause!
+    for non_pause in [
+        "不要停止测试",
+        "别暂停",
+        "不用停",
+        "don't stop",
+        "do not pause",
+        "先停一下？",
+        "Can we pause testing?",
+        "不要碰 /admin",
+    ] {
+        assert!(
+            crate::detect_targetless_emergency_pause_chat(non_pause).is_none(),
+            "'{non_pause}' must NOT match detect_targetless_emergency_pause_chat"
+        );
+    }
+    for valid_pause in [
+        "暂停",
+        "先暂停",
+        "先停一下",
+        "停一下",
+        "全部停止",
+        "停止所有测试",
+        "暂停测试",
+        "stop testing",
+        "stop all testing",
+        "pause",
+        "pause testing",
+        "pause mission",
+        "hold all testing",
+    ] {
+        assert!(
+            crate::detect_targetless_emergency_pause_chat(valid_pause).is_some(),
+            "'{valid_pause}' MUST match detect_targetless_emergency_pause_chat"
+        );
+    }
+
+    // Target-less `"先停一下"` -> `0ms` `CaseOperationalState::Paused`, and resuming does NOT re-pause!
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ban_chat("msg-emg-pause", "先停一下", 1_000),
+        )
+        .unwrap();
+    crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    assert_eq!(
+        store.read_arc().unwrap().operational_state,
+        holmes_kernel::CaseOperationalState::Paused
+    );
+    store
+        .append_latest(
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::Event::CaseResumed {
+                reason: "Operator clicked Resume".into(),
+            },
+        )
+        .unwrap();
+    crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    assert_eq!(
+        store.read_arc().unwrap().operational_state,
+        holmes_kernel::CaseOperationalState::Active,
+        "Resumed Case must NOT re-pause on an older emergency pause chat message"
+    );
+
+    // 2. Single-segment `"不要碰 /admin"` -> `PendingChatHold`, broad `"不要碰 /api"` -> Lead `confirm_ban` rejected!
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ban_chat("msg-hold-admin", "不要碰 /admin", 2_000),
+        )
+        .unwrap();
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ban_chat("msg-hold-api", "不要碰 /api", 2_100),
+        )
+        .unwrap();
+    let reg = crate::sync_operator_ban_rules(&broker);
+    assert!(reg.contains(&"/admin".to_string()) && reg.contains(&"/api".to_string()));
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .policy
+            .held_by("127.0.0.1", "/admin/users")
+            .is_some()
+    );
+
+    let lead_ctx = ToolContext::new(ActorRole::Lead, "lead-1", None);
+    let op_ctx = ToolContext::new(ActorRole::Operator, "operator", None);
+    let reject_broad = exec
+        .execute(
+            &lead_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "confirm_ban",
+                "hold_id_or_path": "/api",
+                "reason": "Lead trying to confirm broad /api"
+            }),
+        )
+        .await;
+    assert!(
+        reject_broad.is_error && reject_broad.content.contains("Operator"),
+        "Broad root prefix /api must reject Lead confirm_ban: {}",
+        reject_broad.content
+    );
+    // Release `/api` hold so only `/admin` stays held for worker test below.
+    let rel_api = exec
+        .execute(
+            &op_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "release_hold",
+                "hold_id_or_path": "/api",
+                "reason": "Release /api hold"
+            }),
+        )
+        .await;
+    assert!(!rel_api.is_error, "{}", rel_api.content);
+
+    // 3. Worker hitting `DenialKind::PendingChatHold` on `/admin/users` cannot `record_dead_end`
+    //    and settles into `IntentStatus::HoldDeferred`, then `release_hold` reopens to `Open`!
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-worker-hold".into(),
+                title: "Audit management endpoints".into(),
+                description: "Probe backend endpoints".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.clone()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let claim_rev = store.read_arc().unwrap().revision;
+    store
+        .claim_intent(claim_rev, "int-worker-hold", "worker-1", 60_000)
+        .unwrap();
+
+    let worker_ctx = ToolContext::new(
+        ActorRole::Worker,
+        "worker-1",
+        Some("int-worker-hold".into()),
+    );
+    let probe_held = exec
+        .execute(
+            &worker_ctx,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/admin/users")
+            }),
+        )
+        .await;
+    assert!(probe_held.is_error, "{}", probe_held.content);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(store.read_arc().unwrap().executions.values().any(|r| {
+        r.intent_id.as_deref() == Some("int-worker-hold")
+            && r.denial_kind == Some(holmes_kernel::DenialKind::PendingChatHold)
+    }));
+
+    // Worker attempting `record_dead_end` on held path (or on intent origin with 0 succeeded probes) is refused!
+    let de_held = exec
+        .execute(
+            &worker_ctx,
+            "record_dead_end",
+            json!({
+                "fingerprint": "admin-blocked",
+                "target": format!("{origin}/admin/users"),
+                "reason": "Blocked by policy"
+            }),
+        )
+        .await;
+    assert!(
+        de_held.is_error && de_held.content.contains("PendingChatHold"),
+        "{}",
+        de_held.content
+    );
+    assert!(store.read_arc().unwrap().dead_ends.is_empty());
+
+    // Worker calling `complete_intent` settles into `IntentStatus::HoldDeferred` (NOT Completed/Exhausted)!
+    let settle_held = exec
+        .execute(
+            &worker_ctx,
+            "complete_intent",
+            json!({
+                "disposition": "blocked",
+                "summary": "Deferred due to pending hold on /admin"
+            }),
+        )
+        .await;
+    assert!(!settle_held.is_error, "{}", settle_held.content);
+    {
+        let st = store.read_arc().unwrap();
+        let it = &st.intents["int-worker-hold"];
+        assert_eq!(it.status, IntentStatus::HoldDeferred);
+        assert!(!it.deferred_by_focus);
+        assert!(
+            it.hold_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("PendingChatHold"))
+        );
+    }
+
+    // Releasing `/admin` via `manage_scope_ban(release_hold)` reopens `int-worker-hold` back to `Open`!
+    let rel_admin = exec
+        .execute(
+            &lead_ctx,
+            "manage_scope_ban",
+            json!({
+                "action": "release_hold",
+                "hold_id_or_path": "/admin",
+                "reason": "False positive hold on /admin"
+            }),
+        )
+        .await;
+    assert!(!rel_admin.is_error, "{}", rel_admin.content);
+    let rel_val: Value = serde_json::from_str(&rel_admin.content).unwrap();
+    assert!(
+        rel_val["reopened_intent_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("int-worker-hold")),
+        "{rel_val}"
+    );
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-worker-hold"].status,
+        IntentStatus::Open
+    );
+
+    tgt_task.abort();
 }

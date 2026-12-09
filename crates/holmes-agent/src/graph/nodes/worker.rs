@@ -323,6 +323,7 @@ struct WorkerTurnHooks<'a> {
     worker_finished_cleanly: bool,
     escalated_early: bool,
     aborted_by_ban: Option<String>,
+    aborted_by_hold: Option<String>,
     seen_auth_prims: BTreeSet<String>,
     target_origins: BTreeSet<String>,
     seen_origin_findings: BTreeSet<String>,
@@ -359,6 +360,12 @@ impl TurnHooks for WorkerTurnHooks<'_> {
             if let Some(reason) = crate::tools::operator_ban_reason_for_intent(&st_now, self.intent)
             {
                 self.aborted_by_ban = Some(reason);
+                return BeforeTurnFlow::AbortPhase;
+            }
+            if let Some(reason) =
+                crate::tools::pending_chat_hold_reason_for_intent(&st_now, self.intent)
+            {
+                self.aborted_by_hold = Some(reason);
                 return BeforeTurnFlow::AbortPhase;
             }
             if bt.turn_index > 0 {
@@ -884,6 +891,7 @@ impl TurnHooks for WorkerTurnHooks<'_> {
         if self.worker_finished_cleanly
             || self.aborted_by_error
             || self.aborted_by_ban.is_some()
+            || self.aborted_by_hold.is_some()
             || !still_claimed_by_self
         {
             return false;
@@ -1110,6 +1118,7 @@ pub async fn execute_worker_attempt(
         worker_finished_cleanly: false,
         escalated_early: false,
         aborted_by_ban: None,
+        aborted_by_hold: None,
         seen_auth_prims,
         target_origins,
         seen_origin_findings,
@@ -1188,6 +1197,7 @@ pub async fn execute_worker_attempt(
     let worker_finished_cleanly = hooks.worker_finished_cleanly;
     let escalated_early = hooks.escalated_early;
     let aborted_by_ban = hooks.aborted_by_ban;
+    let aborted_by_hold = hooks.aborted_by_hold;
     let self_recorded_prims = hooks.self_recorded_prims;
     let attempt_proposed_finding_ids = hooks.attempt_proposed_finding_ids;
     let attempt_trace = hooks.attempt_trace;
@@ -1249,6 +1259,32 @@ pub async fn execute_worker_attempt(
                 ),
             );
         }
+    } else if let Some(ref reason) = aborted_by_hold
+        && let Ok(cur_st) = broker.store().read_arc()
+        && let Some(cur_int) = cur_st.intents.get(&intent.id)
+        && cur_int.status == IntentStatus::Claimed
+        && cur_int.claimed_by.as_deref() == Some(worker_id.as_str())
+        && settle_with_cas(Box::new(move |ci| {
+            let mut held = ci.clone();
+            held.status = IntentStatus::HoldDeferred;
+            held.deferred_by_focus = false;
+            held.hold_reason = Some(
+                "Deferred by transient PendingChatHold; auto-reopens if hold is released".into(),
+            );
+            held.claimed_by = None;
+            held.lease_expires_at_ms = None;
+            held.parked_by_guard = false;
+            held.fast_settlement_only = false;
+            held
+        }))
+    {
+        record_system_reply(
+            &broker,
+            format!(
+                "⏸️ Worker `{worker_id}` deferred intent `{}` under PendingChatHold: {reason}",
+                intent.id
+            ),
+        );
     }
 
     abort_cleanup_guard.clear_active_intent();
@@ -1333,180 +1369,273 @@ pub async fn execute_worker_attempt(
         && cur_int.status == IntentStatus::Claimed
         && cur_int.claimed_by.as_deref() == Some(worker_id.as_str())
     {
-        let executed_any_tool_in_run = !attempt_trace.is_empty();
-        if config.ablation.falsification_gate {
-            // Layer 1 (#108): If this worker attempt recorded or appended at least one live,
-            // non-falsified on-chain Finding backed by registered artifacts, synthesize a
-            // kernel-validated `SettlementVerdict::Broken` instead of mislabeling the productive
-            // attempt `Exhausted` (which would trigger redundant Strategist continuation churn).
-            let auto_broken = {
-                let resolve_live_primary = |start_id: &str| -> Option<String> {
-                    let mut cur = start_id;
-                    for _ in 0..4 {
-                        let f = cur_st.findings.get(cur)?;
-                        if f.status != FindingStatus::Rejected {
-                            return Some(f.id.clone());
+        if crate::tools::intent_should_settle_as_hold_deferred(
+            &cur_st,
+            cur_int,
+            &worker_id,
+            Some(attempt_start_rev),
+            Some(&attempt_proposed_finding_ids),
+        ) {
+            let _ = settle_with_cas(Box::new(move |ci| {
+                let mut held = ci.clone();
+                held.status = IntentStatus::HoldDeferred;
+                held.deferred_by_focus = false;
+                held.hold_reason = Some(
+                    "Deferred by transient PendingChatHold; auto-reopens if hold is released"
+                        .into(),
+                );
+                held.claimed_by = None;
+                held.lease_expires_at_ms = None;
+                held.parked_by_guard = false;
+                held.fast_settlement_only = false;
+                held
+            }));
+        } else {
+            let executed_any_tool_in_run = !attempt_trace.is_empty();
+            if config.ablation.falsification_gate {
+                // Layer 1 (#108): If this worker attempt recorded or appended at least one live,
+                // non-falsified on-chain Finding backed by registered artifacts, synthesize a
+                // kernel-validated `SettlementVerdict::Broken` instead of mislabeling the productive
+                // attempt `Exhausted` (which would trigger redundant Strategist continuation churn).
+                let auto_broken = {
+                    let resolve_live_primary = |start_id: &str| -> Option<String> {
+                        let mut cur = start_id;
+                        for _ in 0..4 {
+                            let f = cur_st.findings.get(cur)?;
+                            if f.status != FindingStatus::Rejected {
+                                return Some(f.id.clone());
+                            }
+                            cur = f.signoff.as_ref()?.merged_into.as_deref()?;
                         }
-                        cur = f.signoff.as_ref()?.merged_into.as_deref()?;
-                    }
-                    None
-                };
-
-                let mut matched_fids = BTreeSet::new();
-                for raw_id in &attempt_proposed_finding_ids {
-                    if let Some(live_id) = resolve_live_primary(raw_id) {
-                        matched_fids.insert(live_id);
-                    }
-                }
-                for f in cur_st.findings.values() {
-                    let created_in_attempt =
-                        f.proposed_at_revision > attempt_start_rev && f.proposed_by == worker_id;
-                    let appended_in_attempt = f.instances.iter().any(|inst| {
-                        inst.proposed_at_revision > attempt_start_rev
-                            && inst.proposed_by == worker_id
-                    });
-                    if (created_in_attempt || appended_in_attempt)
-                        && let Some(live_id) = resolve_live_primary(&f.id)
-                    {
-                        matched_fids.insert(live_id);
-                    }
-                }
-
-                let mut valid_fids = BTreeSet::new();
-                let mut ev_hashes = BTreeSet::new();
-                let mut verified_prim_candidates = BTreeSet::new();
-                let mut any_verified_finding = false;
-                for fid in matched_fids {
-                    let Some(f) = cur_st.findings.get(&fid) else {
-                        continue;
+                        None
                     };
-                    if f.status == FindingStatus::Rejected {
-                        continue;
-                    }
-                    let last_falsified = f.verifications.last().is_some_and(|r| {
-                        r.outcome == holmes_kernel::VerificationOutcome::Falsified
-                    });
-                    if f.status == FindingStatus::Candidate && last_falsified {
-                        continue;
-                    }
-                    if matches!(f.status, FindingStatus::Verified | FindingStatus::Signed) {
-                        any_verified_finding = true;
-                        verified_prim_candidates.extend(f.primitive_ids.iter().cloned());
-                    }
-                    for h in &f.artifact_hashes {
-                        if ev_hashes.len() < 32 && cur_st.artifacts.contains_key(h) {
-                            ev_hashes.insert(h.clone());
+
+                    let mut matched_fids = BTreeSet::new();
+                    for raw_id in &attempt_proposed_finding_ids {
+                        if let Some(live_id) = resolve_live_primary(raw_id) {
+                            matched_fids.insert(live_id);
                         }
                     }
-                    for inst in &f.instances {
-                        if inst.proposed_at_revision > attempt_start_rev
-                            && inst.proposed_by == worker_id
+                    for f in cur_st.findings.values() {
+                        let created_in_attempt = f.proposed_at_revision > attempt_start_rev
+                            && f.proposed_by == worker_id;
+                        let appended_in_attempt = f.instances.iter().any(|inst| {
+                            inst.proposed_at_revision > attempt_start_rev
+                                && inst.proposed_by == worker_id
+                        });
+                        if (created_in_attempt || appended_in_attempt)
+                            && let Some(live_id) = resolve_live_primary(&f.id)
                         {
-                            for h in &inst.artifact_hashes {
-                                if ev_hashes.len() < 32 && cur_st.artifacts.contains_key(h) {
-                                    ev_hashes.insert(h.clone());
+                            matched_fids.insert(live_id);
+                        }
+                    }
+
+                    let mut valid_fids = BTreeSet::new();
+                    let mut ev_hashes = BTreeSet::new();
+                    let mut verified_prim_candidates = BTreeSet::new();
+                    let mut any_verified_finding = false;
+                    for fid in matched_fids {
+                        let Some(f) = cur_st.findings.get(&fid) else {
+                            continue;
+                        };
+                        if f.status == FindingStatus::Rejected {
+                            continue;
+                        }
+                        let last_falsified = f.verifications.last().is_some_and(|r| {
+                            r.outcome == holmes_kernel::VerificationOutcome::Falsified
+                        });
+                        if f.status == FindingStatus::Candidate && last_falsified {
+                            continue;
+                        }
+                        if matches!(f.status, FindingStatus::Verified | FindingStatus::Signed) {
+                            any_verified_finding = true;
+                            verified_prim_candidates.extend(f.primitive_ids.iter().cloned());
+                        }
+                        for h in &f.artifact_hashes {
+                            if ev_hashes.len() < 32 && cur_st.artifacts.contains_key(h) {
+                                ev_hashes.insert(h.clone());
+                            }
+                        }
+                        for inst in &f.instances {
+                            if inst.proposed_at_revision > attempt_start_rev
+                                && inst.proposed_by == worker_id
+                            {
+                                for h in &inst.artifact_hashes {
+                                    if ev_hashes.len() < 32 && cur_st.artifacts.contains_key(h) {
+                                        ev_hashes.insert(h.clone());
+                                    }
                                 }
                             }
                         }
+                        valid_fids.insert(fid);
                     }
-                    valid_fids.insert(fid);
-                }
-                if any_verified_finding {
-                    verified_prim_candidates.extend(self_recorded_prims.iter().cloned());
-                }
+                    if any_verified_finding {
+                        verified_prim_candidates.extend(self_recorded_prims.iter().cloned());
+                    }
 
-                if !valid_fids.is_empty() && !ev_hashes.is_empty() {
-                    let cand_verdict = holmes_kernel::SettlementVerdict::Broken {
-                        finding_ids: valid_fids.clone(),
-                        evidence_hashes: ev_hashes.clone(),
-                    };
-                    cur_st
-                        .validate_settlement_verdict(
-                            ActorRole::Worker,
-                            cur_int,
-                            &cand_verdict,
-                            worker_tuning.max_open_seams_per_verdict,
-                        )
-                        .ok()
-                        .map(|_| {
-                            (
-                                cand_verdict,
-                                valid_fids,
-                                ev_hashes,
-                                verified_prim_candidates,
+                    if !valid_fids.is_empty() && !ev_hashes.is_empty() {
+                        let cand_verdict = holmes_kernel::SettlementVerdict::Broken {
+                            finding_ids: valid_fids.clone(),
+                            evidence_hashes: ev_hashes.clone(),
+                        };
+                        cur_st
+                            .validate_settlement_verdict(
+                                ActorRole::Worker,
+                                cur_int,
+                                &cand_verdict,
+                                worker_tuning.max_open_seams_per_verdict,
                             )
-                        })
-                } else {
-                    None
-                }
-            };
-
-            if let Some((auto_verdict, valid_fids, ev_hashes, prims_to_verify)) = auto_broken {
-                for pid in prims_to_verify {
-                    if let Some(existing_p) = cur_st.primitives.get(&pid)
-                        && !existing_p.invalidated
-                        && !existing_p.verified
-                    {
-                        let mut upgraded = existing_p.clone();
-                        upgraded.verified = true;
-                        let _ = broker.store().record_primitive(
-                            ActorRole::Worker,
-                            &worker_id,
-                            upgraded,
-                        );
+                            .ok()
+                            .map(|_| {
+                                (
+                                    cand_verdict,
+                                    valid_fids,
+                                    ev_hashes,
+                                    verified_prim_candidates,
+                                )
+                            })
+                    } else {
+                        None
                     }
-                }
-                let joined = valid_fids
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let auto_summary = match settlement_summary
-                    .as_deref()
-                    .or_else(|| {
-                        (!final_worker_text.trim().is_empty()).then_some(final_worker_text.as_str())
-                    })
-                    .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                    .map(|l| preview_chars(l.trim(), 200))
-                {
-                    Some(cp) => format!(
-                        "[AUTO-SETTLED Broken: {joined}] {cp} (residual surfaces tracked by EndpointCoverage)"
-                    ),
-                    None => format!(
-                        "[AUTO-SETTLED Broken: {joined}] Confirmed on-chain finding(s); residual unprobed surfaces remain tracked by EndpointCoverage."
-                    ),
                 };
-                let mut probe_done = cur_int.clone();
-                attach_capsule(
-                    &mut probe_done,
-                    IntentStatus::Completed,
-                    Some(&auto_summary),
-                );
-                let cap_hash = probe_done.lineage_capsule_hash.clone();
-                let _ = settle_with_cas(Box::new(move |ci| {
-                    let mut next = ci.clone();
-                    next.status = IntentStatus::Completed;
-                    next.claimed_by = None;
-                    next.lease_expires_at_ms = None;
-                    next.parked_by_guard = false;
-                    next.fast_settlement_only = false;
-                    next.attempt_count = ci.attempt_count.saturating_add(1);
-                    next.settlement_verdict = Some(auto_verdict.clone());
-                    next.evidence_artifact_hashes
-                        .extend(ev_hashes.iter().cloned());
-                    next.outcome_summary = Some(preview_chars(&auto_summary, 460));
-                    if cap_hash.is_some() {
-                        next.lineage_capsule_hash = cap_hash.clone();
+
+                if let Some((auto_verdict, valid_fids, ev_hashes, prims_to_verify)) = auto_broken {
+                    for pid in prims_to_verify {
+                        if let Some(existing_p) = cur_st.primitives.get(&pid)
+                            && !existing_p.invalidated
+                            && !existing_p.verified
+                        {
+                            let mut upgraded = existing_p.clone();
+                            upgraded.verified = true;
+                            let _ = broker.store().record_primitive(
+                                ActorRole::Worker,
+                                &worker_id,
+                                upgraded,
+                            );
+                        }
                     }
-                    next
-                }));
+                    let joined = valid_fids
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let auto_summary = match settlement_summary
+                        .as_deref()
+                        .or_else(|| {
+                            (!final_worker_text.trim().is_empty())
+                                .then_some(final_worker_text.as_str())
+                        })
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(|l| preview_chars(l.trim(), 200))
+                    {
+                        Some(cp) => format!(
+                            "[AUTO-SETTLED Broken: {joined}] {cp} (residual surfaces tracked by EndpointCoverage)"
+                        ),
+                        None => format!(
+                            "[AUTO-SETTLED Broken: {joined}] Confirmed on-chain finding(s); residual unprobed surfaces remain tracked by EndpointCoverage."
+                        ),
+                    };
+                    let mut probe_done = cur_int.clone();
+                    attach_capsule(
+                        &mut probe_done,
+                        IntentStatus::Completed,
+                        Some(&auto_summary),
+                    );
+                    let cap_hash = probe_done.lineage_capsule_hash.clone();
+                    let _ = settle_with_cas(Box::new(move |ci| {
+                        let mut next = ci.clone();
+                        next.status = IntentStatus::Completed;
+                        next.claimed_by = None;
+                        next.lease_expires_at_ms = None;
+                        next.parked_by_guard = false;
+                        next.fast_settlement_only = false;
+                        next.attempt_count = ci.attempt_count.saturating_add(1);
+                        next.settlement_verdict = Some(auto_verdict.clone());
+                        next.evidence_artifact_hashes
+                            .extend(ev_hashes.iter().cloned());
+                        next.outcome_summary = Some(preview_chars(&auto_summary, 460));
+                        if cap_hash.is_some() {
+                            next.lineage_capsule_hash = cap_hash.clone();
+                        }
+                        next
+                    }));
+                } else {
+                    let mut probe_next = cur_int.clone();
+                    let planned_status = if !use_strong && cur_int.escalation_tier < 2 {
+                        IntentStatus::Open
+                    } else {
+                        IntentStatus::Exhausted
+                    };
+                    attach_capsule(
+                        &mut probe_next,
+                        planned_status,
+                        settlement_summary.as_deref(),
+                    );
+                    let cap_hash = probe_next.lineage_capsule_hash.clone();
+                    let settle_sum_cl = settlement_summary.clone();
+                    let final_txt_cl = final_worker_text.clone();
+                    let worker_id_cl = worker_id.clone();
+                    let budget_turns = active_turn_budget;
+                    let _ = settle_with_cas(Box::new(move |ci| {
+                        let mut next = ci.clone();
+                        next.claimed_by = None;
+                        next.lease_expires_at_ms = None;
+                        next.parked_by_guard = false;
+                        if !use_strong && ci.escalation_tier < 2 {
+                            next.status = IntentStatus::Open;
+                            next.attempt_count = ci.attempt_count.saturating_add(1);
+                            next.escalation_tier = 2;
+                            next.fast_settlement_only = executed_any_tool_in_run;
+                            let checkpoint = settle_sum_cl
+                                .as_deref()
+                                .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                                .map(|l| preview_chars(l.trim(), 180));
+                            next.outcome_summary = Some(match checkpoint {
+                                Some(cp) => format!(
+                                    "Tier-1 worker `{worker_id_cl}` exited without valid SettlementVerdict after {budget_turns}-turn budget ({cp}); escalated to Tier-2 specialist."
+                                ),
+                                None => format!(
+                                    "Tier-1 worker `{worker_id_cl}` exited without valid SettlementVerdict; escalated to Tier-2 specialist."
+                                ),
+                            });
+                        } else {
+                            next.status = IntentStatus::Exhausted;
+                            next.attempt_count = ci.attempt_count.saturating_add(1);
+                            next.fast_settlement_only = false;
+                            let checkpoint = settle_sum_cl
+                                .as_deref()
+                                .or_else(|| {
+                                    (!final_txt_cl.trim().is_empty())
+                                        .then_some(final_txt_cl.as_str())
+                                })
+                                .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                                .map(|l| preview_chars(l.trim(), 240));
+                            next.outcome_summary = Some(match checkpoint {
+                            Some(cp) => format!(
+                                "[EXHAUSTED after {budget_turns} turns without valid SettlementVerdict] {cp}"
+                            ),
+                            None => {
+                                "Worker exited without valid SettlementVerdict under falsification_gate"
+                                    .into()
+                            }
+                        });
+                        }
+                        if cap_hash.is_some() {
+                            next.lineage_capsule_hash = cap_hash.clone();
+                        }
+                        next
+                    }));
+                }
             } else {
                 let mut probe_next = cur_int.clone();
-                let planned_status = if !use_strong && cur_int.escalation_tier < 2 {
-                    IntentStatus::Open
-                } else {
-                    IntentStatus::Exhausted
-                };
+                let planned_status =
+                    if !worker_finished_cleanly && !use_strong && cur_int.escalation_tier < 2 {
+                        IntentStatus::Open
+                    } else if !worker_finished_cleanly {
+                        IntentStatus::Exhausted
+                    } else {
+                        IntentStatus::Completed
+                    };
                 attach_capsule(
                     &mut probe_next,
                     planned_status,
@@ -1522,27 +1651,25 @@ pub async fn execute_worker_attempt(
                     next.claimed_by = None;
                     next.lease_expires_at_ms = None;
                     next.parked_by_guard = false;
-                    if !use_strong && ci.escalation_tier < 2 {
+                    if !worker_finished_cleanly && !use_strong && ci.escalation_tier < 2 {
                         next.status = IntentStatus::Open;
                         next.attempt_count = ci.attempt_count.saturating_add(1);
                         next.escalation_tier = 2;
-                        next.fast_settlement_only = executed_any_tool_in_run;
                         let checkpoint = settle_sum_cl
                             .as_deref()
                             .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
                             .map(|l| preview_chars(l.trim(), 180));
                         next.outcome_summary = Some(match checkpoint {
                             Some(cp) => format!(
-                                "Tier-1 worker `{worker_id_cl}` exited without valid SettlementVerdict after {budget_turns}-turn budget ({cp}); escalated to Tier-2 specialist."
+                                "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget ({cp}); escalated to Tier-2 General model."
                             ),
                             None => format!(
-                                "Tier-1 worker `{worker_id_cl}` exited without valid SettlementVerdict; escalated to Tier-2 specialist."
+                                "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget while actively probing; escalated to Tier-2 General model for continuation."
                             ),
                         });
-                    } else {
+                    } else if !worker_finished_cleanly {
                         next.status = IntentStatus::Exhausted;
                         next.attempt_count = ci.attempt_count.saturating_add(1);
-                        next.fast_settlement_only = false;
                         let checkpoint = settle_sum_cl
                             .as_deref()
                             .or_else(|| {
@@ -1551,14 +1678,20 @@ pub async fn execute_worker_attempt(
                             .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
                             .map(|l| preview_chars(l.trim(), 240));
                         next.outcome_summary = Some(match checkpoint {
-                            Some(cp) => format!(
-                                "[EXHAUSTED after {budget_turns} turns without valid SettlementVerdict] {cp}"
+                            Some(cp) => format!("[EXHAUSTED after {budget_turns} turns] {cp}"),
+                            None => format!(
+                                "Exhausted {budget_turns}-turn worker budget before completion; inspect RECON_STATE.md & artifacts and dispatch continuation intent."
                             ),
-                            None => {
-                                "Worker exited without valid SettlementVerdict under falsification_gate"
-                                    .into()
-                            }
                         });
+                    } else {
+                        next.status = IntentStatus::Completed;
+                        if next.outcome_summary.is_none() && !final_txt_cl.is_empty() {
+                            let first_line = final_txt_cl
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or(&final_txt_cl);
+                            next.outcome_summary = Some(preview_chars(first_line.trim(), 280));
+                        }
                     }
                     if cap_hash.is_some() {
                         next.lineage_capsule_hash = cap_hash.clone();
@@ -1566,78 +1699,6 @@ pub async fn execute_worker_attempt(
                     next
                 }));
             }
-        } else {
-            let mut probe_next = cur_int.clone();
-            let planned_status =
-                if !worker_finished_cleanly && !use_strong && cur_int.escalation_tier < 2 {
-                    IntentStatus::Open
-                } else if !worker_finished_cleanly {
-                    IntentStatus::Exhausted
-                } else {
-                    IntentStatus::Completed
-                };
-            attach_capsule(
-                &mut probe_next,
-                planned_status,
-                settlement_summary.as_deref(),
-            );
-            let cap_hash = probe_next.lineage_capsule_hash.clone();
-            let settle_sum_cl = settlement_summary.clone();
-            let final_txt_cl = final_worker_text.clone();
-            let worker_id_cl = worker_id.clone();
-            let budget_turns = active_turn_budget;
-            let _ = settle_with_cas(Box::new(move |ci| {
-                let mut next = ci.clone();
-                next.claimed_by = None;
-                next.lease_expires_at_ms = None;
-                next.parked_by_guard = false;
-                if !worker_finished_cleanly && !use_strong && ci.escalation_tier < 2 {
-                    next.status = IntentStatus::Open;
-                    next.attempt_count = ci.attempt_count.saturating_add(1);
-                    next.escalation_tier = 2;
-                    let checkpoint = settle_sum_cl
-                        .as_deref()
-                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                        .map(|l| preview_chars(l.trim(), 180));
-                    next.outcome_summary = Some(match checkpoint {
-                        Some(cp) => format!(
-                            "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget ({cp}); escalated to Tier-2 General model."
-                        ),
-                        None => format!(
-                            "Tier-1 worker `{worker_id_cl}` exhausted {budget_turns}-turn budget while actively probing; escalated to Tier-2 General model for continuation."
-                        ),
-                    });
-                } else if !worker_finished_cleanly {
-                    next.status = IntentStatus::Exhausted;
-                    next.attempt_count = ci.attempt_count.saturating_add(1);
-                    let checkpoint = settle_sum_cl
-                        .as_deref()
-                        .or_else(|| {
-                            (!final_txt_cl.trim().is_empty()).then_some(final_txt_cl.as_str())
-                        })
-                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                        .map(|l| preview_chars(l.trim(), 240));
-                    next.outcome_summary = Some(match checkpoint {
-                        Some(cp) => format!("[EXHAUSTED after {budget_turns} turns] {cp}"),
-                        None => format!(
-                            "Exhausted {budget_turns}-turn worker budget before completion; inspect RECON_STATE.md & artifacts and dispatch continuation intent."
-                        ),
-                    });
-                } else {
-                    next.status = IntentStatus::Completed;
-                    if next.outcome_summary.is_none() && !final_txt_cl.is_empty() {
-                        let first_line = final_txt_cl
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or(&final_txt_cl);
-                        next.outcome_summary = Some(preview_chars(first_line.trim(), 280));
-                    }
-                }
-                if cap_hash.is_some() {
-                    next.lineage_capsule_hash = cap_hash.clone();
-                }
-                next
-            }));
         }
     }
 

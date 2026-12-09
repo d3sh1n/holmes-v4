@@ -116,22 +116,26 @@ pub(crate) async fn record_operator_chat_with_bans(
         case_id: st.case_id.clone(),
         message: msg.clone(),
     });
-    let newly_registered = crate::tools::sync_operator_ban_rules(broker);
-    if !newly_registered.is_empty() {
-        if let Ok(cur) = broker.store().read_arc() {
-            for rule in &cur.policy.deny_rules {
-                if rule.active && rule.source == "chat" {
-                    broker.abort_proxy_for_ban(rule).await;
-                }
+    crate::tools::enforce_hygiene_and_operator_bans_on_open_queue(broker);
+    if let Ok(cur) = broker.store().read_arc() {
+        if cur.operational_state == holmes_kernel::CaseOperationalState::Paused {
+            broker.abort_proxy_connections().await;
+        }
+        for hold in &cur.policy.pending_chat_holds {
+            if hold.active {
+                let proxy_rule = holmes_kernel::DenyRule {
+                    id: hold.id.clone(),
+                    label: hold.label.clone(),
+                    host: hold.host.clone(),
+                    path_pattern: hold.path_pattern.clone(),
+                    reason: hold.reason.clone(),
+                    source: "chat_hold".into(),
+                    created_at_ms: hold.created_at_ms,
+                    active: true,
+                };
+                broker.abort_proxy_for_ban(&proxy_rule).await;
             }
         }
-        record_system_reply(
-            broker,
-            format!(
-                "⛔ 已登记对话硬禁令（如需调整可在「禁令」面板解除）：{}",
-                newly_registered.join(", ")
-            ),
-        );
     }
     Ok(msg)
 }

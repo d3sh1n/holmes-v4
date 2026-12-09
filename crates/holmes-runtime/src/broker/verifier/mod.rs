@@ -1,8 +1,14 @@
 //! Truth Gate #2: Multi-Domain Independent Verification Runner & `BrowserCheck` step executor.
 
 pub mod blind_judge_packet;
+pub mod crypto_facts;
 pub mod http_sequence;
 pub mod tier1_replay;
+
+pub use crypto_facts::{
+    JwtCryptoFacts, detect_unkeyed_or_empty_secret_jwt, extract_jwt_identity_claims,
+    inspect_credential_header_crypto_facts,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;

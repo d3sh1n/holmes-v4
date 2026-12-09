@@ -180,15 +180,20 @@ pub(crate) fn build_case_overview(
 impl CaseState {
     fn eligible_endpoint_origin<'a>(&self, node: &'a EndpointCoverageNode) -> Option<&'a str> {
         if self.matches_focus_targets(&node.origin) {
-            return self
+            return (self
                 .policy
                 .denied_by(&node.origin, &node.path_template)
                 .is_none()
-                .then_some(node.origin.as_str());
+                && self
+                    .policy
+                    .held_by(&node.origin, &node.path_template)
+                    .is_none())
+            .then_some(node.origin.as_str());
         }
         node.origins.iter().map(String::as_str).find(|orig| {
             self.matches_focus_targets(orig)
                 && self.policy.denied_by(orig, &node.path_template).is_none()
+                && self.policy.held_by(orig, &node.path_template).is_none()
         })
     }
 
@@ -347,10 +352,12 @@ impl CaseState {
         {
             let orig = parsed.origin().ascii_serialization();
             return self.matches_focus_targets(&orig)
-                && self.policy.denied_by(&orig, parsed.path()).is_none();
+                && self.policy.denied_by(&orig, parsed.path()).is_none()
+                && self.policy.held_by(&orig, parsed.path()).is_none();
         }
         if sk.starts_with('/') {
-            return self.policy.denied_by("", sk).is_none();
+            return self.policy.denied_by("", sk).is_none()
+                && self.policy.held_by("", sk).is_none();
         }
         true
     }
@@ -720,6 +727,10 @@ impl CaseState {
                 || self
                     .policy
                     .denied_by(&rec.key.origin, &rec.key.path_template)
+                    .is_some()
+                || self
+                    .policy
+                    .held_by(&rec.key.origin, &rec.key.path_template)
                     .is_some()
             {
                 continue;

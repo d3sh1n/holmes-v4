@@ -11,8 +11,9 @@ use crate::web_intel::{
     WebSearchRequest, filter_citations,
 };
 use holmes_kernel::{
-    ActorRole, CaseState, ChatMessage, ChatRole, DenyRule, ExecutionStatus, Intent, IntentStatus,
-    MindPalaceSearchQuery, MindPalaceStore, WebIntelUsage,
+    ActorRole, CaseOperationalState, CaseState, ChatMessage, ChatRole, DenialKind, Event,
+    ExecutionStatus, FindingStatus, Intent, IntentStatus, MindPalaceSearchQuery, MindPalaceStore,
+    PendingChatHold, WebIntelUsage, is_broad_root_ban_prefix, normalize_pending_chat_hold,
 };
 use holmes_runtime::{RuntimeBroker, RuntimeEvent, StructuredIntelQuery, WebFetchRequest};
 use serde_json::{Value, json};
@@ -510,6 +511,201 @@ impl ToolExecutor {
             )),
         }
     }
+
+    pub(super) async fn execute_manage_scope_ban(
+        &self,
+        ctx: &ToolContext,
+        args: Value,
+    ) -> std::result::Result<(Value, Option<String>), String> {
+        if !matches!(
+            ctx.actor,
+            ActorRole::Lead | ActorRole::Operator | ActorRole::Runtime
+        ) {
+            return Err("manage_scope_ban is only permitted for Lead and Operator".into());
+        }
+        let action = req_str(&args, "action")?.trim().to_ascii_lowercase();
+        let hold_id_or_path = req_str(&args, "hold_id_or_path")?.trim().to_string();
+        if hold_id_or_path.is_empty() {
+            return Err("`hold_id_or_path` must not be empty".into());
+        }
+        let host_opt = opt_str(&args, "host")
+            .map(|h| {
+                h.trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase()
+            })
+            .filter(|h| !h.is_empty());
+        let reason = req_str(&args, "reason")?.trim().to_string();
+        if reason.is_empty() {
+            return Err("`reason` must not be empty".into());
+        }
+
+        match action.as_str() {
+            "confirm_ban" => {
+                let before_state = self.broker.store().read_arc().map_err(|e| e.to_string())?;
+                let matched_hold = resolve_matching_pending_chat_hold(
+                    &before_state,
+                    &hold_id_or_path,
+                    host_opt.as_deref(),
+                );
+                if let Some(ref hold) = matched_hold
+                    && hold.is_broad_root_prefix
+                    && ctx.actor != ActorRole::Operator
+                {
+                    let kernel_err = self
+                        .broker
+                        .store()
+                        .confirm_pending_chat_hold(ctx.actor, &ctx.actor_id, &hold.id, &reason)
+                        .err()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "Cannot confirm broad root prefix hold `{}` (`{}`) as {:?}{kernel_err}: broad root prefixes require explicit Operator confirmation. Please ask the Operator to click Confirm Ban in the console UI (or call `manage_scope_ban(action=\"release_hold\", ...)` if it was a false positive).",
+                        hold.label, hold.path_pattern, ctx.actor
+                    ));
+                }
+                let target_lookup = matched_hold
+                    .as_ref()
+                    .map(|h| h.id.as_str())
+                    .unwrap_or(hold_id_or_path.as_str());
+                let updated = self
+                    .broker
+                    .store()
+                    .confirm_pending_chat_hold(ctx.actor, &ctx.actor_id, target_lookup, &reason)
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if ctx.actor != ActorRole::Operator
+                            && (msg.contains("broad") || msg.contains("Operator"))
+                        {
+                            format!(
+                                "{msg} — ask the Operator to click Confirm Ban in the console UI."
+                            )
+                        } else {
+                            msg
+                        }
+                    })?;
+                for rule in &updated.policy.deny_rules {
+                    if rule.active {
+                        self.broker.abort_proxy_for_ban(rule).await;
+                    }
+                }
+                enforce_hygiene_and_operator_bans_on_open_queue(&self.broker);
+                let final_st = self.broker.store().read_arc().unwrap_or(updated);
+                let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
+                    case_id: final_st.case_id.clone(),
+                    revision: final_st.revision,
+                });
+                Ok((
+                    json!({
+                        "action": "confirm_ban",
+                        "confirmed": matched_hold
+                            .as_ref()
+                            .map(|h| h.label.clone())
+                            .unwrap_or(hold_id_or_path),
+                        "revision": final_st.revision,
+                    }),
+                    None,
+                ))
+            }
+            "release_hold" => {
+                let before_state = self.broker.store().read_arc().map_err(|e| e.to_string())?;
+                let before_hold_deferred: BTreeSet<String> = before_state
+                    .intents
+                    .values()
+                    .filter(|i| i.status == IntentStatus::HoldDeferred && !i.deferred_by_focus)
+                    .map(|i| i.id.clone())
+                    .collect();
+                let Some(hold) = resolve_matching_pending_chat_hold(
+                    &before_state,
+                    &hold_id_or_path,
+                    host_opt.as_deref(),
+                ) else {
+                    return Err(format!(
+                        "no active PendingChatHold matching '{}' (host={:?})",
+                        hold_id_or_path, host_opt
+                    ));
+                };
+                let updated = self
+                    .broker
+                    .store()
+                    .release_pending_chat_hold(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        &hold.path_pattern,
+                        hold.host.clone(),
+                        &hold.msg_blake3,
+                        before_state.revision,
+                        "lead_or_operator",
+                        "explicit",
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                let mut reopened_ids: BTreeSet<String> = before_hold_deferred
+                    .into_iter()
+                    .filter(|id| {
+                        updated
+                            .intents
+                            .get(id)
+                            .is_some_and(|i| i.status == IntentStatus::Open)
+                    })
+                    .collect();
+
+                // Also reopen any prose-matched or execution-deferred `HoldDeferred` intents that
+                // are no longer covered by any active PendingChatHold or permanent DenyRule.
+                let remaining_candidates: Vec<Intent> = updated
+                    .intents
+                    .values()
+                    .filter(|i| i.status == IntentStatus::HoldDeferred && !i.deferred_by_focus)
+                    .cloned()
+                    .collect();
+                for mut it in remaining_candidates {
+                    let latest = self
+                        .broker
+                        .store()
+                        .read_arc()
+                        .unwrap_or_else(|_| updated.clone());
+                    if pending_chat_hold_reason_for_intent(&latest, &it).is_none()
+                        && operator_ban_reason_for_intent(&latest, &it).is_none()
+                        && !intent_has_still_active_hold_denial(&latest, &it.id)
+                    {
+                        let reopened_id = it.id.clone();
+                        it.status = IntentStatus::Open;
+                        it.deferred_by_focus = false;
+                        it.hold_reason = None;
+                        if self
+                            .broker
+                            .store()
+                            .upsert_intent(ActorRole::Runtime, "release-hold", it)
+                            .is_ok()
+                        {
+                            reopened_ids.insert(reopened_id);
+                        }
+                    }
+                }
+
+                let final_st = self.broker.store().read_arc().unwrap_or(updated);
+                let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
+                    case_id: final_st.case_id.clone(),
+                    revision: final_st.revision,
+                });
+                Ok((
+                    json!({
+                        "action": "release_hold",
+                        "released": hold.label,
+                        "hold_id": hold.id,
+                        "reason": clip_utf8_bytes(&reason, 240),
+                        "reopened_intent_ids": reopened_ids.into_iter().collect::<Vec<_>>(),
+                        "revision": final_st.revision,
+                    }),
+                    None,
+                ))
+            }
+            other => Err(format!(
+                "unsupported manage_scope_ban action '{other}' (expected 'confirm_ban' or 'release_hold')"
+            )),
+        }
+    }
 }
 
 /// Add the fixed untrusted-content marker as the outer `notice` of everything a model reads
@@ -601,7 +797,7 @@ pub(super) fn violates_operator_ban_directives(
 }
 
 /// Active host-wide deny rule whose path literally appears in `text`.
-pub(super) fn hard_ban_reason_in_text(
+pub(crate) fn hard_ban_reason_in_text(
     state: &holmes_kernel::CaseState,
     text: &str,
 ) -> Option<String> {
@@ -611,6 +807,317 @@ pub(super) fn hard_ban_reason_in_text(
             rule.label
         )
     })
+}
+
+/// Active transient `PendingChatHold` matching `target_url` (`held_by` / `holds_host`) or literally
+/// mentioned in `text` (`pending_hold_mentioned_in`).
+pub(crate) fn pending_hold_reason_in_text(
+    state: &holmes_kernel::CaseState,
+    text: &str,
+    target_url: Option<&str>,
+) -> Option<String> {
+    let matched = target_url
+        .and_then(|t| {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            url::Url::parse(trimmed)
+                .ok()
+                .and_then(|parsed| {
+                    let host = parsed.host_str()?;
+                    state.policy.held_by(host, parsed.path())
+                })
+                .or_else(|| state.policy.holds_host(trimmed))
+        })
+        .or_else(|| state.policy.pending_hold_mentioned_in(text));
+    matched.map(|hold| {
+        format!(
+            "Rejected by Operator Endpoint Ban Hold: `{}` is under a transient PendingChatHold (awaiting confirm_ban or release_hold). Do not schedule or probe work on that path while held.",
+            hold.label
+        )
+    })
+}
+
+pub(crate) fn pending_chat_hold_reason_for_intent(
+    state: &holmes_kernel::CaseState,
+    intent: &Intent,
+) -> Option<String> {
+    pending_hold_reason_in_text(
+        state,
+        &format!(
+            "{} {} {}",
+            intent.id,
+            intent.title,
+            intent.target.as_deref().unwrap_or("")
+        ),
+        intent.target.as_deref(),
+    )
+}
+
+#[allow(clippy::useless_conversion)]
+fn build_probe_pending_chat_hold(host: Option<String>, path_pattern: String) -> PendingChatHold {
+    normalize_pending_chat_hold(PendingChatHold {
+        id: String::new(),
+        label: String::new(),
+        host,
+        path_pattern,
+        reason: String::new(),
+        msg_blake3: String::new(),
+        msg_path_count: 1usize.try_into().unwrap_or_default(),
+        is_broad_root_prefix: false,
+        created_at_ms: 0,
+        active: true,
+    })
+}
+
+fn resolve_matching_pending_chat_hold(
+    state: &CaseState,
+    hold_id_or_path: &str,
+    host_opt: Option<&str>,
+) -> Option<PendingChatHold> {
+    let q = hold_id_or_path.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let q_lc = q.to_ascii_lowercase();
+    let norm_path_opt = if q.starts_with('/') {
+        Some(
+            build_probe_pending_chat_hold(host_opt.map(ToOwned::to_owned), q.to_string())
+                .path_pattern,
+        )
+    } else if q.starts_with("http://") || q.starts_with("https://") {
+        url::Url::parse(q).ok().map(|u| {
+            build_probe_pending_chat_hold(u.host_str().map(ToOwned::to_owned), u.path().to_string())
+                .path_pattern
+        })
+    } else {
+        None
+    };
+
+    let matches_query = |h: &PendingChatHold, require_exact_host: bool| -> bool {
+        if !h.active {
+            return false;
+        }
+        if let Some(qh) = host_opt {
+            if require_exact_host && h.host.as_deref() != Some(qh) {
+                return false;
+            }
+            if !require_exact_host && h.host.is_some() && h.host.as_deref() != Some(qh) {
+                return false;
+            }
+        }
+        if h.id.eq_ignore_ascii_case(&q_lc)
+            || h.label.eq_ignore_ascii_case(&q_lc)
+            || h.path_pattern.eq_ignore_ascii_case(&q_lc)
+        {
+            return true;
+        }
+        if let Some(ref np) = norm_path_opt {
+            if h.path_pattern.eq_ignore_ascii_case(np) {
+                return true;
+            }
+            if let Some(qh) = host_opt
+                && h.label.eq_ignore_ascii_case(&format!("{qh}{np}"))
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    state
+        .policy
+        .pending_chat_holds
+        .iter()
+        .find(|h| matches_query(h, true))
+        .or_else(|| {
+            host_opt.and_then(|_| {
+                state
+                    .policy
+                    .pending_chat_holds
+                    .iter()
+                    .find(|h| matches_query(h, false))
+            })
+        })
+        .cloned()
+}
+
+fn intent_has_still_active_hold_denial(state: &CaseState, intent_id: &str) -> bool {
+    state.executions.values().any(|rec| {
+        if rec.intent_id.as_deref() != Some(intent_id)
+            || rec.denial_kind != Some(DenialKind::PendingChatHold)
+        {
+            return false;
+        }
+        if let Some(ref ep) = rec.endpoint
+            && let Ok(parsed) = url::Url::parse(&ep.origin)
+            && let Some(host) = parsed.host_str()
+        {
+            return state.policy.held_by(host, &ep.path).is_some();
+        }
+        if let Some(ref tgt) = rec.target {
+            if let Ok(parsed) = url::Url::parse(tgt)
+                && let Some(host) = parsed.host_str()
+            {
+                return state.policy.held_by(host, parsed.path()).is_some();
+            }
+            if state.policy.holds_host(tgt).is_some()
+                || state.policy.pending_hold_mentioned_in(tgt).is_some()
+            {
+                return true;
+            }
+        }
+        state
+            .policy
+            .pending_hold_mentioned_in(&rec.args_preview)
+            .is_some()
+    })
+}
+
+/// True when `record_dead_end` targets a path/host currently under a transient `PendingChatHold`
+/// or cites an active intent's `DenialKind::PendingChatHold` execution.
+pub(crate) fn target_or_active_intent_under_pending_hold(
+    state: &CaseState,
+    active_intent_id: Option<&str>,
+    raw_target: &str,
+    norm_target: &str,
+    raw_fp: &str,
+    reason: &str,
+    artifact_hashes: &BTreeSet<String>,
+) -> bool {
+    for cand in [raw_target, norm_target] {
+        let trimmed = cand.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed)
+            && let Some(host) = parsed.host_str()
+            && state.policy.held_by(host, parsed.path()).is_some()
+        {
+            return true;
+        }
+        if state.policy.holds_host(trimmed).is_some() {
+            return true;
+        }
+    }
+    if state
+        .policy
+        .pending_hold_mentioned_in(&format!("{raw_target} {norm_target} {raw_fp} {reason}"))
+        .is_some()
+    {
+        return true;
+    }
+    let Some(iid) = active_intent_id else {
+        return false;
+    };
+    let mut saw_intent_hold_denial = false;
+    let mut saw_intent_succeeded_wire = false;
+    for rec in state.executions.values() {
+        if rec.intent_id.as_deref() != Some(iid) {
+            continue;
+        }
+        if rec.status == ExecutionStatus::Succeeded
+            && rec.denial_kind.is_none()
+            && rec.endpoint.as_ref().is_some_and(|ep| ep.on_wire)
+        {
+            saw_intent_succeeded_wire = true;
+        }
+        if rec.denial_kind == Some(DenialKind::PendingChatHold) {
+            saw_intent_hold_denial = true;
+            if !artifact_hashes.is_empty() && !rec.artifact_hashes.is_disjoint(artifact_hashes) {
+                return true;
+            }
+            if let Some(ref rt) = rec.target {
+                let norm_rt =
+                    holmes_kernel::normalize_web_origin_url(rt).unwrap_or_else(|| rt.clone());
+                if rt.eq_ignore_ascii_case(raw_target)
+                    || norm_rt.eq_ignore_ascii_case(norm_target)
+                    || rt.starts_with(norm_target)
+                {
+                    return true;
+                }
+            }
+            if let Some(ref ep) = rec.endpoint {
+                let full_ep = format!("{}{}", ep.origin.trim_end_matches('/'), ep.path);
+                if full_ep.eq_ignore_ascii_case(raw_target)
+                    || ep.origin.eq_ignore_ascii_case(norm_target)
+                    || raw_fp.contains(&ep.path)
+                    || reason.contains(&ep.path)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    saw_intent_hold_denial && !saw_intent_succeeded_wire
+}
+
+/// Typed `DenialKind::PendingChatHold` settlement check (zero error-string parsing!):
+/// returns `true` when the intent has `0` live proposed findings AND either:
+/// - its own `intent.target` / title is currently held by an active `PendingChatHold`, OR
+/// - it experienced `>= 1` `DenialKind::PendingChatHold` denial and `0` non-denied on-wire `Succeeded` HTTP probes.
+pub(crate) fn intent_should_settle_as_hold_deferred(
+    state: &CaseState,
+    intent: &Intent,
+    actor_id: &str,
+    attempt_start_rev: Option<u64>,
+    extra_proposed_fids: Option<&BTreeSet<String>>,
+) -> bool {
+    let has_hold_denial = state.executions.values().any(|rec| {
+        rec.intent_id.as_deref() == Some(intent.id.as_str())
+            && rec.denial_kind == Some(DenialKind::PendingChatHold)
+    });
+    let own_target_held = pending_chat_hold_reason_for_intent(state, intent).is_some();
+    if !has_hold_denial && !own_target_held {
+        return false;
+    }
+
+    let intent_artifact_hashes: BTreeSet<String> = state
+        .executions
+        .values()
+        .filter(|rec| rec.intent_id.as_deref() == Some(intent.id.as_str()))
+        .flat_map(|rec| rec.artifact_hashes.iter().cloned())
+        .chain(intent.evidence_artifact_hashes.iter().cloned())
+        .collect();
+    let min_rev = attempt_start_rev.unwrap_or(intent.updated_at_revision);
+    let has_proposed_finding = extra_proposed_fids.is_some_and(|ids| {
+        ids.iter().any(|fid| {
+            state
+                .findings
+                .get(fid)
+                .is_some_and(|f| f.status != FindingStatus::Rejected)
+        })
+    }) || state.findings.values().any(|f| {
+        if f.status == FindingStatus::Rejected {
+            return false;
+        }
+        let proposed_in_attempt = !actor_id.is_empty()
+            && ((f.proposed_by == actor_id && f.proposed_at_revision >= min_rev)
+                || f.instances.iter().any(|inst| {
+                    inst.proposed_by == actor_id && inst.proposed_at_revision >= min_rev
+                }));
+        let cites_intent_artifacts = !intent_artifact_hashes.is_empty()
+            && (!f.artifact_hashes.is_disjoint(&intent_artifact_hashes)
+                || f.instances
+                    .iter()
+                    .any(|inst| !inst.artifact_hashes.is_disjoint(&intent_artifact_hashes)));
+        proposed_in_attempt || cites_intent_artifacts
+    });
+    if has_proposed_finding {
+        return false;
+    }
+
+    if own_target_held {
+        return true;
+    }
+    let has_succeeded_wire_http = state.executions.values().any(|rec| {
+        rec.intent_id.as_deref() == Some(intent.id.as_str())
+            && rec.status == ExecutionStatus::Succeeded
+            && rec.denial_kind.is_none()
+            && rec.endpoint.as_ref().is_some_and(|ep| ep.on_wire)
+    });
+    has_hold_denial && !has_succeeded_wire_http
 }
 
 /// Why an intent is covered by an operator ban: a topic ban (captcha keywords in its
@@ -1058,7 +1565,13 @@ pub(super) fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)>
     let bytes = scrubbed.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] != b'/' || i + 1 >= bytes.len() || !starts_segment(bytes[i + 1]) {
+        let preceded_by_token_char =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'>');
+        if bytes[i] != b'/'
+            || preceded_by_token_char
+            || i + 1 >= bytes.len()
+            || !starts_segment(bytes[i + 1])
+        {
             i += 1;
             continue;
         }
@@ -1070,9 +1583,16 @@ pub(super) fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)>
         {
             j += 1;
         }
-        // Skip templated `/api/v2/<id>/refund` tokens rather than truncating to `/api/v2` (#77.2)!
+        // Skip entire templated `/api/v2/<id>/refund` token rather than truncating to `/api/v2` or `/refund` (#77.2)!
         if bytes.get(j..j + 2) == Some(b"/<") || bytes.get(j) == Some(&b'<') {
-            i = j + 1;
+            let mut skip = j + 1;
+            while skip < bytes.len()
+                && !bytes[skip].is_ascii_whitespace()
+                && !matches!(bytes[skip], b'\'' | b'"' | b'`' | b'(' | b')' | b',' | b';')
+            {
+                skip += 1;
+            }
+            i = skip;
             continue;
         }
         let mut end = j;
@@ -1080,7 +1600,7 @@ pub(super) fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)>
             end -= 1;
         }
         let token = &scrubbed[start..end];
-        if token.len() >= 3 {
+        if token.len() >= 2 && token != "/" {
             targets.push((None, token.to_string()));
         }
         i = j;
@@ -1088,22 +1608,325 @@ pub(super) fn extract_ban_targets(clause: &str) -> Vec<(Option<String>, String)>
     targets
 }
 
-/// A chat message only bans paths with at least two segments (`/sso/sendSms`), OR a host-scoped
-/// single-segment path from an explicit full URL (`https://app.example.com/admin`).
-pub(super) fn is_specific_enough_for_chat(host: Option<&str>, pattern: &str) -> bool {
-    if host.is_some() {
-        return pattern.len() >= 2 && pattern != "/";
-    }
-    pattern.len() >= 3 && pattern.trim_start_matches('/').contains('/')
+/// Both multi-segment (`/sso/sendSms`) and single-segment (`/admin`, `/graphql`, `/pay`, `/api`)
+/// endpoint paths named in operator negative-scope chat are captured as `PendingChatHold`.
+pub(super) fn is_specific_enough_for_chat(_host: Option<&str>, pattern: &str) -> bool {
+    pattern.len() >= 2 && pattern != "/"
 }
 
-/// Register endpoint paths named in operator ban messages as hard `deny_rules`.
-/// Returns the labels registered on this call.
+/// Detect target-less, non-interrogative global emergency pause directives in Operator chat
+/// (e.g. `"暂停"`, `"先停一下"`, `"停止所有测试"`, `"pause testing"`, `"stop all testing"`),
+/// returning the matched directive phrase while rejecting questions, negations (`"不要停止"` /
+/// `"don't stop"`), topic-scoped remarks (CAPTCHA), and any message bearing a URL or `/path`.
+pub fn detect_targetless_emergency_pause_chat(message: &str) -> Option<String> {
+    let stripped = strip_trailing_tag_question(message.trim());
+    if stripped.is_empty()
+        || stripped.ends_with('?')
+        || stripped.ends_with('？')
+        || message.contains('/')
+        || !extract_ban_targets(message).is_empty()
+    {
+        return None;
+    }
+    let lc = stripped.to_ascii_lowercase();
+    if NON_BAN_NEGATION_PATTERNS.iter().any(|p| lc.contains(p)) {
+        return None;
+    }
+    const ANTI_PAUSE_OR_INTERROGATIVE_PATTERNS: &[&str] = &[
+        "不要停止",
+        "别停止",
+        "不用停止",
+        "无需停止",
+        "不必停止",
+        "不要停",
+        "别停",
+        "不用停",
+        "不必停",
+        "不要暂停",
+        "别暂停",
+        "不用暂停",
+        "无需暂停",
+        "不必暂停",
+        "未暂停",
+        "没暂停",
+        "没有暂停",
+        "并未暂停",
+        "要不要",
+        "是否",
+        "能不能",
+        "可不可以",
+        "为什么暂停",
+        "怎么暂停",
+        "何时暂停",
+        "don't stop",
+        "dont stop",
+        "do not stop",
+        "don't pause",
+        "dont pause",
+        "do not pause",
+        "don't halt",
+        "do not halt",
+        "don't hold",
+        "do not hold",
+        "never stop",
+        "never pause",
+        "not stop",
+        "not pause",
+        "without stopping",
+        "without pausing",
+        "why pause",
+        "how to pause",
+        "should we pause",
+        "can we pause",
+        "captcha",
+        "验证码",
+        "图形码",
+        "滑块",
+        "turnstile",
+        "recaptcha",
+        "hcaptcha",
+    ];
+    if ANTI_PAUSE_OR_INTERROGATIVE_PATTERNS
+        .iter()
+        .any(|p| lc.contains(p))
+    {
+        return None;
+    }
+
+    const ZH_EXACT_PAUSES: &[&str] = &[
+        "暂停",
+        "停",
+        "停下",
+        "停下来",
+        "停止",
+        "停一停",
+        "全部停止",
+        "全部暂停",
+        "全停",
+        "都停下",
+        "停止所有",
+        "暂停所有",
+        "停止测试",
+        "暂停测试",
+        "停止任务",
+        "暂停任务",
+        "停止所有测试",
+        "停止全部测试",
+        "暂停所有测试",
+        "暂停全部测试",
+        "停止所有任务",
+        "暂停所有任务",
+        "别测了",
+        "不要测了",
+        "不测了",
+        "停止发包",
+        "暂停发包",
+        "停止扫描",
+        "暂停扫描",
+    ];
+    const EN_EXACT_PAUSES: &[&str] = &[
+        "pause",
+        "stop",
+        "hold",
+        "halt",
+        "pause testing",
+        "pause all",
+        "pause all testing",
+        "pause the mission",
+        "pause mission",
+        "stop testing",
+        "stop all",
+        "stop all testing",
+        "stop the mission",
+        "stop mission",
+        "hold testing",
+        "hold all",
+        "hold all testing",
+        "hold the mission",
+        "hold mission",
+        "emergency stop",
+        "emergency pause",
+        "abort testing",
+        "halt testing",
+        "halt all testing",
+    ];
+
+    for raw_clause in stripped.split(['，', ',', '。', ';', '；', '\n', '！', '!', '.']) {
+        let clause = raw_clause
+            .trim()
+            .trim_matches(['\'', '"', '`', '“', '”', '‘', '’', '~', '～']);
+        if clause.is_empty() || clause.ends_with('?') || clause.ends_with('？') {
+            continue;
+        }
+        // Normalize Chinese clause by stripping polite/temporal wrappers.
+        let mut zh = clause.trim();
+        loop {
+            let prev = zh;
+            for pfx in [
+                "请", "麻烦", "帮我", "立刻", "马上", "立即", "现在", "赶紧", "先", "暂时",
+            ] {
+                if let Some(rest) = zh.strip_prefix(pfx) {
+                    zh = rest.trim();
+                }
+            }
+            for sfx in ["一下", "一会", "一会儿", "吧", "哈", "啊", "了", "先"] {
+                if let Some(rest) = zh.strip_suffix(sfx) {
+                    zh = rest.trim();
+                }
+            }
+            if zh == prev {
+                break;
+            }
+        }
+        if ZH_EXACT_PAUSES.contains(&zh) {
+            return Some(clause.to_string());
+        }
+
+        // Normalize English clause by collapsing ASCII whitespace and stripping polite/temporal wrappers.
+        let collapsed = clause
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let mut en = collapsed.as_str();
+        loop {
+            let prev = en;
+            for pfx in ["please ", "immediately ", "right now ", "now ", "first "] {
+                if let Some(rest) = en.strip_prefix(pfx) {
+                    en = rest.trim();
+                }
+            }
+            for sfx in [
+                " please",
+                " right now",
+                " immediately",
+                " for a moment",
+                " for a second",
+                " for a bit",
+                " for now",
+                " a moment",
+                " a second",
+                " a bit",
+                " now",
+            ] {
+                if let Some(rest) = en.strip_suffix(sfx) {
+                    en = rest.trim();
+                }
+            }
+            if en == prev {
+                break;
+            }
+        }
+        if EN_EXACT_PAUSES.contains(&en) {
+            return Some(clause.to_string());
+        }
+    }
+    None
+}
+
+fn maybe_trigger_emergency_pause_from_chat(broker: &RuntimeBroker, state: &CaseState) {
+    if state.operational_state != CaseOperationalState::Active {
+        return;
+    }
+    // Determine which Operator chat messages were appended AFTER the latest lifecycle transition
+    // (`CasePaused | CaseResumed | CaseReopened | CaseStopped`) so resuming a Case never re-pauses
+    // on an older emergency-pause message!
+    let entries = broker.store().read_events_since(0).unwrap_or_default();
+    let last_lifecycle_idx = entries.iter().rposition(|e| {
+        matches!(
+            e.event,
+            Event::CasePaused { .. }
+                | Event::CaseResumed { .. }
+                | Event::CaseReopened { .. }
+                | Event::CaseStopped { .. }
+        )
+    });
+    let post_lifecycle_serialized: Option<Vec<String>> = last_lifecycle_idx.map(|idx| {
+        entries[idx + 1..]
+            .iter()
+            .filter_map(|e| serde_json::to_string(&e.event).ok())
+            .collect()
+    });
+
+    let mut candidate_msg: Option<&ChatMessage> = None;
+    for msg in state.chat_messages.iter().rev().take(24) {
+        if msg.role == ChatRole::System
+            && msg.content.contains("⏸️")
+            && msg.content.contains("紧急暂停")
+        {
+            break;
+        }
+        if msg.role != ChatRole::Operator {
+            continue;
+        }
+        if let Some(ref post_jsons) = post_lifecycle_serialized {
+            let id_needle = format!("\"id\":\"{}\"", msg.id);
+            if !post_jsons.iter().any(|s| s.contains(&id_needle)) {
+                break;
+            }
+        }
+        if detect_targetless_emergency_pause_chat(&msg.content).is_some() {
+            candidate_msg = Some(msg);
+            break;
+        }
+    }
+
+    let Some(msg) = candidate_msg else {
+        return;
+    };
+    let pause_reason = format!(
+        "Operator chat emergency pause: {}",
+        clip_utf8_bytes(&msg.content, 160)
+    );
+    if let Ok(updated) = broker.store().append_latest(
+        ActorRole::Operator,
+        "operator",
+        Event::CasePaused {
+            reason: pause_reason,
+        },
+    ) {
+        let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+            case_id: updated.case_id.clone(),
+            revision: updated.revision,
+        });
+        let notice = ChatMessage {
+            id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            role: ChatRole::System,
+            content: format!(
+                "⏸️ 已根据对话指令触发全局紧急暂停 (CasePaused): `{}`。在途请求与后续调度已立即挂起；点击「继续 (Resume)」即可恢复运行。",
+                clip_utf8_bytes(&msg.content, 120)
+            ),
+            steering: false,
+            timestamp_ms: now_ms(),
+            artifact_hashes: BTreeSet::new(),
+        };
+        if let Ok(st_chat) =
+            broker
+                .store()
+                .record_chat(ActorRole::Runtime, "ban-sync", notice.clone())
+        {
+            let _ = broker.events().send(RuntimeEvent::ChatMessage {
+                case_id: st_chat.case_id.clone(),
+                message: notice,
+            });
+        }
+    }
+}
+
+/// Register endpoint paths named in operator negative-scope chat messages as `0ms` transient
+/// `PendingChatHold` gates (and trigger immediate `CasePaused` on target-less emergency pause chat).
+/// Returns the `PendingChatHold` labels newly registered on this call.
+#[allow(clippy::useless_conversion)]
 pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
     let Ok(state) = broker.store().read_arc() else {
         return Vec::new();
     };
-    let mut candidates: Vec<DenyRule> = Vec::new();
+    maybe_trigger_emergency_pause_from_chat(broker, &state);
+
+    let Ok(state) = broker.store().read_arc() else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<PendingChatHold> = Vec::new();
     for msg in state
         .chat_messages
         .iter()
@@ -1111,35 +1934,51 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
         .filter(|m| m.role == ChatRole::Operator)
         .take(24)
     {
+        let msg_blake3 = blake3::hash(msg.content.as_bytes()).to_hex().to_string();
+        let mut per_msg_holds: Vec<PendingChatHold> = Vec::new();
         for clause in ban_clauses(&msg.content) {
             for (host_opt, path) in extract_ban_targets(&clause) {
-                let rule = holmes_kernel::normalize_deny_rule(DenyRule {
+                let hold = normalize_pending_chat_hold(PendingChatHold {
                     id: String::new(),
                     label: String::new(),
                     host: host_opt,
                     path_pattern: path,
                     reason: format!("Operator: {}", clip_utf8_bytes(&clause, 200)),
-                    source: "chat".into(),
+                    msg_blake3: msg_blake3.clone(),
+                    msg_path_count: 1usize.try_into().unwrap_or_default(),
+                    is_broad_root_prefix: false,
                     created_at_ms: msg.timestamp_ms,
                     active: true,
                 });
-                let pattern = rule.path_pattern.clone();
-                if !is_specific_enough_for_chat(rule.host.as_deref(), &pattern)
-                    || candidates
+                let pattern = hold.path_pattern.clone();
+                if !is_specific_enough_for_chat(hold.host.as_deref(), &pattern)
+                    || per_msg_holds
                         .iter()
-                        .any(|c| c.host == rule.host && c.path_pattern == pattern)
+                        .any(|c| c.host == hold.host && c.path_pattern == pattern)
                 {
                     continue;
                 }
-                let label = match &rule.host {
+                let label = match &hold.host {
                     Some(h) => format!("{h}{pattern}"),
                     None => pattern.clone(),
                 };
-                candidates.push(DenyRule {
-                    id: sanitize_slug_id(&label, "ban"),
+                let broad = is_broad_root_ban_prefix(&pattern);
+                per_msg_holds.push(PendingChatHold {
+                    id: sanitize_slug_id(&label, "hold"),
                     label,
-                    ..rule
+                    is_broad_root_prefix: broad,
+                    ..hold
                 });
+            }
+        }
+        let total_targets_in_msg = per_msg_holds.len();
+        for mut hold in per_msg_holds {
+            hold.msg_path_count = total_targets_in_msg.try_into().unwrap_or_default();
+            if !candidates
+                .iter()
+                .any(|c| c.host == hold.host && c.path_pattern == hold.path_pattern)
+            {
+                candidates.push(hold);
             }
         }
     }
@@ -1147,23 +1986,31 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
 
     let mut registered = Vec::new();
     let mut registered_details = Vec::new();
-    for rule in candidates {
+    for hold in candidates {
         for _ in 0..5 {
             let Ok(rev) = broker.store().read_arc().map(|s| s.revision) else {
                 break;
             };
-            match broker.store().add_deny_rule_from_chat(rev, rule.clone()) {
+            match broker
+                .store()
+                .add_pending_chat_hold_from_chat(rev, hold.clone())
+            {
                 Ok(Some(updated)) => {
                     let _ = broker.events().send(RuntimeEvent::CaseUpdated {
                         case_id: updated.case_id.clone(),
                         revision: updated.revision,
                     });
-                    registered.push(rule.label.clone());
+                    registered.push(hold.label.clone());
                     registered_details.push(format!(
-                        "`{}` (host={}, path={})",
-                        rule.label,
-                        rule.host.as_deref().unwrap_or("*"),
-                        rule.path_pattern
+                        "`{}` (host={}, path={}{})",
+                        hold.label,
+                        hold.host.as_deref().unwrap_or("*"),
+                        hold.path_pattern,
+                        if hold.is_broad_root_prefix {
+                            ", broad_root_prefix=true"
+                        } else {
+                            ""
+                        }
                     ));
                     break;
                 }
@@ -1178,7 +2025,7 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
             id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12]),
             role: ChatRole::System,
             content: format!(
-                "🚫 已登记硬禁令: {}。运行时会拒绝发往这些路径的所有出站请求（含 Verifier 重放与在途 Worker）；如需恢复，请在「策略与审批」中解除。",
+                "⏸️ 已登记快速暂挂门禁 (PendingChatHold): {}。运行时已即时暂挂发往这些路径的请求并将相关待执行任务转入 HoldDeferred；可由主控或操作员通过 `manage_scope_ban` / 控制台确认永久禁令 (confirm_ban) 或解除暂挂 (release_hold)。",
                 registered_details.join(", ")
             ),
             steering: false,
@@ -1201,13 +2048,13 @@ pub fn sync_operator_ban_rules(broker: &RuntimeBroker) -> Vec<String> {
 /// Deterministic 0-token queue & vault hygiene sweep invoked on mission start and on every
 /// Operator chat/steering turn:
 /// 1) Auto-heals any legacy Object-format `workspace/auth_profiles.json` into canonical JSON Array;
-/// 2) Auto-prunes already-queued `Open` intents that violate `detect_census_or_retest_churn_intent`
-///    or `violates_operator_ban_directives` (so an Operator saying "不要再去爆破验证码了" immediately
-///    purges pending CAPTCHA intents from the queue!);
+/// 2) Auto-prunes `Open` / non-focus `HoldDeferred` intents covered by permanent `DenyRule`s or
+///    anti-CAPTCHA / churn directives, while deferring `Open` intents covered by transient
+///    `PendingChatHold`s into `IntentStatus::HoldDeferred` (`deferred_by_focus = false`);
 /// 3) Auto-boosts `Open` intents linked to active Operator `Goal`s (`goal-*`) to `priority >= 450`.
 pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
-    // Endpoint paths named in operator ban messages become hard deny rules first, so the
-    // sweep below can prune against them.
+    // Endpoint paths named in operator ban messages become `PendingChatHold`s first (and
+    // target-less emergency pause chat triggers `CasePaused`), so the sweep below can act on them.
     sync_operator_ban_rules(broker);
 
     if let Ok(raw_ap) = broker.fs_read("auth_profiles.json", None, None)
@@ -1240,22 +2087,29 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
         .map(|g| g.id.clone())
         .collect();
 
-    let open_intents: Vec<Intent> = state
+    let sweep_intents: Vec<Intent> = state
         .intents
         .values()
-        .filter(|i| i.status == IntentStatus::Open)
+        .filter(|i| {
+            i.status == IntentStatus::Open
+                || (i.status == IntentStatus::HoldDeferred && !i.deferred_by_focus)
+        })
         .cloned()
         .collect();
 
-    for mut it in open_intents {
+    for mut it in sweep_intents {
+        let was_open = it.status == IntentStatus::Open;
         let is_captcha_solver = super::cognition::is_prohibited_captcha_solver_text(&format!(
             "{} {}",
             it.title, it.description
         ));
-        if let Some(reason) =
+        let permanent_prune_reason = if was_open {
             detect_census_or_retest_churn_intent(&it.id, &it.title, &it.description)
                 .or_else(|| operator_ban_reason_for_intent(&state, &it))
-        {
+        } else {
+            operator_ban_reason_for_intent(&state, &it)
+        };
+        if let Some(reason) = permanent_prune_reason {
             if is_captcha_solver {
                 let surf = it
                     .target
@@ -1275,7 +2129,21 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
                 );
             }
             it.status = IntentStatus::Pruned;
+            it.deferred_by_focus = false;
+            it.hold_reason = None;
             it.prune_reason = Some(clip_utf8_bytes(&reason, 240));
+            let _ = broker
+                .store()
+                .upsert_intent(ActorRole::Runtime, "queue-hygiene", it);
+            continue;
+        }
+        if !was_open {
+            continue;
+        }
+        if let Some(hold_reason) = pending_chat_hold_reason_for_intent(&state, &it) {
+            it.status = IntentStatus::HoldDeferred;
+            it.deferred_by_focus = false;
+            it.hold_reason = Some(clip_utf8_bytes(&hold_reason, 240));
             let _ = broker
                 .store()
                 .upsert_intent(ActorRole::Runtime, "queue-hygiene", it);

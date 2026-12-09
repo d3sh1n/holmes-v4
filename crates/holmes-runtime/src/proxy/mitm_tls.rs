@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use base64::Engine as _;
-use holmes_kernel::{ActorRole, ExecutionRecord, ExecutionStatus};
+use holmes_kernel::{ActorRole, DenialKind, ExecutionRecord, ExecutionStatus};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -107,6 +107,7 @@ pub(super) async fn relay_tls_only_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
                 ),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             };
             if let Ok(updated) = store.record_execution(rec) {
                 let _ = events.send(RuntimeEvent::CaseUpdated {

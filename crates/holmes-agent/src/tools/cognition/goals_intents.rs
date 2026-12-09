@@ -5,7 +5,9 @@ use super::hygiene::{
     zero_touch_seed_prune_violation,
 };
 use super::settlement::candidate_surface_keys_for_intent;
-use crate::tools::policy_intel::{hard_ban_reason_in_text, violates_operator_ban_directives};
+use crate::tools::policy_intel::{
+    hard_ban_reason_in_text, pending_hold_reason_in_text, violates_operator_ban_directives,
+};
 use crate::tools::{
     ToolContext, ToolExecutor, clip_utf8_bytes, now_ms, opt_str, opt_str_set, req_str,
     resolve_artifact_hashes, sanitize_slug_id,
@@ -370,6 +372,32 @@ impl ToolExecutor {
                             "upsert_intent",
                         ));
                     }
+                    if ctx.actor != ActorRole::Operator
+                        && let Some(ref st) = cur_state_opt
+                        && let Some(ban_reason) =
+                            violates_operator_ban_directives(st, &intent_id, &title, &description)
+                                .or_else(|| {
+                                    hard_ban_reason_in_text(
+                                        st,
+                                        &format!(
+                                            "{intent_id} {title} {}",
+                                            resolved_target.clone().unwrap_or_default()
+                                        ),
+                                    )
+                                })
+                                .or_else(|| {
+                                    pending_hold_reason_in_text(
+                                        st,
+                                        &format!(
+                                            "{intent_id} {title} {}",
+                                            resolved_target.clone().unwrap_or_default()
+                                        ),
+                                        resolved_target.as_deref(),
+                                    )
+                                })
+                    {
+                        return Err(ban_reason);
+                    }
                     if ctx.actor == ActorRole::Strategist
                         && text_mutated
                         && let Some(reason) =
@@ -453,22 +481,6 @@ impl ToolExecutor {
                         )
                     {
                         return Err(dup_reason);
-                    }
-                    if ctx.actor != ActorRole::Operator
-                        && let Some(ref st) = cur_state_opt
-                        && let Some(ban_reason) =
-                            violates_operator_ban_directives(st, &intent_id, &title, &description)
-                                .or_else(|| {
-                                    hard_ban_reason_in_text(
-                                        st,
-                                        &format!(
-                                            "{intent_id} {title} {}",
-                                            resolved_target.clone().unwrap_or_default()
-                                        ),
-                                    )
-                                })
-                    {
-                        return Err(ban_reason);
                     }
                 }
 

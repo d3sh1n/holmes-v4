@@ -522,12 +522,25 @@ impl RuntimeBroker {
         ) {
             return Err((Some(host), reason));
         }
+        if let Some(rule) = state.policy.denied_by(&host, url.path()) {
+            return Err((
+                Some(host),
+                crate::broker::operator_ban_error(rule).to_string(),
+            ));
+        }
+        if let Some(hold) = state.policy.held_by(&host, url.path()) {
+            return Err((
+                Some(host),
+                crate::broker::pending_chat_hold_error(hold).to_string(),
+            ));
+        }
         let permission_key = canonical_intel_url(url.as_str()).unwrap_or_else(|| url.to_string());
         let allowlisted = state.allowed_intel_fetch_urls.contains(&permission_key)
-            || state
-                .policy
-                .web_intel
-                .fetch_host_allowed(&host, state.policy.denied_by(&host, url.path()).is_some());
+            || state.policy.web_intel.fetch_host_allowed(
+                &host,
+                state.policy.denied_by(&host, url.path()).is_some()
+                    || state.policy.held_by(&host, url.path()).is_some(),
+            );
         if !allowlisted {
             return Err((
                 Some(host.clone()),
@@ -612,6 +625,9 @@ impl RuntimeBroker {
                         rule.label
                     )));
                 }
+                if let Some(hold) = state.policy.held_by(&host, next.path()) {
+                    return Err(crate::broker::pending_chat_hold_error(hold));
+                }
                 current = next;
                 continue;
             }
@@ -644,10 +660,15 @@ impl RuntimeBroker {
         {
             return false;
         }
+        let banned_or_held = state.policy.denied_by(&host, next.path()).is_some()
+            || state.policy.held_by(&host, next.path()).is_some();
+        if banned_or_held {
+            return false;
+        }
         if state
             .policy
             .web_intel
-            .fetch_host_allowed(&host, state.policy.denied_by(&host, next.path()).is_some())
+            .fetch_host_allowed(&host, banned_or_held)
         {
             return true;
         }

@@ -2182,6 +2182,7 @@ async fn issue_100_post_intel_approved_pattern_and_live_pending_auto_drain() {
                     search_calls: 1,
                     derived_allowed_urls: Vec::new(),
                 }),
+                denial_kind: None,
             })
             .unwrap();
     }
@@ -2479,4 +2480,294 @@ async fn wave2_test_role_cross_write_preauthorization_allows_bola_and_gates_unow
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn v42_stage2_pending_chat_hold_fast_rejects_http_and_proxy_in_0ms() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"code":0,"data":{"ok":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-v42-hold"));
+    let mut policy = BoundaryPolicy::authorized_assessment_default();
+    policy
+        .pending_chat_holds
+        .push(holmes_kernel::PendingChatHold {
+            id: "hold-v42-1".into(),
+            label: "/api/held-billing".into(),
+            host: None,
+            path_pattern: "/api/held-billing".into(),
+            reason: "awaiting operator scope confirmation".into(),
+            msg_blake3: "a".repeat(64),
+            msg_path_count: 1,
+            is_broad_root_prefix: false,
+            created_at_ms: 1,
+            active: true,
+        });
+    store
+        .open_case(
+            "case-v42-hold",
+            "v4.2 PendingChatHold 0ms fast-reject test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            policy,
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    // 1. Native `http_request` fast-rejects in ~0ms with 0 outbound TCP hits and PendingChatHold denial_kind.
+    let t0 = std::time::Instant::now();
+    let http_err = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/api/held-billing/invoices"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "PendingChatHold must fast-reject without blocking, took {:?}",
+        t0.elapsed()
+    );
+    let err_msg = http_err.to_string();
+    assert!(
+        err_msg.contains("Denied by operator ban hold") && err_msg.contains("operator ban"),
+        "unexpected hold error text: {err_msg}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "held http_request must send 0 TCP packets"
+    );
+
+    let st_after_http = store.read_arc().unwrap();
+    let http_denied_rec = st_after_http
+        .executions
+        .values()
+        .find(|e| e.tool == "http_request")
+        .expect("recorded http_request denial");
+    assert_eq!(http_denied_rec.status, ExecutionStatus::Denied);
+    assert_eq!(
+        http_denied_rec.denial_kind,
+        Some(holmes_kernel::DenialKind::PendingChatHold)
+    );
+    let ep = http_denied_rec
+        .endpoint
+        .as_ref()
+        .expect("denied endpoint obs");
+    assert!(!ep.on_wire);
+    assert_eq!(ep.envelope_verdict, None);
+    assert_eq!(ep.business_code, None);
+    drop(st_after_http);
+
+    // 2. `EgressProxy` ALSO fast-rejects held HTTP traffic with 403, 0 upstream hits, and PendingChatHold denial_kind.
+    let proxy_url = broker.ensure_proxy().await.unwrap();
+    let px_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+        .build()
+        .unwrap();
+    let px_t0 = std::time::Instant::now();
+    let px_resp = px_client
+        .get(format!("{origin}/api/held-billing/summary"))
+        .send()
+        .await
+        .unwrap();
+    assert!(px_t0.elapsed() < Duration::from_millis(250));
+    assert_eq!(px_resp.status().as_u16(), 403);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "held EgressProxy request must send 0 upstream TCP packets"
+    );
+
+    let st_after_px = store.read_arc().unwrap();
+    let px_denied_rec = st_after_px
+        .executions
+        .values()
+        .find(|e| e.tool == "proxy_http")
+        .expect("recorded proxy_http denial");
+    assert_eq!(px_denied_rec.status, ExecutionStatus::Denied);
+    assert_eq!(
+        px_denied_rec.denial_kind,
+        Some(holmes_kernel::DenialKind::PendingChatHold)
+    );
+    assert!(
+        px_denied_rec
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Denied by operator ban hold")
+    );
+    drop(st_after_px);
+
+    // 3. Unheld route succeeds and populates physical `envelope_verdict` on 2xx JSON response.
+    let ok_resp = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/api/public-health"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status, 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let st_ok = store.read_arc().unwrap();
+    let ok_rec = &st_ok.executions[&ok_resp.execution_id];
+    assert_eq!(ok_rec.denial_kind, None);
+    assert_eq!(
+        ok_rec.endpoint.as_ref().unwrap().envelope_verdict,
+        Some(holmes_kernel::EnvelopeVerdict::BusinessSuccess)
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn v42_stage2_ssr_admin_form_is_allowed_while_spa_catchall_shell_is_soft404() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET /admin ") {
+                    "<!doctype html><html><head><title>Admin Console</title></head><body><h1>Admin Console</h1><form action=\"/admin/login\" method=\"post\"><input type=\"text\" name=\"user\"/><button type=\"submit\">Sign In</button></form></body></html>"
+                } else {
+                    "<!doctype html><html><head><title>Portal</title></head><body><div id=\"app\"></div><script src=\"/assets/index.8f91a.js\"></script></body></html>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-v42-soft404"));
+    store
+        .open_case(
+            "case-v42-soft404",
+            "v4.2 SSR /admin vs SPA catch-all Soft404 test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    let ssr_resp = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/admin"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ssr_resp.status, 200);
+    assert!(ssr_resp.body_len < 8192);
+    assert!(
+        ssr_resp.soft_404_hint.is_none(),
+        "real SSR /admin HTML with <form> must not emit false SPA soft-404 warning"
+    );
+
+    let spa_resp = broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/api/v1/nonexistent"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(spa_resp.status, 200);
+    assert!(spa_resp.soft_404_hint.is_some());
+
+    let st = store.read_arc().unwrap();
+    let ssr_obs = st.executions[&ssr_resp.execution_id]
+        .endpoint
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        ssr_obs.signal,
+        EndpointSignal::Allowed,
+        "SSR /admin <8KB HTML with <form> must be EndpointSignal::Allowed, not Soft404"
+    );
+    let spa_obs = st.executions[&spa_resp.execution_id]
+        .endpoint
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        spa_obs.signal,
+        EndpointSignal::Soft404,
+        "<div id=\"app\"></div> SPA catch-all shell must be EndpointSignal::Soft404"
+    );
+
+    srv.abort();
+}
+
+#[test]
+fn v42_stage2_infer_role_tier_eliminates_substring_guessing() {
+    use crate::infer_role_tier;
+
+    assert_eq!(infer_role_tier("user_b", None), "unknown");
+    assert_eq!(infer_role_tier("my_admin_note", None), "unknown");
+    assert_eq!(infer_role_tier("victim_account", None), "unknown");
+    assert_eq!(
+        infer_role_tier("user_b", Some("cross_tenant")),
+        "cross_tenant"
+    );
+    assert_eq!(infer_role_tier("ops_root", Some("ADMIN")), "admin");
+    assert_eq!(infer_role_tier("portal_a", Some("user")), "user");
+    assert_eq!(infer_role_tier("portal_a", Some("unknown")), "unknown");
+    assert_eq!(infer_role_tier("none", None), "anon");
+    assert_eq!(infer_role_tier("anonymous", None), "anon");
+    assert_eq!(infer_role_tier("guest", None), "anon");
 }

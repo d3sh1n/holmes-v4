@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use holmes_kernel::{
-    ActorRole, CaseState, CrystallizedTool, EndpointObservation, EndpointSignal, Event,
+    ActorRole, CaseState, CrystallizedTool, DenialKind, EndpointObservation, EndpointSignal, Event,
     ExecutionRecord, ExecutionStatus, RiskActionClass, SandboxMode, TargetSpec,
     endpoint_path_template, endpoint_vector,
 };
@@ -17,7 +17,8 @@ use super::risk_gate::normalize_shell_command_and_args;
 use super::{
     MAX_SCRIPT_RECEIPT_BYTES, MAX_SCRIPT_RECEIPTS_PER_EXEC, RuntimeBroker,
     SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, ShellExecRequest, ShellExecResponse,
-    normalize_workspace_rel_path, operator_ban_error, reclassify_shell_action_class,
+    is_case_not_runnable_error, normalize_workspace_rel_path, operator_ban_error,
+    pending_chat_hold_error, reclassify_shell_action_class,
 };
 use crate::sandbox::{CommandSpec, DockerSandbox, LocalWorkspaceSandbox};
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
@@ -78,6 +79,7 @@ impl RuntimeBroker {
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -116,6 +118,7 @@ impl RuntimeBroker {
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -135,11 +138,14 @@ impl RuntimeBroker {
             &exec_args,
             req.stdin.as_deref(),
         );
-        // Operator bans: stop a banned path typed straight into a command (best effort for
-        // free-form shell; proxy-honouring tools are additionally covered by `EgressProxy`).
-        let gate_result = match state.policy.deny_rule_mentioned_in(&full_command_text) {
-            Some(rule) => Err(operator_ban_error(rule)),
-            None => {
+        // Operator bans & pending holds: stop a banned/held path typed straight into a command
+        // (best effort for free-form shell; proxy-honouring tools are additionally covered by `EgressProxy`).
+        let gate_result =
+            if let Some(rule) = state.policy.deny_rule_mentioned_in(&full_command_text) {
+                Err((operator_ban_error(rule), DenialKind::HardDenyRule))
+            } else if let Some(hold) = state.policy.pending_hold_mentioned_in(&full_command_text) {
+                Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold))
+            } else {
                 self.enforce_risk_gate(
                     &state,
                     &exec_id,
@@ -153,9 +159,16 @@ impl RuntimeBroker {
                     false,
                 )
                 .await
-            }
-        };
-        if let Err(err) = gate_result {
+                .map_err(|e| {
+                    let kind = if effective_action_class == RiskActionClass::OutOfScopeEgress {
+                        DenialKind::OutOfScope
+                    } else {
+                        DenialKind::RiskGateDenied
+                    };
+                    (e, kind)
+                })
+            };
+        if let Err((err, denial_kind)) = gate_result {
             let _ = self.store.record_execution(ExecutionRecord {
                 id: exec_id,
                 actor,
@@ -172,28 +185,43 @@ impl RuntimeBroker {
                 error: Some(err.to_string()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(denial_kind),
             });
             return Err(err);
         }
 
         // Re-read fresh Case state after slot-lock and approval wait (#53.6).
-        let state = match self.ensure_runnable(actor).and_then(|fresh| {
-            if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&full_command_text) {
-                Err(operator_ban_error(rule))
-            } else if let Some(reason) = self.web_intel_exec_gate_reason_for(
-                &fresh,
-                actor,
-                taint_subject_id,
-                req.intent_id.as_deref(),
-            ) {
-                // Intel may have been ingested in this context while an approval was pending.
-                Err(RuntimeError::Denied(reason))
-            } else {
-                Ok(fresh)
-            }
-        }) {
+        let state = match self
+            .ensure_runnable(actor)
+            .map_err(|e| {
+                let kind = if is_case_not_runnable_error(&e) {
+                    DenialKind::CaseNotRunnable
+                } else {
+                    DenialKind::RiskGateDenied
+                };
+                (e, kind)
+            })
+            .and_then(|fresh| {
+                if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&full_command_text) {
+                    Err((operator_ban_error(rule), DenialKind::HardDenyRule))
+                } else if let Some(hold) =
+                    fresh.policy.pending_hold_mentioned_in(&full_command_text)
+                {
+                    Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold))
+                } else if let Some(reason) = self.web_intel_exec_gate_reason_for(
+                    &fresh,
+                    actor,
+                    taint_subject_id,
+                    req.intent_id.as_deref(),
+                ) {
+                    // Intel may have been ingested in this context while an approval was pending.
+                    Err((RuntimeError::Denied(reason), DenialKind::RiskGateDenied))
+                } else {
+                    Ok(fresh)
+                }
+            }) {
             Ok(fresh) => fresh,
-            Err(err) => {
+            Err((err, denial_kind)) => {
                 let _ = self.store.record_execution(ExecutionRecord {
                     id: exec_id,
                     actor,
@@ -210,6 +238,7 @@ impl RuntimeBroker {
                     error: Some(err.to_string()),
                     endpoint: None,
                     intel_usage: None,
+                    denial_kind: Some(denial_kind),
                 });
                 return Err(err);
             }
@@ -364,6 +393,7 @@ impl RuntimeBroker {
             error: output.timed_out.then(|| "command timed out".to_string()),
             endpoint: None,
             intel_usage: None,
+            denial_kind: None,
         })?;
 
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
@@ -444,6 +474,7 @@ impl RuntimeBroker {
                 if !matches!(parsed.scheme(), "http" | "https")
                     || !state.is_network_in_scope(host, parsed.port_or_known_default())
                     || state.policy.denied_by(host, parsed.path()).is_some()
+                    || state.policy.held_by(host, parsed.path()).is_some()
                     || value
                         .get("blocked_by_runtime")
                         .and_then(|v| v.as_bool())
@@ -486,6 +517,8 @@ impl RuntimeBroker {
                     req_header_names: BTreeSet::new(),
                     req_body_keys: BTreeSet::new(),
                     response_envelope_deny_hint: false,
+                    envelope_verdict: None,
+                    business_code: None,
                 };
                 if observation.validate().is_err() {
                     continue;
@@ -600,6 +633,7 @@ impl RuntimeBroker {
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -775,6 +809,7 @@ impl RuntimeBroker {
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -798,6 +833,7 @@ impl RuntimeBroker {
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -828,30 +864,40 @@ impl RuntimeBroker {
                         error: Some(reason.clone()),
                         endpoint: None,
                         intel_usage: None,
+                        denial_kind: Some(DenialKind::RiskGateDenied),
                     });
                     return Err(RuntimeError::Denied(reason));
                 }
             };
 
-        let gate_result = match state.policy.deny_rule_mentioned_in(&args_preview) {
-            Some(rule) => Err(operator_ban_error(rule)),
-            None => {
-                self.enforce_risk_gate(
-                    &state,
-                    &exec_id,
-                    actor,
-                    actor_id,
-                    intent_id.as_deref(),
-                    spec.enforced_action_class,
-                    target.clone(),
-                    &args_preview,
-                    &args_preview,
-                    false,
-                )
-                .await
-            }
+        let gate_result = if let Some(rule) = state.policy.deny_rule_mentioned_in(&args_preview) {
+            Err((operator_ban_error(rule), DenialKind::HardDenyRule))
+        } else if let Some(hold) = state.policy.pending_hold_mentioned_in(&args_preview) {
+            Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold))
+        } else {
+            self.enforce_risk_gate(
+                &state,
+                &exec_id,
+                actor,
+                actor_id,
+                intent_id.as_deref(),
+                spec.enforced_action_class,
+                target.clone(),
+                &args_preview,
+                &args_preview,
+                false,
+            )
+            .await
+            .map_err(|e| {
+                let kind = if spec.enforced_action_class == RiskActionClass::OutOfScopeEgress {
+                    DenialKind::OutOfScope
+                } else {
+                    DenialKind::RiskGateDenied
+                };
+                (e, kind)
+            })
         };
-        if let Err(err) = gate_result {
+        if let Err((err, denial_kind)) = gate_result {
             let _ = self.store.record_execution(ExecutionRecord {
                 id: exec_id,
                 actor,
@@ -868,23 +914,39 @@ impl RuntimeBroker {
                 error: Some(err.to_string()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: Some(denial_kind),
             });
             return Err(err);
         }
 
-        let state = match self.ensure_runnable(actor).and_then(|fresh| {
-            if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&args_preview) {
-                Err(operator_ban_error(rule))
-            } else if let Some(reason) =
-                self.web_intel_exec_gate_reason_for(&fresh, actor, actor_id, intent_id.as_deref())
-            {
-                Err(RuntimeError::Denied(reason))
-            } else {
-                Ok(fresh)
-            }
-        }) {
+        let state = match self
+            .ensure_runnable(actor)
+            .map_err(|e| {
+                let kind = if is_case_not_runnable_error(&e) {
+                    DenialKind::CaseNotRunnable
+                } else {
+                    DenialKind::RiskGateDenied
+                };
+                (e, kind)
+            })
+            .and_then(|fresh| {
+                if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&args_preview) {
+                    Err((operator_ban_error(rule), DenialKind::HardDenyRule))
+                } else if let Some(hold) = fresh.policy.pending_hold_mentioned_in(&args_preview) {
+                    Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold))
+                } else if let Some(reason) = self.web_intel_exec_gate_reason_for(
+                    &fresh,
+                    actor,
+                    actor_id,
+                    intent_id.as_deref(),
+                ) {
+                    Err((RuntimeError::Denied(reason), DenialKind::RiskGateDenied))
+                } else {
+                    Ok(fresh)
+                }
+            }) {
             Ok(fresh) => fresh,
-            Err(err) => {
+            Err((err, denial_kind)) => {
                 let _ = self.store.record_execution(ExecutionRecord {
                     id: exec_id,
                     actor,
@@ -901,6 +963,7 @@ impl RuntimeBroker {
                     error: Some(err.to_string()),
                     endpoint: None,
                     intel_usage: None,
+                    denial_kind: Some(denial_kind),
                 });
                 return Err(err);
             }
@@ -1051,6 +1114,7 @@ impl RuntimeBroker {
             error: output.timed_out.then(|| "command timed out".to_string()),
             endpoint: None,
             intel_usage: None,
+            denial_kind: None,
         })?;
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
             case_id: updated.case_id.clone(),

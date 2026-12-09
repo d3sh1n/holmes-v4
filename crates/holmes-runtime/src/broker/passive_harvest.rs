@@ -267,25 +267,43 @@ impl RuntimeBroker {
             ) {
                 return None;
             }
-            // Deduplicate passive login-enumeration churn (`v4.1.1`): if an active `auto_login_2xx`
-            // profile already exists for the same principal `role_hint` on `origin`, or `>= 4`
-            // distinct `auto_login_2xx` principals are already persisted for `origin`, skip minting
-            // throwaway auto-profiles (explicit `save_auth_profile` calls remain unrestricted).
+            // Deduplicate passive login-enumeration churn (`v4.2`): if an active `auto_login_2xx`
+            // profile already exists for the same principal `role_hint` on `origin`, or the
+            // per-origin auto-capture cap is reached (`2` when `< 2` active configured roles exist
+            // on `origin`, else `4`), skip minting throwaway auto-profiles.
+            let matches_origin = |item: &serde_json::Value| -> bool {
+                item.get("allowed_origins")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|o| o.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&origin)))
+                    })
+            };
+            let configured_origin_roles = existing
+                .iter()
+                .filter(|item| {
+                    item.get("source").and_then(|v| v.as_str()) != Some("auto_login_2xx")
+                        && item
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("active")
+                            .eq_ignore_ascii_case("active")
+                        && (matches_origin(item)
+                            || item
+                                .get("allowed_origins")
+                                .and_then(|v| v.as_array())
+                                .is_none_or(|arr| arr.is_empty()))
+                })
+                .count();
             let same_origin_auto_count = existing
                 .iter()
                 .filter(|item| {
                     item.get("source").and_then(|v| v.as_str()) == Some("auto_login_2xx")
-                        && item
-                            .get("allowed_origins")
-                            .and_then(|v| v.as_array())
-                            .is_some_and(|arr| {
-                                arr.iter().any(|o| {
-                                    o.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&origin))
-                                })
-                            })
+                        && matches_origin(item)
                 })
                 .count();
-            if same_origin_auto_count >= 4 {
+            let cap = if configured_origin_roles < 2 { 2 } else { 4 };
+            if same_origin_auto_count >= cap {
                 return None;
             }
             if let Some(ref hint) = role_hint

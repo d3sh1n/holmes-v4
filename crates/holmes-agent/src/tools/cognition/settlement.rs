@@ -5,8 +5,9 @@ use super::hygiene::{
     is_prohibited_captcha_solver_text, structured_dead_end_signature,
 };
 use crate::tools::{
-    ToolContext, ToolExecutor, clip_utf8_bytes, now_ms, opt_str, opt_str_set, opt_str_vec, req_str,
-    resolve_artifact_hashes, resolve_single_artifact_hash, sanitize_slug_id,
+    ToolContext, ToolExecutor, clip_utf8_bytes, intent_should_settle_as_hold_deferred, now_ms,
+    opt_str, opt_str_set, opt_str_vec, req_str, resolve_artifact_hashes,
+    resolve_single_artifact_hash, sanitize_slug_id, target_or_active_intent_under_pending_hold,
 };
 use holmes_kernel::{
     ActorRole, AnomalyLead, AnomalyLeadKind, BlockedEdge, CaseState, CaseStore, DeadEnd,
@@ -381,6 +382,108 @@ impl ToolExecutor {
                     .unwrap_or_else(|| "unknown".into());
                 let resolved_art_hashes = resolve_artifact_hashes(&cur_state, art_hashes);
 
+                // Transient PendingChatHold override: if this intent experienced typed
+                // `DenialKind::PendingChatHold` with 0 non-denied on-wire Succeeded HTTP probes
+                // and 0 proposed findings (or its own target is currently held), defer it cleanly
+                // into `IntentStatus::HoldDeferred` rather than `Completed` / `Exhausted`!
+                if intent_should_settle_as_hold_deferred(
+                    &cur_state,
+                    &cur_intent_init,
+                    &ctx.actor_id,
+                    None,
+                    None,
+                ) {
+                    let hold_msg =
+                        "Deferred by transient PendingChatHold; auto-reopens if hold is released";
+                    let mut settled_rev = 0u64;
+                    let mut settled = false;
+                    for _ in 0..8 {
+                        let latest = store.read_arc().map_err(|e| e.to_string())?;
+                        let Some(mut cur_intent) = latest.intents.get(&intent_id).cloned() else {
+                            return Err(format!("unknown intent '{intent_id}'"));
+                        };
+                        if cur_intent.status == IntentStatus::Claimed
+                            && cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                            && cur_intent.lease_expires_at_ms.unwrap_or(0) > now_ms()
+                        {
+                            return Err(format!(
+                                "intent '{intent_id}' was reclaimed by '{}' before settlement",
+                                cur_intent.claimed_by.as_deref().unwrap_or("worker")
+                            ));
+                        }
+                        let was_claimed_by_self = cur_intent.status == IntentStatus::Claimed
+                            && cur_intent.claimed_by.as_deref() == Some(ctx.actor_id.as_str());
+                        cur_intent.status = IntentStatus::HoldDeferred;
+                        cur_intent.deferred_by_focus = false;
+                        cur_intent.hold_reason = Some(hold_msg.into());
+                        cur_intent.parked_by_guard = false;
+                        cur_intent.fast_settlement_only = false;
+                        cur_intent.claimed_by = None;
+                        cur_intent.lease_expires_at_ms = None;
+                        if let Some(ref sum) = top_summary {
+                            cur_intent.outcome_summary = Some(clip_utf8_bytes(sum, 480));
+                        }
+                        for h in &resolved_art_hashes {
+                            if latest.artifacts.contains_key(h) {
+                                cur_intent.evidence_artifact_hashes.insert(h.clone());
+                            }
+                        }
+                        if was_claimed_by_self {
+                            let target_next = cur_intent.clone();
+                            match store.settle_claimed_intent_cas(
+                                &ctx.actor_id,
+                                &intent_id,
+                                |next| {
+                                    *next = target_next.clone();
+                                },
+                            ) {
+                                Ok(Some(st)) => {
+                                    settled_rev = st.revision;
+                                    settled = true;
+                                    break;
+                                }
+                                Ok(None) => {
+                                    return Err(format!(
+                                        "intent '{intent_id}' is no longer claimed by '{}'",
+                                        ctx.actor_id
+                                    ));
+                                }
+                                Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                                Err(e) => return Err(e.to_string()),
+                            }
+                        } else {
+                            match store.append_event(
+                                latest.revision,
+                                ctx.actor,
+                                &ctx.actor_id,
+                                Event::IntentUpserted { intent: cur_intent },
+                            ) {
+                                Ok(st) => {
+                                    settled_rev = st.revision;
+                                    settled = true;
+                                    break;
+                                }
+                                Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                                Err(e) => return Err(e.to_string()),
+                            }
+                        }
+                    }
+                    if !settled {
+                        return Err(format!(
+                            "failed to settle intent '{intent_id}' due to concurrent ledger contention"
+                        ));
+                    }
+                    return Ok((
+                        json!({
+                            "intent_id": intent_id,
+                            "outcome": "hold_deferred",
+                            "status": "hold_deferred",
+                            "revision": settled_rev,
+                        }),
+                        None,
+                    ));
+                }
+
                 let merge_domain_cell = opt_str(&args, "domain_cell")
                     .or_else(|| {
                         args.get("verdict")
@@ -661,13 +764,24 @@ impl ToolExecutor {
                         };
 
                         if raw_outcome.as_deref() == Some("dead_end") {
+                            let norm_tgt = holmes_kernel::normalize_web_origin_url(&target_str)
+                                .unwrap_or_else(|| target_str.clone());
+                            let under_hold = target_or_active_intent_under_pending_hold(
+                                &cur_state,
+                                Some(intent_id.as_str()),
+                                &target_str,
+                                &norm_tgt,
+                                &format!("intent:{intent_id}"),
+                                top_summary.as_deref().unwrap_or(""),
+                                &all_valid_hashes,
+                            );
                             let has_non_opaque =
                                 all_valid_hashes.iter().any(|h| {
                                     cur_state.resolve_observation_by_artifact(h).is_some_and(
                                         |obs| !cur_state.is_obs_default_outer_gate_block(&obs),
                                     )
                                 });
-                            if has_non_opaque {
+                            if has_non_opaque && !under_hold {
                                 let _ = store.record_dead_end(
                                     ctx.actor,
                                     &ctx.actor_id,
@@ -1559,17 +1673,29 @@ impl ToolExecutor {
                         }
                     }
                     "dead_end" => {
-                        let _ = store.record_dead_end(
-                            ctx.actor,
-                            &ctx.actor_id,
-                            DeadEnd {
-                                fingerprint: format!("intent:{intent_id}"),
-                                target: target_str.clone(),
-                                reason: summary.chars().take(240).collect(),
-                                artifact_hashes: resolved_art_hashes.clone(),
-                                recorded_at_revision: 0,
-                            },
-                        );
+                        let norm_tgt = holmes_kernel::normalize_web_origin_url(&target_str)
+                            .unwrap_or_else(|| target_str.clone());
+                        if !target_or_active_intent_under_pending_hold(
+                            &cur_state,
+                            Some(intent_id.as_str()),
+                            &target_str,
+                            &norm_tgt,
+                            &format!("intent:{intent_id}"),
+                            &summary,
+                            &resolved_art_hashes,
+                        ) {
+                            let _ = store.record_dead_end(
+                                ctx.actor,
+                                &ctx.actor_id,
+                                DeadEnd {
+                                    fingerprint: format!("intent:{intent_id}"),
+                                    target: target_str.clone(),
+                                    reason: summary.chars().take(240).collect(),
+                                    artifact_hashes: resolved_art_hashes.clone(),
+                                    recorded_at_revision: 0,
+                                },
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1707,6 +1833,20 @@ impl ToolExecutor {
                 let reason = clip_utf8_bytes(&req_str(&args, "reason")?, 500);
                 let norm_target = holmes_kernel::normalize_web_origin_url(&raw_target)
                     .unwrap_or_else(|| raw_target.clone());
+                if target_or_active_intent_under_pending_hold(
+                    &cur_state,
+                    ctx.active_intent_id.as_deref(),
+                    &raw_target,
+                    &norm_target,
+                    &raw_fp,
+                    &reason,
+                    &resolved_hashes,
+                ) {
+                    return Err(
+                        "Target is under a transient PendingChatHold (awaiting confirm_ban or release_hold), NOT a permanent technical DeadEnd. Pivot to unaffected routes or settle this intent so it enters HoldDeferred."
+                            .into(),
+                    );
+                }
                 let incoming_sig = structured_dead_end_signature(
                     &norm_target,
                     &raw_fp,

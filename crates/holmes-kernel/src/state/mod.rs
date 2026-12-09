@@ -31,7 +31,8 @@ use crate::model::{
     ApprovalRequest, ArtifactMeta, BoundaryPolicy, CaseOperationalState, ChatMessage,
     CrystallizedTool, DiscoveredAsset, DomainFixtureBag, EndpointCoverageNode, EndpointObservation,
     ExecutionRecord, Finding, FiveDimOperationKey, OperationPenetrationRecord,
-    OriginFaultSignature, OuterGateEquivalenceClass, RiskCoverageEntry, TargetSpec,
+    OriginEnvelopeCalibration, OriginFaultSignature, OuterGateEquivalenceClass, RiskCoverageEntry,
+    TargetSpec,
 };
 
 pub use settlement::dead_end_matches_intent;
@@ -187,6 +188,12 @@ pub struct CaseState {
     pub unauth_gate_candidates: BTreeMap<(String, u16, String), BTreeSet<FiveDimOperationKey>>,
     #[serde(default, skip_serializing)]
     pub origin_5xx_skeletons: BTreeMap<(String, String), BTreeSet<String>>,
+
+    // --- Holmes v4.2 Stage 2: Per-Origin Business-Code Envelope Calibration ---
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_envelope_calibrations: BTreeMap<String, OriginEnvelopeCalibration>,
+    #[serde(default, skip_serializing)]
+    pub pending_login_codes: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for CaseState {
@@ -253,6 +260,8 @@ impl Default for CaseState {
             last_operator_action_revision: 0,
             unauth_gate_candidates: BTreeMap::new(),
             origin_5xx_skeletons: BTreeMap::new(),
+            origin_envelope_calibrations: BTreeMap::new(),
+            pending_login_codes: BTreeMap::new(),
         }
     }
 }

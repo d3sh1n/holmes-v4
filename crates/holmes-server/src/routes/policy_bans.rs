@@ -106,6 +106,8 @@ fn core_policy_fields_match(a: &BoundaryPolicy, b: &BoundaryPolicy) -> bool {
     let mut cb = b.clone();
     ca.deny_rules.clear();
     cb.deny_rules.clear();
+    ca.pending_chat_holds.clear();
+    cb.pending_chat_holds.clear();
     ca.approved_patterns.clear();
     cb.approved_patterns.clear();
     serde_json::to_value(&ca).ok() == serde_json::to_value(&cb).ok()
@@ -135,6 +137,11 @@ pub(super) async fn patch_policy(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
+    let has_explicit_pending_holds = raw
+        .get("policy")
+        .and_then(|p| p.get("pending_chat_holds"))
+        .is_some()
+        || raw.get("pending_chat_holds").is_some();
     let req: PatchPolicyReq = if raw.get("policy").is_some() {
         serde_json::from_value(raw).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
     } else {
@@ -162,6 +169,19 @@ pub(super) async fn patch_policy(
     let req_baseline_raw = req.base_policy;
     let mut base_policy = req_policy_raw.clone();
     base_policy.restore_masked_proxy_secrets_from(&latest_initial.policy);
+    if !has_explicit_pending_holds {
+        base_policy.pending_chat_holds = latest_initial.policy.pending_chat_holds.clone();
+    } else {
+        for live_hold in &latest_initial.policy.pending_chat_holds {
+            if !base_policy
+                .pending_chat_holds
+                .iter()
+                .any(|h| h.id == live_hold.id)
+            {
+                base_policy.pending_chat_holds.push(live_hold.clone());
+            }
+        }
+    }
     if base_policy.upstream_proxy_config.as_ref().is_some_and(|c| {
         c.enabled
             && (c.password.as_deref() == Some("***")
@@ -223,6 +243,21 @@ pub(super) async fn patch_policy(
                         }
                     } else {
                         merged.deny_rules.push(live_rule.clone());
+                    }
+                }
+                for live_hold in &latest.policy.pending_chat_holds {
+                    if let Some(pos) = merged
+                        .pending_chat_holds
+                        .iter()
+                        .position(|h| h.id == live_hold.id)
+                    {
+                        if live_hold.created_at_ms > merged.pending_chat_holds[pos].created_at_ms
+                            || !live_hold.active
+                        {
+                            merged.pending_chat_holds[pos] = live_hold.clone();
+                        }
+                    } else {
+                        merged.pending_chat_holds.push(live_hold.clone());
                     }
                 }
                 if !replace_patterns {

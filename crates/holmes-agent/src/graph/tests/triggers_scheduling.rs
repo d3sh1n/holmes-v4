@@ -1067,3 +1067,166 @@ fn wave4_session_mutation_lease_blocks_concurrent_logout_and_defers_same_origin_
         "int-profile"
     );
 }
+
+#[tokio::test]
+async fn stage2_e3_verifier_retries_once_on_transient_inconclusive_and_e4_escalates_exhausted() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Live GraphReactor E3 retry test: 1st connection drops prematurely (`Inconclusive`),
+    //    2nd connection after 250ms backoff returns `200 OK` with expected needle (`Candidate -> Verified`).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let call_no = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                if call_no == 1 {
+                    // Drop TCP socket abruptly with 0 bytes so replay is `VerificationOutcome::Inconclusive`!
+                    drop(sock);
+                    return;
+                }
+                let body = r#"{"secret":"STAGE2_RETRY_VERIFIED_OK"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-stage2-e3-retry");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-stage2-e3-retry",
+            "Verify Stage 2 E3 automatic backoff retry after 1st Inconclusive receipt",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime-broker",
+            "application/vnd.holmes.http+json",
+            "GET /api/secret",
+            serde_json::to_vec(&serde_json::json!({
+                "request": { "method": "GET", "url": format!("{origin}/api/secret") },
+                "response": { "status": 200, "body": "{\"secret\":\"STAGE2_RETRY_VERIFIED_OK\"}" }
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+
+    let (tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let mock_prov: Arc<dyn crate::provider::LlmProvider> = Arc::new(IdleMockProvider);
+    let mut cfg = MissionConfig::with_single_provider(mock_prov, "mock-stage2-e3");
+    cfg.mission_mode = Some(holmes_kernel::MissionMode::Solo);
+    cfg.enable_swarm = false;
+    cfg.enable_strategist = false;
+    cfg.auto_verify_findings = true;
+
+    let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+
+    let mut f_live = sample_finding(
+        "f-transient-inc",
+        &format!("{origin}/api/secret"),
+        "STAGE2_RETRY_VERIFIED_OK",
+        0,
+    );
+    f_live.artifact_hashes.insert(art.hash);
+    store
+        .propose_finding(ActorRole::Worker, "worker-1", f_live)
+        .unwrap();
+    let latest_rev = store.read_arc().unwrap().revision;
+    let _ = broker
+        .events()
+        .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+            case_id: "case-stage2-e3-retry".into(),
+            revision: latest_rev,
+        });
+
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let st = store.read_arc().unwrap();
+            if st
+                .findings
+                .get("f-transient-inc")
+                .is_some_and(|f| f.status == FindingStatus::Verified)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("E3 must automatically retry 1st Inconclusive receipt after backoff and verify on 2nd attempt");
+
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+    srv.abort();
+
+    let st_final = store.read_arc().unwrap();
+    let f_verified = &st_final.findings["f-transient-inc"];
+    assert_eq!(f_verified.status, FindingStatus::Verified);
+    assert_eq!(f_verified.verifications.len(), 2);
+    assert_eq!(
+        f_verified.verifications[0].outcome,
+        VerificationOutcome::Inconclusive
+    );
+    assert_eq!(
+        f_verified.verifications[1].outcome,
+        VerificationOutcome::Verified
+    );
+    assert!(hits.load(Ordering::SeqCst) >= 2);
+
+    // 2. Pure trigger matrix: after >= 2 consecutive `Inconclusive` receipts on current `spec_hash`,
+    //    `E3` stops retrying and `E4` schedules Urgent Micro-Curator repair!
+    let mut st_exh = CaseState::default();
+    let mut f_exh = sample_finding(
+        "f-inc-exhausted",
+        "https://flaky.example.com/api/check",
+        "NEEDLE",
+        2,
+    );
+    let sh = f_exh.verification.canonical_hash();
+    for idx in 1..=2 {
+        f_exh.verifications.push(VerificationReceipt {
+            id: format!("vr-inc-{idx}"),
+            finding_id: "f-inc-exhausted".into(),
+            verifier_id: format!("ver-{idx}"),
+            verifier_model: None,
+            verification_hash: Some(sh.clone()),
+            outcome: VerificationOutcome::Inconclusive,
+            summary: "transient timeout".into(),
+            repair_hint: None,
+            artifact_hashes: BTreeSet::new(),
+            verified_at_ms: idx as u64,
+        });
+    }
+    assert!(f_exh.has_exhausted_inconclusive_retries());
+    st_exh.findings.insert("f-inc-exhausted".into(), f_exh);
+
+    let cur_exh = GraphCursors::default();
+    let inflight_idle = TopologyInflight::default();
+    assert!(
+        evaluate_e3_pending_verification(&st_exh, true, &inflight_idle, &cur_exh).is_empty(),
+        "E3 must stop retrying once 2 consecutive Inconclusive receipts exist on current spec"
+    );
+    let e4_plan = evaluate_e4_urgent_micro_curator(&st_exh, true, &inflight_idle, &cur_exh)
+        .expect("E4 must trigger Micro-Curator when Inconclusive retries are exhausted");
+    assert!(e4_plan.target_ids.contains("f-inc-exhausted"));
+}

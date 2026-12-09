@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use holmes_kernel::{EndpointSignal, VerificationSpec};
 
+use super::crypto_facts::{extract_jwt_identity_claims, inspect_credential_header_crypto_facts};
 use crate::broker::http_client::is_credential_header_name;
 use crate::broker::{BlindJudgePacket, RuntimeBroker};
 
@@ -141,26 +142,26 @@ impl RuntimeBroker {
             "application/vnd.holmes.http+json" => {
                 let mut req_hdrs = serde_json::Map::new();
                 if let Some(hmap) = val.pointer("/request/headers").and_then(|v| v.as_object()) {
-                    let vault_lits = self.vault_secret_literals();
+                    let vault_lits: BTreeSet<String> =
+                        self.vault_secret_literals().into_iter().collect();
                     for (k, v) in hmap {
                         if is_credential_header_name(k) {
                             let mut claims = BTreeSet::new();
                             let mut crypto_tags: Vec<&'static str> = Vec::new();
                             if let Some(s) = v.as_str() {
-                                extract_jwt_identity_claims(s, &mut claims);
-                                let in_vault = vault_lits
-                                    .iter()
-                                    .any(|lit| lit.len() >= 12 && s.contains(lit.as_str()));
-                                if !in_vault && s.contains("eyJ") {
-                                    crypto_tags.push("in_vault=false");
-                                }
-                                let (is_alg_none, is_empty_hs256) =
-                                    detect_unkeyed_or_empty_secret_jwt(s);
-                                if is_alg_none {
-                                    crypto_tags.push("alg_none_unsigned=true");
-                                }
-                                if is_empty_hs256 {
-                                    crypto_tags.push("empty_secret_hs256_forged=true");
+                                if let Some(facts) =
+                                    inspect_credential_header_crypto_facts(s, &vault_lits)
+                                {
+                                    crypto_tags = facts.crypto_tags();
+                                    claims = facts.extracted_claims;
+                                } else {
+                                    extract_jwt_identity_claims(s, &mut claims);
+                                    let in_vault = vault_lits
+                                        .iter()
+                                        .any(|lit| lit.len() >= 12 && s.contains(lit.as_str()));
+                                    if !in_vault && s.contains("eyJ") {
+                                        crypto_tags.push("in_vault=false");
+                                    }
                                 }
                             }
                             let tag_prefix = if crypto_tags.is_empty() {
@@ -404,120 +405,6 @@ pub(crate) fn clip_str_utf8(raw: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}…", &raw[..end])
-}
-
-fn decode_b64url_bytes(segment: &str) -> Option<Vec<u8>> {
-    if segment.len() > 4096 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(segment.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in segment.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        buf = (buf << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn hmac_sha256_empty_key(msg: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut inner = Sha256::new();
-    inner.update([0x36u8; 64]);
-    inner.update(msg);
-    let inner_digest = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update([0x5cu8; 64]);
-    outer.update(inner_digest);
-    let out = outer.finalize();
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    arr
-}
-
-fn detect_unkeyed_or_empty_secret_jwt(raw: &str) -> (bool, bool) {
-    let mut alg_none = false;
-    let mut empty_hs256 = false;
-    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '=' | '"')) {
-        let parts: Vec<&str> = tok.split('.').collect();
-        if parts.len() == 3
-            && parts[0].starts_with("eyJ")
-            && let Some(hdr_bytes) = decode_b64url_bytes(parts[0])
-            && let Ok(hdr_json) = serde_json::from_slice::<serde_json::Value>(&hdr_bytes)
-        {
-            let alg = hdr_json
-                .get("alg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if alg.eq_ignore_ascii_case("none") || parts[2].is_empty() {
-                alg_none = true;
-            } else if alg.eq_ignore_ascii_case("HS256")
-                && let Some(sig_bytes) = decode_b64url_bytes(parts[2])
-            {
-                let signing_input = format!("{}.{}", parts[0], parts[1]);
-                if sig_bytes.as_slice() == hmac_sha256_empty_key(signing_input.as_bytes()) {
-                    empty_hs256 = true;
-                }
-            }
-        }
-    }
-    (alg_none, empty_hs256)
-}
-
-fn extract_jwt_identity_claims(raw: &str, out: &mut BTreeSet<String>) {
-    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '=' | '"')) {
-        let parts: Vec<&str> = tok.split('.').collect();
-        if parts.len() == 3
-            && parts[0].starts_with("eyJ")
-            && let Some(decoded) = decode_b64url_bytes(parts[1])
-            && let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&decoded)
-            && let Some(obj) = claims.as_object()
-        {
-            for claim_key in [
-                "sub",
-                "id",
-                "userId",
-                "user_id",
-                "orgId",
-                "org_id",
-                "tenantId",
-                "tenant_id",
-                "email",
-                "username",
-                "role",
-            ] {
-                if out.len() >= 12 {
-                    break;
-                }
-                if let Some(val) = obj.get(claim_key) {
-                    let rendered = match val {
-                        serde_json::Value::String(s) if !s.trim().is_empty() => {
-                            Some(clip_str_utf8(s.trim(), 96))
-                        }
-                        serde_json::Value::Number(n) => Some(n.to_string()),
-                        _ => None,
-                    };
-                    if let Some(r) = rendered {
-                        out.insert(format!("{claim_key}={r}"));
-                    }
-                }
-            }
-        }
-    }
 }
 
 pub(crate) fn extract_verification_needles(target_spec: &VerificationSpec) -> Vec<String> {

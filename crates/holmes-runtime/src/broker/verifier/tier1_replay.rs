@@ -80,6 +80,12 @@ impl RuntimeBroker {
         let _sf_guard = target_mutex.lock().await;
 
         let state = self.store.read_arc()?;
+        if state.operational_state == CaseOperationalState::Stopped {
+            return Err(RuntimeError::Denied(format!(
+                "Case '{}' is Stopped; reopen before running verification",
+                state.case_id
+            )));
+        }
         if require_active_case && state.operational_state != CaseOperationalState::Active {
             return Err(RuntimeError::Denied(format!(
                 "Case '{}' is {:?}; background Verifier skipped without network traffic",
@@ -91,9 +97,13 @@ impl RuntimeBroker {
             .get(raw_finding_id)
             .ok_or_else(|| RuntimeError::Denied(format!("unknown finding '{raw_finding_id}'")))?
             .clone();
-        if instance_id.is_some() && finding.status == FindingStatus::Signed {
+        if matches!(
+            finding.status,
+            FindingStatus::Signed | FindingStatus::Rejected
+        ) {
             return Err(RuntimeError::Denied(format!(
-                "Operator-Signed finding '{raw_finding_id}' cannot be modified by instance verification"
+                "finding '{raw_finding_id}' is {:?} and frozen against re-verification",
+                finding.status
             )));
         }
         let target_spec: VerificationSpec = match instance_id {

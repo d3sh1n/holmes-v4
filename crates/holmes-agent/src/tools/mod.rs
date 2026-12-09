@@ -18,13 +18,18 @@ pub use cognition::{
     build_risk_coverage_summary_json, detect_semantic_duplicate_intent,
     is_prohibited_captcha_solver_text,
 };
-pub use policy_intel::{enforce_hygiene_and_operator_bans_on_open_queue, sync_operator_ban_rules};
+pub use policy_intel::{
+    detect_targetless_emergency_pause_chat, enforce_hygiene_and_operator_bans_on_open_queue,
+    sync_operator_ban_rules,
+};
 
 pub(crate) use findings::{
     auto_merge_duplicate_findings_in_ledger, build_compact_findings_batch_json,
 };
 pub(crate) use policy_intel::{
-    extract_operator_directives_and_bans, operator_ban_reason_for_intent,
+    extract_operator_directives_and_bans, intent_should_settle_as_hold_deferred,
+    operator_ban_reason_for_intent, pending_chat_hold_reason_for_intent,
+    target_or_active_intent_under_pending_hold,
 };
 #[cfg(test)]
 pub(crate) use web_surface::{discover_dynamic_frontend_chunks, extract_api_base_prefixes};
@@ -530,6 +535,8 @@ impl ToolExecutor {
             "search_mind_palace" | "query_estate_graph" => {
                 self.execute_intel_graph_tool(ctx, tool_name, args)
             }
+
+            "manage_scope_ban" => self.execute_manage_scope_ban(ctx, args).await,
 
             other => Err(format!("unknown tool '{other}'")),
         }

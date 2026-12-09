@@ -5,8 +5,9 @@ use url::Url;
 use super::CaseState;
 use crate::cognition::{Intent, IntentKind, IntentStatus, SettlementVerdict, capability_matches};
 use crate::model::{
-    ActorRole, EndpointCoverageNode, EndpointObservation, EndpointSignal, FindingStatus,
-    RiskCoverageEntry, RiskCoverageOutcome, endpoint_path_template, normalize_web_origin_url,
+    ActorRole, CalibrationSource, EndpointCoverageNode, EndpointObservation, EndpointSignal,
+    EnvelopeVerdict, FindingStatus, RiskCoverageEntry, RiskCoverageOutcome, endpoint_path_template,
+    is_synthetic_role, normalize_web_origin_url,
 };
 use crate::{Error, Result, ensure};
 
@@ -33,24 +34,228 @@ impl CaseState {
         if obs.on_wire && obs.method != EndpointCoverageNode::DISCOVERED_METHOD {
             let norm_origin = normalize_web_origin_url(&obs.origin)
                 .unwrap_or_else(|| obs.origin.trim().to_string());
+            let method_up = obs.method.trim().to_ascii_uppercase();
             let key = (
-                norm_origin,
+                norm_origin.clone(),
                 obs.path_template.clone(),
-                obs.method.trim().to_ascii_uppercase(),
+                method_up.clone(),
             );
-            let bucket = self.method_wire_index.entry(key).or_default();
+            let bucket = self.method_wire_index.entry(key.clone()).or_default();
             if let Some(existing) = bucket.iter_mut().find(|o| {
                 o.role == obs.role
                     && o.effective_operation() == obs.effective_operation()
                     && o.status == obs.status
                     && o.signal == obs.signal
                     && o.response_envelope_deny_hint == obs.response_envelope_deny_hint
+                    && o.envelope_verdict == obs.envelope_verdict
+                    && o.business_code == obs.business_code
             }) {
                 *existing = obs.clone();
             } else if bucket.len() < 32 {
                 bucket.push(obs.clone());
             }
+
+            self.auto_calibrate_origin_envelope_from_wire(&norm_origin, &method_up, obs);
         }
+    }
+
+    fn auto_calibrate_origin_envelope_from_wire(
+        &mut self,
+        norm_origin: &str,
+        method_up: &str,
+        obs: &EndpointObservation,
+    ) {
+        let is_clean_2xx = obs.status.is_some_and(|s| (200..300).contains(&s))
+            && !matches!(
+                obs.signal,
+                EndpointSignal::Soft404
+                    | EndpointSignal::Soft500
+                    | EndpointSignal::WafBlock
+                    | EndpointSignal::Denied
+                    | EndpointSignal::NeedsApproval
+                    | EndpointSignal::TransportError
+                    | EndpointSignal::Discovered
+            );
+        let is_origin_fault = self.is_obs_origin_fault(obs);
+        let is_auth_role = crate::projection::is_authenticated_role_name(&obs.role);
+        let is_unauth_role = is_synthetic_role(&obs.role)
+            || obs.role.trim().eq_ignore_ascii_case("anon")
+            || !is_auth_role;
+        let is_login_path = is_login_endpoint_path(&obs.path);
+
+        if let Some(code) = obs
+            .business_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && c.len() <= 64)
+        {
+            // 1. Canary Blacklist: fault-baseline matching observations blacklist their business_code.
+            if obs
+                .status
+                .is_some_and(|st| self.matches_origin_fault_baseline(&obs.origin, st, obs.body_len))
+            {
+                let cal = self
+                    .origin_envelope_calibrations
+                    .entry(norm_origin.to_string())
+                    .or_default();
+                if cal.denied_codes.len() < 128 {
+                    cal.denied_codes.insert(code.to_string());
+                }
+                if cal.success_codes.get(code) == Some(&CalibrationSource::System1Advisory) {
+                    cal.success_codes.remove(code);
+                }
+            }
+
+            // 2. Anchor B (forward): Auth 2xx Ambiguous vs prior Unauth 401/403 or BusinessDenied on same route.
+            if is_clean_2xx
+                && !is_origin_fault
+                && is_auth_role
+                && obs.effective_envelope_verdict() == EnvelopeVerdict::Ambiguous
+            {
+                let has_unauth_deny = self
+                    .method_wire_index
+                    .get(&(
+                        norm_origin.to_string(),
+                        obs.path_template.clone(),
+                        method_up.to_string(),
+                    ))
+                    .is_some_and(|bucket| {
+                        bucket.iter().any(|o| {
+                            (is_synthetic_role(&o.role)
+                                || o.role.trim().eq_ignore_ascii_case("anon")
+                                || !crate::projection::is_authenticated_role_name(&o.role))
+                                && (matches!(o.status, Some(401 | 403))
+                                    || o.effective_envelope_verdict()
+                                        == EnvelopeVerdict::BusinessDenied)
+                        })
+                    });
+                if has_unauth_deny {
+                    let cal = self
+                        .origin_envelope_calibrations
+                        .entry(norm_origin.to_string())
+                        .or_default();
+                    if !cal.denied_codes.contains(code) && cal.success_codes.len() < 128 {
+                        cal.success_codes
+                            .insert(code.to_string(), CalibrationSource::PhysicalAnchor);
+                    }
+                }
+            }
+
+            // 3. Anchor A (step 1): POST login/auth/token/session 2xx with Ambiguous code.
+            if method_up == "POST"
+                && is_login_path
+                && is_clean_2xx
+                && !is_origin_fault
+                && obs.effective_envelope_verdict() == EnvelopeVerdict::Ambiguous
+            {
+                let already_has_protected_auth_2xx =
+                    self.method_wire_index.iter().any(|((orig, _, _), bucket)| {
+                        orig == norm_origin
+                            && bucket.iter().any(|o| {
+                                crate::projection::is_authenticated_role_name(&o.role)
+                                    && !is_login_endpoint_path(&o.path)
+                                    && o.status.is_some_and(|s| (200..300).contains(&s))
+                                    && !self.is_obs_origin_fault(o)
+                                    && o.effective_envelope_verdict()
+                                        != EnvelopeVerdict::BusinessDenied
+                            })
+                    });
+                if already_has_protected_auth_2xx {
+                    let cal = self
+                        .origin_envelope_calibrations
+                        .entry(norm_origin.to_string())
+                        .or_default();
+                    if !cal.denied_codes.contains(code) && cal.success_codes.len() < 128 {
+                        cal.success_codes
+                            .insert(code.to_string(), CalibrationSource::PhysicalAnchor);
+                    }
+                } else {
+                    let pending = self
+                        .pending_login_codes
+                        .entry(norm_origin.to_string())
+                        .or_default();
+                    if pending.len() < 32 {
+                        pending.insert(code.to_string());
+                    }
+                }
+            }
+        }
+
+        // 2b. Anchor B (reverse): Unauth denial arriving AFTER an Auth 2xx Ambiguous observation.
+        if is_unauth_role
+            && (matches!(obs.status, Some(401 | 403))
+                || obs.effective_envelope_verdict() == EnvelopeVerdict::BusinessDenied)
+        {
+            let auth_codes: Vec<String> = self
+                .method_wire_index
+                .get(&(
+                    norm_origin.to_string(),
+                    obs.path_template.clone(),
+                    method_up.to_string(),
+                ))
+                .map(|bucket| {
+                    bucket
+                        .iter()
+                        .filter(|o| {
+                            crate::projection::is_authenticated_role_name(&o.role)
+                                && o.status.is_some_and(|s| (200..300).contains(&s))
+                                && !self.is_obs_origin_fault(o)
+                                && o.effective_envelope_verdict() == EnvelopeVerdict::Ambiguous
+                        })
+                        .filter_map(|o| o.business_code.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !auth_codes.is_empty() {
+                let cal = self
+                    .origin_envelope_calibrations
+                    .entry(norm_origin.to_string())
+                    .or_default();
+                for c in auth_codes {
+                    if !cal.denied_codes.contains(&c) && cal.success_codes.len() < 128 {
+                        cal.success_codes
+                            .insert(c, CalibrationSource::PhysicalAnchor);
+                    }
+                }
+            }
+        }
+
+        // 3b. Anchor A (step 2): Protected/non-login Auth 2xx promotes pending login codes.
+        if is_auth_role
+            && !is_login_path
+            && is_clean_2xx
+            && !is_origin_fault
+            && obs.effective_envelope_verdict() != EnvelopeVerdict::BusinessDenied
+            && let Some(codes) = self.pending_login_codes.remove(norm_origin)
+        {
+            let cal = self
+                .origin_envelope_calibrations
+                .entry(norm_origin.to_string())
+                .or_default();
+            for c in codes {
+                if !cal.denied_codes.contains(&c) && cal.success_codes.len() < 128 {
+                    cal.success_codes
+                        .insert(c, CalibrationSource::PhysicalAnchor);
+                }
+            }
+        }
+    }
+
+    pub fn effective_obs_envelope_verdict(&self, obs: &EndpointObservation) -> EnvelopeVerdict {
+        let norm_origin =
+            normalize_web_origin_url(&obs.origin).unwrap_or_else(|| obs.origin.trim().to_string());
+        let cal = self.origin_envelope_calibrations.get(&norm_origin);
+        if let Some(code) = obs.business_code.as_deref() {
+            if cal.is_some_and(|c| c.denied_codes.contains(code)) {
+                return EnvelopeVerdict::BusinessDenied;
+            }
+            if obs.effective_envelope_verdict() == EnvelopeVerdict::Ambiguous
+                && cal.is_some_and(|c| c.success_codes.contains_key(code))
+            {
+                return EnvelopeVerdict::BusinessSuccess;
+            }
+        }
+        obs.effective_envelope_verdict()
     }
 
     pub fn resolve_observation_by_artifact(&self, hash: &str) -> Option<EndpointObservation> {
@@ -107,7 +312,7 @@ impl CaseState {
                     | EndpointSignal::Discovered
             )
             && !self.is_obs_origin_fault(obs)
-            && !obs.response_envelope_deny_hint
+            && self.effective_obs_envelope_verdict(obs) == EnvelopeVerdict::BusinessSuccess
     }
 
     pub fn is_obs_default_outer_gate_block(&self, obs: &EndpointObservation) -> bool {
@@ -156,7 +361,10 @@ impl CaseState {
                     if self.is_obs_default_business_success(obs) {
                         return true;
                     }
-                    if obs.on_wire && obs.response_envelope_deny_hint {
+                    if obs.on_wire
+                        && self.effective_obs_envelope_verdict(obs)
+                            == EnvelopeVerdict::BusinessDenied
+                    {
                         return false;
                     }
                 }
@@ -550,7 +758,10 @@ impl CaseState {
                             )?;
                         }
                         Some(s)
-                            if (200..300).contains(&s) && guard_obs.response_envelope_deny_hint =>
+                            if (200..300).contains(&s)
+                                && (guard_obs.response_envelope_deny_hint
+                                    || self.effective_obs_envelope_verdict(&guard_obs)
+                                        == EnvelopeVerdict::BusinessDenied) =>
                         {
                             ensure(
                                 owner_same_route || has_pos_baseline,
@@ -710,7 +921,14 @@ impl CaseState {
                             "idor_bac 404 evidence requires owner_control on exact same concrete path and vector",
                         )
                     }
-                    Some(s) if (200..300).contains(&s) && obs.response_envelope_deny_hint => Ok(()),
+                    Some(s)
+                        if (200..300).contains(&s)
+                            && (obs.response_envelope_deny_hint
+                                || self.effective_obs_envelope_verdict(obs)
+                                    == EnvelopeVerdict::BusinessDenied) =>
+                    {
+                        Ok(())
+                    }
                     _ => Err(Error::Denied(
                         "idor_bac guard observation must be a BusinessDeny (403/404-same-path/405/4xx or 2xx deny envelope), not clean 2xx"
                             .into(),
@@ -983,4 +1201,19 @@ pub fn dead_end_matches_intent(fingerprint: &str, title_lc: &str, desc_lc: &str)
         }
     }
     false
+}
+
+fn is_login_endpoint_path(path: &str) -> bool {
+    let clean = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path)
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    [
+        "/login", "/signin", "/sign-in", "/auth", "/token", "/session",
+    ]
+    .iter()
+    .any(|suffix| clean == *suffix || clean.ends_with(suffix))
 }

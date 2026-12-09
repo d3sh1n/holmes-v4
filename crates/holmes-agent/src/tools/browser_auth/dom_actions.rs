@@ -61,6 +61,7 @@ impl ToolExecutor {
                 error: Some(reason.clone()),
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: None,
             });
             return Err(reason);
         }
@@ -99,6 +100,7 @@ impl ToolExecutor {
                     error: Some(msg.clone()),
                     endpoint: None,
                     intel_usage: None,
+                    denial_kind: None,
                 });
                 return Err(msg);
             }
@@ -620,6 +622,7 @@ impl ToolExecutor {
             error: None,
             endpoint: None,
             intel_usage: None,
+            denial_kind: None,
         });
 
         Ok(payload)

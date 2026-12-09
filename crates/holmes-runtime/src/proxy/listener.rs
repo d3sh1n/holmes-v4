@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use holmes_kernel::{
-    ActorRole, CaseOperationalState, EndpointSignal, ExecutionRecord, ExecutionStatus,
+    ActorRole, CaseOperationalState, DenialKind, EndpointSignal, ExecutionRecord, ExecutionStatus,
     RiskActionClass,
 };
 use reqwest::Method;
@@ -329,6 +329,24 @@ pub(super) async fn handle_client(
                 now_ms(),
                 &format!("blocked by operator ban `{}`", rule.label),
                 None,
+                DenialKind::HardDenyRule,
+            )
+            .await;
+            return Ok(());
+        }
+        if let Some(hold) = case.policy.holds_host(host) {
+            let err = crate::broker::pending_chat_hold_error(hold);
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "proxy_connect",
+                format!("{host}:{port}"),
+                format!("CONNECT {host}:{port}"),
+                now_ms(),
+                &err.to_string(),
+                None,
+                DenialKind::PendingChatHold,
             )
             .await;
             return Ok(());
@@ -348,6 +366,7 @@ pub(super) async fn handle_client(
                 now_ms(),
                 "CONNECT tunnel denied for plaintext http:// target; send HTTP proxy requests instead",
                 None,
+                DenialKind::RiskGateDenied,
             )
             .await;
             return Ok(());
@@ -374,6 +393,11 @@ pub(super) async fn handle_client(
         )
         .await
         {
+            let kind = if class == RiskActionClass::OutOfScopeEgress {
+                DenialKind::OutOfScope
+            } else {
+                DenialKind::RiskGateDenied
+            };
             refuse_proxy_request(
                 &state,
                 &mut client_stream,
@@ -384,6 +408,7 @@ pub(super) async fn handle_client(
                 started_at_ms,
                 "blocked by boundary policy",
                 None,
+                kind,
             )
             .await;
             return Ok(());
@@ -408,6 +433,24 @@ pub(super) async fn handle_client(
                 started_at_ms,
                 &format!("blocked by operator ban `{}`", rule.label),
                 None,
+                DenialKind::HardDenyRule,
+            )
+            .await;
+            return Ok(());
+        }
+        if let Some(hold) = case.policy.holds_host(host) {
+            let err = crate::broker::pending_chat_hold_error(hold);
+            refuse_proxy_request(
+                &state,
+                &mut client_stream,
+                &exec_id,
+                "proxy_connect",
+                format!("{host}:{port}"),
+                pattern,
+                started_at_ms,
+                &err.to_string(),
+                None,
+                DenialKind::PendingChatHold,
             )
             .await;
             return Ok(());
@@ -423,6 +466,7 @@ pub(super) async fn handle_client(
                 started_at_ms,
                 "target removed from scope while awaiting approval",
                 None,
+                DenialKind::OutOfScope,
             )
             .await;
             return Ok(());
@@ -466,6 +510,7 @@ pub(super) async fn handle_client(
                     started_at_ms,
                     &msg,
                     None,
+                    DenialKind::RiskGateDenied,
                 )
                 .await;
                 return Ok(());
@@ -641,7 +686,7 @@ pub(super) async fn handle_client(
     let pattern_key = format!("{method_upper} {canonical_url}");
     let body_text_preview = String::from_utf8_lossy(&req_body);
 
-    // Operator bans bind on proxied traffic exactly like on native `http_request`.
+    // Operator bans & pending holds bind on proxied traffic exactly like on native `http_request`.
     if let Some(rule) = case.policy.denied_by(&host, parsed.path()) {
         let refused_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
         refuse_proxy_request(
@@ -661,9 +706,40 @@ pub(super) async fn handle_client(
                 EndpointSignal::Denied,
                 None,
                 0,
+                &[],
                 None,
                 false,
             ),
+            DenialKind::HardDenyRule,
+        )
+        .await;
+        return Ok(());
+    }
+    if let Some(hold) = case.policy.held_by(&host, parsed.path()) {
+        let refused_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let err = crate::broker::pending_chat_hold_error(hold);
+        refuse_proxy_request(
+            &state,
+            &mut client_stream,
+            &refused_id,
+            "proxy_http",
+            host,
+            pattern_key,
+            now_ms(),
+            &err.to_string(),
+            proxy_observation(
+                &refused_id,
+                &method_upper,
+                &parsed,
+                None,
+                EndpointSignal::Denied,
+                None,
+                0,
+                &[],
+                None,
+                false,
+            ),
+            DenialKind::PendingChatHold,
         )
         .await;
         return Ok(());
@@ -707,9 +783,11 @@ pub(super) async fn handle_client(
                     EndpointSignal::Denied,
                     None,
                     0,
+                    &[],
                     None,
                     false,
                 ),
+                DenialKind::RiskGateDenied,
             )
             .await;
             return Ok(());
@@ -730,6 +808,11 @@ pub(super) async fn handle_client(
     )
     .await
     {
+        let kind = if class == RiskActionClass::OutOfScopeEgress {
+            DenialKind::OutOfScope
+        } else {
+            DenialKind::RiskGateDenied
+        };
         refuse_proxy_request(
             &state,
             &mut client_stream,
@@ -747,9 +830,11 @@ pub(super) async fn handle_client(
                 EndpointSignal::Denied,
                 None,
                 0,
+                &[],
                 None,
                 false,
             ),
+            kind,
         )
         .await;
         return Ok(());
@@ -759,6 +844,11 @@ pub(super) async fn handle_client(
     let case = match ensure_case_proxy_runnable(&state).await {
         Ok(c) => c,
         Err(msg) => {
+            let kind = if msg.contains("execution budget") {
+                DenialKind::RiskGateDenied
+            } else {
+                DenialKind::CaseNotRunnable
+            };
             refuse_proxy_request(
                 &state,
                 &mut client_stream,
@@ -776,9 +866,11 @@ pub(super) async fn handle_client(
                     EndpointSignal::Denied,
                     None,
                     0,
+                    &[],
                     None,
                     false,
                 ),
+                kind,
             )
             .await;
             return Ok(());
@@ -802,9 +894,39 @@ pub(super) async fn handle_client(
                 EndpointSignal::Denied,
                 None,
                 0,
+                &[],
                 None,
                 false,
             ),
+            DenialKind::HardDenyRule,
+        )
+        .await;
+        return Ok(());
+    }
+    if let Some(hold) = case.policy.held_by(&host, parsed.path()) {
+        let err = crate::broker::pending_chat_hold_error(hold);
+        refuse_proxy_request(
+            &state,
+            &mut client_stream,
+            &exec_id,
+            "proxy_http",
+            host,
+            pattern_key,
+            started_at_ms,
+            &err.to_string(),
+            proxy_observation(
+                &exec_id,
+                &method_upper,
+                &parsed,
+                None,
+                EndpointSignal::Denied,
+                None,
+                0,
+                &[],
+                None,
+                false,
+            ),
+            DenialKind::PendingChatHold,
         )
         .await;
         return Ok(());
@@ -827,9 +949,11 @@ pub(super) async fn handle_client(
                 EndpointSignal::Denied,
                 None,
                 0,
+                &[],
                 None,
                 false,
             ),
+            DenialKind::OutOfScope,
         )
         .await;
         return Ok(());
@@ -884,9 +1008,11 @@ pub(super) async fn handle_client(
                     EndpointSignal::Denied,
                     None,
                     0,
+                    &[],
                     None,
                     false,
                 ),
+                DenialKind::RiskGateDenied,
             )
             .await;
             return Ok(());
@@ -999,9 +1125,11 @@ pub(super) async fn handle_client(
                 EndpointSignal::Denied,
                 None,
                 0,
+                &[],
                 None,
                 false,
             ),
+            DenialKind::RiskGateDenied,
         )
         .await;
         return Ok(());
@@ -1089,10 +1217,12 @@ pub(super) async fn handle_client(
                                     EndpointSignal::TransportError,
                                     None,
                                     0,
+                                    &[],
                                     None,
                                     true,
                                 ),
                                 intel_usage: None,
+                                denial_kind: None,
                             },
                         )
                         .await;
@@ -1150,6 +1280,7 @@ pub(super) async fn handle_client(
             let set_cookies_for_cap = set_cookies.clone();
             let preview_slice =
                 String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(16384)]).into_owned();
+            let resp_bytes_for_cap = resp_bytes.clone();
             let status_u16 = status.as_u16();
             let _ = tokio::task::spawn_blocking(move || {
                 if !store_for_cap.directory().join("events.jsonl").is_file() {
@@ -1188,6 +1319,21 @@ pub(super) async fn handle_client(
                         artifact_hash: meta.hash,
                     });
                 }
+                let hard_soft_404 = !crate::broker::detect_binary_response(
+                    &resp_headers_for_cap,
+                    &resp_bytes_for_cap,
+                ) && store_for_cap.read_arc().ok().is_some_and(|st| {
+                    let orig = holmes_kernel::normalize_web_origin_url(parsed_for_cap.as_str())
+                        .unwrap_or_else(|| parsed_for_cap.origin().ascii_serialization());
+                    crate::telemetry::is_calibrated_hard_spa_soft_404(
+                        &st,
+                        &orig,
+                        status_u16,
+                        parsed_for_cap.path(),
+                        &resp_headers_for_cap,
+                        &resp_bytes_for_cap,
+                    )
+                });
                 let _ = store_for_cap.record_execution(ExecutionRecord {
                     id: exec_id_for_cap.clone(),
                     actor: ActorRole::Runtime,
@@ -1210,17 +1356,26 @@ pub(super) async fn handle_client(
                         EndpointSignal::classify(
                             Some(status_u16),
                             telemetry.waf_warning.is_some(),
-                            telemetry.soft_404_hint.is_some(),
+                            hard_soft_404,
                         ),
                         resp_headers_for_cap
                             .iter()
                             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                             .map(|(_, v)| v.chars().take(128).collect()),
                         total_body_len as u64,
+                        if crate::broker::detect_binary_response(
+                            &resp_headers_for_cap,
+                            &resp_bytes_for_cap,
+                        ) {
+                            &[]
+                        } else {
+                            &resp_bytes_for_cap
+                        },
                         cap_hash,
                         true,
                     ),
                     intel_usage: None,
+                    denial_kind: None,
                 });
             })
             .await;
@@ -1280,10 +1435,12 @@ pub(super) async fn handle_client(
                         EndpointSignal::TransportError,
                         None,
                         0,
+                        &[],
                         None,
                         false,
                     ),
                     intel_usage: None,
+                    denial_kind: None,
                 },
             )
             .await;

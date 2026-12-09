@@ -654,7 +654,7 @@ impl ToolExecutor {
                         "username": { "type": "string", "description": "Optional login username/account/email" },
                         "secret": { "type": "string", "description": "Optional login password/secret stored in the out-of-workspace vault" },
                         "login_url": { "type": "string", "description": "Optional login endpoint URL" },
-                        "role_tier": { "type": "string", "enum": ["anon", "user", "admin", "cross_tenant"], "description": "Optional privilege tier" },
+                        "role_tier": { "type": "string", "enum": ["anon", "user", "admin", "cross_tenant", "unknown"], "description": "Optional privilege tier" },
                         "proof_artifact_hash": { "type": "string", "description": "BLAKE3 artifact hash of a live authenticated HTTP exchange proving this session works" },
                         "notes": { "type": "string", "description": "Optional principal/userId/tenantId note for multi-account IDOR tracking" }
                     },
@@ -669,6 +669,35 @@ impl ToolExecutor {
                 name: "read_blackboard".into(),
                 description: "Read the global cognitive blackboard (ProductModels, Invariants, Hypotheses, Primitives, Gaps, Intents, DeadEnds).".into(),
                 parameters: json!({ "type": "object", "properties": {} }),
+            });
+        }
+        if matches!(role, ActorRole::Lead | ActorRole::Operator) {
+            defs.push(ToolDefinition {
+                name: "manage_scope_ban".into(),
+                description: "Confirm or release a transient `PendingChatHold` created from Operator negative-scope chat (`confirm_ban` promotes the hold to a permanent `DenyRule`, while `release_hold` lifts a false-positive hold and reopens `HoldDeferred` intents). Broad root prefixes (e.g. `/api`, `/v1`) require Operator confirmation in the UI.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["confirm_ban", "release_hold"],
+                            "description": "Whether to confirm the transient hold into a permanent endpoint ban (`confirm_ban`) or release a false-positive hold (`release_hold`)."
+                        },
+                        "hold_id_or_path": {
+                            "type": "string",
+                            "description": "The `PendingChatHold` id, label, or normalized `path_pattern` (e.g. `/sso/sendsms` or `app.example.com/admin`)."
+                        },
+                        "host": {
+                            "type": "string",
+                            "description": "Optional host qualifier when disambiguating host-scoped holds."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Audit rationale explaining why the hold is being confirmed or released."
+                        }
+                    },
+                    "required": ["action", "hold_id_or_path", "reason"]
+                }),
             });
         }
         if allow_deep_modeling {

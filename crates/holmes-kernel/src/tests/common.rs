@@ -76,6 +76,8 @@ pub(super) fn ledger_obs(
         req_header_names: BTreeSet::new(),
         req_body_keys: BTreeSet::new(),
         response_envelope_deny_hint: false,
+        envelope_verdict: None,
+        business_code: None,
     }
 }
 
@@ -97,6 +99,7 @@ pub(super) fn ledger_exec(store: &CaseStore, id: u32, observation: EndpointObser
             error: None,
             endpoint: Some(observation),
             intel_usage: None,
+            denial_kind: None,
         })
         .unwrap();
 }
@@ -147,6 +150,7 @@ pub(super) fn intel_record(
         error: None,
         endpoint: None,
         intel_usage: usage,
+        denial_kind: None,
     }
 }
 
@@ -227,6 +231,17 @@ pub(super) fn record_wire_http_exchange(
             resp_body,
         )
     });
+    let (envelope_verdict, business_code) = match status {
+        Some(st) if (200..300).contains(&st) => {
+            let (v, code) = EndpointObservation::classify_envelope_physical(
+                st,
+                Some("application/json"),
+                resp_body,
+            );
+            (Some(v), code)
+        }
+        _ => (None, None),
+    };
     let obs = EndpointObservation {
         method: method.to_ascii_uppercase(),
         origin: origin.into(),
@@ -248,6 +263,8 @@ pub(super) fn record_wire_http_exchange(
         req_header_names,
         req_body_keys,
         response_envelope_deny_hint,
+        envelope_verdict,
+        business_code,
     };
     store
         .record_execution(ExecutionRecord {
@@ -270,6 +287,7 @@ pub(super) fn record_wire_http_exchange(
             error: None,
             endpoint: Some(obs),
             intel_usage: None,
+            denial_kind: None,
         })
         .unwrap();
     meta.hash

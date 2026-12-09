@@ -213,6 +213,62 @@ impl GraphReactor {
             }
             GraphTaskOutcome::Verifier { key } => {
                 self.inflight.active_verifiers.remove(&key);
+                if let Ok(st) = self.broker.store().read_arc() {
+                    let should_schedule_retry = if let Some((fid, iid)) = key.split_once('#') {
+                        st.findings.get(fid).is_some_and(|f| {
+                            f.instances_needing_verification()
+                                .into_iter()
+                                .find(|(id, _)| id == iid)
+                                .is_some_and(|(_, sh)| {
+                                    f.instances
+                                        .iter()
+                                        .find(|inst| inst.id == iid)
+                                        .is_some_and(|inst| {
+                                            crate::graph::triggers::inconclusive_receipt_count_for_spec(
+                                                &inst.verifications,
+                                                &sh,
+                                            ) == 1
+                                        })
+                                })
+                        })
+                    } else {
+                        st.findings.get(&key).is_some_and(|f| {
+                            f.needs_verification_for_current_spec().is_some_and(|sh| {
+                                crate::graph::triggers::inconclusive_receipt_count_for_spec(
+                                    &f.verifications,
+                                    &sh,
+                                ) == 1
+                            })
+                        })
+                    };
+                    if should_schedule_retry {
+                        let due_ms = crate::graph::nodes::now_ms().saturating_add(
+                            crate::graph::triggers::VERIFIER_INCONCLUSIVE_RETRY_BACKOFF_MS,
+                        );
+                        self.cursors
+                            .verifier_retry_not_before_ms
+                            .insert(key.clone(), due_ms);
+                        self.mark_cursors_dirty();
+                        let broker_wake = self.broker.clone();
+                        let cancel_wake = self.cancel_rx.clone();
+                        let case_id = st.case_id.clone();
+                        let rev = st.revision;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(
+                                crate::graph::triggers::VERIFIER_INCONCLUSIVE_RETRY_BACKOFF_MS,
+                            ))
+                            .await;
+                            if !*cancel_wake.borrow() {
+                                let _ = broker_wake.events().send(
+                                    holmes_runtime::RuntimeEvent::CaseUpdated {
+                                        case_id,
+                                        revision: rev,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                }
             }
             GraphTaskOutcome::Curator { res, mode } => {
                 self.inflight.curator_busy = false;

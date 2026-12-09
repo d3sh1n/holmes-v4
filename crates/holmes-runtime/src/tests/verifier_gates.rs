@@ -3346,3 +3346,376 @@ async fn issue_101_slice1_broker_revision_watch_and_verify_singleflight_coalesci
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn v42_stage2_stopped_case_blocks_manual_and_instance_verification_with_zero_hits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"secret":"should-never-be-hit"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-v42-stopped"));
+    store
+        .open_case(
+            "case-v42-stopped",
+            "v4.2 #2 Stopped Case zero-traffic verifier hard block",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/vnd.holmes.http+json",
+            format!("GET {origin}/vuln"),
+            br#"{"status":200,"body":"should-never-be-hit"}"#,
+        )
+        .unwrap();
+    let spec = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("{origin}/vuln"),
+        headers: Default::default(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("should-never-be-hit".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: Default::default(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-v42-stopped".into(),
+                title: "Stopped case verifier reproducer".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::High,
+                cwe: Some("CWE-200".into()),
+                target: origin.clone(),
+                summary: "Test".into(),
+                impact: "Test".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: spec.clone(),
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 1,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                instances: vec![holmes_kernel::FindingInstance {
+                    id: "inst-1".into(),
+                    location: format!("GET {origin}/vuln-inst"),
+                    symptom: "child".into(),
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verification: Some(spec),
+                    status: holmes_kernel::InstanceVerificationStatus::Unverified,
+                    severity_candidate: Some(SeverityCandidate::High),
+                    proposed_by: "worker-1".into(),
+                    proposed_at_revision: 1,
+                    proposed_at_ms: 1,
+                    verifications: Vec::new(),
+                }],
+                base_severity_candidate: None,
+            },
+        )
+        .unwrap();
+
+    // Transition Case to `CaseOperationalState::Stopped`.
+    store
+        .append_latest(
+            ActorRole::Operator,
+            "operator-1",
+            holmes_kernel::Event::CaseStopped {
+                reason: "Operator stopped Case".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().operational_state,
+        holmes_kernel::CaseOperationalState::Stopped
+    );
+    hits.store(0, Ordering::SeqCst);
+
+    // 1. Manual finding verification (`require_active_case = false`) MUST return Denied with 0 TCP hits!
+    let err_manual = broker
+        .run_verification("operator-verifier", None, "f-v42-stopped")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_manual, crate::RuntimeError::Denied(ref m) if m.contains("Stopped")),
+        "expected Denied(Stopped), got {err_manual:?}"
+    );
+
+    // 2. Manual instance verification (`require_active_case = false`) MUST return Denied with 0 TCP hits!
+    let err_inst = broker
+        .run_instance_verification("operator-verifier", None, "f-v42-stopped", "inst-1")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_inst, crate::RuntimeError::Denied(ref m) if m.contains("Stopped")),
+        "expected Denied(Stopped), got {err_inst:?}"
+    );
+
+    // 3. Direct `ActorRole::Verifier` `http_request` (`ensure_runnable`) MUST ALSO return Denied with 0 TCP hits!
+    let err_direct = broker
+        .http_request(
+            ActorRole::Verifier,
+            "verifier-direct",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/vuln"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_direct, crate::RuntimeError::Denied(ref m) if m.contains("Stopped")),
+        "expected ensure_runnable Denied(Stopped) for ActorRole::Verifier, got {err_direct:?}"
+    );
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "Stopped Case must receive 0 TCP/HTTP hits across all Verifier entry points"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn v42_stage2_signed_and_rejected_findings_freeze_verification_with_zero_hits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"secret":"frozen-never-hit"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(dir.path().join("case-v42-frozen"));
+    store
+        .open_case(
+            "case-v42-frozen",
+            "v4.2 #3 Signed/Rejected finding freeze test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/vnd.holmes.http+json",
+            format!("GET {origin}/frozen"),
+            br#"{"status":200,"body":"frozen-never-hit"}"#,
+        )
+        .unwrap();
+    let mk_spec = || VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: format!("{origin}/frozen"),
+        headers: Default::default(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("frozen-never-hit".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: Default::default(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    for fid in ["f-v42-signed", "f-v42-rejected"] {
+        store
+            .propose_finding(
+                ActorRole::Worker,
+                "worker-1",
+                Finding {
+                    id: fid.into(),
+                    title: format!("Frozen test {fid}"),
+                    class: FindingClass::SensitiveDataExposure,
+                    severity_candidate: SeverityCandidate::High,
+                    cwe: Some("CWE-200".into()),
+                    target: origin.clone(),
+                    summary: "Test".into(),
+                    impact: "Test".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: Default::default(),
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verification: mk_spec(),
+                    status: FindingStatus::Candidate,
+                    proposed_by: "worker-1".into(),
+                    proposed_at_revision: 1,
+                    verifications: Vec::new(),
+                    signoff: None,
+                    granularity: holmes_kernel::FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: vec![holmes_kernel::FindingInstance {
+                        id: "inst-1".into(),
+                        location: format!("GET {origin}/frozen-inst"),
+                        symptom: "child".into(),
+                        artifact_hashes: [art.hash.clone()].into(),
+                        verification: Some(mk_spec()),
+                        status: holmes_kernel::InstanceVerificationStatus::Unverified,
+                        severity_candidate: Some(SeverityCandidate::High),
+                        proposed_by: "worker-1".into(),
+                        proposed_at_revision: 1,
+                        proposed_at_ms: 1,
+                        verifications: Vec::new(),
+                    }],
+                    base_severity_candidate: None,
+                },
+            )
+            .unwrap();
+    }
+
+    // Seed Verified receipt on `f-v42-signed` (0 network traffic) so `Verified -> Signed` lifecycle holds,
+    // then transition `f-v42-signed` -> `Signed` and `f-v42-rejected` -> `Rejected`.
+    store
+        .verify_finding(
+            ActorRole::Verifier,
+            "v-seed",
+            holmes_kernel::VerificationReceipt {
+                id: "ver-seed-signed".into(),
+                finding_id: "f-v42-signed".into(),
+                verifier_id: "v-seed".into(),
+                verifier_model: None,
+                verification_hash: None,
+                outcome: VerificationOutcome::Verified,
+                summary: "seed verified".into(),
+                repair_hint: None,
+                artifact_hashes: [art.hash.clone()].into(),
+                verified_at_ms: 1,
+            },
+        )
+        .unwrap();
+    store
+        .sign_finding_latest("f-v42-signed", true, "Operator signed")
+        .unwrap();
+    store
+        .sign_finding_latest("f-v42-rejected", false, "Operator rejected")
+        .unwrap();
+
+    hits.store(0, Ordering::SeqCst);
+
+    for fid in ["f-v42-signed", "f-v42-rejected"] {
+        let e1 = broker
+            .run_verification("operator-v", None, fid)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e1, crate::RuntimeError::Denied(ref m) if m.contains("frozen")),
+            "{fid} run_verification: {e1:?}"
+        );
+        let e2 = broker
+            .run_background_verification("bg-v", None, fid)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e2, crate::RuntimeError::Denied(ref m) if m.contains("frozen")),
+            "{fid} run_background_verification: {e2:?}"
+        );
+        let e3 = broker
+            .run_instance_verification("operator-v", None, fid, "inst-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e3, crate::RuntimeError::Denied(ref m) if m.contains("frozen")),
+            "{fid} run_instance_verification: {e3:?}"
+        );
+        let e4 = broker
+            .run_background_instance_verification("bg-v", None, fid, "inst-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e4, crate::RuntimeError::Denied(ref m) if m.contains("frozen")),
+            "{fid} run_background_instance_verification: {e4:?}"
+        );
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "Signed and Rejected findings must send 0 outbound hits across finding & instance verifications"
+    );
+
+    // Also verify first-class `crypto_facts.rs` deterministic JWT inspection.
+    let alg_none_jwt = "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJzdXBlcnVzZXIifQ.";
+    let facts = crate::inspect_credential_header_crypto_facts(alg_none_jwt, &BTreeSet::new())
+        .expect("alg:none JWT facts");
+    assert!(!facts.in_vault);
+    assert!(facts.alg_none_unsigned);
+    assert!(!facts.empty_secret_hs256_forged);
+    assert!(facts.extracted_claims.contains("sub=admin"));
+    assert_eq!(
+        facts.crypto_tags(),
+        vec!["in_vault=false", "alg_none_unsigned=true"]
+    );
+
+    srv.abort();
+}

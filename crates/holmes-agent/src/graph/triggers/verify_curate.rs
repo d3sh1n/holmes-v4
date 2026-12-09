@@ -17,7 +17,36 @@ pub fn total_finding_verification_receipts(f: &Finding) -> usize {
             .sum::<usize>()
 }
 
+pub fn inconclusive_receipt_count_for_spec(
+    receipts: &[holmes_kernel::VerificationReceipt],
+    spec_hash: &str,
+) -> usize {
+    receipts
+        .iter()
+        .rev()
+        .take_while(|r| {
+            r.outcome == VerificationOutcome::Inconclusive
+                && r.verification_hash
+                    .as_deref()
+                    .is_none_or(|h| h == spec_hash)
+        })
+        .count()
+}
+
+pub fn verifier_dispatch_token(spec_hash: &str, inconclusive_count: usize) -> String {
+    if inconclusive_count == 0 {
+        spec_hash.to_string()
+    } else {
+        format!("{spec_hash}#retry:{inconclusive_count}")
+    }
+}
+
 pub fn finding_has_urgent_needs_repair_with_hint(f: &Finding) -> bool {
+    if !matches!(f.status, FindingStatus::Rejected | FindingStatus::Signed)
+        && f.has_exhausted_inconclusive_retries()
+    {
+        return true;
+    }
     if f.status == FindingStatus::Candidate
         && f.verifications.last().is_some_and(|r| {
             r.outcome == VerificationOutcome::NeedsRepair
@@ -192,6 +221,9 @@ pub fn should_trigger_auto_curator(
         if matches!(f.status, FindingStatus::Rejected | FindingStatus::Signed) {
             continue;
         }
+        if f.has_exhausted_inconclusive_retries() {
+            has_falsified_candidate = true;
+        }
         if f.status == FindingStatus::Candidate
             && f.verifications.last().is_some_and(|r| {
                 matches!(
@@ -233,6 +265,7 @@ pub fn evaluate_e3_pending_verification(
     if available_slots == 0 {
         return Vec::new();
     }
+    let now_epoch_ms = holmes_kernel::unix_millis();
     let mut out = Vec::with_capacity(available_slots);
     for f in state.findings.values() {
         let finding_eligible = f.proposed_at_revision > cursors.mission_started_rev
@@ -241,32 +274,55 @@ pub fn evaluate_e3_pending_verification(
         if finding_eligible
             && let Some(spec_hash) = f.needs_verification_for_current_spec()
             && !inflight.active_verifiers.contains(&f.id)
-            && cursors.dispatched_verifier_specs.get(&f.id) != Some(&spec_hash)
         {
-            out.push(VerifierTarget {
-                key: f.id.clone(),
-                spec_hash,
-            });
-            if out.len() >= available_slots {
-                return out;
+            let inc_cnt = inconclusive_receipt_count_for_spec(&f.verifications, &spec_hash);
+            let dispatch_token = verifier_dispatch_token(&spec_hash, inc_cnt);
+            let backoff_ready = cursors
+                .verifier_retry_not_before_ms
+                .get(&f.id)
+                .is_none_or(|&due_ms| now_epoch_ms >= due_ms);
+            if cursors.dispatched_verifier_specs.get(&f.id) != Some(&dispatch_token)
+                && backoff_ready
+            {
+                out.push(VerifierTarget {
+                    key: f.id.clone(),
+                    spec_hash: dispatch_token,
+                });
+                if out.len() >= available_slots {
+                    return out;
+                }
             }
         }
         for (iid, spec_hash) in f.instances_needing_verification() {
             let key = format!("{}#{}", f.id, iid);
+            let inst_opt = f.instances.iter().find(|inst| inst.id == iid);
             let inst_eligible = finding_eligible
                 || cursors.dispatched_verifier_specs.contains_key(&key)
-                || f.instances.iter().any(|inst| {
-                    inst.id == iid
-                        && (inst.proposed_at_revision > cursors.mission_started_rev
-                            || !inst.verifications.is_empty())
+                || inst_opt.is_some_and(|inst| {
+                    inst.proposed_at_revision > cursors.mission_started_rev
+                        || !inst.verifications.is_empty()
                 });
-            if inst_eligible
-                && !inflight.active_verifiers.contains(&key)
-                && cursors.dispatched_verifier_specs.get(&key) != Some(&spec_hash)
-            {
-                out.push(VerifierTarget { key, spec_hash });
-                if out.len() >= available_slots {
-                    return out;
+            if inst_eligible && !inflight.active_verifiers.contains(&key) {
+                let inc_cnt = inst_opt
+                    .map(|inst| {
+                        inconclusive_receipt_count_for_spec(&inst.verifications, &spec_hash)
+                    })
+                    .unwrap_or(0);
+                let dispatch_token = verifier_dispatch_token(&spec_hash, inc_cnt);
+                let backoff_ready = cursors
+                    .verifier_retry_not_before_ms
+                    .get(&key)
+                    .is_none_or(|&due_ms| now_epoch_ms >= due_ms);
+                if cursors.dispatched_verifier_specs.get(&key) != Some(&dispatch_token)
+                    && backoff_ready
+                {
+                    out.push(VerifierTarget {
+                        key,
+                        spec_hash: dispatch_token,
+                    });
+                    if out.len() >= available_slots {
+                        return out;
+                    }
                 }
             }
         }

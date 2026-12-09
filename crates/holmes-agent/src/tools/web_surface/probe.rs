@@ -576,6 +576,8 @@ pub(in crate::tools) async fn execute_web_surface_probe(
             req_header_names: BTreeSet::new(),
             req_body_keys: BTreeSet::new(),
             response_envelope_deny_hint: false,
+            envelope_verdict: None,
+            business_code: None,
         };
         if observation.validate().is_ok() {
             discovered.push(observation);

@@ -1848,6 +1848,10 @@ fn handle_fetch_paused(
         fail_req(format!("denied by operator ban rule '{}'", rule.id));
         return;
     }
+    if let Some(hold) = state.policy.held_by(host, parsed.path()) {
+        fail_req(crate::broker::pending_chat_hold_error(hold).to_string());
+        return;
+    }
     if !state.is_network_in_scope(host, port) {
         fail_req(format!("host '{host}' is outside authorized Case Scope"));
         return;

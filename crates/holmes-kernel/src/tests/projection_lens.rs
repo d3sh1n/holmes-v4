@@ -905,6 +905,8 @@ fn issue_87_object_id_slot_shape_and_cross_origin_coverage_aggregation() {
             req_header_names: BTreeSet::new(),
             req_body_keys: BTreeSet::new(),
             response_envelope_deny_hint: false,
+            envelope_verdict: None,
+            business_code: None,
         }
     };
     store
@@ -1088,6 +1090,8 @@ fn issue_89_multi_host_discovery_isolation_soft404_guard_and_raw_query_rewrite()
             req_header_names: BTreeSet::new(),
             req_body_keys: BTreeSet::new(),
             response_envelope_deny_hint: false,
+            envelope_verdict: None,
+            business_code: None,
         }
     };
 
@@ -1527,6 +1531,7 @@ fn issue_91_cross_origin_gap_isolation_reverse_unbridging_program_cleanup_and_to
                 error: None,
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: None,
             })
             .unwrap();
     }
@@ -2246,6 +2251,8 @@ fn convergence_target_algebra_companion_prefix_wire_and_dag_exhausted_semantics(
         req_header_names: BTreeSet::new(),
         req_body_keys: BTreeSet::new(),
         response_envelope_deny_hint: false,
+        envelope_verdict: None,
+        business_code: None,
     };
 
     // Single discovery batch on `:18080` emitting root `/auth/signup` + unprefixed & `/v1`-prefixed write routes.

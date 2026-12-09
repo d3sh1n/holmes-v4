@@ -1250,6 +1250,22 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
         .unwrap();
     let reg = crate::tools::sync_operator_ban_rules(&broker);
     assert_eq!(reg, vec!["app.example.com/api/sms/send".to_string()]);
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .policy
+            .held_by("app.example.com", "/api/sms/send")
+            .is_some()
+    );
+    store
+        .confirm_pending_chat_hold(
+            ActorRole::Lead,
+            "lead-1",
+            "app.example.com/api/sms/send",
+            "confirm url hold",
+        )
+        .unwrap();
     let st_ban = store.read_arc().unwrap();
     assert!(
         st_ban

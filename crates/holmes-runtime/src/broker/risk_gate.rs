@@ -26,8 +26,9 @@ impl RuntimeBroker {
 
     pub(crate) fn ensure_runnable(&self, actor: ActorRole) -> Result<Arc<CaseState>> {
         let state = self.store.read_arc()?;
-        let allowed_state =
-            actor == ActorRole::Verifier || state.operational_state == CaseOperationalState::Active;
+        let allowed_state = state.operational_state == CaseOperationalState::Active
+            || (state.operational_state == CaseOperationalState::Paused
+                && actor == ActorRole::Verifier);
         if !allowed_state {
             return Err(RuntimeError::Denied(format!(
                 "Case '{}' is {:?}; execution blocked",
@@ -321,6 +322,22 @@ pub(crate) fn operator_ban_error(rule: &holmes_kernel::DenyRule) -> RuntimeError
         "blocked by operator ban `{}` ({})",
         rule.label, rule.reason
     ))
+}
+
+pub(crate) fn pending_chat_hold_error(hold: &holmes_kernel::PendingChatHold) -> RuntimeError {
+    RuntimeError::Denied(format!(
+        "Denied by operator ban hold (TRANSIENT PENDING CONFIRMATION — NOT a permanent ban; pivot to other routes now, intent auto-reopens if released): `{}` ({})",
+        hold.label, hold.reason
+    ))
+}
+
+pub(crate) fn is_case_not_runnable_error(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Denied(msg)
+            if msg.contains("; execution blocked")
+                && (msg.contains(" is Paused") || msg.contains(" is Stopped"))
+    )
 }
 
 fn is_compound_shell_command(cmd: &str) -> bool {

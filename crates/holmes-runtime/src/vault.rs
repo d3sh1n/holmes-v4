@@ -70,7 +70,10 @@ fn mask_username_hint(raw: &str) -> String {
 pub fn infer_role_tier(role: &str, explicit: Option<&str>) -> String {
     if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let lc = exp.to_ascii_lowercase();
-        if matches!(lc.as_str(), "anon" | "user" | "admin" | "cross_tenant") {
+        if matches!(
+            lc.as_str(),
+            "anon" | "user" | "admin" | "cross_tenant" | "unknown"
+        ) {
             return lc;
         }
     }
@@ -80,17 +83,8 @@ pub fn infer_role_tier(role: &str, explicit: Option<&str>) -> String {
         "none" | "anon" | "anonymous" | "unauth" | "guest"
     ) {
         "anon".to_string()
-    } else if lc.contains("admin") || lc.contains("root") || lc.contains("super") {
-        "admin".to_string()
-    } else if lc.contains("cross")
-        || lc.ends_with("_b")
-        || lc.contains("tenant_b")
-        || lc.contains("org_b")
-        || lc.contains("victim")
-    {
-        "cross_tenant".to_string()
     } else {
-        "user".to_string()
+        "unknown".to_string()
     }
 }
 
@@ -595,6 +589,41 @@ fn entry_has_real_secret(obj: &Map<String, Value>) -> bool {
     false
 }
 
+fn collect_explicit_role_tier_roles(val: &Value, out: &mut BTreeSet<String>) {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_explicit_role_tier_roles(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(role) = profile_entry_role(map) {
+                if map
+                    .get("role_tier")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    out.insert(role.to_ascii_lowercase());
+                }
+            } else {
+                for (k, v) in map {
+                    if let Some(sub) = v.as_object()
+                        && sub
+                            .get("role_tier")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        out.insert(k.trim().to_ascii_lowercase());
+                    } else if v.is_array() || v.is_object() {
+                        collect_explicit_role_tier_roles(v, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Merge `incoming_raw` onto `existing_vault` (`replace = false` preserves all existing roles;
 /// `replace = true` keeps only roles in `incoming`, while still preserving existing vault secrets
 /// for any role whose incoming payload came from a redacted projection).
@@ -603,8 +632,14 @@ pub fn merge_vault_profiles(
     incoming_val: &Value,
     replace: bool,
 ) -> std::result::Result<Vec<Value>, String> {
+    let mut explicit_tier_roles = BTreeSet::new();
+    collect_explicit_role_tier_roles(incoming_val, &mut explicit_tier_roles);
     let incoming_entries = normalize_vault_profiles_json(incoming_val)?;
     let merge_role_pair = |prev: &Map<String, Value>, next: &Map<String, Value>| -> Value {
+        let role_lc = profile_entry_role(next)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let has_explicit_incoming_tier = explicit_tier_roles.contains(&role_lc);
         let mut merged = prev.clone();
         for meta_key in [
             "id",
@@ -620,6 +655,16 @@ pub fn merge_vault_profiles(
             "domain",
         ] {
             if let Some(v) = next.get(meta_key) {
+                if meta_key == "role_tier"
+                    && !has_explicit_incoming_tier
+                    && v.as_str() == Some("unknown")
+                    && prev
+                        .get("role_tier")
+                        .and_then(Value::as_str)
+                        .is_some_and(|pt| !pt.trim().is_empty() && pt != "unknown")
+                {
+                    continue;
+                }
                 let skip_empty_str =
                     v.as_str().is_some_and(|s| s.trim().is_empty()) && meta_key != "notes";
                 if !skip_empty_str {

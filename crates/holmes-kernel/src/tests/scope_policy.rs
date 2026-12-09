@@ -1468,6 +1468,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                 search_calls: 1,
                 derived_allowed_urls: Vec::new(),
             }),
+            denial_kind: None,
         })
         .unwrap();
     let st_taint = store.read_arc().unwrap();
@@ -1529,6 +1530,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
             error: None,
             endpoint: None,
             intel_usage: None,
+            denial_kind: None,
         })
         .unwrap();
     assert!(
@@ -1575,6 +1577,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
             error: None,
             endpoint: None,
             intel_usage: None,
+            denial_kind: None,
         })
         .unwrap();
     store
@@ -1594,6 +1597,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
             error: None,
             endpoint: None,
             intel_usage: None,
+            denial_kind: None,
         })
         .unwrap();
     let st_corr = store.read_arc().unwrap();
@@ -1634,6 +1638,8 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                         req_header_names: BTreeSet::new(),
                         req_body_keys: BTreeSet::new(),
                         response_envelope_deny_hint: false,
+                        envelope_verdict: None,
+                        business_code: None,
                     }],
                     source: "http_request".into(),
                 },
@@ -2010,6 +2016,7 @@ fn issue_100_post_intel_approved_pattern_scoped_taint_program_sync_and_focus_tar
                 search_calls: 1,
                 derived_allowed_urls: Vec::new(),
             }),
+            denial_kind: None,
         })
         .unwrap();
     assert!(st_after_intel.has_ingested_external_intel);
@@ -2279,6 +2286,7 @@ fn issue_102_worker_per_intent_taint_scoping_and_elite_bypass_playbooks() {
                 search_calls: 1,
                 derived_allowed_urls: Vec::new(),
             }),
+            denial_kind: None,
         })
         .unwrap();
 
@@ -2322,6 +2330,7 @@ fn issue_102_worker_per_intent_taint_scoping_and_elite_bypass_playbooks() {
                 search_calls: 1,
                 derived_allowed_urls: Vec::new(),
             }),
+            denial_kind: None,
         })
         .unwrap();
     let st_lead = store.read_arc().unwrap();

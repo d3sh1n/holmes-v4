@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use holmes_kernel::{
-    ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, CaseStore, EndpointObservation,
-    EndpointSignal, ExecutionRecord, ExecutionStatus, RiskActionClass, RiskTier,
-    endpoint_path_template, endpoint_vector,
+    ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, CaseStore, DenialKind,
+    EndpointObservation, EndpointSignal, ExecutionRecord, ExecutionStatus, RiskActionClass,
+    RiskTier, endpoint_path_template, endpoint_vector,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -122,9 +122,29 @@ pub(super) fn proxy_observation(
     signal: EndpointSignal,
     content_type: Option<String>,
     body_len: u64,
+    resp_body_bytes: &[u8],
     artifact_hash: Option<String>,
     on_wire: bool,
 ) -> Option<EndpointObservation> {
+    let response_envelope_deny_hint = on_wire
+        && status.is_some_and(|st| {
+            EndpointObservation::detect_response_envelope_deny_hint(
+                st,
+                content_type.as_deref(),
+                resp_body_bytes,
+            )
+        });
+    let (envelope_verdict, business_code) = match status {
+        Some(st) if on_wire && (200..300).contains(&st) => {
+            let (v, code) = EndpointObservation::classify_envelope_physical(
+                st,
+                content_type.as_deref(),
+                resp_body_bytes,
+            );
+            (Some(v), code)
+        }
+        _ => (None, None),
+    };
     let observation = EndpointObservation {
         method: method_upper.to_string(),
         origin: parsed.origin().ascii_serialization(),
@@ -145,7 +165,9 @@ pub(super) fn proxy_observation(
         observed_at_ms: now_ms(),
         req_header_names: BTreeSet::new(),
         req_body_keys: BTreeSet::new(),
-        response_envelope_deny_hint: false,
+        response_envelope_deny_hint,
+        envelope_verdict,
+        business_code,
     };
     observation.validate().ok()?;
     Some(observation)
@@ -162,6 +184,7 @@ pub(super) async fn refuse_proxy_request(
     started_at_ms: u64,
     error: &str,
     endpoint: Option<EndpointObservation>,
+    denial_kind: DenialKind,
 ) {
     record_proxy_execution_async(
         &state.store,
@@ -181,6 +204,7 @@ pub(super) async fn refuse_proxy_request(
             error: Some(error.to_string()),
             endpoint,
             intel_usage: None,
+            denial_kind: Some(denial_kind),
         },
     )
     .await;

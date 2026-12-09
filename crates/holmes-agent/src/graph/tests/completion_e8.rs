@@ -966,6 +966,7 @@ async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_
                 error: None,
                 endpoint: None,
                 intel_usage: None,
+                denial_kind: None,
             })
             .unwrap();
     }

@@ -90,6 +90,25 @@ pub struct DenyRule {
     pub active: bool,
 }
 
+/// Provisional chat-derived endpoint hold awaiting Operator confirmation or C2 auto-release.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PendingChatHold {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub path_pattern: String,
+    pub reason: String,
+    pub msg_blake3: String,
+    #[serde(default)]
+    pub msg_path_count: usize,
+    #[serde(default)]
+    pub is_broad_root_prefix: bool,
+    pub created_at_ms: u64,
+    #[serde(default = "default_deny_rule_active")]
+    pub active: bool,
+}
+
 fn default_deny_rule_active() -> bool {
     true
 }
@@ -322,6 +341,68 @@ pub fn normalize_deny_rule(mut rule: DenyRule) -> DenyRule {
     rule
 }
 
+/// True when `path_pattern` (ignoring a trailing `*`) covers a broad root/API namespace
+/// (`"/"`, `"/api"`, `"/v1"`, `"/v2"`, `"/v3"`, `"/app"`, `"/web"`) that must never be
+/// auto-released or confirmed into a permanent ban without explicit `Operator` confirmation.
+pub fn is_broad_root_ban_prefix(path_pattern: &str) -> bool {
+    let norm = normalize_rule_path(path_pattern);
+    let core = if norm == "/*" {
+        "/"
+    } else {
+        norm.trim_end_matches('*')
+    };
+    let core = if core.is_empty() { "/" } else { core };
+    matches!(core, "/" | "/api" | "/v1" | "/v2" | "/v3" | "/app" | "/web")
+}
+
+impl PendingChatHold {
+    pub(crate) fn matches_normalized(&self, host: &str, path: &str) -> bool {
+        if let Some(hold_host) = &self.host {
+            let rh = normalize_rule_host(hold_host);
+            if !host_matches_domain_rule(host, &rh) && rh != host {
+                return false;
+            }
+        }
+        path_pattern_matches(&normalize_rule_path(&self.path_pattern), path)
+    }
+}
+
+/// Lowercase host, normalize path pattern, trim/lowercase `msg_blake3`, and recompute
+/// `is_broad_root_prefix` deterministically before storing a `PendingChatHold`.
+pub fn normalize_pending_chat_hold(mut hold: PendingChatHold) -> PendingChatHold {
+    hold.path_pattern = normalize_rule_path(&hold.path_pattern);
+    hold.host = hold
+        .host
+        .map(|h| normalize_rule_host(&h))
+        .filter(|h| !h.is_empty());
+    hold.msg_blake3 = hold.msg_blake3.trim().to_ascii_lowercase();
+    hold.is_broad_root_prefix = is_broad_root_ban_prefix(&hold.path_pattern);
+    hold
+}
+
+pub(crate) fn normalized_mention_haystacks(text: &str) -> Vec<String> {
+    let mut variants = vec![text.to_ascii_lowercase()];
+    let mut cur = text.to_string();
+    for _ in 0..2 {
+        let dec = percent_decode_once(&cur);
+        if dec == cur {
+            break;
+        }
+        cur = dec;
+        variants.push(cur.to_ascii_lowercase());
+    }
+    variants
+        .into_iter()
+        .flat_map(|s| {
+            let mut collapsed = s.replace("\\/", "/").replace("/./", "/");
+            while collapsed.contains("//") {
+                collapsed = collapsed.replace("//", "/");
+            }
+            [s, collapsed]
+        })
+        .collect()
+}
+
 /// Operational posture governing GraphReactor topology (`#107`).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -391,6 +472,9 @@ pub struct BoundaryPolicy {
     /// existed (`serde(default)`), so historical `events.jsonl` replays unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_rules: Vec<DenyRule>,
+    /// Provisional chat-derived endpoint holds awaiting confirmation or C2 auto-release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_chat_holds: Vec<PendingChatHold>,
     /// External vulnerability-intelligence retrieval (`#90`): `web_search` / `web_fetch` plus
     /// the guards that keep third-party content from becoming evidence or instructions.
     /// Off unless the Operator opts in; missing on ledgers written before it existed.
@@ -1115,6 +1199,7 @@ impl Default for BoundaryPolicy {
             upstream_proxy: None,
             upstream_proxy_config: None,
             deny_rules: Vec::new(),
+            pending_chat_holds: Vec::new(),
             web_intel: WebIntelPolicy::default(),
             ignore_risk_approvals: false,
             mission_mode: MissionMode::Autonomous,
@@ -1187,50 +1272,22 @@ impl BoundaryPolicy {
         ensure(self.deny_rules.len() <= 128, "deny_rules exceeds 128 limit")?;
         let mut rule_ids = BTreeSet::new();
         for rule in &self.deny_rules {
-            ensure(valid_id(&rule.id), "deny rule id is invalid")?;
+            validate_single_deny_rule(rule)?;
             ensure(
                 rule_ids.insert(rule.id.as_str()),
                 "deny rule ids must be unique",
             )?;
-            ensure(valid_text(&rule.label, 256), "deny rule label is invalid")?;
+        }
+        ensure(
+            self.pending_chat_holds.len() <= 128,
+            "pending_chat_holds exceeds 128 limit",
+        )?;
+        let mut hold_ids = BTreeSet::new();
+        for hold in &self.pending_chat_holds {
+            validate_single_pending_chat_hold(hold)?;
             ensure(
-                valid_text(&rule.reason, MAX_SUMMARY_BYTES),
-                "deny rule reason is invalid",
-            )?;
-            if let Some(host) = &rule.host {
-                let h_trim = host.trim();
-                let valid_host =
-                    if let Some(suffix) = h_trim.to_ascii_lowercase().strip_prefix("*.") {
-                        is_valid_domain_label_sequence(suffix) && suffix.contains('.')
-                    } else if h_trim.contains(':') {
-                        !h_trim.contains('[')
-                            && !h_trim.contains(']')
-                            && h_trim.parse::<IpAddr>().is_ok()
-                    } else {
-                        h_trim.parse::<IpAddr>().is_ok()
-                            || is_valid_domain_label_sequence(&h_trim.to_ascii_lowercase())
-                            || url::Host::parse(h_trim).ok().is_some_and(|uh| match uh {
-                                url::Host::Domain(d) => is_valid_domain_label_sequence(&d),
-                                _ => true,
-                            })
-                    };
-                ensure(
-                    valid_text(h_trim, 253) && !h_trim.contains('/') && valid_host,
-                    "deny rule host must be a bare hostname, *.domain, or IP address (without port, scheme, or path)",
-                )?;
-            }
-            ensure(
-                rule.path_pattern.starts_with('/')
-                    && rule.path_pattern.len() <= 256
-                    && !rule
-                        .path_pattern
-                        .chars()
-                        .any(|c| c.is_whitespace() || c == '?' || c == '#'),
-                "deny rule path_pattern must be an absolute path without whitespace, query, or fragment",
-            )?;
-            ensure(
-                !rule.path_pattern.trim_end_matches('*').contains('*'),
-                "deny rule path_pattern may only end with a single '*' glob",
+                hold_ids.insert(hold.id.as_str()),
+                "pending chat hold ids must be unique",
             )?;
         }
         if let Some(pid) = &self.preferred_provider_id {
@@ -1251,6 +1308,16 @@ impl BoundaryPolicy {
         self.deny_rules
             .iter()
             .find(|rule| rule.active && variants.iter().any(|v| rule.matches_normalized(&host, v)))
+    }
+
+    /// Active pending chat hold that blocks `(host, path)`, if any (shares identical
+    /// host/path anti-bypass normalization with `denied_by`).
+    pub fn held_by(&self, host: &str, path: &str) -> Option<&PendingChatHold> {
+        let host = normalize_rule_host(host);
+        let variants = canonical_path_variants(path);
+        self.pending_chat_holds
+            .iter()
+            .find(|hold| hold.active && variants.iter().any(|v| hold.matches_normalized(&host, v)))
     }
 
     /// Normalize legacy policy fields during historical ledger replay (`#57`).
@@ -1303,6 +1370,22 @@ impl BoundaryPolicy {
             norm_rules.push(r);
         }
         pol.deny_rules = norm_rules;
+        let mut seen_hold_ids = BTreeSet::new();
+        let mut norm_holds = Vec::with_capacity(pol.pending_chat_holds.len().min(128));
+        for raw_hold in &pol.pending_chat_holds {
+            if norm_holds.len() >= 128 {
+                break;
+            }
+            let mut h = normalize_pending_chat_hold(raw_hold.clone());
+            if !valid_id(&h.id) || !seen_hold_ids.insert(h.id.clone()) {
+                continue;
+            }
+            if !h.path_pattern.starts_with('/') {
+                h.path_pattern = format!("/{}", h.path_pattern);
+            }
+            norm_holds.push(h);
+        }
+        pol.pending_chat_holds = norm_holds;
         pol.preferred_provider_id = pol
             .preferred_provider_id
             .map(|s| s.trim().to_string())
@@ -1317,35 +1400,34 @@ impl BoundaryPolicy {
             .filter(|rule| rule.path_pattern == "/*")
     }
 
+    /// Active pending chat hold that holds every path of `host` (`/*`), if any.
+    pub fn holds_host(&self, host: &str) -> Option<&PendingChatHold> {
+        self.held_by(host, "/")
+            .filter(|hold| hold.path_pattern == "/*")
+    }
+
     /// Active host-wide (any-host) rule whose path appears in `text` (even if percent-encoded
     /// or written with duplicate slashes).
     pub fn deny_rule_mentioned_in(&self, text: &str) -> Option<&DenyRule> {
-        let mut variants = vec![text.to_ascii_lowercase()];
-        let mut cur = text.to_string();
-        for _ in 0..2 {
-            let dec = percent_decode_once(&cur);
-            if dec == cur {
-                break;
-            }
-            cur = dec;
-            variants.push(cur.to_ascii_lowercase());
-        }
-        // Also collapse repeated slashes and `/./` inside each candidate string.
-        let normalized_texts: Vec<String> = variants
-            .into_iter()
-            .flat_map(|s| {
-                let mut collapsed = s.replace("\\/", "/").replace("/./", "/");
-                while collapsed.contains("//") {
-                    collapsed = collapsed.replace("//", "/");
-                }
-                [s, collapsed]
-            })
-            .collect();
+        let normalized_texts = normalized_mention_haystacks(text);
         self.deny_rules.iter().find(|rule| {
             if !rule.active || rule.host.is_some() {
                 return false;
             }
             let needle = normalize_rule_path(rule.path_pattern.trim_end_matches('*'));
+            needle.len() > 1 && normalized_texts.iter().any(|hay| hay.contains(&needle))
+        })
+    }
+
+    /// Active any-host pending chat hold whose path appears in `text` (even if percent-encoded
+    /// or written with duplicate slashes).
+    pub fn pending_hold_mentioned_in(&self, text: &str) -> Option<&PendingChatHold> {
+        let normalized_texts = normalized_mention_haystacks(text);
+        self.pending_chat_holds.iter().find(|hold| {
+            if !hold.active || hold.host.is_some() {
+                return false;
+            }
+            let needle = normalize_rule_path(hold.path_pattern.trim_end_matches('*'));
             needle.len() > 1 && normalized_texts.iter().any(|hay| hay.contains(&needle))
         })
     }
@@ -1524,4 +1606,74 @@ pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
         }
     }
     true
+}
+
+fn validate_rule_host_and_path(host: Option<&str>, path_pattern: &str, kind: &str) -> Result<()> {
+    if let Some(host) = host {
+        let h_trim = host.trim();
+        let valid_host = if let Some(suffix) = h_trim.to_ascii_lowercase().strip_prefix("*.") {
+            is_valid_domain_label_sequence(suffix) && suffix.contains('.')
+        } else if h_trim.contains(':') {
+            !h_trim.contains('[') && !h_trim.contains(']') && h_trim.parse::<IpAddr>().is_ok()
+        } else {
+            h_trim.parse::<IpAddr>().is_ok()
+                || is_valid_domain_label_sequence(&h_trim.to_ascii_lowercase())
+                || url::Host::parse(h_trim).ok().is_some_and(|uh| match uh {
+                    url::Host::Domain(d) => is_valid_domain_label_sequence(&d),
+                    _ => true,
+                })
+        };
+        ensure(
+            valid_text(h_trim, 253) && !h_trim.contains('/') && valid_host,
+            format!(
+                "{kind} host must be a bare hostname, *.domain, or IP address (without port, scheme, or path)"
+            ),
+        )?;
+    }
+    ensure(
+        path_pattern.starts_with('/')
+            && path_pattern.len() <= 256
+            && !path_pattern
+                .chars()
+                .any(|c| c.is_whitespace() || c == '?' || c == '#'),
+        format!(
+            "{kind} path_pattern must be an absolute path without whitespace, query, or fragment"
+        ),
+    )?;
+    ensure(
+        !path_pattern.trim_end_matches('*').contains('*'),
+        format!("{kind} path_pattern may only end with a single '*' glob"),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn validate_single_deny_rule(rule: &DenyRule) -> Result<()> {
+    ensure(valid_id(&rule.id), "deny rule id is invalid")?;
+    ensure(valid_text(&rule.label, 256), "deny rule label is invalid")?;
+    ensure(
+        valid_text(&rule.reason, MAX_SUMMARY_BYTES),
+        "deny rule reason is invalid",
+    )?;
+    validate_rule_host_and_path(rule.host.as_deref(), &rule.path_pattern, "deny rule")
+}
+
+pub(crate) fn validate_single_pending_chat_hold(hold: &PendingChatHold) -> Result<()> {
+    ensure(valid_id(&hold.id), "pending chat hold id is invalid")?;
+    ensure(
+        valid_text(&hold.label, 256),
+        "pending chat hold label is invalid",
+    )?;
+    ensure(
+        valid_text(&hold.reason, MAX_SUMMARY_BYTES),
+        "pending chat hold reason is invalid",
+    )?;
+    ensure(
+        !hold.msg_blake3.trim().is_empty() && hold.msg_blake3.len() <= 128,
+        "pending chat hold msg_blake3 must be 1..=128 bytes",
+    )?;
+    validate_rule_host_and_path(
+        hold.host.as_deref(),
+        &hold.path_pattern,
+        "pending chat hold",
+    )
 }

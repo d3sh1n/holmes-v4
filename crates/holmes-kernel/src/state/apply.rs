@@ -9,15 +9,19 @@ use crate::cognition::{
 use crate::events::{Event, LedgerEntry};
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalStatus, AssetConfidence, AssetPromotionStatus,
-    CaseOperationalState, EndpointCoverageNode, EndpointObservation, EndpointSignal,
-    ExecutionStatus, Finding, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
-    FiveDimOperationKey, InstanceVerificationStatus, MAX_ENDPOINT_NODES,
-    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES,
-    MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES, OperationPenetrationRecord,
-    OriginFaultSignature, RiskCoverageOutcome, SeverityCandidate, TargetSpec, VerificationOutcome,
-    canonical_origin_dedup_key, derive_physical_required_axes, extract_single_finding_origin,
-    is_static_asset_path, is_valid_http_approval_pattern, normalize_web_origin_url,
-    upsert_target_deduping_origin, validate_root_cause_key,
+    CalibrationSource, CaseOperationalState, EndpointCoverageNode, EndpointObservation,
+    EndpointSignal, EnvelopeVerdict, ExecutionStatus, Finding, FindingGranularity, FindingInstance,
+    FindingSignoff, FindingStatus, FiveDimOperationKey, InstanceVerificationStatus,
+    MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES,
+    MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES,
+    OperationPenetrationRecord, OriginFaultSignature, RiskCoverageOutcome, SeverityCandidate,
+    TargetSpec, VerificationOutcome, canonical_origin_dedup_key, canonical_path_variants,
+    derive_physical_required_axes, extract_single_finding_origin, host_matches_domain_rule,
+    is_broad_root_ban_prefix, is_static_asset_path, is_valid_http_approval_pattern,
+    normalize_deny_rule, normalize_pending_chat_hold, normalize_rule_host, normalize_rule_path,
+    normalize_web_origin_url, normalized_mention_haystacks, path_pattern_matches,
+    upsert_target_deduping_origin, validate_root_cause_key, validate_single_deny_rule,
+    validate_single_pending_chat_hold,
 };
 use crate::{
     Error, MAX_CASE_FINDINGS, MAX_CASE_TARGETS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure,
@@ -88,6 +92,10 @@ impl CaseState {
                         | Event::RiskCoverageRecorded { .. }
                         | Event::TrafficImported { .. }
                         | Event::OriginBaselineCalibrated { .. }
+                        | Event::OriginEnvelopeCalibrated { .. }
+                        | Event::PendingChatHoldUpserted { .. }
+                        | Event::PendingChatHoldConfirmed { .. }
+                        | Event::PendingChatHoldReleased { .. }
                         | Event::DirectionDeferred { .. }
                         | Event::AnomalyLeadRecorded { .. }
                         | Event::DomainFixturesUpdated { .. }
@@ -383,6 +391,12 @@ impl CaseState {
                     existing.status = AssetPromotionStatus::Promoted;
                     existing.decision_reason = Some(reason.clone());
                 } else {
+                    if !is_replay && self.targets.len() == 1 && self.targets.contains_key(&key) {
+                        return Err(Error::Denied(
+                            "cannot reject the sole remaining authorized target on a Case; add another target first or stop the Case"
+                                .into(),
+                        ));
+                    }
                     existing.status = AssetPromotionStatus::Rejected;
                     existing.decision_reason = Some(reason.clone());
                     self.suppressed_target_keys.insert(key.clone());
@@ -427,6 +441,12 @@ impl CaseState {
                     "only Operator may pause a Case",
                 )?;
                 ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
+                if !is_replay {
+                    ensure(
+                        self.operational_state == CaseOperationalState::Active,
+                        "only an Active Case can be paused",
+                    )?;
+                }
                 self.operational_state = CaseOperationalState::Paused;
             }
 
@@ -444,10 +464,17 @@ impl CaseState {
             }
 
             Event::CaseStopped { reason } => {
-                ensure(
-                    matches!(entry.actor, ActorRole::Operator | ActorRole::Lead),
-                    "only Operator or Lead may stop a Case",
-                )?;
+                if !is_replay {
+                    ensure(
+                        entry.actor == ActorRole::Operator,
+                        "only Operator may stop a Case",
+                    )?;
+                } else {
+                    ensure(
+                        matches!(entry.actor, ActorRole::Operator | ActorRole::Lead),
+                        "only Operator or Lead may stop a Case",
+                    )?;
+                }
                 ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
                 self.operational_state = CaseOperationalState::Stopped;
             }
@@ -1910,6 +1937,16 @@ impl CaseState {
                 let finding = self.findings.get_mut(&receipt.finding_id).ok_or_else(|| {
                     Error::Denied(format!("unknown finding '{}'", receipt.finding_id))
                 })?;
+                if !is_replay {
+                    ensure(
+                        finding.status != FindingStatus::Rejected,
+                        "cannot verify Rejected finding",
+                    )?;
+                    ensure(
+                        finding.status != FindingStatus::Signed,
+                        "Signed findings are frozen; cannot append new verification receipts",
+                    )?;
+                }
                 // Prevent self-verification if an agent tries to reuse proposer identity.
                 if entry.actor == ActorRole::Verifier {
                     ensure(
@@ -2081,13 +2118,17 @@ impl CaseState {
                     .findings
                     .get_mut(finding_id)
                     .ok_or_else(|| Error::Denied(format!("unknown finding '{finding_id}'")))?;
-                if !is_replay
-                    && finding.status == FindingStatus::Signed
-                    && entry.actor != ActorRole::Operator
-                {
-                    return Err(Error::Denied(
-                        "Operator-Signed findings cannot be modified by an agent".into(),
-                    ));
+                if !is_replay {
+                    ensure(
+                        finding.status != FindingStatus::Rejected,
+                        "cannot verify instance on Rejected finding",
+                    )?;
+                    if finding.status == FindingStatus::Signed && entry.actor != ActorRole::Operator
+                    {
+                        return Err(Error::Denied(
+                            "Operator-Signed findings cannot be modified by an agent".into(),
+                        ));
+                    }
                 }
                 let inst = finding
                     .instances
@@ -2148,14 +2189,18 @@ impl CaseState {
                     .findings
                     .get_mut(finding_id)
                     .ok_or_else(|| Error::Denied(format!("unknown finding '{finding_id}'")))?;
-                if !is_replay
-                    && finding.status == FindingStatus::Signed
-                    && entry.actor != ActorRole::Operator
-                {
-                    return Err(Error::Denied(
-                        "Operator-Signed findings require Operator confirmation to escalate severity"
-                            .into(),
-                    ));
+                if !is_replay {
+                    ensure(
+                        finding.status != FindingStatus::Rejected,
+                        "cannot escalate severity of Rejected finding",
+                    )?;
+                    if finding.status == FindingStatus::Signed && entry.actor != ActorRole::Operator
+                    {
+                        return Err(Error::Denied(
+                            "Operator-Signed findings require Operator confirmation to escalate severity"
+                                .into(),
+                        ));
+                    }
                 }
                 if !is_replay {
                     if finding.status == FindingStatus::Candidate
@@ -2432,7 +2477,7 @@ impl CaseState {
                     }
                 } else if sigs.len() < 32 {
                     sigs.push(OriginFaultSignature {
-                        origin: norm_origin,
+                        origin: norm_origin.clone(),
                         status: *status,
                         body_len: *body_len,
                         body_fingerprint: fp,
@@ -2440,6 +2485,35 @@ impl CaseState {
                         calibrated_by_ai: entry.actor != ActorRole::Operator,
                         note: note.clone(),
                     });
+                }
+                // Canary Blacklist backfill: any wire observation on `norm_origin` matching the
+                // calibrated fault baseline blacklists its extracted `business_code`.
+                let canary_codes: Vec<String> = self
+                    .method_wire_index
+                    .iter()
+                    .filter(|((orig, _, _), _)| orig == &norm_origin)
+                    .flat_map(|(_, bucket)| bucket.iter())
+                    .filter(|obs| {
+                        obs.on_wire
+                            && obs.status == Some(*status)
+                            && (*body_len == 0 || obs.body_len.abs_diff(*body_len) <= 4)
+                    })
+                    .filter_map(|obs| obs.business_code.clone())
+                    .collect();
+                if !canary_codes.is_empty() {
+                    let cal = self
+                        .origin_envelope_calibrations
+                        .entry(norm_origin)
+                        .or_default();
+                    for code in canary_codes {
+                        if cal.denied_codes.len() < 128 {
+                            cal.denied_codes.insert(code.clone());
+                        }
+                        if cal.success_codes.get(&code) == Some(&CalibrationSource::System1Advisory)
+                        {
+                            cal.success_codes.remove(&code);
+                        }
+                    }
                 }
             }
 
@@ -2682,6 +2756,353 @@ impl CaseState {
                 }
             }
 
+            Event::PendingChatHoldUpserted { hold } => {
+                ensure(
+                    matches!(
+                        entry.actor,
+                        ActorRole::Operator | ActorRole::Lead | ActorRole::Runtime
+                    ),
+                    "only Operator, Lead, or Runtime may record PendingChatHoldUpserted",
+                )?;
+                let mut norm_hold = normalize_pending_chat_hold(hold.clone());
+                if !is_replay {
+                    validate_single_pending_chat_hold(&norm_hold)?;
+                } else if !valid_id(&norm_hold.id) {
+                    norm_hold.active = false;
+                }
+                if valid_id(&norm_hold.id) {
+                    let covered_by_active_deny = self.policy.deny_rules.iter().any(|r| {
+                        if !r.active {
+                            return false;
+                        }
+                        let r_pat = normalize_rule_path(&r.path_pattern);
+                        let host_covers = match (&r.host, &norm_hold.host) {
+                            (None, _) => true,
+                            (Some(rh), Some(hh)) => host_matches_domain_rule(hh, rh) || rh == hh,
+                            (Some(_), None) => false,
+                        };
+                        host_covers && path_pattern_matches(&r_pat, &norm_hold.path_pattern)
+                    });
+                    let newer_lifted_deny = self.policy.deny_rules.iter().any(|r| {
+                        !r.active
+                            && r.host == norm_hold.host
+                            && normalize_rule_path(&r.path_pattern) == norm_hold.path_pattern
+                            && r.created_at_ms >= norm_hold.created_at_ms
+                    });
+                    let newer_released_hold = self.policy.pending_chat_holds.iter().any(|h| {
+                        !h.active
+                            && h.host == norm_hold.host
+                            && normalize_rule_path(&h.path_pattern) == norm_hold.path_pattern
+                            && h.created_at_ms >= norm_hold.created_at_ms
+                    });
+                    if !covered_by_active_deny && !newer_lifted_deny && !newer_released_hold {
+                        let hold_host = norm_hold.host.clone();
+                        let hold_pat = norm_hold.path_pattern.clone();
+                        let hold_label = norm_hold.label.clone();
+                        let hold_reason = norm_hold.reason.clone();
+                        let is_active = norm_hold.active;
+                        if let Some(existing) =
+                            self.policy.pending_chat_holds.iter_mut().find(|h| {
+                                h.id == norm_hold.id
+                                    || (h.host == norm_hold.host
+                                        && normalize_rule_path(&h.path_pattern)
+                                            == norm_hold.path_pattern)
+                            })
+                        {
+                            *existing = norm_hold;
+                        } else if self.policy.pending_chat_holds.len() < 128 {
+                            self.policy.pending_chat_holds.push(norm_hold);
+                        }
+                        if is_active {
+                            let reason_msg =
+                                format!("Pending Operator Chat Hold `{hold_label}`: {hold_reason}");
+                            for intent in self.intents.values_mut() {
+                                if intent.status == IntentStatus::Open
+                                    && intent_matches_host_and_path_pattern(
+                                        intent,
+                                        hold_host.as_deref(),
+                                        &hold_pat,
+                                    )
+                                {
+                                    intent.status = IntentStatus::HoldDeferred;
+                                    intent.deferred_by_focus = false;
+                                    intent.hold_reason = Some(reason_msg.clone());
+                                    intent.claimed_by = None;
+                                    intent.lease_expires_at_ms = None;
+                                    intent.updated_at_revision = entry.revision;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Event::PendingChatHoldConfirmed {
+                hold_id,
+                rule,
+                reason,
+            } => {
+                ensure(
+                    matches!(entry.actor, ActorRole::Operator | ActorRole::Lead),
+                    "only Operator or Lead may confirm a PendingChatHold",
+                )?;
+                let mut norm_rule = normalize_deny_rule(rule.clone());
+                norm_rule.active = true;
+                if !is_replay {
+                    ensure(valid_id(hold_id), "pending chat hold_id is invalid")?;
+                    ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
+                    validate_single_deny_rule(&norm_rule)?;
+                    if is_broad_root_ban_prefix(&norm_rule.path_pattern) {
+                        ensure(
+                            entry.actor == ActorRole::Operator,
+                            "broad root prefix ban requires explicit Operator confirmation",
+                        )?;
+                    }
+                }
+                for h in &mut self.policy.pending_chat_holds {
+                    if h.id == *hold_id
+                        || (h.host == norm_rule.host
+                            && normalize_rule_path(&h.path_pattern) == norm_rule.path_pattern)
+                    {
+                        h.active = false;
+                    }
+                }
+                if valid_id(&norm_rule.id) {
+                    let rule_host = norm_rule.host.clone();
+                    let rule_pat = norm_rule.path_pattern.clone();
+                    let rule_label = norm_rule.label.clone();
+                    if let Some(existing) = self.policy.deny_rules.iter_mut().find(|r| {
+                        r.id == norm_rule.id
+                            || (r.host == norm_rule.host
+                                && normalize_rule_path(&r.path_pattern) == norm_rule.path_pattern)
+                    }) {
+                        *existing = norm_rule;
+                    } else if self.policy.deny_rules.len() < 128 {
+                        self.policy.deny_rules.push(norm_rule);
+                    }
+                    let prune_msg = format!("Operator Endpoint Ban `{rule_label}`: {reason}");
+                    for intent in self.intents.values_mut() {
+                        if matches!(
+                            intent.status,
+                            IntentStatus::Open | IntentStatus::HoldDeferred
+                        ) && intent_matches_host_and_path_pattern(
+                            intent,
+                            rule_host.as_deref(),
+                            &rule_pat,
+                        ) {
+                            intent.status = IntentStatus::Pruned;
+                            intent.prune_reason = Some(prune_msg.clone());
+                            intent.hold_reason = None;
+                            intent.deferred_by_focus = false;
+                            intent.claimed_by = None;
+                            intent.lease_expires_at_ms = None;
+                            intent.updated_at_revision = entry.revision;
+                        }
+                    }
+                }
+            }
+
+            Event::PendingChatHoldReleased {
+                path_pattern,
+                host,
+                msg_blake3,
+                checked_at_revision: _,
+                tier,
+                confidence,
+            } => {
+                ensure(
+                    matches!(
+                        entry.actor,
+                        ActorRole::Operator | ActorRole::Lead | ActorRole::Runtime
+                    ),
+                    "only Operator, Lead, or Runtime may release a PendingChatHold",
+                )?;
+                if !is_replay {
+                    ensure(
+                        !path_pattern.trim().is_empty() && path_pattern.len() <= 256,
+                        "pending_chat_hold_released path_pattern is invalid",
+                    )?;
+                    ensure(
+                        msg_blake3.len() <= 128 && tier.len() <= 64 && confidence.len() <= 64,
+                        "pending_chat_hold_released metadata exceeds bounds",
+                    )?;
+                }
+                let norm_pat = normalize_rule_path(path_pattern);
+                let norm_host = host
+                    .as_deref()
+                    .map(normalize_rule_host)
+                    .filter(|h| !h.is_empty());
+                let norm_msg_hash = msg_blake3.trim().to_ascii_lowercase();
+
+                // Check 1: strict idempotent No-op if already confirmed into an active DenyRule
+                // or no active PendingChatHold matches `(norm_host, norm_pat)`.
+                let already_banned = self.policy.deny_rules.iter().any(|r| {
+                    r.active
+                        && r.host == norm_host
+                        && normalize_rule_path(&r.path_pattern) == norm_pat
+                });
+                let matched_hold = self
+                    .policy
+                    .pending_chat_holds
+                    .iter()
+                    .find(|h| {
+                        h.active
+                            && h.host == norm_host
+                            && normalize_rule_path(&h.path_pattern) == norm_pat
+                    })
+                    .cloned();
+
+                if !already_banned && let Some(hold_snap) = matched_hold {
+                    // Check 2 (C2 TOCTOU Guard): live Runtime auto-release must re-verify
+                    // message hash, single-path cardinality, non-broad prefix, and zero active
+                    // write/exploit intents targeting `(norm_host, norm_pat)`.
+                    let runtime_toctou_ok = if !is_replay && entry.actor == ActorRole::Runtime {
+                        let has_write_intent = self.intents.values().any(|i| {
+                            matches!(
+                                i.status,
+                                IntentStatus::Open
+                                    | IntentStatus::Claimed
+                                    | IntentStatus::HoldDeferred
+                            ) && intent_matches_host_and_path_pattern(
+                                i,
+                                norm_host.as_deref(),
+                                &norm_pat,
+                            ) && is_write_or_exploit_intent(i)
+                        });
+                        hold_snap
+                            .msg_blake3
+                            .trim()
+                            .eq_ignore_ascii_case(&norm_msg_hash)
+                            && hold_snap.msg_path_count == 1
+                            && !hold_snap.is_broad_root_prefix
+                            && !is_broad_root_ban_prefix(&norm_pat)
+                            && !has_write_intent
+                    } else {
+                        true
+                    };
+
+                    if runtime_toctou_ok {
+                        for h in &mut self.policy.pending_chat_holds {
+                            if h.active
+                                && h.host == norm_host
+                                && normalize_rule_path(&h.path_pattern) == norm_pat
+                            {
+                                h.active = false;
+                            }
+                        }
+                        let reopen_ids: Vec<String> = self
+                            .intents
+                            .values()
+                            .filter(|i| {
+                                i.status == IntentStatus::HoldDeferred
+                                    && !i.deferred_by_focus
+                                    && intent_matches_host_and_path_pattern(
+                                        i,
+                                        norm_host.as_deref(),
+                                        &norm_pat,
+                                    )
+                                    && !self.is_intent_out_of_focus(i)
+                                    && !self.is_intent_target_denied_by_policy(i)
+                            })
+                            .map(|i| i.id.clone())
+                            .collect();
+                        for id in reopen_ids {
+                            if let Some(intent) = self.intents.get_mut(&id) {
+                                intent.status = IntentStatus::Open;
+                                intent.hold_reason = None;
+                                intent.updated_at_revision = entry.revision;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Event::OriginEnvelopeCalibrated {
+                origin,
+                business_code,
+                verdict,
+                source,
+                evidence_hashes,
+            } => {
+                let norm_origin = match normalize_web_origin_url(origin) {
+                    Some(o) => o,
+                    None if is_replay => origin.trim().to_string(),
+                    None => {
+                        return Err(Error::Denied(
+                            "origin_envelope_calibrated requires a valid bare http(s) origin"
+                                .into(),
+                        ));
+                    }
+                };
+                let code = business_code.trim();
+                if !is_replay {
+                    ensure(
+                        !code.is_empty() && code.len() <= 64,
+                        "origin_envelope_calibrated business_code must be 1..=64 bytes",
+                    )?;
+                    ensure(
+                        *verdict != EnvelopeVerdict::Ambiguous,
+                        "origin_envelope_calibrated verdict must be BusinessSuccess or BusinessDenied",
+                    )?;
+                    if *source == CalibrationSource::System1Advisory
+                        && *verdict == EnvelopeVerdict::BusinessDenied
+                    {
+                        return Err(Error::Denied(
+                            "System1Advisory is physically forbidden from calibrating a business_code to BusinessDenied"
+                                .into(),
+                        ));
+                    }
+                }
+                for h in evidence_hashes {
+                    ensure(
+                        valid_hash(h),
+                        "origin_envelope_calibrated evidence_hash is malformed",
+                    )?;
+                    if !is_replay {
+                        ensure(
+                            self.artifacts.contains_key(h)
+                                || self.resolve_observation_by_artifact(h).is_some(),
+                            format!("origin_envelope_calibrated cites unregistered artifact '{h}'"),
+                        )?;
+                    }
+                }
+                let blocked_system1_deny = *source == CalibrationSource::System1Advisory
+                    && *verdict == EnvelopeVerdict::BusinessDenied;
+                if !code.is_empty() && code.len() <= 64 && !blocked_system1_deny {
+                    let cal = self
+                        .origin_envelope_calibrations
+                        .entry(norm_origin)
+                        .or_default();
+                    match verdict {
+                        EnvelopeVerdict::BusinessDenied => {
+                            if cal.denied_codes.len() < 128 {
+                                cal.denied_codes.insert(code.to_string());
+                            }
+                            if cal.success_codes.get(code)
+                                == Some(&CalibrationSource::System1Advisory)
+                            {
+                                cal.success_codes.remove(code);
+                            }
+                        }
+                        EnvelopeVerdict::BusinessSuccess => {
+                            if !cal.denied_codes.contains(code)
+                                && (cal.success_codes.contains_key(code)
+                                    || cal.success_codes.len() < 128)
+                            {
+                                if *source == CalibrationSource::System1Advisory {
+                                    cal.success_codes
+                                        .entry(code.to_string())
+                                        .or_insert(CalibrationSource::System1Advisory);
+                                } else {
+                                    cal.success_codes.insert(code.to_string(), *source);
+                                }
+                            }
+                        }
+                        EnvelopeVerdict::Ambiguous => {}
+                    }
+                }
+            }
+
             Event::Unknown => {
                 if !is_replay {
                     return Err(Error::Denied(
@@ -2700,6 +3121,28 @@ impl CaseState {
     }
 
     fn is_intent_target_denied_by_policy(&self, intent: &Intent) -> bool {
+        let active_deny_blocks = self.policy.deny_rules.iter().any(|r| {
+            r.active
+                && intent_matches_host_and_path_pattern(
+                    intent,
+                    r.host.as_deref(),
+                    &normalize_rule_path(&r.path_pattern),
+                )
+        });
+        if active_deny_blocks {
+            return true;
+        }
+        let active_hold_blocks = self.policy.pending_chat_holds.iter().any(|h| {
+            h.active
+                && intent_matches_host_and_path_pattern(
+                    intent,
+                    h.host.as_deref(),
+                    &normalize_rule_path(&h.path_pattern),
+                )
+        });
+        if active_hold_blocks {
+            return true;
+        }
         let Some(raw) = intent
             .target
             .as_deref()
@@ -2737,7 +3180,8 @@ impl CaseState {
             } else {
                 parsed.path()
             };
-            return self.policy.denied_by(host, path).is_some();
+            return self.policy.denied_by(host, path).is_some()
+                || self.policy.held_by(host, path).is_some();
         }
         false
     }
@@ -2896,4 +3340,223 @@ impl CaseState {
             0
         };
     }
+}
+
+fn extract_intent_target_url_host_path(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_op = if let Some(rest) = trimmed.strip_suffix(']')
+        && let Some((head, _)) = rest.rsplit_once(" [")
+    {
+        head.trim()
+    } else {
+        trimmed
+    };
+    let url_part = match without_op.split_once(' ') {
+        Some((_, rest))
+            if rest.trim_start().starts_with("http://")
+                || rest.trim_start().starts_with("https://") =>
+        {
+            rest.trim()
+        }
+        _ => without_op,
+    };
+    let first_atom = crate::projection::split_target_spec_atoms(url_part)
+        .into_iter()
+        .next()
+        .unwrap_or(url_part);
+    let parsed = url::Url::parse(first_atom).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let path = if parsed.path().is_empty() {
+        "/".to_string()
+    } else {
+        parsed.path().to_string()
+    };
+    Some((normalize_rule_host(host), path))
+}
+
+fn text_mentions_path_pattern(text: &str, norm_pat: &str) -> bool {
+    let has_glob = norm_pat.ends_with('*');
+    let needle = normalize_rule_path(norm_pat.trim_end_matches('*'));
+    if needle.len() <= 1 {
+        return false;
+    }
+    for hay in normalized_mention_haystacks(text) {
+        if has_glob {
+            if hay.contains(&needle) {
+                return true;
+            }
+        } else {
+            for (idx, _) in hay.match_indices(&needle) {
+                let next_byte = hay.as_bytes().get(idx + needle.len()).copied();
+                if next_byte.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-' && b != b'_') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn text_contains_matching_http_url(
+    text: &str,
+    norm_rule_host: Option<&str>,
+    norm_pat: &str,
+) -> bool {
+    for raw_tok in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ','
+            )
+    }) {
+        if !(raw_tok.starts_with("http://") || raw_tok.starts_with("https://")) {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(raw_tok) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        let th = normalize_rule_host(host);
+        if let Some(rh) = norm_rule_host
+            && !host_matches_domain_rule(&th, rh)
+            && rh != th
+        {
+            continue;
+        }
+        let path = if parsed.path().is_empty() {
+            "/"
+        } else {
+            parsed.path()
+        };
+        if canonical_path_variants(path)
+            .iter()
+            .any(|v| path_pattern_matches(norm_pat, v))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn intent_matches_host_and_path_pattern(
+    intent: &Intent,
+    rule_host: Option<&str>,
+    rule_path_pattern: &str,
+) -> bool {
+    let norm_pat = normalize_rule_path(rule_path_pattern);
+    let norm_rule_host = rule_host.map(normalize_rule_host).filter(|h| !h.is_empty());
+
+    let mut target_host_matched_bare_origin = false;
+    if let Some(ref raw_tgt) = intent.target {
+        if let Some((t_host, t_path)) = extract_intent_target_url_host_path(raw_tgt) {
+            if let Some(ref rh) = norm_rule_host
+                && !host_matches_domain_rule(&t_host, rh)
+                && rh != &t_host
+            {
+                return false;
+            }
+            if canonical_path_variants(&t_path)
+                .iter()
+                .any(|v| path_pattern_matches(&norm_pat, v))
+            {
+                return true;
+            }
+            if t_path == "/" {
+                target_host_matched_bare_origin = true;
+            }
+        } else if raw_tgt.trim().starts_with('/') && norm_rule_host.is_none() {
+            let bare_path = raw_tgt.split_whitespace().next().unwrap_or(raw_tgt.trim());
+            if canonical_path_variants(bare_path)
+                .iter()
+                .any(|v| path_pattern_matches(&norm_pat, v))
+            {
+                return true;
+            }
+        }
+    }
+
+    if text_contains_matching_http_url(&intent.title, norm_rule_host.as_deref(), &norm_pat)
+        || text_contains_matching_http_url(
+            &intent.description,
+            norm_rule_host.as_deref(),
+            &norm_pat,
+        )
+    {
+        return true;
+    }
+
+    let allow_prose_path_match = match &norm_rule_host {
+        None => true,
+        Some(rh) => {
+            target_host_matched_bare_origin
+                || (intent.target.is_none()
+                    && (intent.title.to_ascii_lowercase().contains(rh)
+                        || intent.description.to_ascii_lowercase().contains(rh)))
+        }
+    };
+    allow_prose_path_match
+        && (intent
+            .target
+            .as_deref()
+            .is_some_and(|t| text_mentions_path_pattern(t, &norm_pat))
+            || text_mentions_path_pattern(&intent.title, &norm_pat)
+            || text_mentions_path_pattern(&intent.description, &norm_pat))
+}
+
+fn text_has_mutating_http_method(text: &str) -> bool {
+    let trimmed_up = text.trim_start().to_ascii_uppercase();
+    if ["POST ", "PUT ", "PATCH ", "DELETE "]
+        .iter()
+        .any(|m| trimmed_up.starts_with(m))
+    {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if matches!(
+            word.to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        ) {
+            let rest = text[i..].trim_start();
+            let rest_lc = rest.to_ascii_lowercase();
+            if rest.starts_with('/')
+                || rest_lc.starts_with("http://")
+                || rest_lc.starts_with("https://")
+                || rest.starts_with("`/")
+                || rest_lc.starts_with("`http://")
+                || rest_lc.starts_with("`https://")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_write_or_exploit_intent(intent: &Intent) -> bool {
+    matches!(intent.kind, IntentKind::DeepStrike | IntentKind::Verify)
+        || intent
+            .target
+            .as_deref()
+            .is_some_and(text_has_mutating_http_method)
+        || text_has_mutating_http_method(&intent.title)
+        || text_has_mutating_http_method(&intent.description)
 }
