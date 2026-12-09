@@ -1,0 +1,10 @@
+mod cognition_settlement;
+mod common;
+mod completion_e8_gates;
+mod context_loop_engine;
+mod findings_curator;
+mod lineage_stall_hygiene;
+mod policy_intel_bench;
+mod provider_streaming;
+mod swarm_lead_e2e;
+mod web_surface_browser;

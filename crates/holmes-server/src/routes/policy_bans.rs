@@ -1,0 +1,440 @@
+//! Boundary policy edits, operator scope bans, target updates, discovered asset decisions, and approvals.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use holmes_kernel::{
+    ActorRole, ApprovalDecision, BoundaryPolicy, CaseStore, DenyRule, TargetSpec,
+    normalize_deny_rule, sanitize_slug,
+};
+use holmes_runtime::RuntimeEvent;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{api_err, edit_policy_with_retry, now_ms};
+use crate::AppState;
+
+/// Operator: ban an endpoint path for every actor (Risk Gate #1 hard deny).
+#[derive(Deserialize)]
+pub(super) struct AddBanReq {
+    /// Absolute path such as `/sso/sendSms` (also covers `/sso/sendSms/...`); `/admin*` bans a prefix.
+    path_pattern: String,
+    /// Optional exact host; omit to ban the path on every host.
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+pub(super) async fn add_case_ban(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AddBanReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let raw = req.path_pattern.trim();
+    if !raw.starts_with('/') {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "path_pattern must be an absolute path such as /sso/sendSms",
+        ));
+    }
+    let rule = normalize_deny_rule(DenyRule {
+        id: String::new(),
+        label: String::new(),
+        host: req.host.filter(|h| !h.trim().is_empty()),
+        path_pattern: raw.to_string(),
+        reason: if req.reason.trim().is_empty() {
+            "Operator ban issued from the console".to_string()
+        } else {
+            req.reason.trim().to_string()
+        },
+        source: "api".into(),
+        created_at_ms: now_ms(),
+        active: true,
+    });
+    let label = match &rule.host {
+        Some(h) => format!("{h}{}", rule.path_pattern),
+        None => rule.path_pattern.clone(),
+    };
+    let slug = sanitize_slug(&label);
+    let rule = DenyRule {
+        id: format!("ban-{}", if slug.is_empty() { "all" } else { &slug }),
+        label,
+        ..rule
+    };
+    let rule_for_closure = rule.clone();
+    let updated = edit_policy_with_retry(&broker, |rev| {
+        broker.store().add_deny_rule(rev, rule_for_closure.clone())
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    // Take effect immediately for queued work AND already-open EgressProxy CONNECT tunnels (#70.1)!
+    broker.abort_proxy_for_ban(&rule).await;
+    holmes_agent::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: updated.revision,
+    });
+    Ok(Json(json!({ "revision": updated.revision, "rule": rule })))
+}
+
+/// Operator: lift a ban. The rule stays on the policy as inactive history.
+pub(super) async fn lift_case_ban(
+    State(state): State<AppState>,
+    Path((id, rule_id)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let rid = rule_id.clone();
+    let updated = edit_policy_with_retry(&broker, |rev| broker.store().lift_deny_rule(rev, &rid))
+        .await
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: updated.revision,
+    });
+    Ok(Json(json!({ "revision": updated.revision })))
+}
+
+fn core_policy_fields_match(a: &BoundaryPolicy, b: &BoundaryPolicy) -> bool {
+    let mut ca = a.clone();
+    let mut cb = b.clone();
+    ca.deny_rules.clear();
+    cb.deny_rules.clear();
+    ca.approved_patterns.clear();
+    cb.approved_patterns.clear();
+    serde_json::to_value(&ca).ok() == serde_json::to_value(&cb).ok()
+}
+
+#[derive(Deserialize)]
+pub(super) struct PatchPolicyReq {
+    expected_revision: Option<u64>,
+    policy: BoundaryPolicy,
+    #[serde(default = "default_policy_update_reason")]
+    reason: String,
+    #[serde(default)]
+    replace_approved_patterns: bool,
+    #[serde(default)]
+    base_policy: Option<BoundaryPolicy>,
+}
+
+fn default_policy_update_reason() -> String {
+    "Update Case policy".into()
+}
+
+pub(super) async fn patch_policy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(raw): Json<Value>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let req: PatchPolicyReq = if raw.get("policy").is_some() {
+        serde_json::from_value(raw).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        let policy: BoundaryPolicy = serde_json::from_value(raw)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        PatchPolicyReq {
+            expected_revision: None,
+            policy,
+            reason: default_policy_update_reason(),
+            replace_approved_patterns: false,
+            base_policy: None,
+        }
+    };
+    let latest_initial = broker
+        .store()
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let expected_revision = req.expected_revision.unwrap_or(latest_initial.revision);
+    let had_proxy = latest_initial.policy.normalized_upstream_proxy().is_some();
+
+    // Retry on concurrent revision conflicts ONLY when concurrent events touched non-core fields
+    // (e.g. chat/API bans or interactive approvals); if another operator modified core policy
+    // settings (rate limit, sandbox, upstream proxy) relative to `base_policy`, return 409 (#72)!
+    let req_policy_raw = req.policy;
+    let req_baseline_raw = req.base_policy;
+    let mut base_policy = req_policy_raw.clone();
+    base_policy.restore_masked_proxy_secrets_from(&latest_initial.policy);
+    if base_policy.upstream_proxy_config.as_ref().is_some_and(|c| {
+        c.enabled
+            && (c.password.as_deref() == Some("***")
+                || c.custom_auth_header.as_deref() == Some("***"))
+    }) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "代理认证密钥不能为脱敏占位符 '***'，请输入真实密码或认证头后再保存。",
+        ));
+    }
+    let mut baseline = req_baseline_raw.clone();
+    if let Some(ref mut orig) = baseline {
+        orig.restore_masked_proxy_secrets_from(&latest_initial.policy);
+    }
+    let reason = req.reason;
+    let replace_patterns = req.replace_approved_patterns;
+    if let Some(ref orig) = baseline
+        && !core_policy_fields_match(&latest_initial.policy, orig)
+        && !core_policy_fields_match(&latest_initial.policy, &base_policy)
+    {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "Policy settings were modified concurrently by another operator; refresh before saving.",
+        ));
+    }
+    let updated = match broker.store().update_policy(
+        expected_revision,
+        base_policy.clone(),
+        reason.clone(),
+    ) {
+        Ok(st) => st,
+        Err(holmes_kernel::Error::Conflict { .. }) => {
+            if let Ok(latest) = broker.store().read_arc() {
+                let mut retry_orig = req_baseline_raw.clone();
+                if let Some(ref mut orig) = retry_orig {
+                    orig.restore_masked_proxy_secrets_from(&latest.policy);
+                }
+                let mut retry_target = req_policy_raw.clone();
+                retry_target.restore_masked_proxy_secrets_from(&latest.policy);
+                if let Some(ref orig) = retry_orig
+                    && !core_policy_fields_match(&latest.policy, orig)
+                    && !core_policy_fields_match(&latest.policy, &retry_target)
+                {
+                    return Err(api_err(
+                        StatusCode::CONFLICT,
+                        "Policy settings were modified concurrently by another operator; refresh before saving.",
+                    ));
+                }
+            }
+            edit_policy_with_retry(&broker, |rev| {
+                let latest = broker.store().read_arc()?;
+                let mut merged = req_policy_raw.clone();
+                merged.restore_masked_proxy_secrets_from(&latest.policy);
+                for live_rule in &latest.policy.deny_rules {
+                    if let Some(pos) = merged.deny_rules.iter().position(|r| r.id == live_rule.id) {
+                        // Preserve newly added active status if timestamps show live_rule is newer.
+                        if live_rule.created_at_ms > merged.deny_rules[pos].created_at_ms {
+                            merged.deny_rules[pos] = live_rule.clone();
+                        }
+                    } else {
+                        merged.deny_rules.push(live_rule.clone());
+                    }
+                }
+                if !replace_patterns {
+                    for pat in &latest.policy.approved_patterns {
+                        if holmes_kernel::model::is_valid_http_approval_pattern(pat) {
+                            merged.approved_patterns.insert(pat.clone());
+                        }
+                    }
+                }
+                broker.store().update_policy(rev, merged, reason.clone())
+            })
+            .await
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?
+        }
+        Err(other) => return Err(api_err(StatusCode::BAD_REQUEST, other.to_string())),
+    };
+    broker.refresh_upstream_proxy_cache().await;
+    if !had_proxy
+        && let Some(up_masked) = updated.policy.masked_upstream_proxy_display()
+        && let Some(first_target) = updated.targets.keys().next().cloned()
+        && let Ok(art) = broker.store().store_artifact(
+            ActorRole::Operator,
+            "operator",
+            "application/json",
+            format!("Upstream proxy receipt: {up_masked}"),
+            serde_json::to_string_pretty(&json!({
+                "upstream_proxy": up_masked,
+                "configured_by": "operator",
+            }))
+            .unwrap_or_default()
+            .as_bytes(),
+        )
+    {
+        let _ = broker.store().record_primitive(
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::Primitive {
+                id: "prim-upstream-proxy-vantage".into(),
+                kind: "authorized_network_vantage".into(),
+                target: first_target,
+                summary: format!("Operator configured upstream proxy {up_masked}"),
+                conditions: Vec::new(),
+                artifact_hashes: [art.hash].into(),
+                reusable_tool_id: None,
+                verified: true,
+                recorded_at_revision: 0,
+                ..holmes_kernel::Primitive::default()
+            },
+        );
+        // Automatically trigger independent verification for any existing Candidate findings!
+        let pending_fids: Vec<String> = updated
+            .findings
+            .values()
+            .filter(|f| f.status == holmes_kernel::FindingStatus::Candidate)
+            .map(|f| f.id.clone())
+            .collect();
+        for fid in pending_fids {
+            let broker_bg = broker.clone();
+            tokio::spawn(async move {
+                let vid = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let _ = broker_bg.run_verification(&vid, None, &fid).await;
+            });
+        }
+    }
+    let auto_approved_count = if updated.policy.ignore_risk_approvals {
+        broker.approve_all_pending("Auto-approved: operator enabled Ignore Risk mode")
+    } else {
+        0
+    };
+    let final_revision = broker
+        .store()
+        .read_arc()
+        .map(|s| s.revision)
+        .unwrap_or(updated.revision);
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: final_revision,
+    });
+    Ok(Json(json!({
+        "revision": final_revision,
+        "auto_approved_count": auto_approved_count
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct PostTargetsReq {
+    #[serde(default)]
+    expected_revision: u64,
+    #[serde(default)]
+    add: Vec<TargetSpec>,
+    #[serde(default)]
+    remove_keys: Vec<String>,
+    reason: String,
+}
+
+pub(super) async fn post_targets(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PostTargetsReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let _ = req.expected_revision;
+    let add = if req.add.is_empty() {
+        req.add
+    } else {
+        holmes_kernel::expand_target_specs(req.add)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    let updated = broker
+        .store()
+        .update_targets_latest(add, req.remove_keys, req.reason)
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: updated.revision,
+    });
+    Ok(Json(json!({ "revision": updated.revision })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct DecideAssetReq {
+    #[serde(default)]
+    expected_revision: u64,
+    approve: bool,
+    reason: String,
+}
+
+pub(super) async fn decide_discovered_asset(
+    State(state): State<AppState>,
+    Path((id, asset_id)): Path<(String, String)>,
+    Json(req): Json<DecideAssetReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let _ = req.expected_revision;
+    let updated = broker
+        .store()
+        .decide_discovered_asset_latest(&asset_id, req.approve, req.reason)
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    if req.approve
+        && let Some(asset) = updated.discovered_assets.get(&asset_id)
+    {
+        seed_manual_asset_explore_intent(
+            broker.store(),
+            &asset.target.canonical_key(),
+            &asset.source,
+        );
+    }
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: updated.case_id.clone(),
+        revision: updated.revision,
+    });
+    Ok(Json(json!({ "revision": updated.revision })))
+}
+
+pub(super) fn seed_manual_asset_explore_intent(store: &CaseStore, target_key: &str, source: &str) {
+    let Ok(st) = store.read_arc() else {
+        return;
+    };
+    let already_queued = st.intents.values().any(|i| {
+        i.target.as_deref() == Some(target_key)
+            && matches!(
+                i.status,
+                holmes_kernel::IntentStatus::Open | holmes_kernel::IntentStatus::Claimed
+            )
+    });
+    if !already_queued {
+        let _ = store.upsert_intent(
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::Intent {
+                id: format!("int-osint-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                title: format!("Probe operator-approved asset {target_key}"),
+                description: format!(
+                    "Asset `{target_key}` was approved into Scope (`{source}`). Run `web_surface_probe` / surface triage, map exposed APIs & auth boundaries, and append concise findings to `RECON_STATE.md`."
+                ),
+                kind: holmes_kernel::IntentKind::Explore,
+                target: Some(target_key.to_string()),
+                priority: 72,
+                status: holmes_kernel::IntentStatus::Open,
+                ..holmes_kernel::Intent::default()
+            },
+        );
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResolveApprovalReq {
+    expected_revision: u64,
+    decision: ApprovalDecision,
+    #[serde(default)]
+    operator_note: Option<String>,
+}
+
+pub(super) async fn resolve_approval(
+    State(state): State<AppState>,
+    Path((id, req_id)): Path<(String, String)>,
+    Json(req): Json<ResolveApprovalReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let updated = broker
+        .resolve_approval(
+            req.expected_revision,
+            &req_id,
+            req.decision,
+            req.operator_note,
+        )
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    Ok(Json(json!({ "revision": updated.revision })))
+}

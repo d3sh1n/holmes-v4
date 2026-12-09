@@ -18,7 +18,6 @@ pub mod broker;
 pub mod browser;
 pub mod browser_bundle;
 pub mod dns;
-pub mod footprint;
 pub mod proxy;
 pub mod redaction;
 pub mod sandbox;
@@ -27,6 +26,8 @@ pub mod traffic;
 pub mod vault;
 pub mod web_fetch;
 pub mod web_intel;
+pub mod wire_telemetry;
+pub use wire_telemetry as footprint;
 
 #[cfg(test)]
 mod tests;

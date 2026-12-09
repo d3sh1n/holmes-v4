@@ -1,0 +1,850 @@
+//! Event-driven `GraphReactor` orchestrating all Case actors in a single `JoinSet` (`#101` Slice 3).
+
+mod critic;
+mod dispatch;
+mod post_worker_triage;
+
+use crate::Result;
+use crate::context::{StickyBranchState, operator_chat_cursor};
+use crate::engine::MissionConfig;
+use crate::graph::cursors::{
+    GraphCursors, load_or_init_graph_cursors, save_curator_progress, save_graph_cursors,
+};
+use crate::graph::nodes::{
+    CuratorRunSummary, LeadRunOutcome, LeadSession, LlmSemanticTruthJudge, RESUME_SIGNAL_TOKEN,
+    StrategistRunOutcome, WorkerAttemptOutcome, abort_claimed_curator_job,
+    clear_stale_sticky_affinities, ensure_directed_origin_baseline_intents,
+    ensure_origin_baseline_intents, now_ms, reopen_claimed_intents_for_workers,
+    run_tier0_seed_with_options,
+};
+use crate::graph::triggers::{
+    TopologyInflight, evaluate_e7_estate_delta_project, has_semantic_estate_delta,
+};
+use crate::stall_guard::GuardCache;
+use crate::tools::{ToolExecutor, enforce_hygiene_and_operator_bans_on_open_queue};
+use crate::trace::{UsageTracker, append_case_trace};
+use holmes_kernel::{CaseOperationalState, IntentStatus};
+use holmes_runtime::RuntimeBroker;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+
+#[derive(Debug)]
+pub enum GraphCommand {
+    SendChat(String),
+    DispatchUnrecorded(String),
+    Steer(String),
+    NotifyResumed,
+    VerifyFinding(String),
+    DispatchCurator {
+        focus: Option<String>,
+        already_claimed: bool,
+    },
+    Stop,
+}
+
+enum CuratorMode {
+    UrgentMicro,
+    DrainAuto { trigger_rev: u64 },
+    Manual,
+}
+
+enum GraphTaskOutcome {
+    Lead(LeadRunOutcome),
+    Worker(WorkerAttemptOutcome),
+    Strategist(StrategistRunOutcome),
+    Verifier {
+        key: String,
+    },
+    Curator {
+        res: Result<CuratorRunSummary>,
+        mode: CuratorMode,
+    },
+    Critic,
+    EstateProjected {
+        projected_rev: Option<u64>,
+    },
+}
+
+type NodeCompletion = GraphTaskOutcome;
+
+struct CuratorBusyFlagGuard(Arc<AtomicBool>);
+impl Drop for CuratorBusyFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+pub struct GraphReactorInit {
+    pub broker: RuntimeBroker,
+    pub executor: ToolExecutor,
+    pub config: MissionConfig,
+    pub mission_case_id: String,
+    pub worker_ids: Vec<String>,
+    pub cmd_tx: mpsc::UnboundedSender<GraphCommand>,
+    pub cmd_rx: mpsc::UnboundedReceiver<GraphCommand>,
+    pub cancel_rx: watch::Receiver<bool>,
+    pub usage: Arc<UsageTracker>,
+    pub lead_inflight: Arc<AtomicUsize>,
+    pub strategist_inflight: Arc<AtomicUsize>,
+    pub worker_inflight: Arc<AtomicUsize>,
+    pub verifier_inflight: Arc<AtomicUsize>,
+    pub curator_busy: Arc<AtomicBool>,
+    pub auto_repair_counts: Arc<Mutex<BTreeMap<String, u8>>>,
+    pub resume_pending: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub watchdog_override: Option<(u64, u64)>,
+}
+
+pub struct GraphReactor {
+    broker: RuntimeBroker,
+    executor: ToolExecutor,
+    config: MissionConfig,
+    mission_case_id: String,
+    logs_dir: PathBuf,
+    worker_ids: Vec<String>,
+    rev_rx: watch::Receiver<u64>,
+    cmd_tx: mpsc::UnboundedSender<GraphCommand>,
+    cmd_rx: mpsc::UnboundedReceiver<GraphCommand>,
+    cancel_rx: watch::Receiver<bool>,
+    usage: Arc<UsageTracker>,
+    lead_inflight: Arc<AtomicUsize>,
+    strategist_inflight: Arc<AtomicUsize>,
+    worker_inflight: Arc<AtomicUsize>,
+    verifier_inflight: Arc<AtomicUsize>,
+    curator_busy_atomic: Arc<AtomicBool>,
+    shared_auto_repair_counts: Arc<Mutex<BTreeMap<String, u8>>>,
+    resume_pending: Arc<AtomicBool>,
+    lead_session: Option<LeadSession>,
+    lead_chat_tx: mpsc::Sender<String>,
+    lead_steer_tx: mpsc::Sender<String>,
+    lead_overflow_chats: VecDeque<String>,
+    inflight: TopologyInflight,
+    cursors: GraphCursors,
+    join_set: JoinSet<GraphTaskOutcome>,
+    worker_sticky: HashMap<String, StickyBranchState>,
+    worker_consecutive_errors: HashMap<String, u32>,
+    worker_backoff_until: BTreeMap<String, tokio::time::Instant>,
+    intent_failures: Arc<Mutex<HashMap<String, u32>>>,
+    guard_cache: GuardCache,
+    last_lead_turn_finished_at: Instant,
+    lead_checkpoint_timer: Option<tokio::time::Instant>,
+    last_strategist_run_at: Instant,
+    consecutive_strat_errors: u32,
+    strategist_cooldown_timer: Option<tokio::time::Instant>,
+    strategist_error_backoff_until: Option<tokio::time::Instant>,
+    pivot_pre_open_intents: Option<BTreeSet<String>>,
+    last_completion_gate_op_cursor: usize,
+    last_completion_gate_target_count: usize,
+    last_completion_gate_credential_epoch: u64,
+    last_estate_dispatched_rev: u64,
+    estate_checked_rev: u64,
+    estate_pending_from_rev: Option<u64>,
+    estate_debounce_deadline: Option<tokio::time::Instant>,
+    cached_recon_len: Option<(u64, usize)>,
+    cursors_dirty: bool,
+    curator_watermark_dirty: bool,
+    cursors_flush_deadline: Option<tokio::time::Instant>,
+    cursor_flush_seq: u64,
+    cursor_flush_gate: Arc<Mutex<u64>>,
+    #[cfg(test)]
+    watchdog_override: Option<(u64, u64)>,
+}
+
+pub struct LaunchedGraphMission {
+    pub cmd_tx: mpsc::UnboundedSender<GraphCommand>,
+    pub cancel_tx: watch::Sender<bool>,
+    pub usage: Arc<UsageTracker>,
+    pub lead_inflight: Arc<AtomicUsize>,
+    pub strategist_inflight: Arc<AtomicUsize>,
+    pub worker_inflight: Arc<AtomicUsize>,
+    pub verifier_inflight: Arc<AtomicUsize>,
+    pub curator_busy: Arc<AtomicBool>,
+    pub auto_repair_counts: Arc<Mutex<BTreeMap<String, u8>>>,
+    pub worker_ids: Arc<Vec<String>>,
+    pub resume_pending: Arc<AtomicBool>,
+    pub reactor_join: tokio::task::JoinHandle<()>,
+}
+
+impl GraphReactor {
+    pub async fn launch(
+        broker: RuntimeBroker,
+        mcp: crate::mcp::McpRegistry,
+        mut config: MissionConfig,
+    ) -> Result<LaunchedGraphMission> {
+        config.normalize_mission_mode();
+        if let Some(mode) = config.mission_mode
+            && let Ok(st) = broker.store().read_arc()
+            && st.policy.mission_mode != mode
+        {
+            let mut next_pol = st.policy.clone();
+            next_pol.mission_mode = mode;
+            let _ = broker.store().update_policy(
+                st.revision,
+                next_pol,
+                "Sync BoundaryPolicy.mission_mode with MissionConfig",
+            );
+        }
+        broker.set_disable_trace_rotation(config.disable_trace_rotation);
+        if config.enable_proxy {
+            let _ = broker.ensure_proxy().await?;
+        }
+        match config.mission_mode {
+            Some(holmes_kernel::MissionMode::Autonomous) | None => {
+                run_tier0_seed_with_options(
+                    &broker,
+                    config.enable_strategist && config.ablation.tactical_priority,
+                )?;
+                ensure_origin_baseline_intents(&broker);
+            }
+            Some(holmes_kernel::MissionMode::Directed) => {
+                ensure_directed_origin_baseline_intents(&broker);
+            }
+            Some(holmes_kernel::MissionMode::Solo) => {}
+        }
+        enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+
+        let frozen_evolution = Arc::new(
+            broker
+                .evolution_store()
+                .and_then(|es| es.load_snapshot().ok())
+                .unwrap_or_else(holmes_kernel::EvolutionSnapshot::default_seeded),
+        );
+        let executor = ToolExecutor::new(broker.clone(), mcp)
+            .with_extra_tools(config.extra_tools.clone())
+            .with_ablation(config.ablation)
+            .with_web_intel(config.web_intel.clone())
+            .with_reactor_managed_verifiers(true)
+            .with_evolution_snapshot(Some(Arc::clone(&frozen_evolution)));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let usage = Arc::new(UsageTracker::default());
+        let judge = (config.ablation.blind_truth_gate
+            && config.models.strong_provider.supports_blind_truth_judge())
+        .then(|| {
+            Arc::new(LlmSemanticTruthJudge::new(
+                broker.clone(),
+                Arc::clone(&config.models.strong_provider),
+                config.models.strong_model.clone(),
+                Some(Arc::clone(&usage)),
+            )) as Arc<dyn holmes_runtime::SemanticTruthJudge>
+        });
+        broker.set_semantic_judge(judge);
+
+        let run_tag = uuid::Uuid::new_v4().simple().to_string()[..6].to_string();
+        if broker
+            .store()
+            .read_arc()
+            .is_ok_and(|st| st.operational_state != CaseOperationalState::Stopped)
+        {
+            let _ = broker.store().record_mission_started(
+                holmes_kernel::ActorRole::Runtime,
+                "mission-engine",
+                format!("run-{run_tag}"),
+                frozen_evolution.manifest.tuning_digest.clone(),
+                serde_json::to_value(&frozen_evolution.tuning).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        let mission_case_id = broker
+            .store()
+            .read_arc()
+            .map(|s| s.case_id.clone())
+            .unwrap_or_else(|_| "holmes".into());
+        let worker_ids: Vec<String> = if config.enable_swarm {
+            let cnt = broker
+                .store()
+                .read_arc()
+                .map(|s| s.policy.max_concurrent_workers.clamp(1, 16))
+                .unwrap_or(2);
+            (1..=cnt).map(|i| format!("worker-{run_tag}-{i}")).collect()
+        } else {
+            Vec::new()
+        };
+        clear_stale_sticky_affinities(&broker, &worker_ids);
+
+        let lead_inflight = Arc::new(AtomicUsize::new(0));
+        let strategist_inflight = Arc::new(AtomicUsize::new(0));
+        let worker_inflight = Arc::new(AtomicUsize::new(0));
+        let verifier_inflight = Arc::new(AtomicUsize::new(0));
+        let curator_busy = Arc::new(AtomicBool::new(false));
+        let auto_repair_counts = Arc::new(Mutex::new(BTreeMap::new()));
+        let resume_pending = Arc::new(AtomicBool::new(false));
+
+        let reactor = Self::new(GraphReactorInit {
+            broker,
+            executor,
+            config,
+            mission_case_id: mission_case_id.clone(),
+            worker_ids: worker_ids.clone(),
+            cmd_tx: cmd_tx.clone(),
+            cmd_rx,
+            cancel_rx,
+            usage: Arc::clone(&usage),
+            lead_inflight: Arc::clone(&lead_inflight),
+            strategist_inflight: Arc::clone(&strategist_inflight),
+            worker_inflight: Arc::clone(&worker_inflight),
+            verifier_inflight: Arc::clone(&verifier_inflight),
+            curator_busy: Arc::clone(&curator_busy),
+            auto_repair_counts: Arc::clone(&auto_repair_counts),
+            resume_pending: Arc::clone(&resume_pending),
+            #[cfg(test)]
+            watchdog_override: crate::loop_engine::current_test_stream_watchdog_overrides_ms(),
+        });
+        let reactor_join = tokio::spawn(crate::provider::with_llm_session_id(
+            format!("{mission_case_id}:reactor"),
+            reactor.run(),
+        ));
+
+        Ok(LaunchedGraphMission {
+            cmd_tx,
+            cancel_tx,
+            usage,
+            lead_inflight,
+            strategist_inflight,
+            worker_inflight,
+            verifier_inflight,
+            curator_busy,
+            auto_repair_counts,
+            worker_ids: Arc::new(worker_ids),
+            resume_pending,
+            reactor_join,
+        })
+    }
+
+    pub async fn cleanup_stopped_mission(
+        broker: &RuntimeBroker,
+        mcp: &crate::mcp::McpRegistry,
+        worker_ids: &[String],
+    ) {
+        reopen_claimed_intents_for_workers(broker, worker_ids);
+        broker.approvals().cancel_all();
+        let _ = broker.approvals().expire_stale_pending(broker.store());
+        if let Ok(st) = broker.store().read_arc() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                for wid in worker_ids {
+                    broker.browser_manager().close_actor_slots(wid).await;
+                }
+                broker.browser_manager().close_actor_slots("lead").await;
+                mcp.close_case_chrome_hook_slots(&st.case_id, false).await;
+            })
+            .await;
+        }
+    }
+
+    pub fn new(init: GraphReactorInit) -> Self {
+        let rev_rx = init.broker.subscribe_revision();
+        let logs_dir = init.broker.store().logs_dir();
+        let init_state = init.broker.store().read_arc().unwrap_or_default();
+        let recon_len = Self::stat_recon_len(&init.broker);
+        let init_rev = init_state.revision;
+        let init_target_count = init_state.targets.len();
+        let init_cred_epoch = init_state.credential_epoch;
+        let cursors = load_or_init_graph_cursors(&logs_dir, &init_state, recon_len);
+        let init_completion_op_cursor = cursors.strategist_seen_op_msgs;
+        let init_estate_checked_rev = cursors.last_estate_projected_rev;
+        if let Ok(mut g) = init.auto_repair_counts.lock() {
+            *g = cursors.auto_repair_counts.clone();
+        }
+        let (lead_chat_tx, lead_chat_rx) = mpsc::channel(64);
+        let (lead_steer_tx, lead_steer_rx) = mpsc::channel(64);
+        let lead_session = LeadSession::new(
+            &init.broker,
+            &init.executor,
+            &init.config,
+            lead_chat_rx,
+            lead_steer_rx,
+        );
+
+        Self {
+            broker: init.broker,
+            executor: init.executor,
+            config: init.config,
+            mission_case_id: init.mission_case_id,
+            logs_dir,
+            worker_ids: init.worker_ids,
+            rev_rx,
+            cmd_tx: init.cmd_tx,
+            cmd_rx: init.cmd_rx,
+            cancel_rx: init.cancel_rx,
+            usage: init.usage,
+            lead_inflight: init.lead_inflight,
+            strategist_inflight: init.strategist_inflight,
+            worker_inflight: init.worker_inflight,
+            verifier_inflight: init.verifier_inflight,
+            curator_busy_atomic: init.curator_busy,
+            shared_auto_repair_counts: init.auto_repair_counts,
+            resume_pending: init.resume_pending,
+            lead_session: Some(lead_session),
+            lead_chat_tx,
+            lead_steer_tx,
+            lead_overflow_chats: VecDeque::new(),
+            inflight: TopologyInflight::default(),
+            cursors,
+            join_set: JoinSet::new(),
+            worker_sticky: HashMap::new(),
+            worker_consecutive_errors: HashMap::new(),
+            worker_backoff_until: BTreeMap::new(),
+            intent_failures: Arc::new(Mutex::new(HashMap::new())),
+            guard_cache: GuardCache::default(),
+            last_lead_turn_finished_at: Instant::now(),
+            lead_checkpoint_timer: None,
+            last_strategist_run_at: Instant::now() - Duration::from_secs(60),
+            consecutive_strat_errors: 0,
+            strategist_cooldown_timer: None,
+            strategist_error_backoff_until: None,
+            pivot_pre_open_intents: None,
+            last_completion_gate_op_cursor: init_completion_op_cursor,
+            last_completion_gate_target_count: init_target_count,
+            last_completion_gate_credential_epoch: init_cred_epoch,
+            last_estate_dispatched_rev: 0,
+            estate_checked_rev: init_estate_checked_rev,
+            estate_pending_from_rev: None,
+            estate_debounce_deadline: None,
+            cached_recon_len: Some((init_rev, recon_len)),
+            cursors_dirty: false,
+            curator_watermark_dirty: false,
+            cursors_flush_deadline: None,
+            cursor_flush_seq: 0,
+            cursor_flush_gate: Arc::new(Mutex::new(0)),
+            #[cfg(test)]
+            watchdog_override: init.watchdog_override,
+        }
+    }
+
+    fn stat_recon_len(broker: &RuntimeBroker) -> usize {
+        std::fs::metadata(broker.store().workspace_dir().join("RECON_STATE.md"))
+            .map(|m| m.len() as usize)
+            .unwrap_or(0)
+    }
+
+    fn current_recon_len(&mut self, current_rev: u64) -> usize {
+        if let Some((cached_rev, cached_len)) = self.cached_recon_len
+            && cached_rev == current_rev
+        {
+            return cached_len;
+        }
+        let len = Self::stat_recon_len(&self.broker);
+        self.cached_recon_len = Some((current_rev, len));
+        len
+    }
+
+    fn mark_cursors_dirty(&mut self) {
+        self.cursors_dirty = true;
+        self.cursors_flush_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(500));
+    }
+
+    fn flush_cursors_async(&mut self) {
+        self.cursors_dirty = false;
+        let sync_watermark = std::mem::replace(&mut self.curator_watermark_dirty, false);
+        self.cursors_flush_deadline = None;
+        self.cursor_flush_seq = self.cursor_flush_seq.saturating_add(1);
+        let seq = self.cursor_flush_seq;
+        let logs_dir = self.logs_dir.clone();
+        let cursors = self.cursors.clone();
+        let gate = Arc::clone(&self.cursor_flush_gate);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+            if seq <= *guard {
+                return;
+            }
+            *guard = seq;
+            if sync_watermark {
+                save_curator_progress(&logs_dir, &cursors);
+            } else {
+                save_graph_cursors(&logs_dir, &cursors);
+            }
+        });
+    }
+
+    fn spawn_node<F>(&mut self, session_suffix: &str, fut: F)
+    where
+        F: Future<Output = GraphTaskOutcome> + Send + 'static,
+    {
+        let session_id = format!("{}:{session_suffix}", self.mission_case_id);
+        #[cfg(test)]
+        {
+            let wd = self.watchdog_override;
+            self.join_set.spawn(crate::provider::with_llm_session_id(
+                session_id,
+                async move {
+                    if let Some((idle_ms, max_wall_ms)) = wd {
+                        return crate::loop_engine::with_test_stream_watchdog_overrides_ms(
+                            idle_ms,
+                            max_wall_ms,
+                            fut,
+                        )
+                        .await;
+                    }
+                    fut.await
+                },
+            ));
+        }
+        #[cfg(not(test))]
+        {
+            self.join_set
+                .spawn(crate::provider::with_llm_session_id(session_id, fut));
+        }
+    }
+
+    fn emit_dispatch_trace(&self, edge: &str, node: &str, trigger_rev: u64) {
+        append_case_trace(
+            &self.broker,
+            &json!({
+                "ts_ms": now_ms(),
+                "kind": "graph_dispatch",
+                "edge": edge,
+                "node": node,
+                "trigger_rev": trigger_rev,
+            }),
+        );
+    }
+
+    pub async fn run(mut self) {
+        self.evaluate_and_dispatch();
+        loop {
+            if *self.cancel_rx.borrow() {
+                break;
+            }
+            let next_timer = self.compute_next_timer();
+            tokio::select! {
+                changed = self.cancel_rx.changed() => {
+                    if changed.is_err() || *self.cancel_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_cmd = self.cmd_rx.recv() => {
+                    match maybe_cmd {
+                        Some(GraphCommand::Stop) | None => break,
+                        Some(cmd) => {
+                            self.handle_command(cmd);
+                            self.evaluate_and_dispatch();
+                        }
+                    }
+                }
+                rev_res = self.rev_rx.changed() => {
+                    if rev_res.is_err() {
+                        break;
+                    }
+                    let _ = *self.rev_rx.borrow_and_update();
+                    self.evaluate_and_dispatch();
+                }
+                Some(joined) = self.join_set.join_next() => {
+                    if let Ok(outcome) = joined {
+                        self.handle_task_completed(outcome).await;
+                    }
+                    self.evaluate_and_dispatch();
+                }
+                _ = async {
+                    match next_timer {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    self.evaluate_and_dispatch();
+                }
+            }
+        }
+        self.shutdown().await;
+    }
+
+    async fn shutdown(&mut self) {
+        let had_curator_inflight = self.inflight.curator_busy;
+        if self.inflight.estate_busy && self.inflight.all_idle() {
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                while let Some(joined) = self.join_set.join_next().await {
+                    if let Ok(NodeCompletion::EstateProjected {
+                        projected_rev: Some(rev),
+                    }) = joined
+                    {
+                        self.inflight.estate_busy = false;
+                        self.cursors.last_estate_projected_rev =
+                            self.cursors.last_estate_projected_rev.max(rev);
+                    }
+                }
+            })
+            .await;
+        }
+        self.join_set.abort_all();
+        while let Some(joined) = self.join_set.join_next().await {
+            if let Ok(NodeCompletion::EstateProjected {
+                projected_rev: Some(rev),
+            }) = joined
+            {
+                self.cursors.last_estate_projected_rev =
+                    self.cursors.last_estate_projected_rev.max(rev);
+            }
+        }
+        self.inflight.estate_busy = false;
+        self.estate_debounce_deadline = None;
+        if let Some(estate) = self.broker.estate_graph()
+            && let Ok(st) = self.broker.store().read_arc()
+            && let Some((prog_id, target_rev)) =
+                evaluate_e7_estate_delta_project(&st, &self.cursors, true, false)
+        {
+            let prev_rev = self
+                .estate_pending_from_rev
+                .take()
+                .unwrap_or(self.cursors.last_estate_projected_rev);
+            let entries = self
+                .broker
+                .store()
+                .read_events_since(prev_rev)
+                .unwrap_or_default();
+            if prev_rev == 0 || has_semantic_estate_delta(&entries) {
+                if target_rev > self.last_estate_dispatched_rev {
+                    self.last_estate_dispatched_rev = target_rev;
+                    self.emit_dispatch_trace("E7", "estate_projector", target_rev);
+                }
+                let store = self.broker.store().clone();
+                if let Ok(Some(rev)) = tokio::task::spawn_blocking(move || -> Option<u64> {
+                    let latest = store.read_arc().ok()?;
+                    let latest_entries = store.read_events_since(prev_rev).unwrap_or_default();
+                    let res = if prev_rev == 0 || latest_entries.is_empty() {
+                        estate.sync_case_state(&prog_id, &latest)
+                    } else {
+                        estate.apply_case_delta(&prog_id, &latest, &latest_entries)
+                    };
+                    res.ok().map(|_| latest.revision)
+                })
+                .await
+                {
+                    self.cursors.last_estate_projected_rev =
+                        self.cursors.last_estate_projected_rev.max(rev);
+                }
+            } else {
+                self.cursors.last_estate_projected_rev =
+                    self.cursors.last_estate_projected_rev.max(target_rev);
+            }
+        }
+        let mut had_queued_claimed_curator = false;
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                GraphCommand::DispatchCurator {
+                    already_claimed: true,
+                    ..
+                }
+            ) {
+                had_queued_claimed_curator = true;
+            }
+        }
+        self.lead_inflight.store(0, Ordering::SeqCst);
+        self.strategist_inflight.store(0, Ordering::SeqCst);
+        self.worker_inflight.store(0, Ordering::SeqCst);
+        self.verifier_inflight.store(0, Ordering::SeqCst);
+        self.curator_busy_atomic.store(false, Ordering::SeqCst);
+        if had_curator_inflight || had_queued_claimed_curator {
+            abort_claimed_curator_job(&self.mission_case_id, "任务停止，已取消编审");
+        }
+        self.cursors_dirty = false;
+        let sync_watermark = std::mem::replace(&mut self.curator_watermark_dirty, false);
+        self.cursors_flush_deadline = None;
+        self.cursor_flush_seq = self.cursor_flush_seq.saturating_add(1);
+        let seq = self.cursor_flush_seq;
+        let mut guard = self
+            .cursor_flush_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = seq;
+        if sync_watermark {
+            save_curator_progress(&self.logs_dir, &self.cursors);
+        } else {
+            save_graph_cursors(&self.logs_dir, &self.cursors);
+        }
+    }
+
+    fn handle_command(&mut self, cmd: GraphCommand) {
+        let cur_rev = self.broker.store().current_revision();
+        match cmd {
+            GraphCommand::SendChat(content) | GraphCommand::DispatchUnrecorded(content) => {
+                if let Ok(st) = self.broker.store().read_arc() {
+                    self.last_completion_gate_op_cursor = self
+                        .last_completion_gate_op_cursor
+                        .max(operator_chat_cursor(&st));
+                }
+                self.reset_completion_gate_cycle();
+                if content == RESUME_SIGNAL_TOKEN {
+                    self.resume_pending.store(false, Ordering::SeqCst);
+                }
+                if self.lead_session.is_some() {
+                    self.dispatch_lead(content, false, "cmd:chat", cur_rev);
+                } else if let Err(mpsc::error::TrySendError::Full(c)) =
+                    self.lead_chat_tx.try_send(content)
+                {
+                    self.lead_overflow_chats.push_back(c);
+                }
+            }
+            GraphCommand::NotifyResumed => {
+                if let Ok(st) = self.broker.store().read_arc() {
+                    self.last_completion_gate_op_cursor = self
+                        .last_completion_gate_op_cursor
+                        .max(operator_chat_cursor(&st));
+                }
+                self.reset_completion_gate_cycle();
+                self.resume_pending.store(false, Ordering::SeqCst);
+                if self.lead_session.is_some() {
+                    self.dispatch_lead(
+                        RESUME_SIGNAL_TOKEN.to_string(),
+                        false,
+                        "cmd:resume",
+                        cur_rev,
+                    );
+                } else {
+                    let _ = self.lead_chat_tx.try_send(RESUME_SIGNAL_TOKEN.to_string());
+                }
+            }
+            GraphCommand::Steer(steer) => {
+                if let Ok(st) = self.broker.store().read_arc() {
+                    self.last_completion_gate_op_cursor = self
+                        .last_completion_gate_op_cursor
+                        .max(operator_chat_cursor(&st));
+                }
+                self.reset_completion_gate_cycle();
+                if self.lead_session.is_some() {
+                    self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                    self.dispatch_lead(
+                        format!("[OPERATOR STEERING] {steer}"),
+                        false,
+                        "cmd:steer",
+                        cur_rev,
+                    );
+                } else {
+                    let _ = self.lead_steer_tx.try_send(steer);
+                }
+            }
+            GraphCommand::VerifyFinding(key) => {
+                if !self.inflight.active_verifiers.contains(&key) {
+                    self.spawn_verifier_for_key(key, None, "cmd:verify_finding", cur_rev);
+                }
+            }
+            GraphCommand::DispatchCurator {
+                focus,
+                already_claimed,
+            } => {
+                if !self.inflight.curator_busy {
+                    let cid = self
+                        .broker
+                        .store()
+                        .read_arc()
+                        .ok()
+                        .map(|s| s.case_id.clone())
+                        .filter(|s| !s.is_empty());
+                    self.spawn_curator_node(
+                        focus,
+                        already_claimed,
+                        cid,
+                        false,
+                        None,
+                        CuratorMode::Manual,
+                        "cmd:dispatch_curator",
+                        cur_rev,
+                    );
+                } else if already_claimed {
+                    abort_claimed_curator_job(
+                        &self.mission_case_id,
+                        "上一轮 Curator 正在收尾，请稍后重试",
+                    );
+                }
+            }
+            GraphCommand::Stop => {}
+        }
+    }
+
+    fn reset_metacognitive_pivot_cycle(&mut self) {
+        if self.cursors.metacognitive_pivot_used_in_cycle
+            || self.cursors.pivot_triggered_by_stall_streak
+            || !self.cursors.pivot_spawned_intent_ids.is_empty()
+        {
+            self.cursors.metacognitive_pivot_used_in_cycle = false;
+            self.cursors.pivot_triggered_by_stall_streak = false;
+            self.cursors.pivot_spawned_intent_ids.clear();
+            self.flush_cursors_async();
+        }
+    }
+
+    fn reset_completion_gate_cycle(&mut self) {
+        if self.cursors.completion_sweep_runs != 0
+            || self.cursors.last_completion_sweep_epoch.is_some()
+            || self.cursors.completion_announced_in_cycle
+            || self.cursors.e8_critic_rounds_in_cycle != 0
+        {
+            self.cursors.completion_sweep_runs = 0;
+            self.cursors.last_completion_sweep_epoch = None;
+            self.cursors.completion_announced_in_cycle = false;
+            self.cursors.e8_critic_rounds_in_cycle = 0;
+            self.mark_cursors_dirty();
+        }
+    }
+
+    fn compute_next_timer(&self) -> Option<tokio::time::Instant> {
+        let mut earliest: Option<tokio::time::Instant> = None;
+        let mut consider = |cand: tokio::time::Instant| {
+            earliest = Some(earliest.map_or(cand, |cur| cur.min(cand)));
+        };
+
+        if let Some(t) = self.cursors_flush_deadline {
+            consider(t);
+        }
+        if let Some(t) = self.lead_checkpoint_timer {
+            consider(t);
+        }
+        if let Some(t) = self.strategist_cooldown_timer {
+            consider(t);
+        }
+        if let Some(t) = self.strategist_error_backoff_until {
+            consider(t);
+        }
+        if let Some(t) = self.estate_debounce_deadline
+            && !self.inflight.estate_busy
+        {
+            consider(t);
+        }
+        if let Some(due_ms) = self.cursors.pending_recon_fanout_due_ms
+            && !self.inflight.lead_busy
+            && !self.inflight.strategist_busy
+        {
+            let wait_ms = due_ms.saturating_sub(now_ms());
+            consider(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
+        }
+        for &until in self.worker_backoff_until.values() {
+            consider(until);
+        }
+
+        if let Ok(state) = self.broker.store().read_arc()
+            && state.operational_state == CaseOperationalState::Active
+        {
+            let now = now_ms();
+            let now_inst = tokio::time::Instant::now();
+            if self.config.enable_swarm {
+                for i in state.intents.values() {
+                    if i.status == IntentStatus::Claimed
+                        && let Some(exp) = i.lease_expires_at_ms
+                        && i.claimed_by
+                            .as_deref()
+                            .is_none_or(|owner| !self.inflight.busy_workers.contains(owner))
+                    {
+                        let wait_ms = exp.saturating_sub(now).max(10);
+                        consider(now_inst + Duration::from_millis(wait_ms));
+                    }
+                }
+            }
+            if self.config.workstream_stall_notify_ms > 0
+                && state
+                    .intents
+                    .values()
+                    .any(|i| matches!(i.status, IntentStatus::Open | IntentStatus::Parked))
+            {
+                let check_ms = self.config.workstream_stall_notify_ms.clamp(100, 30_000);
+                consider(now_inst + Duration::from_millis(check_ms));
+            }
+        }
+        earliest
+    }
+}

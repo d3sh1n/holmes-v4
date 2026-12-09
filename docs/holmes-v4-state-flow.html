@@ -1,0 +1,1362 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Holmes v4 端到端状态流转</title>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace; background: #020617; min-height: 100vh; padding: 2rem; color: white; }
+  .container { max-width: 1760px; margin: 0 auto; }
+  .header { margin-bottom: 1.5rem; }
+  .header-row { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.5rem; }
+  .pulse-dot { width: 12px; height: 12px; background: #22d3ee; border-radius: 50%; animation: pulse 2s infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+  h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.025em; }
+  .subtitle { color: #94a3b8; font-size: 0.875rem; margin-left: 1.75rem; }
+  .diagram-container { background: rgba(15, 23, 42, 0.5); border-radius: 1rem; border: 1px solid #1e293b; padding: 1.5rem; overflow: auto; }
+  svg { display: block; width: 100%; min-width: 1400px; max-width: 1900px; height: auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; margin-top: 2rem; }
+  .card { background: rgba(15, 23, 42, 0.5); border-radius: 0.75rem; border: 1px solid #1e293b; padding: 1.25rem; }
+  .card-header { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
+  .card-dot { width: 8px; height: 8px; border-radius: 50%; }
+  .card-dot.cyan { background: #22d3ee; } .card-dot.emerald { background: #34d399; } .card-dot.violet { background: #a78bfa; }
+  .card-dot.amber { background: #fbbf24; } .card-dot.rose { background: #fb7185; }
+  .card h3 { font-size: 0.875rem; font-weight: 600; }
+  .card ul { list-style: none; color: #94a3b8; font-size: 0.75rem; }
+  .card li { margin-bottom: 0.375rem; line-height: 1.5; padding-left: 1.4em; text-indent: -1.4em; }
+  .card li .no { display: inline-block; width: 1.4em; text-indent: 0; color: #fb7185; font-weight: 600; }
+  .card code { color: #e2e8f0; background: rgba(148,163,184,0.14); padding: 0 4px; border-radius: 4px; font-size: 0.92em; }
+  .card .tag { color: #34d399; }
+  .card.wide { grid-column: 1 / -1; }
+  .card.wide ul { columns: 2; column-gap: 2.5rem; }
+  .card.wide li { break-inside: avoid; }
+  @media (max-width: 1000px) { .card.wide ul { columns: 1; } }
+  .footer { text-align: center; margin-top: 1.5rem; color: #475569; font-size: 0.75rem; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div class="header-row"><div class="pulse-dot"></div><h1>Holmes v4 端到端状态流转</h1></div>
+    <p class="subtitle">按 git 773e8fc 的代码逐条清点：账本事件、状态枚举、进程内控制流，以及它们之间的每一条转移。图上每条边都对应一个账本事件或一段确定性代码。图下方三张卡片：读法、覆盖核对结果、清点时发现的可疑转移。</p>
+  </div>
+  <div class="diagram-container">
+<svg viewBox="0 0 1400 7732" width="1400" height="7732" xmlns="http://www.w3.org/2000/svg" font-family="'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace"><defs><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern></defs><rect width="100%" height="100%" fill="url(#grid)"/><rect x="20" y="20" width="1360" height="338" rx="12" fill="rgba(148,163,184,0.025)" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="66" x2="1379" y2="66" stroke="#22d3ee" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="48" fill="#22d3ee" font-size="14" font-weight="700">⓪</text>
+<text x="58" y="48" fill="#ffffff" font-size="14" font-weight="600">总览：一次任务从头到尾</text>
+<text x="226" y="48" fill="#94a3b8" font-size="10.5">编号 = 下面各分区的编号</text>
+<rect x="20" y="378" width="1360" height="500" rx="12" fill="rgba(148,163,184,0.025)" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="424" x2="1379" y2="424" stroke="#22d3ee" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="406" fill="#22d3ee" font-size="14" font-weight="700">①</text>
+<text x="58" y="406" fill="#ffffff" font-size="14" font-weight="600">案例生命周期 CaseOperationalState</text>
+<text x="332.4" y="406" fill="#94a3b8" font-size="10.5">事件：CaseOpened / CasePaused / CaseResumed / CaseStopped / CaseReopened</text>
+<rect x="680" y="466" width="660" height="284" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="6,4"/>
+<text x="690" y="479" fill="#a78bfa" font-size="10.5">派生执行阶段 CaseExecutionPhase（只读：每次投影时自上而下取第一条命中）</text>
+<rect x="20" y="898" width="1360" height="512" rx="12" fill="rgba(148,163,184,0.025)" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="944" x2="1379" y2="944" stroke="#22d3ee" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="926" fill="#22d3ee" font-size="14" font-weight="700">②</text>
+<text x="58" y="926" fill="#ffffff" font-size="14" font-weight="600">任务运行 MissionHandle（进程内存，没有状态枚举）</text>
+<text x="427.6" y="926" fill="#94a3b8" font-size="10.5">账本里只留一条 MissionStarted</text>
+<rect x="40" y="982" width="620" height="286" rx="8" fill="transparent" stroke="#22d3ee" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="50" y="995" fill="#22d3ee" font-size="10.5">任务句柄：一个案例同一时刻只有一个</text>
+<rect x="690" y="982" width="650" height="418" rx="8" fill="transparent" stroke="#22d3ee" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="700" y="995" fill="#22d3ee" font-size="10.5">反应器触发边（每个节点：空闲 → 忙 → 空闲）</text>
+<rect x="20" y="1430" width="1360" height="448" rx="12" fill="rgba(148,163,184,0.025)" stroke="#a78bfa" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="1476" x2="1379" y2="1476" stroke="#a78bfa" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="1458" fill="#a78bfa" font-size="14" font-weight="700">③</text>
+<text x="58" y="1458" fill="#ffffff" font-size="14" font-weight="600">范围、资产、禁令、情报污染</text>
+<text x="254" y="1458" fill="#94a3b8" font-size="10.5">事件：AssetDiscovered / AssetDecisionRecorded / TargetsUpdated / PolicyUpdated / IntelTaintPropagated</text>
+<rect x="40" y="1514" width="540" height="350" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="50" y="1527" fill="#a78bfa" font-size="10.5">资产 DiscoveredAsset（Pending / Promoted / Rejected）</text>
+<rect x="600" y="1514" width="290" height="338" rx="8" fill="transparent" stroke="#fb7185" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="610" y="1527" fill="#fb7185" font-size="10.5">禁令 DenyRule</text>
+<rect x="910" y="1514" width="430" height="338" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="920" y="1527" fill="#a78bfa" font-size="10.5">情报污染（#90 / #94）</text>
+<rect x="20" y="1898" width="1360" height="474" rx="12" fill="rgba(148,163,184,0.025)" stroke="#a78bfa" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="1944" x2="1379" y2="1944" stroke="#a78bfa" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="1926" fill="#a78bfa" font-size="14" font-weight="700">④</text>
+<text x="58" y="1926" fill="#ffffff" font-size="14" font-weight="600">认知对象：缺口 / 原语 / 版本链 / 假设 / 目标</text>
+<text x="396.8" y="1926" fill="#94a3b8" font-size="10.5">事件：GapUpserted · PrimitiveRecorded · PrimitiveInvalidated · HypothesisUpserted · GoalUpserted · *Upserted（版本链）· DomainFixturesUpdated</text>
+<rect x="40" y="1982" width="420" height="204" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="50" y="1995" fill="#a78bfa" font-size="10.5">缺口 Gap：缺的那项能力</text>
+<rect x="480" y="1982" width="470" height="204" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="490" y="1995" fill="#a78bfa" font-size="10.5">原语 Primitive</text>
+<rect x="970" y="1982" width="370" height="204" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="980" y="1995" fill="#a78bfa" font-size="10.5">版本链 ProductModel / Invariant / Assumption</text>
+<rect x="40" y="2202" width="420" height="134" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="50" y="2215" fill="#a78bfa" font-size="10.5">假设 Hypothesis（6 态）</text>
+<rect x="480" y="2202" width="340" height="134" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="490" y="2215" fill="#a78bfa" font-size="10.5">目标 Goal（4 态）</text>
+<rect x="840" y="2202" width="500" height="150" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="850" y="2215" fill="#a78bfa" font-size="10.5">其余登记类对象</text>
+<rect x="20" y="2392" width="1360" height="740" rx="12" fill="rgba(148,163,184,0.025)" stroke="#34d399" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="2438" x2="1379" y2="2438" stroke="#34d399" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="2420" fill="#34d399" font-size="14" font-weight="700">⑤</text>
+<text x="58" y="2420" fill="#ffffff" font-size="14" font-weight="600">意图 Intent（7 态）</text>
+<text x="217.6" y="2420" fill="#94a3b8" font-size="10.5">事件：IntentUpserted / IntentClaimed（租约续约不写账本）</text>
+<rect x="20" y="3152" width="1360" height="590" rx="12" fill="rgba(148,163,184,0.025)" stroke="#34d399" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="3198" x2="1379" y2="3198" stroke="#34d399" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="3180" fill="#34d399" font-size="14" font-weight="700">⑥</text>
+<text x="58" y="3180" fill="#ffffff" font-size="14" font-weight="600">一次 Worker 尝试，以及回合循环 TurnRunner 的内部状态</text>
+<text x="464" y="3180" fill="#94a3b8" font-size="10.5">意图状态的落点都在 ⑤；这一格画的是进程内的顺序</text>
+<rect x="40" y="3430" width="1320" height="208" rx="8" fill="transparent" stroke="#34d399" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="50" y="3443" fill="#34d399" font-size="10.5">TurnRunner 内部：两段式（LoopPhase）</text>
+<rect x="20" y="3762" width="1360" height="600" rx="12" fill="rgba(148,163,184,0.025)" stroke="#fb7185" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="3808" x2="1379" y2="3808" stroke="#fb7185" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="3790" fill="#fb7185" font-size="14" font-weight="700">⑦</text>
+<text x="58" y="3790" fill="#ffffff" font-size="14" font-weight="600">Risk Gate #1、审批、执行记录</text>
+<text x="284.8" y="3790" fill="#94a3b8" font-size="10.5">事件：ApprovalRequested / ApprovalResolved / ExecutionRecorded / PolicyUpdated</text>
+<rect x="20" y="4382" width="1360" height="776" rx="12" fill="rgba(148,163,184,0.025)" stroke="#fb923c" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="4428" x2="1379" y2="4428" stroke="#fb923c" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="4410" fill="#fb923c" font-size="14" font-weight="700">⑧</text>
+<text x="58" y="4410" fill="#ffffff" font-size="14" font-weight="600">证据层：端点信号 → 覆盖账本 → 5-D 渗透深度</text>
+<text x="391.2" y="4410" fill="#94a3b8" font-size="10.5">事件：ExecutionRecorded（带 endpoint）/ EndpointsObserved / TrafficImported / RiskCoverageRecorded</text>
+<rect x="40" y="4466" width="640" height="296" rx="8" fill="transparent" stroke="#fb923c" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="50" y="4479" fill="#fb923c" font-size="10.5">一次请求 → EndpointSignal（12 值）</text>
+<rect x="700" y="4466" width="640" height="296" rx="8" fill="transparent" stroke="#fb923c" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="710" y="4479" fill="#fb923c" font-size="10.5">三本账（都在内核折叠时更新，0 token）</text>
+<rect x="40" y="4778" width="1320" height="254" rx="8" fill="transparent" stroke="#fb923c" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="50" y="4791" fill="#fb923c" font-size="10.5">5-D 渗透深度 PenetrationDepth：一次观测直接给出它的深度，不要求逐级经过</text>
+<rect x="20" y="5178" width="1360" height="640" rx="12" fill="rgba(148,163,184,0.025)" stroke="#34d399" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="5224" x2="1379" y2="5224" stroke="#34d399" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="5206" fill="#34d399" font-size="14" font-weight="700">⑨</text>
+<text x="58" y="5206" fill="#ffffff" font-size="14" font-weight="600">结算裁定 SettlementVerdict（Truth Gate #3A）</text>
+<text x="424.8" y="5206" fill="#94a3b8" font-size="10.5">complete_intent 的 5 种裁定 → 意图落点（⑤）</text>
+<rect x="20" y="5838" width="1360" height="540" rx="12" fill="rgba(148,163,184,0.025)" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="5884" x2="1379" y2="5884" stroke="#fbbf24" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="5866" fill="#fbbf24" font-size="14" font-weight="700">⑩</text>
+<text x="58" y="5866" fill="#ffffff" font-size="14" font-weight="600">发现 Finding（4 态）与实例子状态机</text>
+<text x="324" y="5866" fill="#94a3b8" font-size="10.5">事件：FindingProposed · FindingVerified · FindingCurated · FindingSigned · FindingInstance* · FindingSeverityEscalated</text>
+<rect x="140" y="6084" width="510" height="192" rx="8" fill="transparent" stroke="#fbbf24" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="150" y="6097" fill="#fbbf24" font-size="10.5">实例 FindingInstance</text>
+<rect x="20" y="6398" width="1360" height="476" rx="12" fill="rgba(148,163,184,0.025)" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="6444" x2="1379" y2="6444" stroke="#fbbf24" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="6426" fill="#fbbf24" font-size="14" font-weight="700">⑪</text>
+<text x="58" y="6426" fill="#ffffff" font-size="14" font-weight="600">验证管线、自动策展、签署</text>
+<text x="240" y="6426" fill="#94a3b8" font-size="10.5">事件：FindingVerified / FindingCurated / FindingSigned（落点见 ⑩）</text>
+<rect x="20" y="6894" width="1360" height="520" rx="12" fill="rgba(148,163,184,0.025)" stroke="#a78bfa" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="6940" x2="1379" y2="6940" stroke="#a78bfa" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="6922" fill="#a78bfa" font-size="14" font-weight="700">⑫</text>
+<text x="58" y="6922" fill="#ffffff" font-size="14" font-weight="600">护栏：StallGuard、延期方向、调度护栏</text>
+<text x="338" y="6922" fill="#94a3b8" font-size="10.5">事件：IntentUpserted（parked_by_guard）/ DirectionDeferred</text>
+<rect x="1090" y="7006" width="250" height="136" rx="8" fill="transparent" stroke="#a78bfa" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="1100" y="7019" fill="#a78bfa" font-size="10.5">尝试内熔断（不写状态）</text>
+<rect x="20" y="7434" width="1360" height="278" rx="12" fill="rgba(148,163,184,0.025)" stroke="#a78bfa" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="8,4"/>
+<line x1="21" y1="7480" x2="1379" y2="7480" stroke="#a78bfa" stroke-opacity="0.25" stroke-width="1"/>
+<text x="36" y="7462" fill="#a78bfa" font-size="14" font-weight="700">⑬</text>
+<text x="58" y="7462" fill="#ffffff" font-size="14" font-weight="600">跨案例记忆与登记类对象</text>
+<text x="226" y="7462" fill="#94a3b8" font-size="10.5">都只追加，没有状态流转</text><path d="M 228 155 L 254 155" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e1-ah)"/>
+<marker id="e1-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 426 155 L 452 155" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e2-ah)"/>
+<marker id="e2-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 624 155 L 650 155" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e3-ah)"/>
+<marker id="e3-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 822 155 L 848 155" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e4-ah)"/>
+<marker id="e4-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 1020 155 L 1046 155" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e5-ah)"/>
+<marker id="e5-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 1132 186 L 1132 250" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e6-ah)"/>
+<marker id="e6-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 1046 281 L 1020 281" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e7-ah)"/>
+<marker id="e7-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 848 281 L 822 281" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e8-ah)"/>
+<marker id="e8-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 650 281 L 624 281" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e9-ah)"/>
+<marker id="e9-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 452 281 L 426 281" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e10-ah)"/>
+<marker id="e10-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 254 281 L 228 281" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e11-ah)"/>
+<marker id="e11-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 736 250 L 736 214 Q 736 204 745.96 203.09 L 934 186" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e12-ah)"/>
+<marker id="e12-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 873.8 250 L 873.8 236 Q 873.8 226 863.8 226 L 806.2 226 Q 796.2 226 796.2 216 L 796.2 186" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e13-ah)"/>
+<marker id="e13-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 1258 155.02 L 1218 155" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e14-ah)"/>
+<marker id="e14-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 1258 280.98 L 1218 281" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e15-ah)"/>
+<marker id="e15-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 1314 124 L 1314 98 Q 1314 88 1304 88 L 152 88 Q 142 88 142 98 L 142 124" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e16-ah)"/>
+<marker id="e16-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 84 508 L 176 508" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e17-ah)"/>
+<marker id="e17-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 346 508 L 430 508" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e18-ah)"/>
+<marker id="e18-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 549 474 L 549 462 Q 549 452 539 452 L 305 452 Q 295 452 295 462 L 295 474" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e19-ah)"/>
+<marker id="e19-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 515 542 L 515 594" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e20-ah)"/>
+<marker id="e20-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 303.5 542 L 303.94 618 Q 304 628 314 628 L 430 628" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e21-ah)"/>
+<marker id="e21-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 515 662 L 515 688 Q 515 698 505 698 L 220 698 Q 210 698 210 688 L 210 542" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e22-ah)"/>
+<marker id="e22-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 600 628 L 676 628" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e23-ah)"/>
+<marker id="e23-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 300 1044 L 420 1044" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e24-ah)"/>
+<marker id="e24-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 505 1072 L 505 1136" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e25-ah)"/>
+<marker id="e25-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 420 1164 L 300 1164" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e26-ah)"/>
+<marker id="e26-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 215 1136 L 215 1072" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e27-ah)"/>
+<marker id="e27-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 471 1192 L 471 1224 Q 471 1234 461 1234 L 80 1234 Q 70 1234 70 1224 L 70 1054 Q 70 1044 80 1044 L 130 1044" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e28-ah)"/>
+<marker id="e28-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 84 1666 L 112 1666" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e29-ah)"/>
+<marker id="e29-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 202 1647 L 202 1580 Q 202 1570 212 1570 L 330 1570" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e30-ah)"/>
+<marker id="e30-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 232 1666 L 330 1666" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e31-ah)"/>
+<marker id="e31-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 202 1685 L 202 1752 Q 202 1762 212 1762 L 330 1762" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e32-ah)"/>
+<marker id="e32-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 370.5 1638 L 370.5 1598" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e33-ah)"/>
+<marker id="e33-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 370.5 1694 L 370.5 1734" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e34-ah)"/>
+<marker id="e34-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 492 1570 L 506 1570 Q 516 1570 516 1580 L 516 1752 Q 516 1762 506 1762 L 492 1762" fill="none" stroke="#fbbf24" stroke-width="1.5"/>
+<path d="M 726 1612 L 766 1612" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e36-ah)"/>
+<marker id="e36-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 635.52 1586 L 635.52 1572 Q 635.52 1560 647.52 1560 L 658.88 1560 Q 670.88 1560 670.88 1572 L 670.88 1586" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e37-ah)"/>
+<marker id="e37-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 999 1600 L 999 1574 Q 999 1564 1009 1564 L 1213 1564 Q 1223 1564 1223 1574 L 1223 1600" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e38-ah)"/>
+<marker id="e38-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 144 2075 L 204 2075" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e39-ah)"/>
+<marker id="e39-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 288 2075 L 348 2075" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e40-ah)"/>
+<marker id="e40-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 246 2100 L 246 2114 Q 246 2124 236 2124 L 112 2124 Q 102 2124 102 2114 L 102 2100" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e41-ah)"/>
+<marker id="e41-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 604 2075 L 676 2075" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e42-ah)"/>
+<marker id="e42-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 792 2075 L 850 2075" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e43-ah)"/>
+<marker id="e43-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 572.8 2050 L 572.92 2036 Q 573 2026 583 2026 L 884 2026 Q 894 2026 894 2036 L 894 2050" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e44-ah)"/>
+<marker id="e44-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 1054 2075 L 1082 2075" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e45-ah)"/>
+<marker id="e45-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 1144 2075 L 1172 2075" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e46-ah)"/>
+<marker id="e46-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 1234 2075 L 1262 2075" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e47-ah)"/>
+<marker id="e47-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 30.52 2262 L 30.52 2253 Q 30.52 2244 39.52 2244 L 148 2244 Q 157 2244 157 2253 L 157 2262" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e48-ah)"/>
+<marker id="e48-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 477.72 2262 L 477.72 2253 Q 477.72 2244 486.72 2244 L 568 2244 Q 577 2244 577 2253 L 577 2262" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e49-ah)"/>
+<marker id="e49-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 84 2544 L 150 2544" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e50-ah)"/>
+<marker id="e50-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 330 2544 L 440 2544" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e51-ah)"/>
+<marker id="e51-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 630 2544 L 770 2544" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e52-ah)"/>
+<marker id="e52-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 940 2544 L 1170 2544" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e53-ah)"/>
+<marker id="e53-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 898 2571 L 898 2658 Q 898 2668 908 2668 L 1170 2668" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e54-ah)"/>
+<marker id="e54-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 812 2571 L 710 2571 Q 700 2571 700 2581 L 700 2718 Q 700 2728 690 2728 L 545 2728 Q 535 2728 535 2738 L 535 2758" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e55-ah)"/>
+<marker id="e55-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 855 2490 L 855 2474 Q 855 2464 845 2464 L 214 2464 Q 204 2464 204 2474 L 204 2510" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e56-ah)"/>
+<marker id="e56-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 497 2510 L 497 2496 Q 497 2486 487 2486 L 295 2486 Q 285 2486 285 2496 L 285 2510" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e57-ah)"/>
+<marker id="e57-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 186 2578 L 186 2758" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e58-ah)"/>
+<marker id="e58-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 294 2758 L 294 2578" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e59-ah)"/>
+<marker id="e59-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 440 2792 L 420 2792 Q 410 2792 410 2782 L 410 2574.4 Q 410 2564.4 400 2564.4 L 330 2564.4" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e60-ah)"/>
+<marker id="e60-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 60 2946 L 52 2946 Q 44 2946 44 2938 L 44 2577.8 Q 44 2567.8 54 2567.8 L 150 2567.8" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e61-ah)"/>
+<marker id="e61-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 310 2946 L 525 2946 Q 535 2946 535 2936 L 535 2826" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e62-ah)"/>
+<marker id="e62-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 1130 2792 L 1170 2792" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e63-ah)"/>
+<marker id="e63-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 1130 2916 L 1170 2916" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e64-ah)"/>
+<marker id="e64-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 180 3302 L 230 3302" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e65-ah)"/>
+<marker id="e65-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 370 3302 L 420 3302" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e66-ah)"/>
+<marker id="e66-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 590 3302 L 650 3302" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e67-ah)"/>
+<marker id="e67-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 840 3302 L 900 3302" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e68-ah)"/>
+<marker id="e68-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 1100 3302 L 1170 3302" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e69-ah)"/>
+<marker id="e69-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 300 3342 L 300 3354 Q 300 3364 290 3364 L 120 3364 Q 110 3364 110 3354 L 110 3330" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e70-ah)"/>
+<marker id="e70-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 1255 3330 L 1255 3384 Q 1255 3394 1245 3394 L 36 3394 Q 26 3394 26 3384 L 26 3309 Q 26 3302 33 3302 L 40 3302" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e71-ah)"/>
+<marker id="e71-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 254 3518 L 330 3518" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e72-ah)"/>
+<marker id="e72-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 500 3518 L 576 3518" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e73-ah)"/>
+<marker id="e73-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 415 3474 L 415 3464 Q 415 3454 425 3454 L 1150 3454 Q 1160 3454 1160.2 3464 L 1160.4 3474" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e74-ah)"/>
+<marker id="e74-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 836 3518 L 900 3518" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e75-ah)"/>
+<marker id="e75-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 196 3982 L 230 3982" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e76-ah)"/>
+<marker id="e76-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 350 3951 L 350 3906 Q 350 3896 360 3896 L 640 3896" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e77-ah)"/>
+<marker id="e77-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 390 3982 L 640 3982" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e78-ah)"/>
+<marker id="e78-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 350 4013 L 350 4134 Q 350 4144 360 4144 L 1250 4144 Q 1260 4144 1260 4134 L 1260 4022" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e79-ah)"/>
+<marker id="e79-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 820 3870.02 L 1180 3870" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e80-ah)"/>
+<marker id="e80-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 820 3921.98 L 1180 3922" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e81-ah)"/>
+<marker id="e81-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 820 3982 L 862 3982 Q 865 3982 865 3985 L 865 3985 Q 865 3988 868 3988 L 910 3988" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e82-ah)"/>
+<marker id="e82-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 965 3950 L 965 3945 Q 965 3940 960 3940 L 783 3940 Q 775 3940 775 3932 L 775 3924" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e83-ah)"/>
+<marker id="e83-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 976 4026 L 976 4038 Q 976 4040 978 4040 L 978 4040 Q 980 4040 980 4042 L 980 4054" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e84-ah)"/>
+<marker id="e84-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 1040 4098 L 1140 4098 Q 1150 4098 1150 4088 L 1150 4000.8 Q 1150 3990.8 1160 3990.8 L 1180 3990.8" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e85-ah)"/>
+<marker id="e85-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 109 4590 L 109 4544 Q 109 4534 119 4534 L 330 4534" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e86-ah)"/>
+<marker id="e86-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 214 4620 L 269.5 4620 Q 272 4620 272 4622.5 L 272 4622.5 Q 272 4625 274.5 4625 L 330 4625" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e87-ah)"/>
+<marker id="e87-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 169 4650 L 169 4694 Q 169 4704 179 4704 L 330 4704" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e88-ah)"/>
+<marker id="e88-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 974 4540 L 1070 4540" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e89-ah)"/>
+<marker id="e89-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 911.5 4620 L 911.5 4580" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e90-ah)"/>
+<marker id="e90-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 234 4842 L 320 4842" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e91-ah)"/>
+<marker id="e91-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 490 4842 L 576 4842" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e92-ah)"/>
+<marker id="e92-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 746 4842 L 832 4842" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e93-ah)"/>
+<marker id="e93-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 1022 4842 L 1108 4842" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e94-ah)"/>
+<marker id="e94-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 246 5312 L 300 5312" fill="none" stroke="#34d399" stroke-width="1.5"/>
+<path d="M 940 5312 L 1130 5312" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e96-ah)"/>
+<marker id="e96-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 246 5390 L 300 5390" fill="none" stroke="#34d399" stroke-width="1.5"/>
+<path d="M 940 5390 L 1130 5390" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e98-ah)"/>
+<marker id="e98-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 246 5468 L 300 5468" fill="none" stroke="#34d399" stroke-width="1.5"/>
+<path d="M 940 5468 L 1130 5468" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e100-ah)"/>
+<marker id="e100-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 246 5546 L 300 5546" fill="none" stroke="#fb923c" stroke-width="1.5"/>
+<path d="M 940 5546 L 1081 5546 Q 1090 5546 1090 5537 L 1090 5537 Q 1090 5528 1099 5528 L 1130 5528" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e102-ah)"/>
+<marker id="e102-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 940 5546 L 1080 5546 Q 1090 5546 1090 5556 L 1090 5568 Q 1090 5578 1100 5578 L 1130 5578" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e103-ah)"/>
+<marker id="e103-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 246 5648 L 300 5648" fill="none" stroke="#34d399" stroke-width="1.5"/>
+<path d="M 940 5648 L 1130 5648" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e105-ah)"/>
+<marker id="e105-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 84 5988 L 160 5988" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e106-ah)"/>
+<marker id="e106-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 350 5988 L 500 5988" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e107-ah)"/>
+<marker id="e107-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 557 5954 L 557 5930 Q 557 5920 547 5920 L 303 5920 Q 293 5920 293 5930 L 293 5954" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e108-ah)"/>
+<marker id="e108-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 690 5988 L 1170 5988" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e109-ah)"/>
+<marker id="e109-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 160 6008.4 L 138 6008.4 Q 128 6008.4 128 6018.4 L 128 6275.7 Q 128 6285.7 138 6285.7 L 1170 6285.68" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e110-ah)"/>
+<marker id="e110-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 661.5 6022 L 661.5 6245.8 Q 661.5 6255.8 671.5 6255.8 L 1170 6255.76" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e111-ah)"/>
+<marker id="e111-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 1340 5988 L 1354 5988 Q 1364 5988 1364 5998 L 1364 6258 Q 1364 6268 1354 6268 L 1340 6268" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e112-ah)"/>
+<marker id="e112-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 262.6 6022 L 262.6 6083.3 Q 262.6 6092 271.3 6092 L 271.3 6092 Q 280 6092 280 6100.7 L 280 6162" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e113-ah)"/>
+<marker id="e113-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 280 6162 L 280 6120 Q 280 6110 290 6110 L 424 6110 Q 431 6110 431 6117 L 431 6124" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e114-ah)"/>
+<marker id="e114-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 280 6218 L 280 6246 Q 280 6256 290 6256 L 425 6256 Q 431 6256 431 6250 L 431 6244" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e115-ah)"/>
+<marker id="e115-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 335 6190 L 506 6190" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e116-ah)"/>
+<marker id="e116-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 236 6576 L 300 6576" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e117-ah)"/>
+<marker id="e117-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 390 6545 L 390 6526 Q 390 6516 400 6516 L 560 6516" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e118-ah)"/>
+<marker id="e118-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 480 6576 L 560 6576" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#e119-ah)"/>
+<marker id="e119-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb7185"/></marker>
+<path d="M 390 6607 L 390 6627 Q 390 6637 400 6637 L 560 6637" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e120-ah)"/>
+<marker id="e120-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 730 6516 L 755 6516 Q 765 6516 765 6526 L 765 6576" fill="none" stroke="#34d399" stroke-width="1.5"/>
+<path d="M 730 6576 L 765 6576" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3"/>
+<path d="M 765 6576 L 800 6576" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e123-ah)"/>
+<marker id="e123-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 980 6576 L 1090 6576" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#e124-ah)"/>
+<marker id="e124-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#34d399"/></marker>
+<path d="M 730 6637 L 1190 6637 Q 1200 6637 1200 6627 L 1200 6606" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e125-ah)"/>
+<marker id="e125-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 1200 6546 L 1200 6488 Q 1200 6478 1190 6478 L 156 6478 Q 146 6478 146 6488 L 146 6544" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e126-ah)"/>
+<marker id="e126-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 256 7070 L 376 7070" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#e127-ah)"/>
+<marker id="e127-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fb923c"/></marker>
+<path d="M 646 7070 L 766 7070" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e128-ah)"/>
+<marker id="e128-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker>
+<path d="M 891 7100 L 891 7130 Q 891 7140 881 7140 L 166 7140 Q 156 7140 156 7130 L 156 7100" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="7,4" marker-end="url(#e129-ah)"/>
+<marker id="e129-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#a78bfa"/></marker>
+<path d="M 256 7590 L 320 7590" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#e130-ah)"/>
+<marker id="e130-ah" markerWidth="11" markerHeight="9" refX="10" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L11,4.5 L0,9 z" fill="#fbbf24"/></marker><rect x="778.45" y="189.03" width="113.1" height="14.12" rx="3" fill="#0b1220"/>
+<text x="835" y="199" fill="#34d399" font-size="10.5" text-anchor="middle">重试 / 升级 T2 重排</text>
+<rect x="769" y="232.03" width="132" height="14.12" rx="3" fill="#0b1220"/>
+<text x="835" y="242" fill="#a78bfa" font-size="10.5" text-anchor="middle">原语 / 线索 → 合成意图</text>
+<rect x="643.1" y="72.03" width="169.8" height="14.12" rx="3" fill="#0b1220"/>
+<text x="728" y="82" fill="#fbbf24" font-size="10.5" text-anchor="middle">暂停 / 停止 / 重开（仅操作员）</text>
+<rect x="95.5" y="468.02" width="69" height="27.25" rx="3" fill="#0b1220"/>
+<text x="130" y="478" fill="#fbbf24" font-size="10.5" text-anchor="middle">CaseOpened</text>
+<text x="130" y="491.12" fill="#fbbf24" font-size="10.5" text-anchor="middle">(Operator)</text>
+<rect x="353.5" y="484.02" width="69" height="27.25" rx="3" fill="#0b1220"/>
+<text x="388" y="494" fill="#fbbf24" font-size="10.5" text-anchor="middle">CasePaused</text>
+<text x="388" y="507.12" fill="#fbbf24" font-size="10.5" text-anchor="middle">(Operator)</text>
+<rect x="286.7" y="436.02" width="270.6" height="14.12" rx="3" fill="#0b1220"/>
+<text x="422" y="446" fill="#fbbf24" font-size="10.5" text-anchor="middle">CaseResumed（要求当前为 Paused；仅 Operator）</text>
+<rect x="505" y="564.02" width="75.3" height="14.12" rx="3" fill="#0b1220"/>
+<text x="508" y="574" fill="#fbbf24" font-size="10.5" text-anchor="start">CaseStopped</text>
+<rect x="232" y="636.02" width="195" height="14.12" rx="3" fill="#0b1220"/>
+<text x="424" y="646" fill="#fbbf24" font-size="10.5" text-anchor="end">CaseStopped（Operator 或 Lead）</text>
+<rect x="220.4" y="704.02" width="283.2" height="14.12" rx="3" fill="#0b1220"/>
+<text x="362" y="714" fill="#fbbf24" font-size="10.5" text-anchor="middle">CaseReopened（要求当前为 Stopped；仅 Operator）</text>
+<rect x="624.5" y="612.02" width="27" height="14.12" rx="3" fill="#0b1220"/>
+<text x="638" y="622" fill="#a78bfa" font-size="10.5" text-anchor="middle">投影</text>
+<rect x="300.3" y="998.02" width="119.4" height="14.12" rx="3" fill="#0b1220"/>
+<text x="360" y="1008" fill="#fbbf24" font-size="10.5" text-anchor="middle">POST mission/start</text>
+<rect x="511" y="1088.03" width="142.5" height="27.25" rx="3" fill="#0b1220"/>
+<text x="514" y="1098" fill="#fb923c" font-size="10.5" text-anchor="start">MissionStarted 写入账本</text>
+<text x="514" y="1111.12" fill="#fb923c" font-size="10.5" text-anchor="start">（Stopped 案例跳过）</text>
+<rect x="324.45" y="1120.03" width="71.1" height="27.25" rx="3" fill="#0b1220"/>
+<text x="360" y="1130" fill="#fb923c" font-size="10.5" text-anchor="middle">stop · 重启</text>
+<text x="360" y="1143.12" fill="#fb923c" font-size="10.5" text-anchor="middle">被新任务顶替</text>
+<rect x="161" y="1098.03" width="48" height="14.12" rx="3" fill="#0b1220"/>
+<text x="206" y="1108" fill="#fb923c" font-size="10.5" text-anchor="end">清理完成</text>
+<rect x="188.25" y="1240.03" width="163.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="270" y="1250" fill="#a78bfa" font-size="10.5" text-anchor="middle">进程重启：句柄丢失，不自动续跑</text>
+<rect x="226.25" y="1542.03" width="79.5" height="27.25" rx="3" fill="#0b1220"/>
+<text x="266" y="1552" fill="#a78bfa" font-size="10.5" text-anchor="middle">通配覆盖，或</text>
+<text x="266" y="1565.12" fill="#a78bfa" font-size="10.5" text-anchor="middle">高置信自动提升</text>
+<rect x="267.5" y="1650.03" width="27" height="14.12" rx="3" fill="#0b1220"/>
+<text x="281" y="1660" fill="#a78bfa" font-size="10.5" text-anchor="middle">其余</text>
+<rect x="107" y="1720.03" width="90" height="14.12" rx="3" fill="#0b1220"/>
+<text x="194" y="1730" fill="#fb7185" font-size="10.5" text-anchor="end">命中通配排除列表</text>
+<rect x="379" y="1614.03" width="121.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="382" y="1624" fill="#fbbf24" font-size="10.5" text-anchor="start">approve（Operator）</text>
+<rect x="379" y="1710.03" width="115.2" height="14.12" rx="3" fill="#0b1220"/>
+<text x="382" y="1720" fill="#fbbf24" font-size="10.5" text-anchor="start">reject（Operator）</text>
+<rect x="732.5" y="1570.03" width="27" height="14.12" rx="3" fill="#0b1220"/>
+<text x="746" y="1580" fill="#fbbf24" font-size="10.5" text-anchor="middle">解除</text>
+<rect x="588.25" y="1544.03" width="129.9" height="14.12" rx="3" fill="#0b1220"/>
+<text x="653.2" y="1554" fill="#fbbf24" font-size="10.5" text-anchor="middle">再次封禁 = 新增一条规则</text>
+<rect x="948.4" y="1548.03" width="325.2" height="14.12" rx="3" fill="#0b1220"/>
+<text x="1111" y="1558" fill="#fb923c" font-size="10.5" text-anchor="middle">web_search / web_fetch 成功，或 IntelTaintPropagated</text>
+<rect x="150" y="2058.03" width="48" height="14.12" rx="3" fill="#0b1220"/>
+<text x="174" y="2068" fill="#a78bfa" font-size="10.5" text-anchor="middle">原语桥接</text>
+<rect x="294" y="2058.03" width="48" height="14.12" rx="3" fill="#0b1220"/>
+<text x="318" y="2068" fill="#a78bfa" font-size="10.5" text-anchor="middle">意图完成</text>
+<rect x="135" y="2134.03" width="90" height="14.12" rx="3" fill="#0b1220"/>
+<text x="180" y="2144" fill="#a78bfa" font-size="10.5" text-anchor="middle">支撑原语全部失效</text>
+<rect x="610.75" y="2058.03" width="58.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="640" y="2068" fill="#34d399" font-size="10.5" text-anchor="middle">以证据重录</text>
+<rect x="807.5" y="2058.03" width="27" height="14.12" rx="3" fill="#0b1220"/>
+<text x="821" y="2068" fill="#fb7185" font-size="10.5" text-anchor="middle">失效</text>
+<rect x="682.75" y="2010.03" width="100.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="733" y="2020" fill="#fb7185" font-size="10.5" text-anchor="middle">也可直接登记为失效</text>
+<rect x="1059.3" y="2058.97" width="17.4" height="12.88" rx="3" fill="#0b1220"/>
+<text x="1068" y="2068" fill="#34d399" font-size="9.5" text-anchor="middle">+1</text>
+<rect x="1149.3" y="2058.97" width="17.4" height="12.88" rx="3" fill="#0b1220"/>
+<text x="1158" y="2068" fill="#34d399" font-size="9.5" text-anchor="middle">+1</text>
+<rect x="1239.3" y="2058.97" width="17.4" height="12.88" rx="3" fill="#0b1220"/>
+<text x="1248" y="2068" fill="#34d399" font-size="9.5" text-anchor="middle">+1</text>
+<rect x="71.86" y="2228.03" width="43.8" height="14.12" rx="3" fill="#0b1220"/>
+<text x="93.76" y="2238" fill="#34d399" font-size="10.5" text-anchor="middle">upsert</text>
+<rect x="505.46" y="2228.03" width="43.8" height="14.12" rx="3" fill="#0b1220"/>
+<text x="527.36" y="2238" fill="#34d399" font-size="10.5" text-anchor="middle">upsert</text>
+<rect x="336.85" y="2527.03" width="96.3" height="27.25" rx="3" fill="#0b1220"/>
+<text x="385" y="2537" fill="#34d399" font-size="10.5" text-anchor="middle">IntentClaimed</text>
+<text x="385" y="2550.12" fill="#34d399" font-size="10.5" text-anchor="middle">Worker CAS 认领</text>
+<rect x="656.05" y="2527.03" width="87.9" height="27.25" rx="3" fill="#0b1220"/>
+<text x="700" y="2537" fill="#34d399" font-size="10.5" text-anchor="middle">预算用尽</text>
+<text x="700" y="2550.12" fill="#34d399" font-size="10.5" text-anchor="middle">主动结算 · 熔断</text>
+<rect x="954.35" y="2528.03" width="201.3" height="14.12" rx="3" fill="#0b1220"/>
+<text x="1055" y="2538" fill="#34d399" font-size="10.5" text-anchor="middle">ReconMapped · Broken · Narrowed</text>
+<rect x="937.55" y="2652.03" width="192.9" height="14.12" rx="3" fill="#0b1220"/>
+<text x="1034" y="2662" fill="#34d399" font-size="10.5" text-anchor="middle">Opaque（非瞬时，或 attempt ≥ 2）</text>
+<rect x="515.3" y="2712.03" width="203.4" height="14.12" rx="3" fill="#0b1220"/>
+<text x="617" y="2722" fill="#34d399" font-size="10.5" text-anchor="middle">GateBlocked（写入 Gap + 所需能力）</text>
+<rect x="345.35" y="2448.03" width="369.3" height="14.12" rx="3" fill="#0b1220"/>
+<text x="530" y="2458" fill="#34d399" font-size="10.5" text-anchor="middle">Opaque 瞬时 且 attempt &lt; 2 → 重试；T1 收尾无结算 → 升 T2 重排</text>
+<rect x="292.45" y="2470.03" width="197.1" height="14.12" rx="3" fill="#0b1220"/>
+<text x="391" y="2480" fill="#fb923c" font-size="10.5" text-anchor="middle">取消 / 停止时重开；LLM 错误 &lt; 3 次</text>
+<rect x="191" y="2644.03" width="96.3" height="14.12" rx="3" fill="#0b1220"/>
+<text x="194" y="2654" fill="#fb923c" font-size="10.5" text-anchor="start">StallGuard 触发</text>
+<rect x="301" y="2700.03" width="174" height="14.12" rx="3" fill="#0b1220"/>
+<text x="304" y="2710" fill="#fb923c" font-size="10.5" text-anchor="start">操作员输入后释放（仅此一条出路）</text>
+<rect x="417" y="2670.03" width="111" height="14.12" rx="3" fill="#0b1220"/>
+<text x="420" y="2680" fill="#a78bfa" font-size="10.5" text-anchor="start">能力匹配的原语被记录</text>
+<rect x="378.05" y="2930.03" width="87.9" height="14.12" rx="3" fill="#0b1220"/>
+<text x="422" y="2940" fill="#34d399" font-size="10.5" text-anchor="middle">status=parked</text>
+<rect x="372.05" y="3286.97" width="45.9" height="12.88" rx="3" fill="#0b1220"/>
+<text x="395" y="3296" fill="#34d399" font-size="9.5" text-anchor="middle">Proceed</text>
+<rect x="142.15" y="3348.03" width="125.7" height="14.12" rx="3" fill="#0b1220"/>
+<text x="205" y="3358" fill="#fb923c" font-size="10.5" text-anchor="middle">Tripped：睡眠 400 ms</text>
+<rect x="616" y="3400.03" width="48" height="14.12" rx="3" fill="#0b1220"/>
+<text x="640" y="3410" fill="#34d399" font-size="10.5" text-anchor="middle">回到空闲</text>
+<rect x="261.7" y="3482.03" width="60.6" height="27.25" rx="3" fill="#0b1220"/>
+<text x="292" y="3492" fill="#34d399" font-size="10.5" text-anchor="middle">Active 段</text>
+<text x="292" y="3505.12" fill="#34d399" font-size="10.5" text-anchor="middle">退出</text>
+<rect x="529.75" y="3492.03" width="16.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="538" y="3502" fill="#34d399" font-size="10.5" text-anchor="middle">是</text>
+<rect x="725.5" y="3438.03" width="69" height="14.12" rx="3" fill="#0b1220"/>
+<text x="760" y="3448" fill="#fb923c" font-size="10.5" text-anchor="middle">否：直接收尾</text>
+<rect x="454.4" y="3880.03" width="31.2" height="14.12" rx="3" fill="#0b1220"/>
+<text x="470" y="3890" fill="#fbbf24" font-size="10.5" text-anchor="middle">Auto</text>
+<rect x="489.95" y="3966.03" width="50.1" height="14.12" rx="3" fill="#0b1220"/>
+<text x="515" y="3976" fill="#fbbf24" font-size="10.5" text-anchor="middle">Approve</text>
+<rect x="657.75" y="4150.02" width="184.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="750" y="4160" fill="#fb7185" font-size="10.5" text-anchor="middle">Deny：写 Denied 记录 + 工具报错</text>
+<rect x="986.5" y="3858.03" width="27" height="14.12" rx="3" fill="#0b1220"/>
+<text x="1000" y="3868" fill="#34d399" font-size="10.5" text-anchor="middle">成功</text>
+<rect x="966.55" y="3900.03" width="66.9" height="14.12" rx="3" fill="#0b1220"/>
+<text x="1000" y="3910" fill="#fb923c" font-size="10.5" text-anchor="middle">失败 / 超时</text>
+<rect x="837.85" y="3990.03" width="54.3" height="14.12" rx="3" fill="#0b1220"/>
+<text x="865" y="4000" fill="#fbbf24" font-size="10.5" text-anchor="middle">300 s 内</text>
+<rect x="829" y="3925.03" width="289.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="832" y="3935" fill="#fbbf24" font-size="10.5" text-anchor="start">批准 → 重读状态、复查禁令 / 范围后执行（仍可能被拒）</text>
+<rect x="992.75" y="4523.02" width="58.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="1022" y="4533" fill="#a78bfa" font-size="10.5" text-anchor="middle">同一份观测</text>
+<rect x="913" y="4590.02" width="167.7" height="14.12" rx="3" fill="#0b1220"/>
+<text x="916" y="4600" fill="#a78bfa" font-size="10.5" text-anchor="start">命中的 5xx / 2xx 记 Soft500</text>
+<rect x="71.75" y="5920.02" width="100.5" height="27.25" rx="3" fill="#0b1220"/>
+<text x="122" y="5930" fill="#34d399" font-size="10.5" text-anchor="middle">propose_finding</text>
+<text x="122" y="5943.12" fill="#34d399" font-size="10.5" text-anchor="middle">强制 Candidate</text>
+<rect x="383.15" y="5958.02" width="83.7" height="27.25" rx="3" fill="#0b1220"/>
+<text x="425" y="5968" fill="#34d399" font-size="10.5" text-anchor="middle">Verified 回执</text>
+<text x="425" y="5981.12" fill="#34d399" font-size="10.5" text-anchor="middle">规约哈希一致</text>
+<rect x="307.55" y="5904.02" width="234.9" height="14.12" rx="3" fill="#0b1220"/>
+<text x="425" y="5914" fill="#fb7185" font-size="10.5" text-anchor="middle">Falsified / NeedsRepair，或策展改了规约</text>
+<rect x="813.6" y="5972.02" width="232.8" height="14.12" rx="3" fill="#0b1220"/>
+<text x="930" y="5982" fill="#fbbf24" font-size="10.5" text-anchor="middle">FindingSigned approved（仅 Operator）</text>
+<rect x="481.1" y="6292.02" width="337.8" height="14.12" rx="3" fill="#0b1220"/>
+<text x="650" y="6302" fill="#fb7185" font-size="10.5" text-anchor="middle">驳回 · 归档 · 被合并进主发现（Operator / Curator / Lead）</text>
+<rect x="784.65" y="6240.02" width="230.7" height="14.12" rx="3" fill="#0b1220"/>
+<text x="900" y="6250" fill="#fb7185" font-size="10.5" text-anchor="middle">仅 Operator（驳回，或由 Operator 合并）</text>
+<rect x="287" y="6058.02" width="232.8" height="14.12" rx="3" fill="#0b1220"/>
+<text x="290" y="6068" fill="#34d399" font-size="10.5" text-anchor="start">追加实例（非 Operator 一律 Unverified）</text>
+<rect x="476" y="6496.02" width="48" height="14.12" rx="3" fill="#0b1220"/>
+<text x="500" y="6506" fill="#34d399" font-size="10.5" text-anchor="middle">重放命中</text>
+<rect x="400.6" y="6645.02" width="148.8" height="14.12" rx="3" fill="#0b1220"/>
+<text x="475" y="6655" fill="#fb923c" font-size="10.5" text-anchor="middle">传输错误 · 重放被拒 · 超时</text>
+<rect x="997.35" y="6534.02" width="75.3" height="40.38" rx="3" fill="#0b1220"/>
+<text x="1035" y="6544" fill="#34d399" font-size="10.5" text-anchor="middle">Verified</text>
+<text x="1035" y="6557.12" fill="#34d399" font-size="10.5" text-anchor="middle">Falsified</text>
+<text x="1035" y="6570.25" fill="#34d399" font-size="10.5" text-anchor="middle">NeedsRepair</text>
+<rect x="909.5" y="6643.02" width="111" height="14.12" rx="3" fill="#0b1220"/>
+<text x="965" y="6653" fill="#fb923c" font-size="10.5" text-anchor="middle">不进盲评，直接出回执</text>
+<rect x="469.45" y="6462.02" width="407.1" height="14.12" rx="3" fill="#0b1220"/>
+<text x="673" y="6472" fill="#fbbf24" font-size="10.5" text-anchor="middle">NeedsRepair → E4 微策展改写规约（每条发现 ≤ 2 次）→ 新哈希 → 重进 E3</text>
+<rect x="251.05" y="7004.02" width="129.9" height="27.25" rx="3" fill="#0b1220"/>
+<text x="316" y="7014" fill="#fb923c" font-size="10.5" text-anchor="middle">连续 3 次零产出结算尝试</text>
+<text x="316" y="7027.12" fill="#fb923c" font-size="10.5" text-anchor="middle">或连续 6 次微产出</text>
+<rect x="645.75" y="7024.02" width="100.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="696" y="7034" fill="#fbbf24" font-size="10.5" text-anchor="middle">跳闸后的操作员输入</text>
+<rect x="430.75" y="7146.02" width="184.5" height="14.12" rx="3" fill="#0b1220"/>
+<text x="523" y="7156" fill="#a78bfa" font-size="10.5" text-anchor="middle">回到正常；跳闸前结算的尝试不再计入</text><rect x="56" y="124" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="56" y="124" width="172" height="62" rx="6" fill="rgba(8, 51, 68, 0.45)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="142" y="151.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">① 建案</text>
+<text x="142" y="181.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">CaseOpened → Active</text>
+<rect x="254" y="124" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="254" y="124" width="172" height="62" rx="6" fill="rgba(8, 51, 68, 0.45)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="340" y="151.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">② 任务运行</text>
+<text x="340" y="181.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">MissionStarted</text>
+<rect x="452" y="124" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="452" y="124" width="172" height="62" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="538" y="151.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">③④ 范围与认知</text>
+<text x="538" y="181.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">资产·假设·缺口·原语</text>
+<rect x="650" y="124" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="650" y="124" width="172" height="62" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="736" y="151.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">⑤ 意图队列</text>
+<text x="736" y="181.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">Open · Claimed · Parked</text>
+<rect x="848" y="124" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="848" y="124" width="172" height="62" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="934" y="151.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">⑥ 尝试循环</text>
+<text x="934" y="181.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">领取 → 调用工具 → 结算</text>
+<rect x="1046" y="124" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="1046" y="124" width="172" height="62" rx="6" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="1132" y="151.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">⑦ Risk Gate #1</text>
+<text x="1132" y="181.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">Auto / Approve / Deny</text>
+<rect x="1046" y="250" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="1046" y="250" width="172" height="62" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="1132" y="277.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">⑧ 证据账本</text>
+<text x="1132" y="307.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">端点信号 · 5-D 深度</text>
+<rect x="848" y="250" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="848" y="250" width="172" height="62" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="934" y="277.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">⑨ 结算裁定</text>
+<text x="934" y="307.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">5 种裁定 → 意图落点</text>
+<rect x="650" y="250" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="650" y="250" width="172" height="62" rx="6" fill="rgba(120, 53, 15, 0.30)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="736" y="277.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">⑩ 发现 Candidate</text>
+<text x="736" y="307.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">Finding / 实例</text>
+<rect x="452" y="250" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="452" y="250" width="172" height="62" rx="6" fill="rgba(120, 53, 15, 0.30)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="538" y="277.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">⑪ 验证 → 签署</text>
+<text x="538" y="307.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">验证 · 策展 · 签署</text>
+<rect x="254" y="250" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="254" y="250" width="172" height="62" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="340" y="277.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">报告</text>
+<text x="340" y="307.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">默认含未驳回的全部发现</text>
+<rect x="56" y="250" width="172" height="62" rx="6" fill="#0f172a"/>
+<rect x="56" y="250" width="172" height="62" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="142" y="277.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">⑫ ⑬ 护栏与记忆</text>
+<text x="142" y="307.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">StallGuard · Mind Palace</text>
+<rect x="1258" y="124" width="112" height="188" rx="6" fill="#0f172a"/>
+<rect x="1258" y="124" width="112" height="188" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="1314" y="199.92" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">操作员</text>
+<text x="1314" y="230.04" fill="#aebdd0" font-size="10.5" text-anchor="middle">审批 · 禁令</text>
+<text x="1314" y="244.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">签署 · 驳回</text>
+<text x="1314" y="258.39" fill="#aebdd0" font-size="10.5" text-anchor="middle">暂停 / 重开</text>
+<circle cx="70" cy="508" r="14" fill="#22d3ee"/>
+<circle cx="70" cy="508" r="18" fill="none" stroke="#22d3ee" stroke-width="1.5"/>
+<rect x="176" y="474" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="176" y="474" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="261" y="504.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Active</text>
+<text x="261" y="534.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">运行中</text>
+<rect x="430" y="474" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="430" y="474" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="515" y="504.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Paused</text>
+<text x="515" y="534.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">已暂停</text>
+<rect x="430" y="594" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="430" y="594" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="433.5" y="597.5" width="163" height="61" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="515" y="624.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Stopped</text>
+<text x="515" y="654.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">终态，可重开</text>
+<rect x="700" y="500" width="146" height="50" rx="6" fill="#0f172a"/>
+<rect x="700" y="500" width="146" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="773" y="521.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Active</text>
+<text x="773" y="548.43" fill="#aebdd0" font-size="9.5" text-anchor="middle">有活可干</text>
+<rect x="858" y="500" width="146" height="50" rx="6" fill="#0f172a"/>
+<rect x="858" y="500" width="146" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="931" y="521.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Stalled</text>
+<text x="931" y="548.43" fill="#aebdd0" font-size="9.5" text-anchor="middle">熔断挂起</text>
+<rect x="1016" y="500" width="146" height="50" rx="6" fill="#0f172a"/>
+<rect x="1016" y="500" width="146" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1089" y="521.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">BlockedOn…</text>
+<text x="1089" y="548.43" fill="#aebdd0" font-size="9.5" text-anchor="middle">等前置条件</text>
+<rect x="1174" y="500" width="146" height="50" rx="6" fill="#0f172a"/>
+<rect x="1174" y="500" width="146" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1247" y="521.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">NeedsOp…</text>
+<text x="1247" y="548.43" fill="#aebdd0" font-size="9.5" text-anchor="middle">待人工复核</text>
+<rect x="700" y="566" width="200" height="50" rx="6" fill="#0f172a"/>
+<rect x="700" y="566" width="200" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="800" y="587.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Completed</text>
+<text x="800" y="614.43" fill="#aebdd0" font-size="9.5" text-anchor="middle">覆盖闸门满足</text>
+<rect x="912" y="566" width="200" height="50" rx="6" fill="#0f172a"/>
+<rect x="912" y="566" width="200" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1012" y="587.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Paused</text>
+<text x="1012" y="614.43" fill="#aebdd0" font-size="9.5" text-anchor="middle">同名映射</text>
+<rect x="1124" y="566" width="200" height="50" rx="6" fill="#0f172a"/>
+<rect x="1124" y="566" width="200" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1224" y="587.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Stopped</text>
+<text x="1224" y="614.43" fill="#aebdd0" font-size="9.5" text-anchor="middle">同名映射</text>
+<rect x="130" y="1016" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="130" y="1016" width="170" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="215" y="1040.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">未运行</text>
+<text x="215" y="1070.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">服务重启后停在这里</text>
+<rect x="420" y="1016" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="420" y="1016" width="170" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="505" y="1040.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">启动中</text>
+<text x="505" y="1070.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">starting_cases 互斥</text>
+<rect x="420" y="1136" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="420" y="1136" width="170" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="505" y="1160.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">运行中</text>
+<text x="505" y="1190.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">GraphReactor</text>
+<rect x="130" y="1136" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="130" y="1136" width="170" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="215" y="1160.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">停止中</text>
+<text x="215" y="1190.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">优雅窗口 ≤ 3 s</text>
+<circle cx="70" cy="1666" r="14" fill="#a78bfa"/>
+<circle cx="70" cy="1666" r="18" fill="none" stroke="#a78bfa" stroke-width="1.5"/>
+<polygon points="172,1628 232,1666 172,1704 112,1666" fill="#0f172a"/>
+<polygon points="172,1628 232,1666 172,1704 112,1666" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="172" y="1670.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">自动判定</text>
+<rect x="330" y="1542" width="162" height="56" rx="6" fill="#0f172a"/>
+<rect x="330" y="1542" width="162" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="411" y="1566.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Promoted</text>
+<text x="411" y="1596.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">已提升 · 加入 targets</text>
+<rect x="330" y="1638" width="162" height="56" rx="6" fill="#0f172a"/>
+<rect x="330" y="1638" width="162" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="411" y="1662.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Pending</text>
+<text x="411" y="1692.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">待操作员确认</text>
+<rect x="330" y="1734" width="162" height="56" rx="6" fill="#0f172a"/>
+<rect x="330" y="1734" width="162" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="333.5" y="1737.5" width="155" height="49" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="411" y="1758.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Rejected</text>
+<text x="411" y="1788.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">已拒绝 · 记入抑制集</text>
+<rect x="622" y="1586" width="104" height="52" rx="6" fill="#0f172a"/>
+<rect x="622" y="1586" width="104" height="52" rx="6" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="674" y="1616.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">生效 active</text>
+<rect x="766" y="1586" width="104" height="52" rx="6" fill="#0f172a"/>
+<rect x="766" y="1586" width="104" height="52" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="818" y="1608.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">已解除</text>
+<text x="818" y="1635.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">active = false</text>
+<rect x="934" y="1600" width="130" height="52" rx="6" fill="#0f172a"/>
+<rect x="934" y="1600" width="130" height="52" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="999" y="1630.68" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">未污染</text>
+<rect x="1130" y="1600" width="186" height="52" rx="6" fill="#0f172a"/>
+<rect x="1130" y="1600" width="186" height="52" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<rect x="1133.5" y="1603.5" width="179" height="45" rx="4" fill="none" stroke="#a78bfa" stroke-width="1"/>
+<text x="1223" y="1622.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">已污染</text>
+<text x="1223" y="1652.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">案例级，不可逆</text>
+<rect x="60" y="2050" width="84" height="50" rx="6" fill="#0f172a"/>
+<rect x="60" y="2050" width="84" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="102" y="2070.55" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Open</text>
+<text x="102" y="2098.8" fill="#aebdd0" font-size="10.5" text-anchor="middle">缺能力</text>
+<rect x="204" y="2050" width="84" height="50" rx="6" fill="#0f172a"/>
+<rect x="204" y="2050" width="84" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="246" y="2071.36" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Bridged</text>
+<text x="246" y="2098.36" fill="#aebdd0" font-size="9.3" text-anchor="middle">有原语支撑</text>
+<rect x="348" y="2050" width="84" height="50" rx="6" fill="#0f172a"/>
+<rect x="348" y="2050" width="84" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<rect x="351.5" y="2053.5" width="77" height="43" rx="4" fill="none" stroke="#a78bfa" stroke-width="1"/>
+<text x="390" y="2079.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Closed</text>
+<rect x="500" y="2050" width="104" height="50" rx="6" fill="#0f172a"/>
+<rect x="500" y="2050" width="104" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="552" y="2071.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">已记录</text>
+<text x="552" y="2098.43" fill="#aebdd0" font-size="9.5" text-anchor="middle">未验证</text>
+<rect x="676" y="2050" width="116" height="50" rx="6" fill="#0f172a"/>
+<rect x="676" y="2050" width="116" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="734" y="2071.36" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">已验证</text>
+<text x="734" y="2098.36" fill="#aebdd0" font-size="9.3" text-anchor="middle">verified = true</text>
+<rect x="850" y="2050" width="88" height="50" rx="6" fill="#0f172a"/>
+<rect x="850" y="2050" width="88" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<rect x="853.5" y="2053.5" width="81" height="43" rx="4" fill="none" stroke="#a78bfa" stroke-width="1"/>
+<text x="894" y="2079.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">已失效</text>
+<rect x="992" y="2050" width="62" height="50" rx="6" fill="#0f172a"/>
+<rect x="992" y="2050" width="62" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1023" y="2079.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">v1</text>
+<rect x="1082" y="2050" width="62" height="50" rx="6" fill="#0f172a"/>
+<rect x="1082" y="2050" width="62" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1113" y="2079.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">v2</text>
+<rect x="1172" y="2050" width="62" height="50" rx="6" fill="#0f172a"/>
+<rect x="1172" y="2050" width="62" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1203" y="2079.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">…</text>
+<rect x="1262" y="2050" width="62" height="50" rx="6" fill="#0f172a"/>
+<rect x="1262" y="2050" width="62" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1293" y="2079.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">vN</text>
+<rect x="64" y="2262" width="372" height="50" rx="6" fill="#0f172a"/>
+<rect x="64" y="2262" width="372" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="250" y="2282.84" fill="#ffffff" font-size="10.6" font-weight="600" text-anchor="middle">Open · Active · Supported · Refuted · Parked · DeadEnd</text>
+<text x="250" y="2309.02" fill="#aebdd0" font-size="9.6" text-anchor="middle">HypothesisUpserted：任意 ↔ 任意（内核不限方向）</text>
+<rect x="504" y="2262" width="292" height="50" rx="6" fill="#0f172a"/>
+<rect x="504" y="2262" width="292" height="50" rx="6" fill="rgba(76, 29, 149, 0.40)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="650" y="2282.76" fill="#ffffff" font-size="10.4" font-weight="600" text-anchor="middle">Open · InProgress · Completed · Abandoned</text>
+<text x="650" y="2308.7" fill="#aebdd0" font-size="9.6" text-anchor="middle">GoalUpserted：任意 ↔ 任意</text>
+<circle cx="70" cy="2544" r="14" fill="#34d399"/>
+<circle cx="70" cy="2544" r="18" fill="none" stroke="#34d399" stroke-width="1.5"/>
+<rect x="150" y="2510" width="180" height="68" rx="6" fill="#0f172a"/>
+<rect x="150" y="2510" width="180" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="240" y="2540.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Open</text>
+<text x="240" y="2570.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">可领取：DAG 就绪 · 在聚焦内</text>
+<rect x="440" y="2510" width="190" height="68" rx="6" fill="#0f172a"/>
+<rect x="440" y="2510" width="190" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="535" y="2540.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Claimed</text>
+<text x="535" y="2570.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">已领取 · 租约 300 s</text>
+<polygon points="855,2490 940,2544 855,2598 770,2544" fill="#0f172a"/>
+<polygon points="855,2490 940,2544 855,2598 770,2544" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="855" y="2540.77" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">尝试结束</text>
+<text x="855" y="2569.85" fill="#aebdd0" font-size="9.5" text-anchor="middle">complete_intent</text>
+<rect x="1170" y="2510" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="1170" y="2510" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1173.5" y="2513.5" width="163" height="61" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1255" y="2540.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Completed</text>
+<text x="1255" y="2570.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">已结算</text>
+<rect x="1170" y="2634" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="1170" y="2634" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1173.5" y="2637.5" width="163" height="61" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1255" y="2664.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Exhausted</text>
+<text x="1255" y="2694.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">耗尽</text>
+<rect x="1170" y="2758" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="1170" y="2758" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1173.5" y="2761.5" width="163" height="61" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1255" y="2788.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Pruned</text>
+<text x="1255" y="2818.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">剪枝</text>
+<rect x="1170" y="2882" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="1170" y="2882" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1173.5" y="2885.5" width="163" height="61" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1255" y="2912.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Merged</text>
+<text x="1255" y="2942.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">合并</text>
+<rect x="150" y="2758" width="180" height="68" rx="6" fill="#0f172a"/>
+<rect x="150" y="2758" width="180" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="240" y="2787.73" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">Parked 熔断挂起</text>
+<text x="240" y="2816.6" fill="#aebdd0" font-size="10.5" text-anchor="middle">parked_by_guard = true</text>
+<rect x="440" y="2758" width="190" height="68" rx="6" fill="#0f172a"/>
+<rect x="440" y="2758" width="190" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="535" y="2788.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Parked 普通</text>
+<text x="535" y="2818.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">GateBlocked</text>
+<polygon points="185,2904 310,2946 185,2988 60,2946" fill="#0f172a"/>
+<polygon points="185,2904 310,2946 185,2988 60,2946" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="185" y="2941.73" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">upsert_intent</text>
+<text x="185" y="2970.6" fill="#aebdd0" font-size="10.5" text-anchor="middle">规划面</text>
+<rect x="920" y="2726" width="210" height="132" rx="6" fill="#0f172a"/>
+<rect x="920" y="2726" width="210" height="132" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="1025" y="2751.93" fill="#ffffff" font-size="11" font-weight="600" text-anchor="middle">剪枝来源</text>
+<text x="1025" y="2778" fill="#aebdd0" font-size="9" text-anchor="middle">· upsert status=pruned</text>
+<text x="1025" y="2790.15" fill="#aebdd0" font-size="9" text-anchor="middle">  Strategist 只能动未尝试、</text>
+<text x="1025" y="2802.3" fill="#aebdd0" font-size="9" text-anchor="middle">  非种子的 Open 意图</text>
+<text x="1025" y="2814.45" fill="#aebdd0" font-size="9" text-anchor="middle">· 尝试中触发硬禁令</text>
+<text x="1025" y="2826.6" fill="#aebdd0" font-size="9" text-anchor="middle">· 同一意图连续 3 次 LLM 错误</text>
+<text x="1025" y="2838.75" fill="#aebdd0" font-size="9" text-anchor="middle">· 队列卫生 / 死端 / 失焦</text>
+<text x="1025" y="2850.9" fill="#aebdd0" font-size="9" text-anchor="middle">· 源原语失效的链意图</text>
+<rect x="920" y="2872" width="210" height="88" rx="6" fill="#0f172a"/>
+<rect x="920" y="2872" width="210" height="88" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="1025" y="2894.16" fill="#ffffff" font-size="11" font-weight="600" text-anchor="middle">合并来源</text>
+<text x="1025" y="2920.22" fill="#aebdd0" font-size="9" text-anchor="middle">· 仅 upsert status=merged</text>
+<text x="1025" y="2932.37" fill="#aebdd0" font-size="9" text-anchor="middle">  merged_into 须指向</text>
+<text x="1025" y="2944.52" fill="#aebdd0" font-size="9" text-anchor="middle">  Open / Claimed 的意图</text>
+<text x="1025" y="2956.67" fill="#aebdd0" font-size="9" text-anchor="middle">· 没有专用合并工具</text>
+<rect x="40" y="3274" width="140" height="56" rx="6" fill="#0f172a"/>
+<rect x="40" y="3274" width="140" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="110" y="3306.68" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">空闲 Worker</text>
+<polygon points="300,3262 370,3302 300,3342 230,3302" fill="#0f172a"/>
+<polygon points="300,3262 370,3302 300,3342 230,3302" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="300" y="3298.57" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">护栏放行？</text>
+<text x="300" y="3325.25" fill="#aebdd0" font-size="9" text-anchor="middle">GuardAction</text>
+<rect x="420" y="3274" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="420" y="3274" width="170" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="505" y="3298.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">CAS 认领</text>
+<text x="505" y="3328.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">→ Claimed · 租约 300 s</text>
+<rect x="650" y="3268" width="190" height="68" rx="6" fill="#0f172a"/>
+<rect x="650" y="3268" width="190" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="745" y="3298.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">TurnRunner</text>
+<text x="745" y="3328.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">两段式，见下</text>
+<rect x="900" y="3268" width="200" height="68" rx="6" fill="#0f172a"/>
+<rect x="900" y="3268" width="200" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="1000" y="3292.4" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">收尾</text>
+<text x="1000" y="3319.92" fill="#aebdd0" font-size="9.2" text-anchor="middle">自动 Broken · 升 T2 · 耗尽</text>
+<text x="1000" y="3332.34" fill="#aebdd0" font-size="9.2" text-anchor="middle">重开 · 剪枝 → ⑤</text>
+<rect x="1170" y="3274" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="1170" y="3274" width="170" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="1255" y="3306.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">落盘谱系胶囊 ⑬</text>
+<rect x="64" y="3488" width="190" height="60" rx="6" fill="#0f172a"/>
+<rect x="64" y="3488" width="190" height="60" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="159" y="3514.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Active 探测阶段</text>
+<text x="159" y="3544.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">带全部工具</text>
+<polygon points="415,3474 500,3518 415,3562 330,3518" fill="#0f172a"/>
+<polygon points="415,3474 500,3518 415,3562 330,3518" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="415" y="3522.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">进结算阶段？</text>
+<rect x="576" y="3486" width="260" height="64" rx="6" fill="#0f172a"/>
+<rect x="576" y="3486" width="260" height="64" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="706" y="3508.22" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Settlement 结算阶段</text>
+<text x="706" y="3535.12" fill="#aebdd0" font-size="9.2" text-anchor="middle">执行与网络工具禁用</text>
+<text x="706" y="3547.54" fill="#aebdd0" font-size="9.2" text-anchor="middle">只留写回工具 + complete_intent</text>
+<rect x="900" y="3474" width="420" height="88" rx="6" fill="#0f172a"/>
+<rect x="900" y="3474" width="420" height="88" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="1110" y="3502.64" fill="#ffffff" font-size="11" font-weight="600" text-anchor="middle">退出的原因 PhaseStopReason（两段通用）</text>
+<text x="1110" y="3528.5" fill="#aebdd0" font-size="8.8" text-anchor="middle">CompletedNoTools · FinishedByBatchHook · StoppedEarlyByToolHook</text>
+<text x="1110" y="3540.38" fill="#aebdd0" font-size="8.8" text-anchor="middle">AbortedByBeforeTurnHook · BudgetExhausted · EmptyRetriesExhausted</text>
+<text x="1110" y="3552.26" fill="#aebdd0" font-size="8.8" text-anchor="middle">LlmError · Cancelled · LeaseLost · OperationalNotActive</text>
+<rect x="56" y="3952" width="140" height="60" rx="6" fill="#0f172a"/>
+<rect x="56" y="3952" width="140" height="60" rx="6" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="126" y="3977.73" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">动作请求</text>
+<text x="126" y="4006.6" fill="#aebdd0" font-size="10.5" text-anchor="middle">http · shell · proxy</text>
+<polygon points="310,3920 390,3982 310,4044 230,3982" fill="#0f172a"/>
+<polygon points="310,3920 390,3982 310,4044 230,3982" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="310" y="3978.41" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">Risk Gate #1</text>
+<text x="310" y="4006.24" fill="#aebdd0" font-size="9.5" text-anchor="middle">evaluate_risk</text>
+<rect x="640" y="3868" width="180" height="56" rx="6" fill="#0f172a"/>
+<rect x="640" y="3868" width="180" height="56" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="730" y="3900.68" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">执行</text>
+<rect x="1180" y="3846" width="160" height="48" rx="6" fill="#0f172a"/>
+<rect x="1180" y="3846" width="160" height="48" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<rect x="1183.5" y="3849.5" width="153" height="41" rx="4" fill="none" stroke="#fb923c" stroke-width="1"/>
+<text x="1260" y="3874.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Succeeded</text>
+<rect x="1180" y="3898" width="160" height="48" rx="6" fill="#0f172a"/>
+<rect x="1180" y="3898" width="160" height="48" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<rect x="1183.5" y="3901.5" width="153" height="41" rx="4" fill="none" stroke="#fb923c" stroke-width="1"/>
+<text x="1260" y="3926.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Failed</text>
+<rect x="1180" y="3974" width="160" height="48" rx="6" fill="#0f172a"/>
+<rect x="1180" y="3974" width="160" height="48" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<rect x="1183.5" y="3977.5" width="153" height="41" rx="4" fill="none" stroke="#fb923c" stroke-width="1"/>
+<text x="1260" y="4002.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Denied</text>
+<rect x="640" y="3954" width="180" height="56" rx="6" fill="#0f172a"/>
+<rect x="640" y="3954" width="180" height="56" rx="6" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="730" y="3978.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">审批 Pending</text>
+<text x="730" y="4008.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">等 Operator</text>
+<rect x="910" y="3950" width="220" height="76" rx="6" fill="#0f172a"/>
+<rect x="910" y="3950" width="220" height="76" rx="6" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="1020" y="3972.6" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">Resolved</text>
+<text x="1020" y="3999.91" fill="#aebdd0" font-size="9" text-anchor="middle">ApprovedOnce · ApprovedPattern</text>
+<text x="1020" y="4012.06" fill="#aebdd0" font-size="9" text-anchor="middle">ApprovedPattern：同模式待审批自动放行</text>
+<text x="1020" y="4024.21" fill="#aebdd0" font-size="9" text-anchor="middle">或 Denied</text>
+<rect x="840" y="4054" width="200" height="88" rx="6" fill="#0f172a"/>
+<rect x="840" y="4054" width="200" height="88" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="940" y="4075.62" fill="#ffffff" font-size="11" font-weight="600" text-anchor="middle">审批收场</text>
+<text x="940" y="4101.89" fill="#aebdd0" font-size="9.2" text-anchor="middle">批准 → 回到执行</text>
+<text x="940" y="4114.31" fill="#aebdd0" font-size="9.2" text-anchor="middle">拒绝 → Denied 记录</text>
+<text x="940" y="4126.73" fill="#aebdd0" font-size="9.2" text-anchor="middle">超时 / 取消 / 无等待者</text>
+<text x="940" y="4139.15" fill="#aebdd0" font-size="9.2" text-anchor="middle">→ 失败即拒</text>
+<rect x="64" y="4590" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="64" y="4590" width="150" height="60" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="139" y="4624.68" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">一次请求</text>
+<rect x="330" y="4492" width="330" height="84" rx="6" fill="#0f172a"/>
+<rect x="330" y="4492" width="330" height="84" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="495" y="4518.82" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">上线路（有状态码）</text>
+<text x="495" y="4545.3" fill="#aebdd0" font-size="8.8" text-anchor="middle">WafBlock · Soft404 · Soft500（命中故障基线）</text>
+<text x="495" y="4557.18" fill="#aebdd0" font-size="8.8" text-anchor="middle">AuthWall 401/403 · NotFound 404/410 · Allowed 2xx/3xx</text>
+<text x="495" y="4569.06" fill="#aebdd0" font-size="8.8" text-anchor="middle">ServerError 5xx · ClientError 其他 4xx · TransportError</text>
+<rect x="330" y="4590" width="330" height="70" rx="6" fill="#0f172a"/>
+<rect x="330" y="4590" width="330" height="70" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="495" y="4615.09" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">未发出</text>
+<text x="495" y="4642.09" fill="#aebdd0" font-size="9.3" text-anchor="middle">Denied：范围 / 策略 / 禁令</text>
+<text x="495" y="4654.64" fill="#aebdd0" font-size="9.3" text-anchor="middle">NeedsApproval：批量内需交互审批</text>
+<rect x="330" y="4674" width="330" height="60" rx="6" fill="#0f172a"/>
+<rect x="330" y="4674" width="330" height="60" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="495" y="4700.36" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">仅发现未请求</text>
+<text x="495" y="4727.36" fill="#aebdd0" font-size="9.3" text-anchor="middle">Discovered：路由表 / 前端包里看到</text>
+<rect x="724" y="4500" width="250" height="80" rx="6" fill="#0f172a"/>
+<rect x="724" y="4500" width="250" height="80" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="849" y="4530.26" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">端点覆盖节点</text>
+<text x="849" y="4557.89" fill="#aebdd0" font-size="9.3" text-anchor="middle">origin + 路径模板 → 方法 → 向量</text>
+<text x="849" y="4570.45" fill="#aebdd0" font-size="9.3" text-anchor="middle">→ 角色 → 结果</text>
+<rect x="1070" y="4500" width="250" height="80" rx="6" fill="#0f172a"/>
+<rect x="1070" y="4500" width="250" height="80" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="1195" y="4530.26" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">5-D 操作键</text>
+<text x="1195" y="4557.89" fill="#aebdd0" font-size="9.3" text-anchor="middle">origin · path · method · operation</text>
+<text x="1195" y="4570.45" fill="#aebdd0" font-size="9.3" text-anchor="middle">· credential_epoch</text>
+<rect x="724" y="4620" width="250" height="72" rx="6" fill="#0f172a"/>
+<rect x="724" y="4620" width="250" height="72" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="849" y="4646.4" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">故障基线</text>
+<text x="849" y="4673.92" fill="#aebdd0" font-size="9.2" text-anchor="middle">OriginBaselineCalibrated</text>
+<text x="849" y="4686.34" fill="#aebdd0" font-size="9.2" text-anchor="middle">工具 calibrate_origin_baseline</text>
+<rect x="64" y="4814" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="64" y="4814" width="170" height="56" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="149" y="4838.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Unprobed</text>
+<text x="149" y="4865.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">未探测</text>
+<rect x="320" y="4814" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="320" y="4814" width="170" height="56" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="405" y="4838.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">OuterGated</text>
+<text x="405" y="4865.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">外层挡住</text>
+<rect x="576" y="4814" width="170" height="56" rx="6" fill="#0f172a"/>
+<rect x="576" y="4814" width="170" height="56" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="661" y="4838.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">SchemaRejected</text>
+<text x="661" y="4865.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">参数被拒</text>
+<rect x="832" y="4814" width="190" height="56" rx="6" fill="#0f172a"/>
+<rect x="832" y="4814" width="190" height="56" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<text x="927" y="4838.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">HandlerReached</text>
+<text x="927" y="4865.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">到达处理器</text>
+<rect x="1108" y="4814" width="190" height="56" rx="6" fill="#0f172a"/>
+<rect x="1108" y="4814" width="190" height="56" rx="6" fill="rgba(251, 146, 60, 0.20)" stroke="#fb923c" stroke-width="1.5"/>
+<rect x="1111.5" y="4817.5" width="183" height="49" rx="4" fill="none" stroke="#fb923c" stroke-width="1"/>
+<text x="1203" y="4838.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Evaluated</text>
+<text x="1203" y="4865.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">评估完毕</text>
+<rect x="56" y="5284" width="190" height="56" rx="6" fill="#0f172a"/>
+<rect x="56" y="5284" width="190" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="151" y="5316.32" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">ReconMapped</text>
+<rect x="300" y="5284" width="640" height="56" rx="6" fill="#0f172a"/>
+<rect x="300" y="5284" width="640" height="56" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="620" y="5315.67" fill="#ffffff" font-size="10.2" font-weight="600" text-anchor="middle">仅 Explore / ModuleMap；引用面工件 + 摘要</text>
+<rect x="1130" y="5284" width="210" height="56" rx="6" fill="#0f172a"/>
+<rect x="1130" y="5284" width="210" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1133.5" y="5287.5" width="203" height="49" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1235" y="5316.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Completed</text>
+<rect x="56" y="5362" width="190" height="56" rx="6" fill="#0f172a"/>
+<rect x="56" y="5362" width="190" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="151" y="5394.32" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">Broken</text>
+<rect x="300" y="5362" width="640" height="56" rx="6" fill="#0f172a"/>
+<rect x="300" y="5362" width="640" height="56" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="620" y="5393.67" fill="#ffffff" font-size="10.2" font-weight="600" text-anchor="middle">引用 1–64 个存活发现 + 证据；收尾自动 Broken 也走这里</text>
+<rect x="1130" y="5362" width="210" height="56" rx="6" fill="#0f172a"/>
+<rect x="1130" y="5362" width="210" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1133.5" y="5365.5" width="203" height="49" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1235" y="5394.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Completed</text>
+<rect x="56" y="5440" width="190" height="56" rx="6" fill="#0f172a"/>
+<rect x="56" y="5440" width="190" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="151" y="5472.32" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">Narrowed</text>
+<rect x="300" y="5440" width="640" height="56" rx="6" fill="#0f172a"/>
+<rect x="300" y="5440" width="640" height="56" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="620" y="5463.83" fill="#ffffff" font-size="10.2" font-weight="600" text-anchor="middle">403 / 404 / 400 / 409 / 422 / 2xx 拒绝信封各有对照要求；idor_bac 须有属主对照</text>
+<text x="620" y="5489.31" fill="#aebdd0" font-size="9.4" text-anchor="middle">守卫证据须上线路、且不是外层拒绝</text>
+<rect x="1130" y="5440" width="210" height="56" rx="6" fill="#0f172a"/>
+<rect x="1130" y="5440" width="210" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1133.5" y="5443.5" width="203" height="49" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1235" y="5472.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Completed</text>
+<rect x="56" y="5518" width="190" height="56" rx="6" fill="#0f172a"/>
+<rect x="56" y="5518" width="190" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="151" y="5550.32" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">Opaque</text>
+<rect x="300" y="5518" width="640" height="56" rx="6" fill="#0f172a"/>
+<rect x="300" y="5518" width="640" height="56" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="620" y="5549.67" fill="#ffffff" font-size="10.2" font-weight="600" text-anchor="middle">blocker + pivot_plan；瞬时阻塞 = WAF / 限流 / 传输超时</text>
+<rect x="1130" y="5506" width="210" height="44" rx="6" fill="#0f172a"/>
+<rect x="1130" y="5506" width="210" height="44" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="1235" y="5531.74" fill="#ffffff" font-size="10.4" font-weight="600" text-anchor="middle">Open（attempt &lt; 2 且瞬时）</text>
+<rect x="1130" y="5556" width="210" height="44" rx="6" fill="#0f172a"/>
+<rect x="1130" y="5556" width="210" height="44" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1133.5" y="5559.5" width="203" height="37" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1235" y="5581.96" fill="#ffffff" font-size="11" font-weight="600" text-anchor="middle">否则 Exhausted</text>
+<rect x="56" y="5620" width="190" height="56" rx="6" fill="#0f172a"/>
+<rect x="56" y="5620" width="190" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="151" y="5652.32" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">GateBlocked</text>
+<rect x="300" y="5620" width="640" height="56" rx="6" fill="#0f172a"/>
+<rect x="300" y="5620" width="640" height="56" rx="6" fill="rgba(30, 41, 59, 0.50)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="620" y="5651.67" fill="#ffffff" font-size="10.2" font-weight="600" text-anchor="middle">blocker_capability 不得已被满足；写入 Gap + BlockedEdge</text>
+<rect x="1130" y="5620" width="210" height="56" rx="6" fill="#0f172a"/>
+<rect x="1130" y="5620" width="210" height="56" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="1235" y="5652.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Parked</text>
+<circle cx="70" cy="5988" r="14" fill="#fbbf24"/>
+<circle cx="70" cy="5988" r="18" fill="none" stroke="#fbbf24" stroke-width="1.5"/>
+<rect x="160" y="5954" width="190" height="68" rx="6" fill="#0f172a"/>
+<rect x="160" y="5954" width="190" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="255" y="5984.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Candidate</text>
+<text x="255" y="6014.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">未验证</text>
+<rect x="500" y="5954" width="190" height="68" rx="6" fill="#0f172a"/>
+<rect x="500" y="5954" width="190" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="595" y="5984.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Verified</text>
+<text x="595" y="6014.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">规约可重放</text>
+<rect x="1170" y="5954" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="1170" y="5954" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1173.5" y="5957.5" width="163" height="61" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1255" y="5984.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Signed</text>
+<text x="1255" y="6014.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">操作员已签署</text>
+<rect x="1170" y="6234" width="170" height="68" rx="6" fill="#0f172a"/>
+<rect x="1170" y="6234" width="170" height="68" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<rect x="1173.5" y="6237.5" width="163" height="61" rx="4" fill="none" stroke="#34d399" stroke-width="1"/>
+<text x="1255" y="6264.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Rejected</text>
+<text x="1255" y="6294.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">终态，不可复活</text>
+<rect x="225" y="6162" width="110" height="56" rx="6" fill="#0f172a"/>
+<rect x="225" y="6162" width="110" height="56" rx="6" fill="rgba(120, 53, 15, 0.30)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="280" y="6193.89" fill="#ffffff" font-size="10.8" font-weight="600" text-anchor="middle">Unverified</text>
+<rect x="372" y="6124" width="118" height="44" rx="6" fill="#0f172a"/>
+<rect x="372" y="6124" width="118" height="44" rx="6" fill="rgba(120, 53, 15, 0.30)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="431" y="6149.89" fill="#ffffff" font-size="10.8" font-weight="600" text-anchor="middle">Verified</text>
+<rect x="372" y="6200" width="118" height="44" rx="6" fill="#0f172a"/>
+<rect x="372" y="6200" width="118" height="44" rx="6" fill="rgba(120, 53, 15, 0.30)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="431" y="6225.89" fill="#ffffff" font-size="10.8" font-weight="600" text-anchor="middle">Falsified</text>
+<rect x="506" y="6167" width="124" height="46" rx="6" fill="#0f172a"/>
+<rect x="506" y="6167" width="124" height="46" rx="6" fill="rgba(120, 53, 15, 0.30)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="568" y="6193.74" fill="#ffffff" font-size="10.4" font-weight="600" text-anchor="middle">NeedsRepair</text>
+<rect x="56" y="6544" width="180" height="64" rx="6" fill="#0f172a"/>
+<rect x="56" y="6544" width="180" height="64" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="146" y="6564.64" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">E3 触发</text>
+<text x="146" y="6593.51" fill="#aebdd0" font-size="10.5" text-anchor="middle">Candidate 且当前</text>
+<text x="146" y="6607.69" fill="#aebdd0" font-size="10.5" text-anchor="middle">规约还没有回执</text>
+<polygon points="390,6514 480,6576 390,6638 300,6576" fill="#0f172a"/>
+<polygon points="390,6514 480,6576 390,6638 300,6576" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="390" y="6572.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Tier 1</text>
+<text x="390" y="6602.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">确定性重放</text>
+<rect x="560" y="6491" width="170" height="50" rx="6" fill="#0f172a"/>
+<rect x="560" y="6491" width="170" height="50" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="645" y="6520.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Verified</text>
+<rect x="560" y="6551" width="170" height="50" rx="6" fill="#0f172a"/>
+<rect x="560" y="6551" width="170" height="50" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="645" y="6580.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Falsified</text>
+<rect x="560" y="6612" width="170" height="50" rx="6" fill="#0f172a"/>
+<rect x="560" y="6612" width="170" height="50" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="645" y="6641.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">Inconclusive</text>
+<polygon points="890,6516 980,6576 890,6636 800,6576" fill="#0f172a"/>
+<polygon points="890,6516 980,6576 890,6636 800,6576" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="890" y="6572.09" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">Tier 2</text>
+<text x="890" y="6602.21" fill="#aebdd0" font-size="10.5" text-anchor="middle">盲评</text>
+<rect x="1090" y="6546" width="220" height="60" rx="6" fill="#0f172a"/>
+<rect x="1090" y="6546" width="220" height="60" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="1200" y="6572.34" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">回执</text>
+<text x="1200" y="6600.28" fill="#aebdd0" font-size="9.6" text-anchor="middle">绑定规约哈希 · 引用新工件</text>
+<rect x="56" y="7040" width="200" height="60" rx="6" fill="#0f172a"/>
+<rect x="56" y="7040" width="200" height="60" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="156" y="7074.68" fill="#ffffff" font-size="13" font-weight="600" text-anchor="middle">正常（未触发）</text>
+<rect x="376" y="7040" width="270" height="60" rx="6" fill="#0f172a"/>
+<rect x="376" y="7040" width="270" height="60" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="511" y="7074.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">已触发：可领取 Open 全部挂起</text>
+<rect x="766" y="7040" width="250" height="60" rx="6" fill="#0f172a"/>
+<rect x="766" y="7040" width="250" height="60" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="891" y="7074.14" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">已释放：挂起意图回 Open</text>
+<rect x="1106" y="7036" width="218" height="88" rx="6" fill="#0f172a"/>
+<rect x="1106" y="7036" width="218" height="88" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="1215" y="7063.78" fill="#ffffff" font-size="12" font-weight="600" text-anchor="middle">逼出结算</text>
+<text x="1215" y="7091.51" fill="#aebdd0" font-size="9.4" text-anchor="middle">连续 3 次工具自身出错</text>
+<text x="1215" y="7104.2" fill="#aebdd0" font-size="9.4" text-anchor="middle">连续 6 次 HTTP 探测无新信息</text>
+<text x="1215" y="7116.89" fill="#aebdd0" font-size="9.4" text-anchor="middle">边界变化会重置计数</text>
+<rect x="56" y="7560" width="200" height="60" rx="6" fill="#0f172a"/>
+<rect x="56" y="7560" width="200" height="60" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="156" y="7586.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">MindPalaceLinked</text>
+<text x="156" y="7613.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">仅 Operator</text>
+<rect x="320" y="7560" width="240" height="60" rx="6" fill="#0f172a"/>
+<rect x="320" y="7560" width="240" height="60" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="440" y="7586.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">EpisodicCardImported</text>
+<text x="440" y="7613.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">签署时自动发布脱敏卡片</text>
+<rect x="620" y="7554" width="250" height="72" rx="6" fill="#0f172a"/>
+<rect x="620" y="7554" width="250" height="72" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="745" y="7579.82" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">ToolCrystallized</text>
+<text x="745" y="7607.02" fill="#aebdd0" font-size="9.5" text-anchor="middle">登记（须引用已注册工件）</text>
+<text x="745" y="7619.85" fill="#aebdd0" font-size="9.5" text-anchor="middle">跨意图复用 usage_count++</text>
+<rect x="930" y="7554" width="250" height="72" rx="6" fill="#0f172a"/>
+<rect x="930" y="7554" width="250" height="72" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="1055" y="7579.82" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">MissionStarted</text>
+<text x="1055" y="7607.02" fill="#aebdd0" font-size="9.5" text-anchor="middle">run_id + 调优摘要 →</text>
+<text x="1055" y="7619.85" fill="#aebdd0" font-size="9.5" text-anchor="middle">last_mission_run_id</text>
+<rect x="1230" y="7554" width="110" height="72" rx="6" fill="#0f172a"/>
+<rect x="1230" y="7554" width="110" height="72" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5"/>
+<text x="1285" y="7586.23" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="middle">E7 投影</text>
+<text x="1285" y="7613.44" fill="#aebdd0" font-size="9.5" text-anchor="middle">跨案例图</text><text x="56" y="342" fill="#34d399" font-size="10" text-anchor="start">实线绿 = 由某个角色写入账本</text>
+<text x="330" y="342" fill="#a78bfa" font-size="10" text-anchor="start">虚线紫 = 内核折叠时自动派生（0 token）</text>
+<text x="662" y="342" fill="#fbbf24" font-size="10" text-anchor="start">黄 = 仅操作员可触发</text>
+<text x="858" y="342" fill="#fb7185" font-size="10" text-anchor="start">虚线红 = 拒绝 / 失败 / 剪枝</text>
+<text x="1062" y="342" fill="#fb923c" font-size="10" text-anchor="start">橙 = 运行时 / 看门狗 / 租约时钟</text>
+<text x="706" y="639.8" fill="#aebdd0" font-size="9.8">1. 有 parked_by_guard 的意图 → Stalled</text>
+<text x="706" y="653.72" fill="#aebdd0" font-size="9.8">2. 有 Claimed / 可领取 Open 意图 → Active</text>
+<text x="706" y="667.63" fill="#aebdd0" font-size="9.8">3. 有普通挂起 / DAG 阻塞的 Open / 待审批 → BlockedOnPrerequisites</text>
+<text x="706" y="681.55" fill="#aebdd0" font-size="9.8">4. 有已结算意图，且覆盖闸门全部满足 → Completed</text>
+<text x="706" y="695.46" fill="#aebdd0" font-size="9.8">5. 有已结算或无裁定耗尽的意图，且有完成闸门批注 → NeedsOperatorReview</text>
+<text x="706" y="709.38" fill="#aebdd0" font-size="9.8">6. 无已结算意图，且有 Open 的 Gap → BlockedOnPrerequisites</text>
+<text x="706" y="723.3" fill="#aebdd0" font-size="9.8">7. 其余 → Active；Paused / Stopped 直接映射为同名阶段</text>
+<text x="56" y="768" fill="#22d3ee" font-size="10" font-weight="600">内核折叠里的守卫</text>
+<text x="56" y="782.2" fill="#94a3b8" font-size="10">• CaseOpened 只能是第一条事件</text>
+<text x="56" y="796.4" fill="#94a3b8" font-size="10">• Stopped 之后只放行 Operator 的管理类事件与 ProgramLinked</text>
+<text x="56" y="810.6" fill="#94a3b8" font-size="10">• CasePaused 不要求当前为 Active：对已 Paused 的案例再暂停，状态不变但仍追加一条事件</text>
+<text x="56" y="824.8" fill="#94a3b8" font-size="10">• Paused 可直接 CaseStopped；CaseResumed 要求 Paused</text>
+<text x="56" y="839" fill="#94a3b8" font-size="10">• CaseReopened 要求 Stopped 且仅 Operator</text>
+<text x="56" y="853.2" fill="#94a3b8" font-size="10">• CaseStopped 允许 Lead，但只有服务端以 Operator 身份写入</text>
+<line x1="48" y1="760" x2="48" y2="855.4" stroke="#22d3ee" stroke-width="2.5"/>
+<text x="690" y="768" fill="#fbbf24" font-size="10" font-weight="600">服务端控制面（routes.rs control_case / start_mission）</text>
+<text x="690" y="782.2" fill="#94a3b8" font-size="10">• pause：只中断代理连接并追加事件；任务句柄继续跑——Worker 睡眠保租约，Lead 让出</text>
+<text x="690" y="796.4" fill="#94a3b8" font-size="10">• pause 期间非 Verifier 的执行被拒；Verifier 回放不受案例状态限制</text>
+<text x="690" y="810.6" fill="#94a3b8" font-size="10">• control stop：先取消全部待审批（失败即拒）、关浏览器 / 代理 / 容器，再追加事件；追加被拒时返回 409，但资源已经拆掉</text>
+<text x="690" y="824.8" fill="#94a3b8" font-size="10">  它不停任务句柄：反应器还在，只是触发边与 Worker 都因案例非 Active 而不推进，直到 mission/stop 或下一次 start</text>
+<text x="690" y="839" fill="#94a3b8" font-size="10">• mission/stop：只停任务句柄并拆资源，不写 CaseStopped，案例仍是 Active</text>
+<text x="690" y="853.2" fill="#94a3b8" font-size="10">• start mission：对 Paused / Stopped 案例自动追加 CaseResumed / CaseReopened（失败被忽略）</text>
+<line x1="682" y1="760" x2="682" y2="855.4" stroke="#fbbf24" stroke-width="2.5"/>
+<text x="706" y="1017.8" fill="#aebdd0" font-size="9.8">E0  种子 / 卫生：黑板为空或源未覆盖 → 播种 Explore 意图、队列卫生剪枝</text>
+<text x="706" y="1031.72" fill="#aebdd0" font-size="9.8">E2  Worker 认领：有空闲 Worker 且护栏放行 → CAS 认领 → ⑥</text>
+<text x="706" y="1045.63" fill="#aebdd0" font-size="9.8">E3  Verifier：有当前规约待验证的发现（≤ 4 并发）→ ⑪</text>
+<text x="706" y="1059.55" fill="#aebdd0" font-size="9.8">E4  紧急微策展：NeedsRepair 待修 / 候选洪泛 / 同源冲突 → ⑪</text>
+<text x="706" y="1073.46" fill="#aebdd0" font-size="9.8">E1  Lead 唤醒：阻塞或突破签名变化、恢复令牌（冷却 1.6 s）</text>
+<text x="706" y="1087.38" fill="#aebdd0" font-size="9.8">E5  Strategist：里程碑 ReconFanout · CapabilityOrInternalAssetUnlock · ModuleBatchDrained，或信息匮乏 → ④⑤</text>
+<text x="706" y="1101.3" fill="#aebdd0" font-size="9.8">E6  自动策展：全部角色空闲（每次任务 ≤ 6 轮）→ ⑪</text>
+<text x="706" y="1115.21" fill="#aebdd0" font-size="9.8">E7  跨案例投影：语义增量，3 s 去抖 → ⑬</text>
+<text x="706" y="1129.13" fill="#aebdd0" font-size="9.8">E8  完成闸门：队列 / 验证 / 审批排空 → 补扫 · 证伪评审 · 标记完成 · 提示人工复核 → ①</text>
+<text x="706" y="1167.8" fill="#94a3b8" font-size="9.8">节流：Worker 认领失败退避 2 s；LLM 退避 2 / 5 / 12 / 30 s；Strategist 冷却与出错退避</text>
+<text x="706" y="1181.72" fill="#94a3b8" font-size="9.8">一次性闩锁（每轮任务）：元认知转向、完成公告、证伪评审轮数；游标写在 logs/graph_cursors.json</text>
+<text x="706" y="1195.63" fill="#94a3b8" font-size="9.8">MissionMode：Autonomous（默认，全开）· Directed（无 E0 种子、无自主扩张）· Solo（无 Worker / Strategist）</text>
+<text x="706" y="1217.8" fill="#94a3b8" font-size="9.8">E8 完成闸门按序判（CompletionGateDecision）：</text>
+<text x="706" y="1231.72" fill="#94a3b8" font-size="9.8">  ① MaterializeAnomalyLeads 落地未决线索 → ② SeedCoverageSweep 覆盖补扫（int-completion-sweep-*）</text>
+<text x="706" y="1245.63" fill="#94a3b8" font-size="9.8">  → ③ RunFalsificationCritic 证伪评审（抽查 Narrowed / Opaque / GateBlocked）</text>
+<text x="706" y="1259.55" fill="#94a3b8" font-size="9.8">  → MarkCompleted（写批注 sys-completion-gate-settled）</text>
+<text x="706" y="1273.46" fill="#94a3b8" font-size="9.8">  或 MarkPartialConvergence（写 sys-completion-gate-partial）；评审拿不准写 sys-critic-inconclusive</text>
+<text x="706" y="1287.38" fill="#94a3b8" font-size="9.8">  这几条批注直接决定 ① 的派生阶段落在 Completed 还是 NeedsOperatorReview</text>
+<text x="706" y="1301.3" fill="#94a3b8" font-size="9.8">操作员发给反应器的命令 GraphCommand：</text>
+<text x="706" y="1315.21" fill="#94a3b8" font-size="9.8">  SendChat · DispatchUnrecorded · Steer · NotifyResumed · VerifyFinding · DispatchCurator · Stop</text>
+<text x="706" y="1329.13" fill="#94a3b8" font-size="9.8">触发判定：LeadWakeupDecision = WaitCooldown / Fire</text>
+<text x="706" y="1343.04" fill="#94a3b8" font-size="9.8">  StrategistDecision = IdleAdvanceRev（无新可规划，只推进游标）/ WaitCooldown / FireNow</text>
+<text x="706" y="1356.96" fill="#94a3b8" font-size="9.8">节点回空闲 = 任务带 GraphTaskOutcome 结束：</text>
+<text x="706" y="1370.88" fill="#94a3b8" font-size="9.8">  Lead / Worker / Strategist / Verifier / Curator / Critic / EstateProjected</text>
+<text x="706" y="1384.79" fill="#94a3b8" font-size="9.8">策展任务进度 CuratorJobStatus 是进程内进度（running + 自由文本 phase），不进账本</text>
+<text x="522" y="1660" fill="#fbbf24" font-size="9.5" text-anchor="start">无状态</text>
+<text x="522" y="1674" fill="#fbbf24" font-size="9.5" text-anchor="start">守卫</text>
+<text x="56" y="1811.6" fill="#94a3b8" font-size="9.6">无状态守卫：已提升 / 已拒绝的资产可被操作员反复改判</text>
+<text x="56" y="1825.23" fill="#94a3b8" font-size="9.6">reject 会把目标移出 targets，除非它是最后一个目标；目标键进入抑制集，后台同步不会再悄悄导回</text>
+<text x="56" y="1838.86" fill="#94a3b8" font-size="9.6">TargetsUpdated 只允许 Operator 增删目标</text>
+<text x="56" y="1852.5" fill="#94a3b8" font-size="9.6">FocusTargetsUpdated 允许 Operator / Lead，但只能在范围内收窄</text>
+<text x="616" y="1671.8" fill="#94a3b8" font-size="9.8">来源：api（控制台）或 chat（从操作员消息解析）</text>
+<text x="616" y="1685.72" fill="#94a3b8" font-size="9.8">对每个角色生效，先于范围与风险等级；</text>
+<text x="616" y="1699.63" fill="#94a3b8" font-size="9.8">Verifier 回放、操作员重放器同样受约束</text>
+<text x="616" y="1713.55" fill="#94a3b8" font-size="9.8">命中 → Risk Gate #1 直接 Denied（⑦）</text>
+<text x="616" y="1727.46" fill="#94a3b8" font-size="9.8">被禁端点：不算已探测，也不进待办（⑧）</text>
+<text x="926" y="1687.8" fill="#94a3b8" font-size="9.8">IntelTaintPropagated：fs_read 读到被污染意图的产物</text>
+<text x="926" y="1701.72" fill="#94a3b8" font-size="9.8">或外部情报工件。后果（仅对被污染的 actor / intent）：</text>
+<text x="926" y="1715.63" fill="#94a3b8" font-size="9.8">• NetworkWrite / CredentialUse：Auto → Approve</text>
+<text x="926" y="1729.55" fill="#94a3b8" font-size="9.8">  除非策略放行，或污染后批准过该模式</text>
+<text x="926" y="1743.46" fill="#94a3b8" font-size="9.8">• shell_exec / 结晶工具：可联网沙箱里被拒</text>
+<text x="926" y="1757.38" fill="#94a3b8" font-size="9.8">• Worker 只按 intent 计污染，换新意图即干净</text>
+<text x="926" y="1771.3" fill="#94a3b8" font-size="9.8">• 配额：每次成功的搜索 / 抓取 +1，</text>
+<text x="926" y="1785.21" fill="#94a3b8" font-size="9.8">  达到策略上限后拒绝（上游已计费的失败搜索也算一次）</text>
+<text x="926" y="1799.13" fill="#94a3b8" font-size="9.8">• 白名单：搜索引用过的 URL 才允许 web_fetch；</text>
+<text x="926" y="1813.04" fill="#94a3b8" font-size="9.8">  重定向派生的 URL 不能再授予下一跳</text>
+<text x="60" y="2161.8" fill="#94a3b8" font-size="9.8">Closed 条件：填补它的意图 Completed，且裁定不是 Opaque / GateBlocked</text>
+<text x="60" y="2175.72" fill="#94a3b8" font-size="9.8">GapUpserted 可任意改写状态（内核不限方向）</text>
+<text x="504" y="2127.8" fill="#94a3b8" font-size="9.8">验证通过 → 唤醒 Parked（非熔断）意图 → Open（⑤）</text>
+<text x="504" y="2141.72" fill="#94a3b8" font-size="9.8">           → 解锁能力匹配的 BlockedEdge；桥接 Open 缺口</text>
+<text x="504" y="2155.63" fill="#94a3b8" font-size="9.8">           → auth_session：credential_epoch + 1（⑧）</text>
+<text x="504" y="2169.55" fill="#94a3b8" font-size="9.8">失效 → 仅由它桥接的缺口回 Open；仅由它支撑的 Open 链意图 → Pruned</text>
+<text x="992" y="2127.8" fill="#94a3b8" font-size="9.8">事件 ProductModelUpserted / InvariantUpserted /</text>
+<text x="992" y="2140.54" fill="#94a3b8" font-size="9.8">AssumptionUpserted：版本严格 +1，target 不可变</text>
+<text x="992" y="2153.28" fill="#94a3b8" font-size="9.8">Invariant 须引用已有的产品模型版本，</text>
+<text x="992" y="2166.02" fill="#94a3b8" font-size="9.8">Assumption 须引用已有的不变量版本；</text>
+<text x="992" y="2178.76" fill="#94a3b8" font-size="9.8">引用旧版本 → StaleReference（只提示，不自动修复）</text>
+<text x="856" y="2233.8" fill="#94a3b8" font-size="9.8">AnomalyLeadRecorded：按（响应骨架，根因前缀）去重合并 → resolved</text>
+<text x="856" y="2247.72" fill="#94a3b8" font-size="9.8">BlockedEdgeUpserted：阻塞 → 能力匹配的原语验证后豁免；</text>
+<text x="856" y="2261.63" fill="#94a3b8" font-size="9.8">  处理器到达时移除 missing_contract</text>
+<text x="856" y="2275.55" fill="#94a3b8" font-size="9.8">DeadEndRecorded：按指纹登记，终态；WAF 拦截由运行时自动登记</text>
+<text x="856" y="2289.46" fill="#94a3b8" font-size="9.8">CrystallizedTool：登记（须引用已注册工件）→ 跨意图复用计数</text>
+<text x="856" y="2303.38" fill="#94a3b8" font-size="9.8">DomainFixturesUpdated：运行时从 2xx JSON 响应采集实体夹具；</text>
+<text x="856" y="2317.3" fill="#94a3b8" font-size="9.8">  verified 只升不降，tombstoned 可撤回；每个（实体类型，属主）最多 8 个活跃夹具</text>
+<text x="856" y="2331.21" fill="#94a3b8" font-size="9.8">  另采集内网目标候选与 JS 包里的匿名公共调用点</text>
+<text x="62" y="2640" fill="#34d399" font-size="9.8" text-anchor="start">status=open：</text>
+<text x="62" y="2654" fill="#34d399" font-size="9.8" text-anchor="start">终态也能改回，</text>
+<text x="62" y="2668" fill="#34d399" font-size="9.8" text-anchor="start">活动租约自动保留</text>
+<text x="56" y="3037.8" fill="#34d399" font-size="9.8" font-weight="600">认领前提</text>
+<text x="56" y="3051.72" fill="#94a3b8" font-size="9.8">• DAG 就绪：依赖为 Completed / Merged / Pruned 即满足；</text>
+<text x="56" y="3065.63" fill="#94a3b8" font-size="9.8">  Exhausted 仅当它是 GateBlocked 且能力未满足时继续阻塞</text>
+<text x="56" y="3079.55" fill="#94a3b8" font-size="9.8">• 所需能力各有已验证原语；在聚焦范围内；粘性归属匹配</text>
+<text x="56" y="3093.46" fill="#94a3b8" font-size="9.8">• 租约不冲突：他人未到期的租约不可抢占</text>
+<text x="56" y="3107.38" fill="#94a3b8" font-size="9.8">• Open 但不满足前提 = 阻塞中：不可领取，仍会被卫生 / 失焦剪枝</text>
+<line x1="48" y1="3030" x2="48" y2="3109.5" stroke="#34d399" stroke-width="2.5"/>
+<text x="500" y="3037.8" fill="#fb923c" font-size="9.8" font-weight="600">租约</text>
+<text x="500" y="3051.72" fill="#94a3b8" font-size="9.8">• 300 s，每 60 s 续约（只写 sidecar，不进账本、不改版本号）</text>
+<text x="500" y="3065.63" fill="#94a3b8" font-size="9.8">• 到期不写事件，只是变为可被接管（claim-over）</text>
+<text x="500" y="3079.55" fill="#94a3b8" font-size="9.8">• 任务停止 / 尝试被中止：统一重开为 Open</text>
+<text x="500" y="3093.46" fill="#94a3b8" font-size="9.8">• 续约失败且已易主：中止本次尝试，不写状态</text>
+<line x1="492" y1="3030" x2="492" y2="3095.58" stroke="#fb923c" stroke-width="2.5"/>
+<text x="960" y="3037.8" fill="#a78bfa" font-size="9.8" font-weight="600">证伪门（默认开）</text>
+<text x="960" y="3051.72" fill="#94a3b8" font-size="9.8">• Worker 不能调用 upsert_intent</text>
+<text x="960" y="3065.63" fill="#94a3b8" font-size="9.8">• 不能经 upsert 直接写 Completed / Exhausted</text>
+<text x="960" y="3079.55" fill="#94a3b8" font-size="9.8">• merged / pruned 必须带 merged_into / prune_reason</text>
+<text x="960" y="3093.46" fill="#94a3b8" font-size="9.8">• 证伪门关闭时：收尾可在无裁定下直接 Completed</text>
+<line x1="952" y1="3030" x2="952" y2="3095.58" stroke="#a78bfa" stroke-width="2.5"/>
+<text x="64" y="3577.8" fill="#94a3b8" font-size="9.8">进结算的条件：未取消 · 案例仍 Active · 租约未丢 · 没干净结束 · 没有 LLM 错误 · 没触发禁令 · 意图仍归自己；任一不满足就直接收尾</text>
+<text x="64" y="3591.72" fill="#94a3b8" font-size="9.8">钩子：BeforeTurnFlow = Continue / AbortPhase（运行中新禁令）· AfterToolAction = Continue / AbortBatchAndPhase（尝试内熔断 ⑫）</text>
+<text x="64" y="3605.63" fill="#94a3b8" font-size="9.8">AfterBatchAction = Continue / FinishPhase（调过 complete_intent）· 零工具调用时 NoToolCallsDecision = FinishPhase 或 ContinueNextTurn</text>
+<text x="64" y="3619.55" fill="#94a3b8" font-size="9.8">OperationalGate：Worker = WaitWhilePaused（Paused 睡眠保租约，Stopped 退出）· Lead / Auto-Curator = RequireActive · 手动 Curator / Strategist 提交段 / 盲评 = IgnoreState</text>
+<text x="56" y="3669.8" fill="#94a3b8" font-size="9.8">尝试中途离开 Claimed 的其他出口（都不经过结算）：</text>
+<text x="56" y="3683.72" fill="#94a3b8" font-size="9.8">• 触发硬禁令 → Pruned        • 任务取消 / 外部停止 → Open        • LLM 错误 &lt; 3 次 → Open（退避 2 / 5 s）；≥ 3 次 → Pruned（退避 12 / 30 s）</text>
+<text x="56" y="3697.63" fill="#94a3b8" font-size="9.8">• 租约丢失 → 中止尝试，不写状态        • 案例暂停 → 睡眠轮询保租约，不推进</text>
+<text x="56" y="3711.55" fill="#94a3b8" font-size="9.8">每次工具结果同时进入：证据账本 ⑧ · StallGuard 计数 ⑫ · 谱系轨迹 ⑬；收尾无有效裁定时：本次提过存活发现 → 自动 Broken，否则 T1 升 T2 重排、T2 记 Exhausted</text>
+<text x="56" y="3725.46" fill="#94a3b8" font-size="9.8">GuardAction 三值：Proceed 放行 · Tripped 不认领（睡眠 400 ms）· Released 刚被操作员输入释放，照常认领</text>
+<text x="56" y="4197.8" fill="#fb7185" font-size="9.8" font-weight="600">Risk Gate #1</text>
+<text x="56" y="4211.72" fill="#94a3b8" font-size="9.8">判定顺序：① 案例须 Active（Verifier 例外）且未超执行预算   ② 操作员禁令先于一切，对每个角色生效</text>
+<text x="56" y="4225.63" fill="#94a3b8" font-size="9.8">③ ignore_risk_approvals：除越界外全部 Auto   ④ 按动作类别取等级：读 / OSINT / 本地分析 = Auto；写 / 凭证 / 利用 = Approve；越界 / 破坏性 = Deny</text>
+<text x="56" y="4239.55" fill="#94a3b8" font-size="9.8">⑤ approved_patterns 通配降为 Auto   ⑥ 情报污染回退（③）：写 / 凭证 → Approve   ⑦ 批量里需审批的请求不发，记 NeedsApproval</text>
+<text x="56" y="4253.46" fill="#94a3b8" font-size="9.8">⑧ Verifier 仅幂等读免交互审批；写回放没人批 → Inconclusive   ⑨ 污染上下文 + 可联网沙箱 → 拒绝 shell_exec   ⑩ 每主机限速、OSINT 熔断</text>
+<line x1="48" y1="4190" x2="48" y2="4255.58" stroke="#fb7185" stroke-width="2.5"/>
+<text x="960" y="4197.8" fill="#fb923c" font-size="9.8" font-weight="600">执行记录</text>
+<text x="960" y="4211.72" fill="#94a3b8" font-size="9.8">ExecutionStatus 的 Running / PendingApproval</text>
+<text x="960" y="4225.63" fill="#94a3b8" font-size="9.8">两个枚举值全仓库没有写入点：每次执行</text>
+<text x="960" y="4239.55" fill="#94a3b8" font-size="9.8">只追加一条终态记录（Succeeded / Failed / Denied）</text>
+<text x="960" y="4253.46" fill="#94a3b8" font-size="9.8">等待审批期间没有执行记录；Paused / Stopped</text>
+<text x="960" y="4267.38" fill="#94a3b8" font-size="9.8">时入口被拒的执行也不写记录</text>
+<text x="960" y="4281.3" fill="#94a3b8" font-size="9.8">已 Resolved 的审批不能撤销；</text>
+<text x="960" y="4295.21" fill="#94a3b8" font-size="9.8">已批准的模式只能经 PolicyUpdated 移除</text>
+<line x1="952" y1="4190" x2="952" y2="4297.33" stroke="#fb923c" stroke-width="2.5"/>
+<text x="56" y="4297.8" fill="#fb923c" font-size="9.8" font-weight="600">运行时小状态机</text>
+<text x="56" y="4311.72" fill="#94a3b8" font-size="9.8">运行时里的小状态机（进程内存，不进账本）：凭证库档案只有 active / expired 两种状态 · 每主机 OSINT 熔断：关 → 连续失败到阈值后打开 → 冷却后半开 → 成功即清除</text>
+<text x="56" y="4325.63" fill="#94a3b8" font-size="9.8">浏览器槽位：按需创建 → 关闭 / 按角色关闭 / 停任务时全部关闭 · 上游代理令牌每代理随机生成 · web_fetch 单跳 FetchOutcome = Page / Redirect</text>
+<line x1="48" y1="4290" x2="48" y2="4327.75" stroke="#fb923c" stroke-width="2.5"/>
+<text x="1000" y="4637.8" fill="#94a3b8" font-size="9.8">被拒 ≠ 已探测：只被拒过的端点仍算未探测，并进待办</text>
+<text x="1000" y="4651.72" fill="#94a3b8" font-size="9.8">自述回执有独立配额，可被真实流量挤掉</text>
+<text x="1000" y="4665.63" fill="#94a3b8" font-size="9.8">同一（状态码，骨架）≥ 3 条路由 → 外层等价类</text>
+<text x="1000" y="4679.55" fill="#94a3b8" font-size="9.8">基线：每个源最多 32 条（状态码，长度，指纹）；</text>
+<text x="1000" y="4693.46" fill="#94a3b8" font-size="9.8">≥ 3 条路径同一 5xx 骨架也会自动聚出一条</text>
+<text x="64" y="4899.8" fill="#94a3b8" font-size="9.8">→ OuterGated：Soft404 · WafBlock · WWW-Authenticate · Soft500 · 429 · 3xx · 匿名 401 · ≥ 3 路由的匿名 401 簇（认证后的 403 不算）</text>
+<text x="64" y="4913.72" fill="#94a3b8" font-size="9.8">→ SchemaRejected：非外层拒绝的 400 / 422        → HandlerReached：2xx + 拒绝信封 · 2xx · 认证后 403 / 401 · 409 · 5xx</text>
+<text x="64" y="4927.63" fill="#94a3b8" font-size="9.8">→ Evaluated：深度已到 HandlerReached，且必需轴 RequiredAxis（按方法 / 路径 / 参数名 / 请求体键 / 角色数推出）全部有结论</text>
+<text x="64" y="4941.55" fill="#94a3b8" font-size="9.8">  AuthzCrossRole · ParamErrorOracle · InputInjectionOrTraversal · OutboundUrlFetch · MassAssignmentEcho · NumericSignBoundary · TokenOrCryptoIntegrity</text>
+<text x="64" y="4955.46" fill="#94a3b8" font-size="9.8">  深度只升不降（取最大值）；新增必需轴未评估时 Evaluated 退回 HandlerReached</text>
+<text x="64" y="4969.38" fill="#94a3b8" font-size="9.8">凭证纪元 +1（新的已验证登录态）：Unprobed / OuterGated 记录清空重探，其余深度保留</text>
+<text x="64" y="4983.3" fill="#94a3b8" font-size="9.8">阀 1：SchemaRejected ≥ 3 种请求形状 → BlockedEdge(missing_contract)；到达处理器时移除，并给外层等价类记一次突破</text>
+<text x="64" y="4997.21" fill="#94a3b8" font-size="9.8">外层等价类：成员操作到达处理器 → breakthrough_observed；意图以 Narrowed 或外层型 Opaque 结算、证据上没有突破 → evaluated_defended_count +1（给兄弟操作降权）</text>
+<text x="56" y="5063.8" fill="#fb923c" font-size="9.8" font-weight="600">风险覆盖账本</text>
+<text x="56" y="5077.72" fill="#94a3b8" font-size="9.8">风险覆盖 RiskCoverageOutcome（surface × risk_area）：Reported（提案 / 验证通过时自动写）· NoIssueObserved · RuledOut · NotApplicable · NeedsFollowUp</text>
+<text x="56" y="5091.63" fill="#94a3b8" font-size="9.8">NoIssueObserved / RuledOut 须有理由 + 至少一个目标实测工件（Operator 除外）；NeedsFollowUp 会挡住完成闸门</text>
+<text x="56" y="5105.55" fill="#94a3b8" font-size="9.8">风险覆盖里的 NoIssueObserved / RuledOut / Reported 会把对应 5-D 操作的轴标为已评估</text>
+<text x="56" y="5119.46" fill="#94a3b8" font-size="9.8">谁写：提案 / 验证通过时内核自动记 Reported · 模型经 record_risk_coverage 工具（可被开关关掉）· 结算回填 · 运行时 0 token 线路足迹</text>
+<text x="56" y="5133.38" fill="#94a3b8" font-size="9.8">线路足迹从上线路 HTTP 工件里认出 ExercisedWireAxis：CrossRoleReplay · ObjectIdSubstitution · MassAssignmentEcho · HeaderOverride</text>
+<text x="56" y="5147.3" fill="#94a3b8" font-size="9.8">  NumericSignBoundary · OutboundUrlFetch · InputInjectionOrTraversal · ContentTypeSwitch</text>
+<line x1="48" y1="5056" x2="48" y2="5149.41" stroke="#fb923c" stroke-width="2.5"/>
+<text x="56" y="5711.8" fill="#94a3b8" font-size="9.8">Opaque 落到 Exhausted 之后，同一面的 Opaque 次数达到上限会记一条 DeferredDirection，阻止再开第 3 次盲试</text>
+<text x="56" y="5725.72" fill="#94a3b8" font-size="9.8">Completed 同时会：把相关延期方向标为已解决；填补的 Bridged 缺口转 Closed（裁定不是 Opaque / GateBlocked 时）</text>
+<text x="56" y="5739.63" fill="#94a3b8" font-size="9.8">证伪门（默认开）下，Completed / Exhausted 只能经结算写入；裁定在内核折叠时再验一遍（结构 + 8 条规则），不合规则整条写入被拒</text>
+<text x="56" y="5753.55" fill="#94a3b8" font-size="9.8">证伪门关闭时另有两条无裁定路径：legacy outcome=completed 直接 Completed；Worker 干净收尾直接 Completed</text>
+<text x="56" y="5767.46" fill="#94a3b8" font-size="9.8">OpaqueBlockerKind 共 10 种：Auth401Expired · Redirect3xxLogin · CsrfOrSignature · WafOrRateLimit · Soft404OrFault</text>
+<text x="56" y="5781.38" fill="#94a3b8" font-size="9.8">  TransportTimeout · EncryptedPayload · BlindAsync · MissingOwnerControl · UnknownDialect；其中只有 WafOrRateLimit / TransportTimeout 算瞬时</text>
+<text x="56" y="5795.3" fill="#94a3b8" font-size="9.8">以 Narrowed，或以 Auth401Expired / Redirect3xxLogin / WafOrRateLimit 型 Opaque 结算，且证据上没有发现或原语突破 → 外层等价类 evaluated_defended_count +1（⑧）</text>
+<text x="1356" y="6110" fill="#fb7185" font-size="9.8" text-anchor="end">仅 Operator</text>
+<text x="1356" y="6124" fill="#fb7185" font-size="9.8" text-anchor="end">驳回，或</text>
+<text x="1356" y="6138" fill="#fb7185" font-size="9.8" text-anchor="end">合并到别处</text>
+<text x="690" y="6047.8" fill="#94a3b8" font-size="9.8">提案时的去重（重复项不新建）：追加为主发现的 Unverified 实例 · 只合并缺失的工件 · 对已签署的主发现生成 appends_to 候选</text>
+<text x="690" y="6061.72" fill="#94a3b8" font-size="9.8">另有一遍 0 token 预合并：同根因 / 同端点的重复并入 Candidate 或 Verified 主发现，重复项 → Rejected</text>
+<text x="690" y="6075.63" fill="#94a3b8" font-size="9.8">Negative-Result Gate：负面结论只能走 record_dead_end，不能提 find</text>
+<text x="690" y="6105.8" fill="#94a3b8" font-size="9.8">FindingInstanceAppended 追加 · FindingInstanceVerified 改实例状态</text>
+<text x="690" y="6119.72" fill="#94a3b8" font-size="9.8">（Verifier / Operator）· FindingInstanceDetached 拆出新发现</text>
+<text x="690" y="6133.63" fill="#94a3b8" font-size="9.8">实例状态只由实例级回执改写：Verified · Falsified · NeedsRepair；Inconclusive 不变</text>
+<text x="690" y="6147.55" fill="#94a3b8" font-size="9.8">实例状态不影响父发现状态；已验证实例可把父严重度上调（Verifier 最多 +1）</text>
+<text x="690" y="6161.46" fill="#94a3b8" font-size="9.8">detach 把实例拆成新发现（Verified 或 Candidate）；Rejected 的发现不能再追加实例</text>
+<text x="690" y="6181.8" fill="#94a3b8" font-size="9.8">Signed 对 Agent 冻结（不能策展 / 追加实例 / 实例验证 / 升严重度 / 拆分）；但发现级验证回执仍会追加</text>
+<text x="690" y="6195.72" fill="#94a3b8" font-size="9.8">Operator 仍可策展、追加已验证实例、合并、驳回；Signed 不能再签一次</text>
+<text x="690" y="6209.63" fill="#94a3b8" font-size="9.8">签署时自动向 Mind Palace 发布脱敏卡片 ⑬；报告默认含 Candidate / Verified / Signed</text>
+<text x="690" y="6321.8" fill="#94a3b8" font-size="9.8">Curator / Lead / Operator 的 archive_reason 只能归档 Candidate；Verified 的归档、以及并进 Candidate 主发现，都要 Operator</text>
+<text x="56" y="6697.8" fill="#34d399" font-size="9.8" font-weight="600">验证之后</text>
+<text x="56" y="6711.72" fill="#94a3b8" font-size="9.8">Tier 2 的钳制：Tier 1 未过时，盲评最多把结果救到 NeedsRepair，永远不能直接 Verified；盲评自己出错 → Inconclusive</text>
+<text x="56" y="6725.63" fill="#94a3b8" font-size="9.8">Falsified / Inconclusive 的回执也带当前规约哈希 → 同一规约不会再自动重验：等策展改规约，或操作员手动触发</text>
+<text x="56" y="6739.55" fill="#94a3b8" font-size="9.8">Verifier 的重放也过 Risk Gate #1：仅幂等读免交互审批；写回放没人批 → Inconclusive；禁令先于一切</text>
+<text x="56" y="6753.46" fill="#94a3b8" font-size="9.8">案例 Paused 时重放和记录都照常；Stopped 时直连出网的正向重放包仍会发出，但账本拒收执行记录与回执，验证在第一笔写入处中止</text>
+<text x="56" y="6767.38" fill="#94a3b8" font-size="9.8">  走案例代理的流量在代理入口另有 Active 检查，没有 Verifier 例外</text>
+<line x1="48" y1="6690" x2="48" y2="6769.5" stroke="#34d399" stroke-width="2.5"/>
+<text x="56" y="6785.8" fill="#fbbf24" font-size="9.8" font-weight="600">策展与操作员</text>
+<text x="56" y="6799.72" fill="#94a3b8" font-size="9.8">自动策展 CuratorMode：UrgentMicro = E4 紧急（NeedsRepair / 候选洪泛 / 同源冲突）· DrainAuto = E6 全部空闲（每任务 ≤ 6 轮）· Manual = 手动 POST …/curate</text>
+<text x="56" y="6813.63" fill="#94a3b8" font-size="9.8">策展能做：改字段 · 换规约（Verified 会退回 Candidate）· 合并重复 · 归档；不能动 Signed（Operator 除外）、不能归档 Verified、不能把 Verified 并进 Candidate</text>
+<text x="56" y="6827.55" fill="#94a3b8" font-size="9.8">Operator 接口：verify（发现级：不查案例状态，也不查 Signed / Rejected；回执记为 Verifier 身份）· 实例 verify（查 Signed 与案例状态）</text>
+<text x="56" y="6841.46" fill="#94a3b8" font-size="9.8">sign（仅 Verified → Signed）· confirm-append（候选须先 Verified）· detach</text>
+<line x1="48" y1="6778" x2="48" y2="6843.58" stroke="#fbbf24" stroke-width="2.5"/>
+<text x="56" y="7189.8" fill="#a78bfa" font-size="9.8" font-weight="600">StallGuard（0 token）</text>
+<text x="56" y="7203.72" fill="#94a3b8" font-size="9.8">已触发期间 Worker 不认领（睡眠 400 ms）；时间不会自动释放，Lead / Strategist / Worker 的活动也不释放</text>
+<text x="56" y="7217.63" fill="#94a3b8" font-size="9.8">产出 = 新发现 / 新原语 / 被支持的假设 + 新的有效端点 + 新跑通的角色结果；不足 3 个探测的尝试不计</text>
+<text x="56" y="7231.55" fill="#94a3b8" font-size="9.8">释放输入 = 操作员聊天 · 操作员认知批注 · 改策略 · 改范围 · 恢复案例 · 资产裁决；跳闸前结算的尝试不计入新连续计数</text>
+<line x1="48" y1="7182" x2="48" y2="7233.66" stroke="#a78bfa" stroke-width="2.5"/>
+<text x="56" y="7277.8" fill="#a78bfa" font-size="9.8" font-weight="600">延期方向 DeferredDirection</text>
+<text x="56" y="7291.72" fill="#94a3b8" font-size="9.8">谁写：StallGuard 跳闸 / 释放（Stalled）· 工作流停摆看门狗（4 小时无人认领，Stalled）· 改聚焦范围（Deprioritized）· Opaque 次数到上限（Deferred）· 模型经工具自报</text>
+<text x="56" y="7305.63" fill="#94a3b8" font-size="9.8">怎么算解决：相关的任一意图 Completed，或 StallGuard 释放；没有别的清除路径</text>
+<line x1="48" y1="7270" x2="48" y2="7307.75" stroke="#a78bfa" stroke-width="2.5"/>
+<text x="56" y="7335.8" fill="#a78bfa" font-size="9.8" font-weight="600">调度护栏（只排序，不硬拦）</text>
+<text x="56" y="7349.72" fill="#94a3b8" font-size="9.8">战术阶段 Phase1 侦察解锁 → Phase2 核心影响 → Phase3 外围卫生只影响认领顺序，不是硬闸；Phase3 的意图 15 分钟后按 Phase2 排</text>
+<text x="56" y="7363.63" fill="#94a3b8" font-size="9.8">反饥饿：有等了 5 分钟或 120 个版本没人碰的业务意图时，Verify 类意图让路，Strategist 不能再堆新意图</text>
+<line x1="48" y1="7328" x2="48" y2="7365.75" stroke="#a78bfa" stroke-width="2.5"/>
+<text x="56" y="7665.8" fill="#94a3b8" font-size="9.8">其余登记类事件（追加式写入；对象自身的状态见对应分区）：ArtifactRegistered · ChatMessageRecorded · CognitionNoteRecorded（OperatorHint 与校准确认仅 Operator 可写）</text>
+<text x="56" y="7679.72" fill="#94a3b8" font-size="9.8">RiskCoverageRecorded（⑧）· TrafficImported：Operator 导入流量 → 端点观测（⑧）· DomainFixturesUpdated（④）· BlockedEdgeUpserted（④）· 一次性闩锁与游标写在 logs/graph_cursors.json</text>
+<text x="56" y="7693.63" fill="#94a3b8" font-size="9.8">Event::Unknown：只在冷重放时容忍的向前兼容兜底（老版本看不懂的新事件）；实时写入一律 Denied</text></svg>
+  </div>
+  <div class="cards">
+    <div class="card">
+      <div class="card-header"><div class="card-dot cyan"></div><h3>怎么读这张图</h3></div>
+      <ul>
+      <li>• 14 个分区，编号与顶部总览一一对应。箭头颜色 = 谁驱动这次转移：绿 = 某个角色写入账本，紫虚线 = 内核折叠时自动派生（0 token），黄 = 仅操作员可触发，橙 = 运行时 / 看门狗 / 租约时钟，红虚线 = 拒绝 / 失败 / 剪枝。</li>
+      <li>• 双框 = 结算意义上的终态（是否真的不可改回，见图内说明）；菱形 = 判定；虚线框 = 只读的派生状态或不进账本的进程内对象。</li>
+      <li>• 唯一事实源是账本：所有角色写入都要过 <code>CaseState::apply</code> 的确定性折叠。带 ⓪–⑬ 的箭头标签表示“流向那个分区”。</li>
+      <li>• 证伪门（<code>falsification_gate</code>）默认开：图上涉及它的说明都标了“证伪门关闭时”的差别。</li>
+      <li>• 下面两张卡片里的条目用阿拉伯数字编号，和分区编号 ⓪–⑬ 不是一回事。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-header"><div class="card-dot emerald"></div><h3>覆盖范围核对（脚本按名字逐个比对，不是目测）</h3></div>
+      <ul>
+      <li>• 核对脚本只读图本身（<code>&lt;svg&gt;</code> 里的文字），不读这几张卡片，所以卡片里提到某个名字不算数。</li>
+      <li>• 账本事件 50 / 50 在图中按名字出现（<code>events.rs</code> 的 <code>Event</code> 枚举，含只用于重放的 <code>Unknown</code>）。</li>
+      <li>• 账本对象的状态枚举 22 个、共 97 个值全部出现：案例 3 + 7、资产 3、执行 5、端点信号 12、审批 2 + 3、风险等级 3、验证结果 4、实例 4、发现 4、延期 3、风险覆盖 5、渗透深度 5、假设 6、目标 4、结算 5、意图 7、缺口 3、战术阶段 3、任务模式 3、盲评 3。</li>
+      <li>• 决定转移条件的分类枚举 3 个、共 25 个值全部出现：<code>OpaqueBlockerKind</code>（10 种，只有 2 种算瞬时）、<code>RequiredAxis</code>（7 个，全部有结论才升到 Evaluated）、<code>ExercisedWireAxis</code>（8 种，0 token 线路足迹）。</li>
+      <li>• 进程内控制枚举 16 个、共 60 个值全部出现：<code>LoopPhase</code>、<code>PhaseStopReason</code>（10 种退出原因）、四个钩子决策、<code>OperationalGate</code>、<code>GuardAction</code>、<code>CompletionGateDecision</code>、<code>ArchitectMilestone</code>、<code>GraphCommand</code>、<code>CuratorMode</code>、<code>LeadWakeupDecision</code>、<code>StrategistDecision</code>、<code>GraphTaskOutcome</code>、<code>FetchOutcome</code>；另有凭证库档案 active / expired 和反应器触发边 E0–E8。</li>
+      <li>• 没有单独画成节点的是三类：并发与路由配置（<code>PriorityLane</code>、<code>ModelRoute</code>、<code>EmptyRetryPrompt</code>、<code>RuntimeEvent</code>）；对象的分类属性（<code>IntentKind</code>、<code>FindingClass</code>、<code>SeverityCandidate</code>、<code>ActorRole</code>、<code>VerificationSpec</code> 等），它们是字段不是状态机，会变的几处（严重度只升不降、策展换规约、upsert 改意图类别）在对应分区用文字说明；报错类型。</li>
+      </ul>
+    </div>
+    <div class="card wide">
+      <div class="card-header"><div class="card-dot rose"></div><h3>清点时发现的可疑转移（逐条对源码核实；2、3、4、14 另用回环 mock 动态复现，其余未复现）</h3></div>
+      <ul>
+      <li><span class="no">1</span> <code>ExecutionStatus::Running</code> / <code>PendingApproval</code> 全仓库零引用：等待审批不是执行记录上的状态，每次执行只追加一条终态记录。</li>
+      <li><span class="no">2</span> 案例停掉后，发现级的手动验证接口（<code>POST …/findings/{fid}/verify</code>）仍会把正向重放包发出去（复现用的是默认直连出网；走案例代理的流量在代理入口另有 Active 检查，那条路径没有复现）：<code>run_verification</code> 不查案例状态，Verifier 也不受运行闸的 Active 约束。随后第一笔账本写入被拒（Case is stopped; reopen before recording new events），对照请求不再发，执行记录和回执都落不下来。实例级验证接口有状态检查，不受影响。<span class="tag">已用 127.0.0.1 mock 动态复现</span></li>
+      <li><span class="no">3</span> <code>FindingVerified</code> 没有 Signed / Rejected 守卫：对已驳回的发现调验证接口，回执照常追加（状态仍是 Rejected）。实例验证、升严重度查 Signed，但同样不查 Rejected。Rejected 只对“状态”是终态，对象本身没有冻结。<span class="tag">已用 127.0.0.1 mock 动态复现</span></li>
+      <li><span class="no">4</span> Inconclusive 回执带当前规约哈希：一次传输错误之后，同一规约不会再被自动选中重验，发现停在 Candidate，直到有人改规约或手动触发。<span class="tag">已用 127.0.0.1 mock 动态复现</span></li>
+      <li><span class="no">5</span> 租约过期的 Claimed 意图在账本上仍是 Claimed，完成审计把它算作“进行中”；只能靠下一次认领接管，或停任务时统一重开。</li>
+      <li><span class="no">6</span> 意图的终态能改回：<code>upsert_intent</code> 可把 Completed / Pruned / Merged 写回 Open；非 Worker 角色还能对已结算意图再次 <code>complete_intent</code> 覆盖状态。</li>
+      <li><span class="no">7</span> <code>set_focus_targets</code> 把失焦的 Open 意图直接写成终态 Pruned，同时记一条“已降级”的延期方向；焦点移回来也不会恢复。</li>
+      <li><span class="no">8</span> 资产被 reject 时，如果 targets 里只剩它这一个，就不会被移出：资产标成 Rejected，目标却留在授权范围内。内核的判断只是 <code>targets.len() &gt; 1</code>；读起来是有意避免案例零目标，这是我的推断，未找到对应说明。</li>
+      <li><span class="no">9</span> control stop 先拆审批 / 浏览器 / 代理 / 容器，再追加 CaseStopped；追加被拒时返回 409，资源已经拆了。它也不停任务句柄，反应器继续空转，直到 mission/stop 或下一次 start。</li>
+      <li><span class="no">10</span> 启动任务时自动恢复 / 重开案例的写入失败被忽略，任务照常启动。</li>
+      <li><span class="no">11</span> <code>escalation_tier = 1</code>（注释里叫 Fresh-Eyes Retry）会被写入：新原语唤醒 Parked 意图时内核把它抬到 1，<code>upsert_intent</code> 也接受 0–2；但调度只看是否 <code>&gt;= 2</code>，1 和 0 行为相同，这个档位名存实亡。</li>
+      <li><span class="no">12</span> <code>Merged</code> 没有专用写入工具，只能靠规划模型在 upsert 里显式写 status=merged。</li>
+      <li><span class="no">13</span> <code>CaseStopped</code> 内核允许 Lead，但全仓库只有服务端以 Operator 身份写入。</li>
+      <li><span class="no">14</span> <code>CasePaused</code> 没有前置状态守卫：对已暂停的案例再暂停，状态不变，但会多追加一条事件（CaseResumed 有这个守卫）。<span class="tag">已用 127.0.0.1 mock 动态复现</span></li>
+      <li><span class="no">15</span> 报告默认包含未验证的 Candidate（只排除 Rejected），带 CANDIDATE 标签。</li>
+      <li><span class="no">16</span> 核对过、不算问题的一条：审批解决接口不校验 <code>expected_revision</code> 是 #2 的既定行为，有回归测试。</li>
+      </ul>
+    </div>
+  </div>
+  <p class="footer">Holmes v4 端到端状态流转 • 代码基线 773e8fc（2026-12-09）• 生成器与覆盖核对脚本已纳管至 scripts/stateflow/（输出归档于 docs/holmes-v4-state-flow.html）</p>
+</div>
+</body>
+</html>

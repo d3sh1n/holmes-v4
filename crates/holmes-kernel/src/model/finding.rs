@@ -1,0 +1,1967 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use super::endpoint::endpoint_path_template;
+use super::target::ActorRole;
+use crate::{
+    MAX_ARTIFACT_REFS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure, valid_hash, valid_id,
+    valid_text,
+};
+
+/// Single HTTP step inside a 2..=4 step stateful `VerificationSpec::HttpSequence` (`#88`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct HttpSequenceStep {
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_status",
+        alias = "status"
+    )]
+    pub expect_status: Option<u16>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_body_contains",
+        alias = "body_contains"
+    )]
+    pub expect_body_contains: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_body_not_contains",
+        alias = "body_not_contains"
+    )]
+    pub expect_body_not_contains: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_header_contains",
+        alias = "header_contains"
+    )]
+    pub expect_header_contains: Option<String>,
+    /// Optional JSON pointers (`var_name -> "/id"`) extracted from this step's JSON response
+    /// and interpolated via `{{var_name}}` or `{{step0.var_name}}` in later steps (`#88`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extract_json_pointers: BTreeMap<String, String>,
+}
+
+/// Replace `{{var}}` placeholders in an `HttpSequence` step URL with a safe token for URL
+/// syntax and origin/host validation (`#88`).
+pub fn sanitize_sequence_template_url(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find("}}") {
+            out.push_str("placeholder");
+            rest = &after[close + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Multi-domain, reproducible verification contract required for Truth Gate #2.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VerificationSpec {
+    /// HTTP/API request replay with positive assertion and optional negative control.
+    HttpReplay {
+        method: String,
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_status",
+            alias = "status"
+        )]
+        expect_status: Option<u16>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_body_contains",
+            alias = "body_contains"
+        )]
+        expect_body_contains: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_header_contains",
+            alias = "header_contains"
+        )]
+        expect_header_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_method: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        negative_control_headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_must_not_contain: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_must_not_contain_header: Option<String>,
+        /// Optional declaration of where the target object identifier lives in `url` (`#87`),
+        /// e.g. `"path:2"`, `"path:-1"`, or `"query:orgId"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        object_id_location: Option<String>,
+        /// Optional non-existent sentinel object identifier of the same shape as the original ID (`#87`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sentinel_object_id: Option<String>,
+    },
+    /// Multi-step stateful HTTP sequence (`2..=4` steps, e.g. `Before -> Attack -> After`)
+    /// for deterministic write/delete/single-use access-control and state-machine verification (`#88`).
+    HttpSequence { steps: Vec<HttpSequenceStep> },
+    /// Deterministic sandbox PoC script or command (binary, reverse, crypto, protocol, mobile, multi-step Web).
+    #[serde(rename = "command_poc")]
+    CommandPoC {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_exit_code"
+        )]
+        expect_exit_code: Option<i32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_stdout_contains",
+            alias = "stdout_contains"
+        )]
+        expect_stdout_contains: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "expected_stderr_contains",
+            alias = "stderr_contains"
+        )]
+        expect_stderr_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_artifact_hash: Option<String>,
+        #[serde(default = "default_poc_timeout")]
+        timeout_secs: u64,
+    },
+    /// Interactive browser verification (DOM/cookie/XSS/CSRF/auth flow).
+    BrowserCheck {
+        #[serde(alias = "url")]
+        start_url: String,
+        #[serde(default)]
+        steps: Vec<String>,
+        #[serde(
+            default,
+            alias = "expected_dom_or_cookie",
+            alias = "expect_dom_contains"
+        )]
+        expect_dom_or_cookie: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_cookie_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_dialog_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_profile: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence_artifact_hash: Option<String>,
+    },
+    /// White-box static source code / dataflow proof (with optional test harness command).
+    StaticCodeProof {
+        repo_target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        file_path: String,
+        start_line: u32,
+        end_line: u32,
+        dataflow_summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_command: Option<String>,
+    },
+    /// Crash / sanitizer / debugger trace with deterministic reproducer seed.
+    CrashTrace {
+        binary_target_id: String,
+        input_artifact_hash: String,
+        runner_command: String,
+        expected_signal_or_sanitizer: String,
+    },
+}
+
+fn default_poc_timeout() -> u64 {
+    60
+}
+
+impl VerificationSpec {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::HttpReplay {
+                method,
+                url,
+                expect_status,
+                expect_body_contains,
+                expect_header_contains,
+                object_id_location,
+                sentinel_object_id,
+                ..
+            } => {
+                ensure(
+                    matches!(
+                        method.as_str(),
+                        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+                    ),
+                    "http_replay method is unsupported",
+                )?;
+                let parsed = Url::parse(url)
+                    .map_err(|_| crate::Error::Denied("http_replay url is invalid".into()))?;
+                ensure(
+                    matches!(parsed.scheme(), "http" | "https"),
+                    "http_replay url must be http or https",
+                )?;
+                ensure(
+                    expect_status.is_some()
+                        || expect_body_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        || expect_header_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty()),
+                    "http_replay must specify expect_status, expect_body_contains, or expect_header_contains",
+                )?;
+                if let Some(loc) = object_id_location {
+                    let t = loc.trim();
+                    ensure(
+                        !t.is_empty() && t.len() <= 128,
+                        "http_replay object_id_location must be 1..=128 bytes when set",
+                    )?;
+                }
+                if let Some(sid) = sentinel_object_id {
+                    let t = sid.trim();
+                    ensure(
+                        !t.is_empty() && t.len() <= 256 && !t.chars().any(char::is_whitespace),
+                        "http_replay sentinel_object_id must be 1..=256 non-whitespace bytes when set",
+                    )?;
+                }
+            }
+            Self::HttpSequence { steps } => {
+                ensure(
+                    (2..=4).contains(&steps.len()),
+                    "http_sequence requires between 2 and 4 steps",
+                )?;
+                for (idx, step) in steps.iter().enumerate() {
+                    ensure(
+                        matches!(
+                            step.method.as_str(),
+                            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+                        ),
+                        format!("http_sequence step {idx} method is unsupported"),
+                    )?;
+                    let sanitized_url = sanitize_sequence_template_url(&step.url);
+                    let parsed = Url::parse(&sanitized_url).map_err(|_| {
+                        crate::Error::Denied(format!("http_sequence step {idx} url is invalid"))
+                    })?;
+                    ensure(
+                        matches!(parsed.scheme(), "http" | "https"),
+                        format!("http_sequence step {idx} url must be http or https"),
+                    )?;
+                    for (var_name, ptr) in &step.extract_json_pointers {
+                        ensure(
+                            !var_name.is_empty()
+                                && var_name.len() <= 64
+                                && var_name
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                            format!(
+                                "http_sequence step {idx} extract_json_pointers variable '{var_name}' must be 1..=64 ASCII identifier chars"
+                            ),
+                        )?;
+                        ensure(
+                            !ptr.trim().is_empty() && ptr.len() <= 256,
+                            format!(
+                                "http_sequence step {idx} extract_json_pointers pointer for '{var_name}' must be 1..=256 bytes"
+                            ),
+                        )?;
+                    }
+                }
+                let last = steps.last().expect("2..=4 steps checked above");
+                ensure(
+                    last.expect_status.is_some()
+                        || last
+                            .expect_body_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        || last
+                            .expect_body_not_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        || last
+                            .expect_header_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty()),
+                    "http_sequence final step must specify at least one observable assertion (expect_status, expect_body_contains, expect_body_not_contains, or expect_header_contains)",
+                )?;
+            }
+            Self::CommandPoC {
+                command,
+                expect_exit_code,
+                expect_stdout_contains,
+                expect_stderr_contains,
+                script_artifact_hash,
+                timeout_secs,
+                ..
+            } => {
+                ensure(valid_text(command, 512), "command_poc command is invalid")?;
+                ensure(
+                    (1..=600).contains(timeout_secs),
+                    "command_poc timeout_secs must be in 1..=600",
+                )?;
+                ensure(
+                    expect_exit_code.is_some()
+                        || expect_stdout_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        || expect_stderr_contains
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty()),
+                    "command_poc must specify at least one observable assertion (exit code, stdout, or stderr)",
+                )?;
+                if let Some(h) = script_artifact_hash {
+                    ensure(
+                        valid_hash(h),
+                        "command_poc script_artifact_hash is malformed",
+                    )?;
+                }
+            }
+            Self::BrowserCheck {
+                start_url,
+                steps,
+                expect_dom_or_cookie,
+                expect_cookie_contains,
+                expect_dialog_contains,
+                evidence_artifact_hash,
+                ..
+            } => {
+                let parsed = Url::parse(start_url).map_err(|_| {
+                    crate::Error::Denied("browser_check start_url is invalid".into())
+                })?;
+                ensure(
+                    matches!(parsed.scheme(), "http" | "https"),
+                    "browser_check start_url must be http or https",
+                )?;
+                ensure(
+                    !steps.is_empty() && steps.len() <= 32,
+                    "browser_check needs 1..=32 steps",
+                )?;
+                let has_dom = valid_text(expect_dom_or_cookie, MAX_SUMMARY_BYTES);
+                let has_cookie = expect_cookie_contains
+                    .as_deref()
+                    .is_some_and(|s| valid_text(s, MAX_SUMMARY_BYTES));
+                let has_dialog = expect_dialog_contains
+                    .as_deref()
+                    .is_some_and(|s| valid_text(s, MAX_SUMMARY_BYTES));
+                ensure(
+                    has_dom || has_cookie || has_dialog,
+                    "browser_check expectation is invalid",
+                )?;
+                if !expect_dom_or_cookie.is_empty() {
+                    ensure(has_dom, "browser_check expect_dom_or_cookie is invalid")?;
+                }
+                if let Some(c) = expect_cookie_contains {
+                    ensure(
+                        valid_text(c, MAX_SUMMARY_BYTES),
+                        "browser_check expect_cookie_contains is invalid",
+                    )?;
+                }
+                if let Some(d) = expect_dialog_contains {
+                    ensure(
+                        valid_text(d, MAX_SUMMARY_BYTES),
+                        "browser_check expect_dialog_contains is invalid",
+                    )?;
+                }
+                if let Some(h) = evidence_artifact_hash {
+                    ensure(
+                        valid_hash(h),
+                        "browser_check evidence_artifact_hash is malformed",
+                    )?;
+                }
+            }
+            Self::StaticCodeProof {
+                repo_target_id,
+                file_path,
+                start_line,
+                end_line,
+                dataflow_summary,
+                ..
+            } => {
+                ensure(
+                    valid_id(repo_target_id),
+                    "static_code_proof repo_target_id is invalid",
+                )?;
+                ensure(
+                    valid_text(file_path, 512) && !file_path.contains(".."),
+                    "static_code_proof file_path is invalid",
+                )?;
+                ensure(
+                    *start_line >= 1 && *end_line >= *start_line,
+                    "static_code_proof line range is invalid",
+                )?;
+                ensure(
+                    valid_text(dataflow_summary, MAX_TEXT_BYTES),
+                    "static_code_proof dataflow_summary is invalid",
+                )?;
+            }
+            Self::CrashTrace {
+                binary_target_id,
+                input_artifact_hash,
+                runner_command,
+                expected_signal_or_sanitizer,
+            } => {
+                ensure(
+                    valid_id(binary_target_id),
+                    "crash_trace binary_target_id is invalid",
+                )?;
+                ensure(
+                    valid_hash(input_artifact_hash),
+                    "crash_trace input_artifact_hash must be 64 hex chars",
+                )?;
+                ensure(
+                    valid_text(runner_command, 512),
+                    "crash_trace runner_command is invalid",
+                )?;
+                ensure(
+                    valid_text(expected_signal_or_sanitizer, 256),
+                    "crash_trace expected_signal_or_sanitizer is invalid",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deterministic BLAKE3 digest of this verification specification so `FindingVerified`
+    /// receipts are cryptographically bound to the exact contract that was replayed (`#47.1`).
+    pub fn canonical_hash(&self) -> String {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationOutcome {
+    Verified,
+    Falsified,
+    Inconclusive,
+    /// Tier 2 blind judge found strong genuine vulnerability evidence in the original wire capture
+    /// while Tier 1 static replay failed (e.g. single-use token `409`/`404` or full-table leak);
+    /// preserves `Candidate` / `Unverified` status and routes `repair_hint` to `Curator`/Worker
+    /// to rewrite into a self-contained spec (`#88`).
+    NeedsRepair,
+}
+
+/// Independent verification receipt produced by `ActorRole::Verifier` (or `Operator`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct VerificationReceipt {
+    pub id: String,
+    pub finding_id: String,
+    pub verifier_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_model: Option<String>,
+    /// Optional BLAKE3 digest of `VerificationSpec` replayed by `Verifier` (`serde(default)`
+    /// for backward replay of historical ledgers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_hash: Option<String>,
+    pub outcome: VerificationOutcome,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_hint: Option<String>,
+    pub artifact_hashes: BTreeSet<String>,
+    pub verified_at_ms: u64,
+}
+
+/// Comprehensive cross-domain security vulnerability taxonomy.
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingClass {
+    WebApi,
+    BrokenAccessControl,
+    AuthenticationBypass,
+    Injection,
+    ServerSideRequestForgery,
+    CrossSiteScripting,
+    RemoteCodeExecution,
+    MemoryCorruption,
+    CryptoProtocol,
+    BusinessLogicFlaw,
+    CodeSupplyChain,
+    CloudInfraMisconfig,
+    MobileFirmware,
+    PrivilegeEscalation,
+    SensitiveDataExposure,
+    Custom,
+}
+
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SeverityCandidate {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+impl SeverityCandidate {
+    /// Monotonic severity rank (`Info = 1` .. `Critical = 5`) so escalation checks
+    /// (`next.severity_rank() > current.severity_rank()`) never confuse enum variant order.
+    pub fn severity_rank(self) -> u8 {
+        match self {
+            Self::Info => 1,
+            Self::Low => 2,
+            Self::Medium => 3,
+            Self::High => 4,
+            Self::Critical => 5,
+        }
+    }
+
+    pub fn from_rank(rank: u8) -> Self {
+        match rank {
+            0 | 1 => Self::Info,
+            2 => Self::Low,
+            3 => Self::Medium,
+            4 => Self::High,
+            _ => Self::Critical,
+        }
+    }
+}
+
+/// Root-cause remediation granularity under the Single-Fix Principle (`#84`).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingGranularity {
+    OriginConfig,
+    NamespacePolicy,
+    SharedAsset,
+    #[default]
+    EndpointLogic,
+}
+
+/// Maximum number of child instances attached to a single root-cause `Finding` (`#84`).
+pub const MAX_FINDING_INSTANCES: usize = MAX_ARTIFACT_REFS;
+/// Maximum number of artifact hashes per `FindingInstance`.
+pub const MAX_INSTANCE_ARTIFACTS: usize = 16;
+/// Maximum UTF-8 byte length of `root_cause_key`.
+pub const MAX_ROOT_CAUSE_KEY_BYTES: usize = 256;
+
+/// Independent Truth Gate #2 verification state per child `FindingInstance` (`#84`).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceVerificationStatus {
+    #[default]
+    Unverified,
+    Verified,
+    Falsified,
+    NeedsRepair,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Affected symptom/route instance consolidated under a root-cause `Finding` (`#84`, `#98`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FindingInstance {
+    pub id: String,
+    pub location: String,
+    pub symptom: String,
+    pub artifact_hashes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationSpec>,
+    #[serde(default)]
+    pub status: InstanceVerificationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_candidate: Option<SeverityCandidate>,
+    pub proposed_by: String,
+    #[serde(default)]
+    pub proposed_at_revision: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub proposed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifications: Vec<VerificationReceipt>,
+}
+
+/// Structured classification of a deprioritized, deferred, or stalled testing direction (`#99`).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferralKind {
+    #[default]
+    Deprioritized,
+    Deferred,
+    Stalled,
+}
+
+impl DeferralKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deprioritized => "deprioritized",
+            Self::Deferred => "deferred",
+            Self::Stalled => "stalled",
+        }
+    }
+
+    pub fn zh_label(self) -> &'static str {
+        match self {
+            Self::Deprioritized => "优先级降级",
+            Self::Deferred => "暂缓推迟",
+            Self::Stalled => "长期停摆待确认",
+        }
+    }
+}
+
+/// Ledger-tracked record of a testing direction explicitly deprioritized/deferred by an agent
+/// or flagged by the runtime stall watchdog (`#99`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeferredDirection {
+    pub id: String,
+    pub workstream: String,
+    #[serde(default)]
+    pub kind: DeferralKind,
+    pub reason: String,
+    pub affected_scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_intent_ids: Vec<String>,
+    pub actor: ActorRole,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub resolved: bool,
+}
+
+impl DeferredDirection {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "deferred direction id is invalid")?;
+        ensure(
+            valid_text(&self.workstream, 256),
+            "deferred direction workstream must be non-empty and <= 256 bytes",
+        )?;
+        ensure(
+            valid_text(&self.reason, MAX_SUMMARY_BYTES),
+            "deferred direction reason must be non-empty and <= 512 bytes",
+        )?;
+        ensure(
+            valid_text(&self.affected_scope, MAX_SUMMARY_BYTES),
+            "deferred direction affected_scope must be non-empty and <= 512 bytes",
+        )?;
+        ensure(
+            self.related_intent_ids.len() <= 128,
+            "deferred direction related_intent_ids exceeds 128 limit",
+        )?;
+        for iid in &self.related_intent_ids {
+            ensure(
+                valid_id(iid),
+                "deferred direction related intent id is invalid",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl FindingInstance {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "finding instance id is invalid")?;
+        ensure(
+            valid_text(&self.location, 256),
+            "finding instance location is invalid",
+        )?;
+        ensure(
+            valid_text(&self.symptom, MAX_SUMMARY_BYTES),
+            "finding instance symptom is invalid",
+        )?;
+        ensure(
+            !self.artifact_hashes.is_empty()
+                && self.artifact_hashes.len() <= MAX_INSTANCE_ARTIFACTS,
+            "finding instance must cite between 1 and 16 captured artifact hashes",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "finding instance artifact hash is malformed")?;
+        }
+        if let Some(ref spec) = self.verification {
+            spec.validate()?;
+        }
+        ensure(
+            valid_text(&self.proposed_by, crate::MAX_ID_BYTES),
+            "finding instance proposed_by is invalid",
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    Candidate,
+    Verified,
+    Signed,
+    Rejected,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FindingSignoff {
+    pub approved: bool,
+    pub reason: String,
+    pub signed_at_revision: u64,
+    pub signed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
+}
+
+/// Editorial / deduplication / verification-repair patch emitted by `Curator`, `Lead`, or `Operator`
+/// while strictly preserving Truth Gate #2 (`Curator`/`Lead` can never self-mark `Verified` or `Signed`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FindingCurationPatch {
+    pub finding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<FindingClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_candidate: Option<SeverityCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub add_artifact_hashes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub add_primitive_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granularity: Option<FindingGranularity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appends_to: Option<String>,
+}
+
+/// Evidence-bound security finding passing through `Candidate -> Verified -> Signed`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Finding {
+    pub id: String,
+    pub title: String,
+    pub class: FindingClass,
+    pub severity_candidate: SeverityCandidate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwe: Option<String>,
+    pub target: String,
+    pub summary: String,
+    pub impact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    #[serde(default)]
+    pub primitive_ids: BTreeSet<String>,
+    pub artifact_hashes: BTreeSet<String>,
+    pub verification: VerificationSpec,
+    pub status: FindingStatus,
+    pub proposed_by: String,
+    pub proposed_at_revision: u64,
+    #[serde(default)]
+    pub verifications: Vec<VerificationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signoff: Option<FindingSignoff>,
+    #[serde(default)]
+    pub granularity: FindingGranularity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appends_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<FindingInstance>,
+    /// Pre-escalation parent `severity_candidate` so `FindingInstanceDetached` can accurately
+    /// recompute severity when an escalating child instance is detached (`#84` Review #8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_severity_candidate: Option<SeverityCandidate>,
+}
+
+impl Finding {
+    pub fn validate_proposal(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "finding id is invalid")?;
+        ensure(valid_text(&self.title, 256), "finding title is invalid")?;
+        ensure(valid_text(&self.target, 256), "finding target is invalid")?;
+        ensure(
+            valid_text(&self.summary, MAX_TEXT_BYTES),
+            "finding summary is invalid",
+        )?;
+        ensure(
+            valid_text(&self.impact, MAX_TEXT_BYTES),
+            "finding impact is invalid",
+        )?;
+        ensure(
+            !self.artifact_hashes.is_empty() && self.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
+            "finding must cite between 1 and 64 captured artifact hashes",
+        )?;
+        for h in &self.artifact_hashes {
+            ensure(valid_hash(h), "finding artifact hash is malformed")?;
+        }
+        self.verification.validate()?;
+        if let Some(ref key) = self.root_cause_key {
+            let single_origin = extract_single_finding_origin(self);
+            if self.granularity != FindingGranularity::EndpointLogic {
+                ensure(
+                    single_origin.is_some(),
+                    "root_cause_key requires a single concrete Web Origin target",
+                )?;
+            }
+            validate_root_cause_key(key, Some(self.granularity), single_origin.as_deref())?;
+        }
+        if let Some(ref parent_id) = self.appends_to {
+            ensure(
+                valid_id(parent_id) && parent_id != &self.id,
+                "finding appends_to is invalid",
+            )?;
+        }
+        ensure(
+            self.instances.len() <= MAX_FINDING_INSTANCES,
+            "finding instances exceed maximum limit of 64",
+        )?;
+        let mut seen_inst_ids = BTreeSet::new();
+        for inst in &self.instances {
+            inst.validate()?;
+            ensure(
+                seen_inst_ids.insert(inst.id.as_str()),
+                "finding contains duplicate instance id",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// When `self.status == FindingStatus::Candidate`, returns `Some(spec_hash)` iff the latest
+    /// verification receipt is absent or does not match `self.verification.canonical_hash()` (`#101`).
+    pub fn needs_verification_for_current_spec(&self) -> Option<String> {
+        if self.status != FindingStatus::Candidate {
+            return None;
+        }
+        let h = self.verification.canonical_hash();
+        let already_verified = self
+            .verifications
+            .last()
+            .is_some_and(|last| last.verification_hash.as_deref() == Some(h.as_str()));
+        (!already_verified).then_some(h)
+    }
+
+    /// Returns `(instance_id, spec_hash)` for every non-`Verified` child instance carrying a
+    /// `VerificationSpec` whose latest receipt is absent or does not match `spec.canonical_hash()`,
+    /// provided the parent finding is neither `Rejected` nor `Signed` (`#101`).
+    pub fn instances_needing_verification(&self) -> Vec<(String, String)> {
+        if matches!(self.status, FindingStatus::Rejected | FindingStatus::Signed) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for inst in &self.instances {
+            if inst.status != InstanceVerificationStatus::Verified
+                && let Some(ref spec) = inst.verification
+            {
+                let h = spec.canonical_hash();
+                let already_verified = inst
+                    .verifications
+                    .last()
+                    .is_some_and(|last| last.verification_hash.as_deref() == Some(h.as_str()));
+                if !already_verified {
+                    out.push((inst.id.clone(), h));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// True when `raw_target` is a wildcard, bare path, or non-Web target prefix (`org:`, `cidr:`,
+/// `repo:`, `binary:`, `lab:`, `container:`) that must NEVER participate in cross-path auto-merge.
+pub fn is_non_concrete_origin_target(raw_target: &str) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.starts_with("*.")
+        || trimmed.starts_with('/')
+        || trimmed.contains('*')
+    {
+        return true;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "org:",
+        "cidr:",
+        "repo:",
+        "binary:",
+        "lab:",
+        "container:",
+        "host:",
+    ] {
+        if lc.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse a single `http://` or `https://` URL and normalize its Web Origin as
+/// `scheme://host[:non_default_port]` (lowercased scheme/ASCII host, punycode IDN,
+/// bracketed IPv6, omitting default ports `http:80` and `https:443`).
+pub fn normalize_web_origin_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('*')
+        || trimmed.contains(',')
+        || trimmed.contains(';')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() || host.contains('*') {
+        return None;
+    }
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    })
+}
+
+fn split_target_tokens(raw_target: &str) -> Vec<&str> {
+    raw_target
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Extract all normalized `scheme://host[:non_default_port]` Web Origins referenced by a `Finding`.
+/// Returns an empty set when `target` is `*`, a bare path, `org:`/`cidr:`/`repo:`/`binary:`, or an
+/// ambiguous unschemed multi-target list such as `"a.com,b.com"`.
+pub fn extract_finding_origins(f: &Finding) -> BTreeSet<String> {
+    if is_non_concrete_origin_target(&f.target) {
+        return BTreeSet::new();
+    }
+    let tokens = split_target_tokens(&f.target);
+    if tokens.is_empty() {
+        return BTreeSet::new();
+    }
+    if tokens.len() > 1 {
+        let mut origins = BTreeSet::new();
+        for tok in tokens {
+            if is_non_concrete_origin_target(tok) {
+                return BTreeSet::new();
+            }
+            let Some(orig) = normalize_web_origin_url(tok) else {
+                // Multi-target without explicit `http(s)://` per token (e.g. `"a.com,b.com"`):
+                // never fall back to `f.verification`'s single URL!
+                return BTreeSet::new();
+            };
+            origins.insert(orig);
+        }
+        return origins;
+    }
+
+    let tok = tokens[0];
+    if let Some(orig) = normalize_web_origin_url(tok) {
+        return BTreeSet::from([orig]);
+    }
+
+    // Single bare `host` or `host:port` token: resolve scheme/origin from `f.verification` ONLY if
+    // the verification URL's host and port match `tok` unambiguously.
+    let seq_first_sanitized = match &f.verification {
+        VerificationSpec::HttpSequence { steps } => steps
+            .first()
+            .map(|s| sanitize_sequence_template_url(&s.url)),
+        _ => None,
+    };
+    let ver_url = match &f.verification {
+        VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
+        VerificationSpec::HttpSequence { .. } => seq_first_sanitized.as_deref(),
+        VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
+        _ => None,
+    };
+    let Some(u_str) = ver_url else {
+        return BTreeSet::new();
+    };
+    let Some(ver_origin) = normalize_web_origin_url(u_str) else {
+        return BTreeSet::new();
+    };
+    let Ok(parsed_ver) = Url::parse(u_str) else {
+        return BTreeSet::new();
+    };
+    let Ok(probe_tok) = Url::parse(&format!("http://{tok}")) else {
+        return BTreeSet::new();
+    };
+    if !probe_tok.path().trim_matches('/').is_empty()
+        || probe_tok.query().is_some()
+        || probe_tok.fragment().is_some()
+    {
+        return BTreeSet::new();
+    }
+    if probe_tok.host_str() != parsed_ver.host_str() {
+        return BTreeSet::new();
+    }
+    // Check explicit `:port` in `tok` (account for `http://host:80` where `probe_tok.port()` is None).
+    let tok_has_explicit_port = if tok.starts_with('[') {
+        tok.contains("]:")
+    } else {
+        tok.contains(':')
+    };
+    if tok_has_explicit_port {
+        let tok_port = probe_tok.port_or_known_default();
+        if tok_port != parsed_ver.port_or_known_default() {
+            return BTreeSet::new();
+        }
+    } else if parsed_ver.port().is_some() {
+        // Bare hostname without port must not match a non-default port like `:3333` vs `:18080`.
+        return BTreeSet::new();
+    }
+    BTreeSet::from([ver_origin])
+}
+
+/// Extract a single unambiguous normalized Web Origin (`scheme://host[:non_default_port]`) for `f`,
+/// returning `None` on multi-origin targets (`"https://a.com,https://b.com"`, `"a.com,b.com"`) or
+/// non-concrete targets (`*`, bare paths, `org:`, `cidr:`, `repo:`, `binary:`).
+pub fn extract_single_finding_origin(f: &Finding) -> Option<String> {
+    let origins = extract_finding_origins(f);
+    (origins.len() == 1)
+        .then(|| origins.into_iter().next())
+        .flatten()
+}
+
+/// Extract normalized Web Origins from an arbitrary target string (e.g. `Intent.target` or `TargetSpec` key).
+pub fn extract_target_web_origins(raw_target: &str) -> BTreeSet<String> {
+    if is_non_concrete_origin_target(raw_target) {
+        return BTreeSet::new();
+    }
+    let mut out = BTreeSet::new();
+    for tok in split_target_tokens(raw_target) {
+        if let Some(orig) = normalize_web_origin_url(tok) {
+            out.insert(orig);
+        }
+    }
+    out
+}
+
+/// Validate canonical `root_cause_key` syntax:
+/// `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` (`<= 256B`).
+pub fn validate_root_cause_key(
+    key: &str,
+    granularity: Option<FindingGranularity>,
+    expected_origin: Option<&str>,
+) -> Result<()> {
+    ensure(
+        !key.is_empty() && key.len() <= MAX_ROOT_CAUSE_KEY_BYTES,
+        "root_cause_key must be 1..=256 bytes",
+    )?;
+    let (expected_granularity, rest) = if let Some(r) = key.strip_prefix("origin://") {
+        (FindingGranularity::OriginConfig, r)
+    } else if let Some(r) = key.strip_prefix("ns://") {
+        (FindingGranularity::NamespacePolicy, r)
+    } else if let Some(r) = key.strip_prefix("asset://") {
+        (FindingGranularity::SharedAsset, r)
+    } else {
+        return Err(crate::Error::Denied(
+            "root_cause_key must start with origin://, ns://, or asset://".into(),
+        ));
+    };
+
+    if let Some(g) = granularity
+        && g != FindingGranularity::EndpointLogic
+    {
+        ensure(
+            g == expected_granularity,
+            "root_cause_key prefix does not match finding granularity",
+        )?;
+    }
+
+    let Some((url_part, slug)) = rest.split_once('#') else {
+        return Err(crate::Error::Denied(
+            "root_cause_key must contain `#<slug>`".into(),
+        ));
+    };
+    ensure(
+        !slug.is_empty()
+            && slug.len() <= 96
+            && !slug.contains('#')
+            && !slug.starts_with('-')
+            && !slug.ends_with('-')
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')),
+        "root_cause_key slug must be 1..=96 lowercase ASCII [a-z0-9_-] chars",
+    )?;
+    ensure(
+        !url_part.contains('?')
+            && !url_part.contains('#')
+            && !url_part.contains('*')
+            && !url_part.chars().any(char::is_whitespace),
+        "root_cause_key origin/path contains forbidden characters",
+    )?;
+    let parsed = Url::parse(url_part).map_err(|_| {
+        crate::Error::Denied("root_cause_key must embed a valid http(s) origin".into())
+    })?;
+    ensure(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "root_cause_key origin must be a clean http(s) URL",
+    )?;
+    let Some(norm_origin) = normalize_web_origin_url(url_part) else {
+        return Err(crate::Error::Denied(
+            "root_cause_key origin failed normalization".into(),
+        ));
+    };
+    if let Some(exp) = expected_origin {
+        ensure(
+            norm_origin == exp,
+            format!("root_cause_key origin '{norm_origin}' does not match target origin '{exp}'"),
+        )?;
+    }
+    match expected_granularity {
+        FindingGranularity::OriginConfig => {
+            ensure(
+                url_part == norm_origin,
+                "origin:// root_cause_key must contain only the normalized origin without path or default port",
+            )?;
+        }
+        FindingGranularity::NamespacePolicy | FindingGranularity::SharedAsset => {
+            let decoded_path = parsed
+                .path()
+                .replace("%7B", "{")
+                .replace("%7b", "{")
+                .replace("%7D", "}")
+                .replace("%7d", "}");
+            ensure(
+                decoded_path.starts_with('/')
+                    && decoded_path.len() > 1
+                    && !decoded_path.ends_with('/')
+                    && !decoded_path.contains("..")
+                    && !decoded_path.contains("//"),
+                "ns:// and asset:// root_cause_key must include a normalized non-empty path prefix",
+            )?;
+            let expected_url_part = format!("{norm_origin}{decoded_path}");
+            ensure(
+                url_part == expected_url_part,
+                "ns:// or asset:// root_cause_key URL part is not in canonical form",
+            )?;
+        }
+        FindingGranularity::EndpointLogic => {}
+    }
+    Ok(())
+}
+
+/// Compatibility matrix preventing accidental consolidation across heterogeneous vulnerability
+/// classes even if two workers choose the same `root_cause_key` (`#84`).
+pub fn finding_classes_compatible_for_consolidation(a: FindingClass, b: FindingClass) -> bool {
+    if a == b {
+        return true;
+    }
+    let is_config_or_exposure = |c: FindingClass| {
+        matches!(
+            c,
+            FindingClass::WebApi
+                | FindingClass::CloudInfraMisconfig
+                | FindingClass::SensitiveDataExposure
+                | FindingClass::CryptoProtocol
+                | FindingClass::Custom
+        )
+    };
+    if is_config_or_exposure(a) && is_config_or_exposure(b) {
+        return true;
+    }
+    let is_auth_boundary = |c: FindingClass| {
+        matches!(
+            c,
+            FindingClass::BrokenAccessControl
+                | FindingClass::AuthenticationBypass
+                | FindingClass::PrivilegeEscalation
+        )
+    };
+    is_auth_boundary(a) && is_auth_boundary(b)
+}
+
+/// True when `orig_a` and `orig_b` represent either the exact same Web Origin, `http` vs `https`
+/// on the exact same hostname and default ports, or two in-scope host aliases sharing the same
+/// registrable apex domain and explicit port (`#98`, preserving `#84` distinct-port isolation).
+pub fn hosts_belong_to_same_app_family(
+    state: Option<&crate::state::CaseState>,
+    orig_a: &str,
+    orig_b: &str,
+) -> bool {
+    let (Some(na), Some(nb)) = (
+        normalize_web_origin_url(orig_a),
+        normalize_web_origin_url(orig_b),
+    ) else {
+        return false;
+    };
+    if na == nb {
+        return true;
+    }
+    let (Ok(pa), Ok(pb)) = (Url::parse(&na), Url::parse(&nb)) else {
+        return false;
+    };
+    // Distinct explicit non-default ports (e.g. `:3333` vs `:18080`) NEVER belong to the same app family (#84).
+    if pa.port() != pb.port() {
+        return false;
+    }
+    let (Some(ha_raw), Some(hb_raw)) = (pa.host_str(), pb.host_str()) else {
+        return false;
+    };
+    let ha = ha_raw
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let hb = hb_raw
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if ha == hb {
+        return true;
+    }
+    if ha.parse::<IpAddr>().is_ok()
+        || hb.parse::<IpAddr>().is_ok()
+        || !ha.contains('.')
+        || !hb.contains('.')
+    {
+        return false;
+    }
+    let apex_a = crate::program::extract_apex_domain(&ha);
+    let apex_b = crate::program::extract_apex_domain(&hb);
+    if apex_a.is_empty() || apex_a != apex_b {
+        return false;
+    }
+    if let Some(st) = state
+        && !st.targets.is_empty()
+    {
+        if st.is_host_excluded(&ha) || st.is_host_excluded(&hb) {
+            return false;
+        }
+        let port_a = pa.port_or_known_default();
+        let port_b = pb.port_or_known_default();
+        if !st.is_network_in_scope(&ha, port_a) || !st.is_network_in_scope(&hb, port_b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_root_cause_key_parts(key: &str) -> Option<(&str, String, String, &str)> {
+    let (scheme, rest) = if let Some(r) = key.strip_prefix("origin://") {
+        ("origin://", r)
+    } else if let Some(r) = key.strip_prefix("ns://") {
+        ("ns://", r)
+    } else if let Some(r) = key.strip_prefix("asset://") {
+        ("asset://", r)
+    } else {
+        return None;
+    };
+    let (url_part, slug) = rest.split_once('#')?;
+    if slug.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(url_part).ok()?;
+    let norm_origin = normalize_web_origin_url(url_part)?;
+    let path_tpl = if scheme == "origin://" {
+        String::new()
+    } else {
+        let decoded = parsed
+            .path()
+            .replace("%7B", "{")
+            .replace("%7b", "{")
+            .replace("%7D", "}")
+            .replace("%7d", "}");
+        endpoint_path_template(decoded.trim_end_matches('/'))
+    };
+    Some((scheme, norm_origin, path_tpl, slug))
+}
+
+/// State-aware root-cause equivalence across same origin or same-app-family host aliases (`#84`, `#98`).
+pub fn matches_same_root_cause_in_state(
+    state: Option<&crate::state::CaseState>,
+    primary: &Finding,
+    candidate: &Finding,
+) -> bool {
+    if primary.status == FindingStatus::Rejected || primary.appends_to.is_some() {
+        return false;
+    }
+    if primary.granularity == FindingGranularity::EndpointLogic
+        || candidate.granularity == FindingGranularity::EndpointLogic
+        || primary.granularity != candidate.granularity
+    {
+        return false;
+    }
+    let (Some(k_prim), Some(k_cand)) = (&primary.root_cause_key, &candidate.root_cause_key) else {
+        return false;
+    };
+    let (Some((sch_p, rck_orig_p, path_p, slug_p)), Some((sch_c, rck_orig_c, path_c, slug_c))) = (
+        parse_root_cause_key_parts(k_prim),
+        parse_root_cause_key_parts(k_cand),
+    ) else {
+        return false;
+    };
+    if sch_p != sch_c || path_p != path_c || slug_p != slug_c {
+        return false;
+    }
+    let (Some(orig_prim), Some(orig_cand)) = (
+        extract_single_finding_origin(primary),
+        extract_single_finding_origin(candidate),
+    ) else {
+        return false;
+    };
+    if !hosts_belong_to_same_app_family(state, &orig_prim, &orig_cand)
+        || !hosts_belong_to_same_app_family(state, &rck_orig_p, &rck_orig_c)
+    {
+        return false;
+    }
+    finding_classes_compatible_for_consolidation(primary.class, candidate.class)
+}
+
+/// True iff `primary` and `candidate` share an identical, valid non-`EndpointLogic` root cause
+/// on the same Web Origin or same-app-family host alias with compatible `FindingClass`es (`#84`, `#98`).
+pub fn matches_same_root_cause(primary: &Finding, candidate: &Finding) -> bool {
+    matches_same_root_cause_in_state(None, primary, candidate)
+}
+
+/// State-aware check for whether `candidate` may be automatically appended into `primary.instances` (`#84`, `#98`).
+pub fn can_auto_append_to_primary_in_state(
+    state: Option<&crate::state::CaseState>,
+    primary: &Finding,
+    candidate: &Finding,
+) -> bool {
+    matches!(
+        primary.status,
+        FindingStatus::Candidate | FindingStatus::Verified
+    ) && primary.instances.len() < MAX_FINDING_INSTANCES
+        && matches_same_root_cause_in_state(state, primary, candidate)
+}
+
+/// True iff `candidate` may be automatically appended into `primary.instances` without violating
+/// `Signed` immutability, `EndpointLogic` isolation, or the 64-instance cap (`#84`).
+pub fn can_auto_append_to_primary(primary: &Finding, candidate: &Finding) -> bool {
+    can_auto_append_to_primary_in_state(None, primary, candidate)
+}
+
+/// Resolved object-identifier slot inside an `HttpReplay` URL (`#87` Truth Gate #2 Gate B).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedObjectIdSlot {
+    PathSegment(usize),
+    QueryParam(String),
+}
+
+fn is_uuid_shape(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn is_crockford_base32_ulid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 26
+        && matches!(b[0], b'0'..=b'7')
+        && b.iter().all(|c| {
+            let u = c.to_ascii_uppercase();
+            u.is_ascii_digit()
+                || (u.is_ascii_uppercase() && !matches!(u, b'I' | b'L' | b'O' | b'U'))
+        })
+}
+
+fn split_id_prefix(s: &str) -> Option<(&str, char, &str)> {
+    if is_uuid_shape(s) {
+        return None;
+    }
+    for sep in ['_', '-'] {
+        if let Some(pos) = s.find(sep) {
+            let prefix = &s[..pos];
+            let rest = &s[pos + 1..];
+            if (1..=16).contains(&prefix.len())
+                && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+                && rest.len() >= 3
+            {
+                return Some((prefix, sep, rest));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve `object_id_location` (e.g. `"path:2"`, `"path:-1"`, `"query:orgId"`, `"orgId"`,
+/// or template `"/v1/orgs/{id}"`) against `raw_url` and extract the concrete original ID (`#87`).
+pub fn resolve_url_object_id_slot(
+    raw_url: &str,
+    location: &str,
+) -> std::result::Result<(ResolvedObjectIdSlot, String), String> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|e| format!("invalid http_replay url '{raw_url}': {e}"))?;
+    let segments: Vec<String> = parsed
+        .path_segments()
+        .map(|it| {
+            it.filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let query_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("object_id_location cannot be empty".into());
+    }
+
+    let resolve_seg_index =
+        |raw_idx: &str| -> std::result::Result<(ResolvedObjectIdSlot, String), String> {
+            let idx_signed: isize = raw_idx.trim().parse().map_err(|_| {
+            format!(
+                "invalid path segment index '{raw_idx}' in object_id_location '{loc}' (url segments={segments:?})"
+            )
+        })?;
+            let resolved = if idx_signed < 0 {
+                let back = (-idx_signed) as usize;
+                if back == 0 || back > segments.len() {
+                    return Err(format!(
+                        "negative path index {idx_signed} out of bounds for {} path segment(s) {segments:?}",
+                        segments.len()
+                    ));
+                }
+                segments.len() - back
+            } else {
+                let u = idx_signed as usize;
+                if u >= segments.len() {
+                    return Err(format!(
+                        "path segment index {u} out of bounds for {} path segment(s) {segments:?} (0-based)",
+                        segments.len()
+                    ));
+                }
+                u
+            };
+            let val = segments[resolved].clone();
+            if val.is_empty() {
+                return Err(format!("path segment {resolved} is empty in '{raw_url}'"));
+            }
+            Ok((ResolvedObjectIdSlot::PathSegment(resolved), val))
+        };
+
+    let resolve_query_key =
+        |key: &str| -> std::result::Result<(ResolvedObjectIdSlot, String), String> {
+            let k = key.trim().trim_start_matches('?');
+            if let Some((_, v)) = query_pairs.iter().find(|(qk, _)| qk == k) {
+                if v.is_empty() {
+                    return Err(format!("query parameter '{k}' is empty in '{raw_url}'"));
+                }
+                return Ok((ResolvedObjectIdSlot::QueryParam(k.to_string()), v.clone()));
+            }
+            let available: Vec<&str> = query_pairs.iter().map(|(qk, _)| qk.as_str()).collect();
+            Err(format!(
+                "query parameter '{k}' not found in '{raw_url}' (available query keys={available:?})"
+            ))
+        };
+
+    let lower = loc.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("path:")
+        .or_else(|| lower.strip_prefix("segment:"))
+        .or_else(|| lower.strip_prefix("path_segment:"))
+    {
+        let raw_rest = &loc[loc.len() - rest.len()..];
+        if raw_rest.starts_with('/') {
+            let tpl_segs: Vec<&str> = raw_rest.split('/').filter(|s| !s.is_empty()).collect();
+            if tpl_segs.len() == segments.len()
+                && let Some(pos) = tpl_segs
+                    .iter()
+                    .position(|s| (s.starts_with('{') && s.ends_with('}')) || s.starts_with(':'))
+            {
+                return Ok((
+                    ResolvedObjectIdSlot::PathSegment(pos),
+                    segments[pos].clone(),
+                ));
+            }
+        }
+        return resolve_seg_index(raw_rest);
+    }
+    if let Some(inner) = lower
+        .strip_prefix("path[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        return resolve_seg_index(inner);
+    }
+    if let Some(rest) = lower
+        .strip_prefix("query:")
+        .or_else(|| lower.strip_prefix("query."))
+        .or_else(|| lower.strip_prefix("param:"))
+    {
+        let raw_key = &loc[loc.len() - rest.len()..];
+        return resolve_query_key(raw_key);
+    }
+    if let Some(raw_key) = loc.strip_prefix('?') {
+        return resolve_query_key(raw_key);
+    }
+    if loc.starts_with('/') {
+        let tpl_segs: Vec<&str> = loc.split('/').filter(|s| !s.is_empty()).collect();
+        if tpl_segs.len() == segments.len()
+            && let Some(pos) = tpl_segs
+                .iter()
+                .position(|s| (s.starts_with('{') && s.ends_with('}')) || s.starts_with(':'))
+        {
+            return Ok((
+                ResolvedObjectIdSlot::PathSegment(pos),
+                segments[pos].clone(),
+            ));
+        }
+    }
+    if query_pairs.iter().any(|(qk, _)| qk == loc) {
+        return resolve_query_key(loc);
+    }
+    if loc.parse::<isize>().is_ok() {
+        return resolve_seg_index(loc);
+    }
+
+    let available_q: Vec<&str> = query_pairs.iter().map(|(qk, _)| qk.as_str()).collect();
+    Err(format!(
+        "unrecognized object_id_location '{loc}' for '{raw_url}'; use 'path:<0-based-index>' (segments={segments:?}) or 'query:<param>' (query_keys={available_q:?})"
+    ))
+}
+
+/// True iff `candidate` is distinct from `original` and preserves its structural ID shape
+/// so backend parameter type validators do not reject the sentinel before business logic (`#87`).
+pub fn sentinel_matches_id_shape(original: &str, candidate: &str) -> bool {
+    let orig = original.trim();
+    let cand = candidate.trim();
+    if orig.is_empty()
+        || cand.is_empty()
+        || orig == cand
+        || cand.chars().any(char::is_whitespace)
+        || cand.contains('/')
+        || cand.contains('?')
+        || cand.contains('#')
+        || cand.contains('&')
+    {
+        return false;
+    }
+    if is_uuid_shape(orig) {
+        return is_uuid_shape(cand) && !orig.eq_ignore_ascii_case(cand);
+    }
+    if orig.bytes().all(|b| b.is_ascii_digit()) {
+        if !cand.bytes().all(|b| b.is_ascii_digit()) || cand.len() > 19 {
+            return false;
+        }
+        if cand.len() > 1 && cand.starts_with('0') {
+            return false;
+        }
+        if orig.parse::<i32>().is_ok() {
+            return cand.parse::<i32>().is_ok_and(|v| v > 0);
+        }
+        return cand.len() == orig.len();
+    }
+    if is_crockford_base32_ulid(orig) {
+        return is_crockford_base32_ulid(cand) && !orig.eq_ignore_ascii_case(cand);
+    }
+    if orig.len() >= 16 && orig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return cand.len() == orig.len()
+            && cand.bytes().all(|b| b.is_ascii_hexdigit())
+            && !orig.eq_ignore_ascii_case(cand);
+    }
+    if let Some((prefix, sep, rest_orig)) = split_id_prefix(orig) {
+        let head = format!("{prefix}{sep}");
+        let Some(rest_cand) = cand.strip_prefix(&head) else {
+            return false;
+        };
+        return sentinel_matches_id_shape(rest_orig, rest_cand);
+    }
+    cand.len() == orig.len()
+        && cand
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Deterministically synthesize a shape-preserving non-existent sentinel ID from `original`
+/// mixed with 16 random `entropy` bytes (`Uuid::new_v4().as_bytes()`) (`#87`).
+pub fn synthesize_sentinel_for_id(original: &str, entropy: &[u8; 16]) -> String {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+    let orig = original.trim();
+    if is_uuid_shape(orig) {
+        let fmt_uuid = |x: &[u8; 16]| -> String {
+            format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                x[0],
+                x[1],
+                x[2],
+                x[3],
+                x[4],
+                x[5],
+                x[6],
+                x[7],
+                x[8],
+                x[9],
+                x[10],
+                x[11],
+                x[12],
+                x[13],
+                x[14],
+                x[15]
+            )
+        };
+        let mut b = *entropy;
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        let mut s = fmt_uuid(&b);
+        if s.eq_ignore_ascii_case(orig) {
+            b[15] ^= 0x01;
+            s = fmt_uuid(&b);
+        }
+        return s;
+    }
+    if orig.bytes().all(|b| b.is_ascii_digit()) && !orig.is_empty() {
+        let mut seed = u64::from_le_bytes([
+            entropy[0], entropy[1], entropy[2], entropy[3], entropy[4], entropy[5], entropy[6],
+            entropy[7],
+        ]);
+        if orig.parse::<i32>().is_ok() {
+            // Stay safely inside positive SQL INT4 (`100_000_000..=999_999_999 <= i32::MAX`).
+            let mut val = 100_000_000u64 + (seed % 900_000_000);
+            if val.to_string() == orig {
+                val = if val < 999_999_999 { val + 1 } else { val - 1 };
+            }
+            return val.to_string();
+        }
+        let mut out = String::with_capacity(orig.len());
+        for (i, ch) in orig.bytes().enumerate() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((entropy[i % 16] as u64) | 1);
+            let mut d = if i == 0 {
+                b'1' + ((seed % 8) as u8)
+            } else {
+                b'0' + ((seed % 10) as u8)
+            };
+            if i == orig.len() - 1
+                && out.as_bytes() == &orig.as_bytes()[..orig.len() - 1]
+                && d == ch
+            {
+                d = if d == b'9' { b'8' } else { d + 1 };
+            }
+            out.push(d as char);
+        }
+        return out;
+    }
+    if is_crockford_base32_ulid(orig) {
+        let prefer_lower = orig.bytes().any(|b| b.is_ascii_lowercase());
+        let mut out = String::with_capacity(26);
+        out.push_str(&orig[..2]);
+        for i in 0..24 {
+            let idx = (entropy[i % 16].wrapping_add((i as u8).wrapping_mul(13)) & 31) as usize;
+            let mut ch = CROCKFORD[idx] as char;
+            if prefer_lower {
+                ch = ch.to_ascii_lowercase();
+            }
+            out.push(ch);
+        }
+        if out.eq_ignore_ascii_case(orig) {
+            out.pop();
+            out.push(if orig.ends_with('Z') || orig.ends_with('z') {
+                if prefer_lower { 'x' } else { 'X' }
+            } else if prefer_lower {
+                'z'
+            } else {
+                'Z'
+            });
+        }
+        return out;
+    }
+    if orig.len() >= 16 && orig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let alphabet = if orig.bytes().any(|b| b.is_ascii_uppercase())
+            && !orig.bytes().any(|b| b.is_ascii_lowercase())
+        {
+            HEX_UPPER
+        } else {
+            HEX_LOWER
+        };
+        let mut out = String::with_capacity(orig.len());
+        for i in 0..orig.len() {
+            let byte = entropy[i % 16].wrapping_add((i as u8).wrapping_mul(17));
+            let nib = if i % 2 == 0 { byte & 0x0f } else { byte >> 4 } as usize;
+            out.push(alphabet[nib] as char);
+        }
+        if out.eq_ignore_ascii_case(orig) {
+            let flip = if out.ends_with('0') { '1' } else { '0' };
+            out.pop();
+            out.push(flip);
+        }
+        return out;
+    }
+    if let Some((prefix, sep, rest)) = split_id_prefix(orig) {
+        return format!("{prefix}{sep}{}", synthesize_sentinel_for_id(rest, entropy));
+    }
+    let mut out = String::with_capacity(orig.len());
+    for (i, b) in orig.bytes().enumerate() {
+        let r = entropy[i % 16].wrapping_add((i as u8).wrapping_mul(29));
+        let next = if b.is_ascii_digit() {
+            b'0' + (r % 10)
+        } else if b.is_ascii_uppercase() {
+            b'A' + (r % 26)
+        } else if b.is_ascii_lowercase() {
+            b'a' + (r % 26)
+        } else {
+            b
+        };
+        out.push(next as char);
+    }
+    if out == orig && !out.is_empty() {
+        let last = orig.as_bytes()[orig.len() - 1];
+        out.pop();
+        let replacement = if last.is_ascii_digit() {
+            if last == b'9' {
+                '8'
+            } else {
+                (last + 1) as char
+            }
+        } else if last.is_ascii_uppercase() {
+            if last == b'Z' {
+                'Y'
+            } else {
+                (last + 1) as char
+            }
+        } else if last == b'z' {
+            'y'
+        } else {
+            'z'
+        };
+        out.push(replacement);
+    }
+    out
+}
+
+/// Minimal RFC 3986 percent-encoding for a replaced query parameter value so unreserved
+/// characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) remain literal (`#89`).
+fn encode_query_param_value_minimal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// True if `raw` is a generic structural JSON key or literal (`"email"`, `email`, `"id"`, `{}` ...)
+/// rather than a victim-specific record value (`#87`, `#89`).
+pub fn is_weak_structural_bac_needle(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.len() < 3 || matches!(t, "{}" | "[]" | "true" | "false" | "null") {
+        return true;
+    }
+    let no_colon = t.trim_end_matches(':').trim();
+    let candidate = no_colon
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(no_colon)
+        .trim();
+    if !candidate.is_empty()
+        && candidate.len() <= 24
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && matches!(
+            candidate.to_ascii_lowercase().as_str(),
+            "id" | "email"
+                | "name"
+                | "data"
+                | "user"
+                | "users"
+                | "org"
+                | "orgid"
+                | "org_id"
+                | "project"
+                | "projects"
+                | "status"
+                | "ok"
+                | "success"
+                | "items"
+                | "result"
+                | "error"
+                | "message"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Rewrite the resolved object-ID slot inside `raw_url` with `new_id` (`#87`, `#89`).
+pub fn rewrite_url_object_id(
+    raw_url: &str,
+    slot: &ResolvedObjectIdSlot,
+    new_id: &str,
+) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let mut parsed = Url::parse(trimmed).ok()?;
+    match slot {
+        ResolvedObjectIdSlot::PathSegment(idx) => {
+            let trailing_slash = parsed.path().len() > 1 && parsed.path().ends_with('/');
+            let mut segs: Vec<String> = parsed
+                .path_segments()?
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if *idx >= segs.len() {
+                return None;
+            }
+            segs[*idx] = new_id.to_string();
+            let mut new_path = format!("/{}", segs.join("/"));
+            if trailing_slash {
+                new_path.push('/');
+            }
+            parsed.set_path(&new_path);
+            let out = parsed.to_string();
+            (out != trimmed).then_some(out)
+        }
+        ResolvedObjectIdSlot::QueryParam(key) => {
+            // Splice ONLY the target parameter's raw value byte range so all sibling query
+            // parameters retain their exact original byte encoding (`%20`, `~`, `%2F`, `&e=`) (`#89`).
+            let q_pos = trimmed.find('?')?;
+            let after_q = &trimmed[q_pos + 1..];
+            let (raw_query, raw_frag) = match after_q.find('#') {
+                Some(f) => (&after_q[..f], &after_q[f..]),
+                None => (after_q, ""),
+            };
+            let encoded_val = encode_query_param_value_minimal(new_id);
+            let mut cursor = 0usize;
+            while cursor <= raw_query.len() {
+                let seg_end = raw_query[cursor..]
+                    .find('&')
+                    .map(|rel| cursor + rel)
+                    .unwrap_or(raw_query.len());
+                let seg = &raw_query[cursor..seg_end];
+                let (raw_k, val_range) = match seg.find('=') {
+                    Some(eq_rel) => (&seg[..eq_rel], Some((cursor + eq_rel + 1)..seg_end)),
+                    None => (seg, None),
+                };
+                let decoded_k = url::form_urlencoded::parse(raw_k.as_bytes())
+                    .next()
+                    .map(|(k, _)| k.into_owned())
+                    .unwrap_or_default();
+                if decoded_k == *key {
+                    let mut out = String::with_capacity(trimmed.len() + encoded_val.len() + 2);
+                    out.push_str(&trimmed[..=q_pos]);
+                    match val_range {
+                        Some(vr) => {
+                            out.push_str(&raw_query[..vr.start]);
+                            out.push_str(&encoded_val);
+                            out.push_str(&raw_query[vr.end..]);
+                        }
+                        None => {
+                            out.push_str(&raw_query[..seg_end]);
+                            out.push('=');
+                            out.push_str(&encoded_val);
+                            out.push_str(&raw_query[seg_end..]);
+                        }
+                    }
+                    out.push_str(raw_frag);
+                    return (out != trimmed && Url::parse(&out).is_ok()).then_some(out);
+                }
+                if seg_end == raw_query.len() {
+                    break;
+                }
+                cursor = seg_end + 1;
+            }
+            None
+        }
+    }
+}
+
+/// Fallback when `object_id_location` is omitted: replace the last UUID or pure-numeric
+/// path segment in `raw_url` with a fresh random shape-matched sentinel (`#87`).
+pub fn substitute_fallback_random_sentinel_url(
+    raw_url: &str,
+    entropy: &[u8; 16],
+) -> Option<(String, String)> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let segs: Vec<String> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for (idx, seg) in segs.iter().enumerate().rev() {
+        let is_uuid = is_uuid_shape(seg);
+        let is_numeric = !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
+        if is_uuid || is_numeric {
+            let sentinel = synthesize_sentinel_for_id(seg, entropy);
+            let url =
+                rewrite_url_object_id(raw_url, &ResolvedObjectIdSlot::PathSegment(idx), &sentinel)?;
+            return Some((url, sentinel));
+        }
+    }
+    None
+}

@@ -1,0 +1,63 @@
+//! Core domain models for Holmes v4: multi-domain targets, boundary policies,
+//! automatic runtime execution receipts, risk approvals, crystallized tools,
+//! and multi-domain verifiable security findings.
+
+pub mod endpoint;
+pub mod execution;
+pub mod finding;
+pub mod fixtures;
+pub mod hypergraph;
+pub mod policy;
+pub mod target;
+
+pub use endpoint::{
+    EndpointCoverageNode, EndpointMethodCoverage, EndpointObservation, EndpointRoleOutcome,
+    EndpointSignal, EndpointVectorCoverage, MAX_ENDPOINT_NODES,
+    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_SELF_REPORTED_ENDPOINT_NODES, endpoint_path_template,
+    endpoint_vector, graphql_root_field, is_static_asset_path, is_synthetic_role,
+};
+pub(crate) use endpoint::{
+    MAX_ENDPOINT_INTENTS, MAX_ENDPOINT_ROLES_PER_VECTOR, MAX_ENDPOINT_STATUSES,
+    MAX_ENDPOINT_VECTORS_PER_METHOD,
+};
+pub use execution::{
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, ChatMessage, ChatRole,
+    CrystallizedTool, ExecutionRecord, ExecutionStatus, ImportedTrafficSummary,
+    MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_RISK_COVERAGE_ENTRIES, OriginFaultSignature,
+    RiskCoverageEntry, RiskCoverageOutcome, WebIntelUsage, normalize_risk_area,
+};
+pub use finding::{
+    DeferralKind, DeferredDirection, Finding, FindingClass, FindingCurationPatch,
+    FindingGranularity, FindingInstance, FindingSignoff, FindingStatus, HttpSequenceStep,
+    InstanceVerificationStatus, MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS,
+    MAX_ROOT_CAUSE_KEY_BYTES, ResolvedObjectIdSlot, SeverityCandidate, VerificationOutcome,
+    VerificationReceipt, VerificationSpec, can_auto_append_to_primary,
+    can_auto_append_to_primary_in_state, extract_finding_origins, extract_single_finding_origin,
+    extract_target_web_origins, finding_classes_compatible_for_consolidation,
+    hosts_belong_to_same_app_family, is_non_concrete_origin_target, is_weak_structural_bac_needle,
+    matches_same_root_cause, matches_same_root_cause_in_state, normalize_web_origin_url,
+    resolve_url_object_id_slot, rewrite_url_object_id, sanitize_sequence_template_url,
+    sentinel_matches_id_shape, substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
+    validate_root_cause_key,
+};
+pub use fixtures::{DomainFixture, DomainFixtureBag, MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE};
+pub use hypergraph::{
+    FiveDimOperationKey, OperationPenetrationRecord, OuterGateEquivalenceClass, PenetrationDepth,
+    RequiredAxis, compute_request_shape_hash, derive_required_axes,
+};
+#[cfg(test)]
+pub(crate) use policy::path_pattern_matches;
+pub use policy::{
+    BoundaryPolicy, DenyRule, MissionMode, RiskActionClass, RiskTier, SandboxMode,
+    UpstreamProxyAuthMode, UpstreamProxyConfig, WebIntelPolicy, canonical_path_variants,
+    default_intel_fetch_allowed_hosts, default_osint_allowed_hosts, default_risk_rules,
+    is_valid_http_approval_pattern, mask_proxy_url_credentials, normalize_deny_rule,
+    normalize_rule_path, wildcard_matches,
+};
+pub use target::{
+    ActorRole, AssetConfidence, AssetPromotionStatus, COMPLETION_GATE_SETTLED_NOTE_ID,
+    CRITIC_INCONCLUSIVE_NOTE_ID, CaseExecutionPhase, CaseOperationalState, DiscoveredAsset,
+    PARTIAL_COMPLETION_GATE_NOTE_ID, TargetSpec, canonical_origin_dedup_key,
+    expand_cidr_or_ip_range_spec, expand_target_specs, host_matches_domain_rule,
+    ipv4_range_to_minimal_cidrs, ipv6_range_to_minimal_cidrs, upsert_target_deduping_origin,
+};
