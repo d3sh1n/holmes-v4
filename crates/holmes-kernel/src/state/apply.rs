@@ -11,10 +11,11 @@ use crate::model::{
     ActorRole, ApprovalDecision, ApprovalStatus, AssetConfidence, AssetPromotionStatus,
     CaseOperationalState, EndpointCoverageNode, EndpointObservation, EndpointSignal,
     ExecutionStatus, Finding, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
-    InstanceVerificationStatus, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
-    MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS,
-    MAX_RISK_COVERAGE_ENTRIES, OriginFaultSignature, RiskCoverageOutcome, SeverityCandidate,
-    TargetSpec, VerificationOutcome, canonical_origin_dedup_key, extract_single_finding_origin,
+    FiveDimOperationKey, InstanceVerificationStatus, MAX_ENDPOINT_NODES,
+    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES,
+    MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES, OperationPenetrationRecord,
+    OriginFaultSignature, RiskCoverageOutcome, SeverityCandidate, TargetSpec, VerificationOutcome,
+    canonical_origin_dedup_key, derive_physical_required_axes, extract_single_finding_origin,
     is_static_asset_path, is_valid_http_approval_pattern, normalize_web_origin_url,
     upsert_target_deduping_origin, validate_root_cause_key,
 };
@@ -91,6 +92,7 @@ impl CaseState {
                         | Event::AnomalyLeadRecorded { .. }
                         | Event::DomainFixturesUpdated { .. }
                         | Event::BlockedEdgeUpserted { .. }
+                        | Event::OperationAxesEvaluated { .. }
                 );
             // A program rename reaches stopped Cases as well: its name is leak-guard data.
             let program_relink_on_stopped =
@@ -221,6 +223,40 @@ impl CaseState {
                     }
                 }
                 self.focus_targets = cleaned;
+                let reopen_ids: Vec<String> = self
+                    .intents
+                    .values()
+                    .filter(|i| {
+                        i.status == IntentStatus::HoldDeferred
+                            && i.deferred_by_focus
+                            && !self.is_intent_out_of_focus(i)
+                            && !self.is_intent_target_denied_by_policy(i)
+                    })
+                    .map(|i| i.id.clone())
+                    .collect();
+                for id in reopen_ids {
+                    if let Some(intent) = self.intents.get_mut(&id) {
+                        intent.status = IntentStatus::Open;
+                        intent.deferred_by_focus = false;
+                        intent.hold_reason = None;
+                        intent.updated_at_revision = entry.revision;
+                    }
+                }
+                for def in self.deferred_directions.values_mut() {
+                    if !def.resolved
+                        && def.id.starts_with("def-focus-")
+                        && ((!def.related_intent_ids.is_empty()
+                            && def.related_intent_ids.iter().all(|rid| {
+                                self.intents
+                                    .get(rid)
+                                    .is_none_or(|i| i.status != IntentStatus::HoldDeferred)
+                            }))
+                            || (def.related_intent_ids.is_empty() && self.focus_targets.is_empty()))
+                    {
+                        def.resolved = true;
+                        def.updated_at_ms = entry.timestamp_ms;
+                    }
+                }
             }
 
             Event::TargetsUpdated {
@@ -840,6 +876,29 @@ impl CaseState {
                         && p.settlement_verdict.is_some()
                 });
                 if let Some(prev) = self.intents.get(&stored.id) {
+                    if !is_replay
+                        && matches!(
+                            prev.status,
+                            IntentStatus::Completed | IntentStatus::Pruned | IntentStatus::Merged
+                        )
+                        && stored.status == IntentStatus::Open
+                        && matches!(entry.actor, ActorRole::Worker | ActorRole::Strategist)
+                    {
+                        return Err(Error::Denied(format!(
+                            "{:?} cannot reopen terminal {:?} intent '{}' back to Open",
+                            entry.actor, prev.status, stored.id
+                        )));
+                    }
+                    if prev.status == IntentStatus::HoldDeferred
+                        && stored.status == IntentStatus::HoldDeferred
+                    {
+                        if !stored.deferred_by_focus {
+                            stored.deferred_by_focus = prev.deferred_by_focus;
+                        }
+                        if stored.hold_reason.is_none() {
+                            stored.hold_reason = prev.hold_reason.clone();
+                        }
+                    }
                     if stored.outcome_summary.is_none() {
                         stored.outcome_summary = prev.outcome_summary.clone();
                     }
@@ -910,13 +969,23 @@ impl CaseState {
                                     stored.lease_expires_at_ms = prev.lease_expires_at_ms;
                                 }
                             }
-                            IntentStatus::Open | IntentStatus::Parked | IntentStatus::Exhausted => {
+                            IntentStatus::Open
+                            | IntentStatus::Parked
+                            | IntentStatus::HoldDeferred
+                            | IntentStatus::Exhausted => {
                                 stored.claimed_by = None;
                                 stored.lease_expires_at_ms = None;
                             }
                             _ => {}
                         }
                     }
+                }
+                if stored.status == IntentStatus::HoldDeferred {
+                    stored.claimed_by = None;
+                    stored.lease_expires_at_ms = None;
+                } else {
+                    stored.deferred_by_focus = false;
+                    stored.hold_reason = None;
                 }
                 if stored.created_at_ms == 0 {
                     stored.created_at_ms = entry.timestamp_ms;
@@ -1063,6 +1132,8 @@ impl CaseState {
                 intent.claimed_by = Some(worker_id.clone());
                 intent.lease_expires_at_ms = Some(*lease_expires_at_ms);
                 intent.parked_by_guard = false;
+                intent.deferred_by_focus = false;
+                intent.hold_reason = None;
                 intent.updated_at_revision = entry.revision;
                 let entry_ts = entry.timestamp_ms;
                 self.intent_activity_ms
@@ -2516,8 +2587,12 @@ impl CaseState {
                         f.validate()?;
                     }
                 }
+                let prev_roles = self.known_auth_roles_count();
                 for f in fixtures {
                     self.fixture_bag.upsert_fixture(f.clone());
+                }
+                if prev_roles < 2 && self.known_auth_roles_count() >= 2 {
+                    self.refresh_current_epoch_required_axes();
                 }
                 for cand in internal_candidates {
                     let trimmed = cand.trim();
@@ -2555,6 +2630,58 @@ impl CaseState {
                 }
             }
 
+            Event::OperationAxesEvaluated {
+                operation,
+                axes,
+                evidence_hashes,
+            } => {
+                ensure(
+                    !axes.is_empty() && axes.len() <= 16,
+                    "operation_axes_evaluated requires between 1 and 16 axes",
+                )?;
+                for h in evidence_hashes {
+                    ensure(
+                        valid_hash(h),
+                        "operation_axes_evaluated evidence_hash is malformed",
+                    )?;
+                    if !is_replay {
+                        ensure(
+                            self.artifacts.contains_key(h),
+                            format!("operation_axes_evaluated cites unregistered artifact '{h}'"),
+                        )?;
+                    }
+                }
+                let norm_op = FiveDimOperationKey::new(
+                    &operation.origin,
+                    &operation.path_template,
+                    &operation.method,
+                    &operation.operation,
+                    operation.credential_epoch,
+                );
+                if norm_op.credential_epoch == self.credential_epoch
+                    && (self.penetration_ledger.contains_key(&norm_op)
+                        || self.penetration_ledger.len() < MAX_ENDPOINT_NODES * 2)
+                {
+                    let auth_roles_count = self.known_auth_roles_count();
+                    let rec = self
+                        .penetration_ledger
+                        .entry(norm_op.clone())
+                        .or_insert_with(|| OperationPenetrationRecord {
+                            required_axes: derive_physical_required_axes(
+                                &norm_op.operation,
+                                auth_roles_count,
+                                false,
+                            ),
+                            key: norm_op,
+                            ..OperationPenetrationRecord::default()
+                        });
+                    rec.last_updated_revision = entry.revision;
+                    for &ax in axes {
+                        rec.mark_axis_evaluated(ax);
+                    }
+                }
+            }
+
             Event::Unknown => {
                 if !is_replay {
                     return Err(Error::Denied(
@@ -2565,8 +2692,54 @@ impl CaseState {
         }
 
         self.revision = entry.revision;
+        if entry.actor == ActorRole::Operator && !matches!(entry.event, Event::CaseOpened { .. }) {
+            self.last_operator_action_revision = entry.revision;
+        }
         self.head_hash = entry.hash.clone();
         Ok(())
+    }
+
+    fn is_intent_target_denied_by_policy(&self, intent: &Intent) -> bool {
+        let Some(raw) = intent
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let without_op = if let Some(rest) = raw.strip_suffix(']')
+            && let Some((head, _)) = rest.rsplit_once(" [")
+        {
+            head.trim()
+        } else {
+            raw
+        };
+        let url_part = match without_op.split_once(' ') {
+            Some((_, rest))
+                if rest.trim_start().starts_with("http://")
+                    || rest.trim_start().starts_with("https://") =>
+            {
+                rest.trim()
+            }
+            _ => without_op,
+        };
+        let first_atom = crate::projection::split_target_spec_atoms(url_part)
+            .into_iter()
+            .next()
+            .unwrap_or(url_part);
+        if let Ok(parsed) = url::Url::parse(first_atom)
+            && matches!(parsed.scheme(), "http" | "https")
+            && let Some(host) = parsed.host_str()
+        {
+            let path = if parsed.path().is_empty() {
+                "/"
+            } else {
+                parsed.path()
+            };
+            return self.policy.denied_by(host, path).is_some();
+        }
+        false
     }
 
     /// Fold one observation into the endpoint coverage ledger. Same key upserts, so

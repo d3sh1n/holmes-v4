@@ -51,6 +51,10 @@ pub struct CaseCompletionAudit {
     pub open_anomaly_leads_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub explicit_blocked_edges: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_non_wildcard_ops: Vec<String>,
+    #[serde(default)]
+    pub hold_deferred_intents_count: usize,
 }
 
 /// Alias matching v4.1 architectural blueprint naming (`CompletionAudit`).
@@ -359,6 +363,7 @@ impl CaseState {
         let mut dag_blocked_open = 0usize;
         let mut guard_parked_intents_count = 0usize;
         let mut regular_parked_count = 0usize;
+        let mut hold_deferred_intents_count = 0usize;
         let mut max_intent_updated_rev = 0u64;
         let mut has_any_verdict_intents = false;
 
@@ -506,6 +511,16 @@ impl CaseState {
                     } else {
                         regular_parked_count += 1;
                         let label = format!("{}: {}", intent.id, intent.title);
+                        if gate_blocked_intents.len() < 12 && !gate_blocked_intents.contains(&label)
+                        {
+                            gate_blocked_intents.push(label);
+                        }
+                    }
+                }
+                IntentStatus::HoldDeferred => {
+                    if !intent.deferred_by_focus && !self.is_intent_out_of_focus(intent) {
+                        hold_deferred_intents_count += 1;
+                        let label = format!("{}: {} [hold_deferred]", intent.id, intent.title);
                         if gate_blocked_intents.len() < 12 && !gate_blocked_intents.contains(&label)
                         {
                             gate_blocked_intents.push(label);
@@ -669,18 +684,19 @@ impl CaseState {
             }
         }
 
+        let gate_cutoff_rev = max_intent_updated_rev.max(self.last_operator_action_revision);
         let critic_inconclusive = self
             .notes
             .get(CRITIC_INCONCLUSIVE_NOTE_ID)
-            .is_some_and(|n| n.recorded_at_revision >= max_intent_updated_rev);
+            .is_some_and(|n| n.recorded_at_revision >= gate_cutoff_rev);
         let has_settled_gate_note = self
             .notes
             .get(COMPLETION_GATE_SETTLED_NOTE_ID)
-            .is_some_and(|n| n.recorded_at_revision >= max_intent_updated_rev);
+            .is_some_and(|n| n.recorded_at_revision >= gate_cutoff_rev);
         let has_partial_gate_note = self
             .notes
             .get(PARTIAL_COMPLETION_GATE_NOTE_ID)
-            .is_some_and(|n| n.recorded_at_revision >= max_intent_updated_rev);
+            .is_some_and(|n| n.recorded_at_revision >= gate_cutoff_rev);
 
         let explicit_blocked_edges: Vec<String> = self
             .blocked_edges
@@ -695,6 +711,7 @@ impl CaseState {
         let mut schema_rejected_operations_count = 0usize;
         let mut handler_evaluated_operations_count = 0usize;
         let mut incomplete_non_wildcard_ops_count = 0usize;
+        let mut incomplete_non_wildcard_ops: Vec<String> = Vec::new();
         for rec in self.penetration_ledger.values() {
             if rec.key.credential_epoch != self.credential_epoch {
                 continue;
@@ -745,6 +762,21 @@ impl CaseState {
                         || has_unsatisfied_axes)
                 {
                     incomplete_non_wildcard_ops_count += 1;
+                    if incomplete_non_wildcard_ops.len() < 12 {
+                        let op_entry = if has_unsatisfied_axes {
+                            let missing_axes: Vec<crate::model::RequiredAxis> = rec
+                                .required_axes
+                                .difference(&rec.evaluated_axes)
+                                .copied()
+                                .collect();
+                            format!("{surface_label} [missing: {missing_axes:?}]")
+                        } else {
+                            surface_label
+                        };
+                        if !incomplete_non_wildcard_ops.contains(&op_entry) {
+                            incomplete_non_wildcard_ops.push(op_entry);
+                        }
+                    }
                 }
             }
         }
@@ -756,6 +788,7 @@ impl CaseState {
             && active_or_claimed_intents == 0
             && parked_intents_count == 0
             && guard_parked_intents_count == 0
+            && hold_deferred_intents_count == 0
             && (directed_mode
                 || (unprobed_write_endpoints.is_empty()
                     && single_role_auth_gaps.is_empty()
@@ -781,6 +814,7 @@ impl CaseState {
                     CaseExecutionPhase::Completed
                 } else if (settled_intents_count > 0
                     || verdictless_exhausted_count > 0
+                    || hold_deferred_intents_count > 0
                     || !explicit_blocked_edges.is_empty()
                     || !gate_blocked_intents.is_empty())
                     && (has_partial_gate_note || has_settled_gate_note)
@@ -818,6 +852,8 @@ impl CaseState {
             handler_evaluated_operations_count,
             open_anomaly_leads_count,
             explicit_blocked_edges,
+            incomplete_non_wildcard_ops,
+            hold_deferred_intents_count,
         }
     }
 

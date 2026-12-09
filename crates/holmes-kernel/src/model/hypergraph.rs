@@ -289,8 +289,38 @@ pub enum RequiredAxis {
     TokenOrCryptoIntegrity,
 }
 
-/// Deterministically derive the closed set of required testing axes for a 5-D operation.
-pub fn derive_required_axes(
+/// True when `operation` is inherently self-scoped to the authenticated caller (e.g. `gql:me`,
+/// `gql:myProfile`, `act:me`, `act:my...`, `rpc:me`, `rpc:getMe`).
+pub fn is_self_scoped_operation(operation: &str) -> bool {
+    let op = operation.trim().to_ascii_lowercase();
+    op == "gql:me"
+        || op.starts_with("gql:my")
+        || op == "act:me"
+        || op.starts_with("act:my")
+        || op == "rpc:me"
+        || op == "rpc:getme"
+}
+
+/// Zero-keyword physical required axes for a 5-D operation (`v4.2` Stage 1):
+/// always requires `ParamErrorOracle`, and requires `AuthzCrossRole` strictly when `>= 2`
+/// authenticated roles exist, an authenticated `2xx` has reached the handler, and the operation
+/// is not self-scoped.
+pub fn derive_physical_required_axes(
+    operation: &str,
+    auth_roles_count: usize,
+    has_authenticated_2xx: bool,
+) -> BTreeSet<RequiredAxis> {
+    let mut axes = BTreeSet::new();
+    axes.insert(RequiredAxis::ParamErrorOracle);
+    if auth_roles_count >= 2 && has_authenticated_2xx && !is_self_scoped_operation(operation) {
+        axes.insert(RequiredAxis::AuthzCrossRole);
+    }
+    axes
+}
+
+/// Heuristic exploration priors for a 5-D operation (`suggested_axes`, never blocking `Evaluated`
+/// promotion; feeds non-negative `phi_suggested` exploration gain in `ids_frontier_score`).
+pub fn derive_suggested_axes(
     method: &str,
     path_template: &str,
     param_names: &BTreeSet<String>,
@@ -390,9 +420,8 @@ pub fn derive_required_axes(
         axes.insert(RequiredAxis::InputInjectionOrTraversal);
     }
 
-    // 4. ReadResource vs WriteMutation base axes.
+    // 4. ReadResource vs WriteMutation heuristic priors.
     let is_write = matches!(m_up.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
-    axes.insert(RequiredAxis::ParamErrorOracle);
 
     if auth_roles_count >= 2 && !is_pure_login_or_token {
         axes.insert(RequiredAxis::AuthzCrossRole);
@@ -415,6 +444,25 @@ pub fn derive_required_axes(
     axes
 }
 
+/// Backward-compatible combined axis derivation (`derive_suggested_axes` unioned with `ParamErrorOracle`).
+pub fn derive_required_axes(
+    method: &str,
+    path_template: &str,
+    param_names: &BTreeSet<String>,
+    body_keys: &BTreeSet<String>,
+    auth_roles_count: usize,
+) -> BTreeSet<RequiredAxis> {
+    let mut axes = derive_suggested_axes(
+        method,
+        path_template,
+        param_names,
+        body_keys,
+        auth_roles_count,
+    );
+    axes.insert(RequiredAxis::ParamErrorOracle);
+    axes
+}
+
 /// Per-5D-operation penetration ledger record folded deterministically on `CaseState`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct OperationPenetrationRecord {
@@ -430,6 +478,8 @@ pub struct OperationPenetrationRecord {
     pub req_shape_hashes: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub required_axes: BTreeSet<RequiredAxis>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suggested_axes: BTreeSet<RequiredAxis>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub evaluated_axes: BTreeSet<RequiredAxis>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]

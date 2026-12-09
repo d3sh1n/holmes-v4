@@ -2215,3 +2215,592 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
         cold_replayed.fixture_bag.anonymous_public_callsites
     );
 }
+
+#[test]
+fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
+    use crate::{
+        AnomalyLead, AnomalyLeadKind, CaseExecutionPhase, ChatMessage, ChatRole, CognitionNote,
+        DeferralKind, DeferredDirection, DenyRule, DomainFixture, Error, FiveDimOperationKey,
+        NoteKind, PARTIAL_COMPLETION_GATE_NOTE_ID, PenetrationDepth, RequiredAxis,
+        SettlementVerdict, derive_physical_required_axes, derive_suggested_axes,
+        is_self_scoped_operation,
+    };
+
+    // 1. Self-scoped predicate + zero-keyword `derive_physical_required_axes` vs `derive_suggested_axes`.
+    assert!(is_self_scoped_operation("gql:me"));
+    assert!(is_self_scoped_operation("gql:myProfile"));
+    assert!(is_self_scoped_operation("act:me"));
+    assert!(is_self_scoped_operation("act:mySettings"));
+    assert!(is_self_scoped_operation("rpc:me"));
+    assert!(is_self_scoped_operation("rpc:getMe"));
+    assert!(!is_self_scoped_operation("gql:allOrders"));
+    assert!(!is_self_scoped_operation("rpc:order.cancel"));
+
+    let phys_single = derive_physical_required_axes("gql:allOrders", 1, true);
+    assert_eq!(
+        phys_single,
+        BTreeSet::from([RequiredAxis::ParamErrorOracle])
+    );
+    let phys_unauth_multi = derive_physical_required_axes("gql:allOrders", 2, false);
+    assert_eq!(
+        phys_unauth_multi,
+        BTreeSet::from([RequiredAxis::ParamErrorOracle])
+    );
+    let phys_self_multi = derive_physical_required_axes("gql:myProfile", 2, true);
+    assert_eq!(
+        phys_self_multi,
+        BTreeSet::from([RequiredAxis::ParamErrorOracle])
+    );
+    let phys_multi_2xx = derive_physical_required_axes("gql:allOrders", 2, true);
+    assert_eq!(
+        phys_multi_2xx,
+        BTreeSet::from([RequiredAxis::ParamErrorOracle, RequiredAxis::AuthzCrossRole])
+    );
+
+    let suggested = derive_suggested_axes(
+        "POST",
+        "/api/v1/integrations/webhook",
+        &BTreeSet::new(),
+        &["callback_url".to_string(), "amount".to_string()].into(),
+        2,
+    );
+    assert!(!suggested.contains(&RequiredAxis::ParamErrorOracle));
+    assert!(suggested.contains(&RequiredAxis::OutboundUrlFetch));
+    assert!(suggested.contains(&RequiredAxis::NumericSignBoundary));
+    assert!(suggested.contains(&RequiredAxis::MassAssignmentEcho));
+    assert!(suggested.contains(&RequiredAxis::AuthzCrossRole));
+
+    // 2. `Event::OperationAxesEvaluated` persistence, replay, idempotency, and multi-role demotion.
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-v42-stage1");
+    let store = CaseStore::new(&case_dir);
+    let origin_a = "https://alpha.acme.test";
+    let origin_b = "https://beta.acme.test";
+    store
+        .open_case(
+            "case-v42-stage1",
+            "Holmes v4.2 Stage 1 kernel contract verification",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: origin_a.into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: origin_b.into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let art_1 = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "webhook-probe",
+            br#"{"ok":true}"#,
+        )
+        .unwrap();
+
+    // Single authenticated role `user_a` hits `POST /api/v1/webhook [act:sync]` with `callback_url` body key:
+    // physical `required_axes` MUST ONLY be `{ParamErrorOracle}` (zero keyword guessing!), while
+    // `suggested_axes` captures `{OutboundUrlFetch, MassAssignmentEcho}`.
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![EndpointObservation {
+                    method: "POST".into(),
+                    origin: origin_a.into(),
+                    path: "/api/v1/webhook".into(),
+                    path_template: "/api/v1/webhook".into(),
+                    operation: "act:sync".into(),
+                    role: "user_a".into(),
+                    vector: String::new(),
+                    status: Some(200),
+                    signal: EndpointSignal::Allowed,
+                    content_type: Some("application/json".into()),
+                    body_len: 32,
+                    actor: ActorRole::Worker,
+                    execution_id: None,
+                    artifact_hash: Some(art_1.hash.clone()),
+                    intent_id: None,
+                    on_wire: true,
+                    observed_at_ms: 1_000,
+                    req_header_names: BTreeSet::new(),
+                    req_body_keys: ["callback_url".to_string()].into(),
+                    response_envelope_deny_hint: false,
+                }],
+            },
+        )
+        .unwrap();
+
+    let op_sync = FiveDimOperationKey::new(origin_a, "/api/v1/webhook", "POST", "act:sync", 0);
+    {
+        let st = store.read_arc().unwrap();
+        let rec = &st.penetration_ledger[&op_sync];
+        assert_eq!(rec.depth, PenetrationDepth::HandlerReached);
+        assert_eq!(
+            rec.required_axes,
+            BTreeSet::from([RequiredAxis::ParamErrorOracle])
+        );
+        assert!(rec.suggested_axes.contains(&RequiredAxis::OutboundUrlFetch));
+        // `incomplete_non_wildcard_ops` surfaces the operation with an extractable `https://` origin token.
+        let audit = st.completion_audit();
+        assert_eq!(audit.incomplete_non_wildcard_ops.len(), 1);
+        assert!(
+            audit.incomplete_non_wildcard_ops[0]
+                .split_whitespace()
+                .any(|tok| tok.starts_with("https://alpha.acme.test/"))
+        );
+        // `phi_suggested` adds non-negative exploration gain before `Evaluated`.
+        let score_with_suggested = st.ids_frontier_score(&op_sync, None, None, false, 1.0);
+        assert!(score_with_suggested > 0.0);
+    }
+
+    // Evaluating ONLY `ParamErrorOracle` promotes `act:sync` to `Evaluated` (never blocked by `suggested_axes`!)
+    // and repeated `record_operation_axes_evaluated` is idempotent!
+    let after_eval = store
+        .record_operation_axes_evaluated(
+            ActorRole::Worker,
+            "w1",
+            op_sync.clone(),
+            BTreeSet::from([RequiredAxis::ParamErrorOracle]),
+            BTreeSet::from([art_1.hash.clone()]),
+        )
+        .unwrap();
+    let rev_after_eval = after_eval.revision;
+    assert_eq!(
+        after_eval.penetration_ledger[&op_sync].depth,
+        PenetrationDepth::Evaluated
+    );
+    let idempotent_eval = store
+        .record_operation_axes_evaluated(
+            ActorRole::Worker,
+            "w1",
+            op_sync.clone(),
+            BTreeSet::from([RequiredAxis::ParamErrorOracle]),
+            BTreeSet::from([art_1.hash.clone()]),
+        )
+        .unwrap();
+    assert_eq!(idempotent_eval.revision, rev_after_eval);
+
+    // Cold replay preserves `Event::OperationAxesEvaluated` and `Evaluated` promotion.
+    let replayed = CaseStore::new(&case_dir).read_arc().unwrap();
+    assert_eq!(
+        replayed.penetration_ledger[&op_sync].depth,
+        PenetrationDepth::Evaluated
+    );
+
+    // When a second authenticated role (`user_b`) enters the Case via fixtures, `AuthzCrossRole` becomes
+    // physically required on the already-2xx `act:sync` operation and demotes it back to `HandlerReached`!
+    store
+        .update_domain_fixtures(
+            ActorRole::Worker,
+            "w1",
+            vec![
+                DomainFixture {
+                    entity_type: "account".into(),
+                    owner_role: "user_a".into(),
+                    id_value: "acc-1".into(),
+                    created_by_holmes: false,
+                    verified: true,
+                    tombstoned: false,
+                    credential_epoch: 0,
+                },
+                DomainFixture {
+                    entity_type: "account".into(),
+                    owner_role: "user_b".into(),
+                    id_value: "acc-2".into(),
+                    created_by_holmes: false,
+                    verified: true,
+                    tombstoned: false,
+                    credential_epoch: 0,
+                },
+            ],
+            BTreeSet::new(),
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let rec = &st.penetration_ledger[&op_sync];
+        assert!(rec.required_axes.contains(&RequiredAxis::AuthzCrossRole));
+        assert_eq!(rec.depth, PenetrationDepth::HandlerReached);
+    }
+    // Evaluating `AuthzCrossRole` re-promotes `act:sync` to `Evaluated`.
+    let after_cross = store
+        .record_operation_axes_evaluated(
+            ActorRole::Worker,
+            "w1",
+            op_sync.clone(),
+            BTreeSet::from([RequiredAxis::AuthzCrossRole]),
+            BTreeSet::from([art_1.hash.clone()]),
+        )
+        .unwrap();
+    assert_eq!(
+        after_cross.penetration_ledger[&op_sync].depth,
+        PenetrationDepth::Evaluated
+    );
+
+    // 3. `#11` Escalation tier 1 (`+4`) vs tier 2 (`+8`) bonus in `intent_search_score`.
+    {
+        let st = store.read_arc().unwrap();
+        let base_i = Intent {
+            id: "int-t0".into(),
+            title: "Check status".into(),
+            description: "Check endpoint".into(),
+            escalation_tier: 0,
+            ..Intent::default()
+        };
+        let mut t1_i = base_i.clone();
+        t1_i.escalation_tier = 1;
+        let mut t2_i = base_i.clone();
+        t2_i.escalation_tier = 2;
+        assert_eq!(
+            st.intent_search_score(&t1_i) - st.intent_search_score(&base_i),
+            4
+        );
+        assert_eq!(
+            st.intent_search_score(&t2_i) - st.intent_search_score(&base_i),
+            8
+        );
+    }
+
+    // 4. `#6` Terminal Intent Reopen Guard: `Worker` & `Strategist` cannot reopen `Completed` or `Pruned` back to `Open`.
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-done".into(),
+                title: "Settled exploration".into(),
+                description: "Mapped alpha surface".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin_a.into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::ReconMapped {
+                    surface_artifact_hashes: [art_1.hash.clone()].into(),
+                    summary: "Mapped alpha endpoints".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strat-1",
+            Intent {
+                id: "int-pruned".into(),
+                title: "Pruned branch".into(),
+                description: "Duplicate intent".into(),
+                target: Some(origin_a.into()),
+                status: IntentStatus::Pruned,
+                prune_reason: Some("duplicate".into()),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let strat_reopen_err = store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strat-1",
+            Intent {
+                id: "int-done".into(),
+                title: "Settled exploration".into(),
+                description: "Accidental reopen".into(),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(strat_reopen_err, Error::Denied(_)));
+    let worker_reopen_err = store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-pruned".into(),
+                title: "Pruned branch".into(),
+                description: "Accidental reopen".into(),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(worker_reopen_err, Error::Denied(_)));
+
+    // 5. `#7` `HoldDeferred` + `FocusTargetsUpdated` auto-reopen (respecting `denied_by`) & `def-focus-*` resolution.
+    store
+        .update_focus_targets(
+            ActorRole::Operator,
+            "operator",
+            vec![origin_a.into()],
+            "Focus on alpha first",
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-beta-focus".into(),
+                title: "Audit beta API".into(),
+                description: "Test beta orders".into(),
+                target: Some(format!("{origin_b}/api/orders")),
+                status: IntentStatus::HoldDeferred,
+                deferred_by_focus: true,
+                hold_reason: Some("Out of focus while auditing alpha".into()),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-beta-banned".into(),
+                title: "Audit beta SMS".into(),
+                description: "Test beta sendSms".into(),
+                target: Some(format!("{origin_b}/sso/sendSms")),
+                status: IntentStatus::HoldDeferred,
+                deferred_by_focus: true,
+                hold_reason: Some("Out of focus".into()),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let cur_rev = store.current_revision();
+    store
+        .add_deny_rule(
+            cur_rev,
+            DenyRule {
+                id: "deny-sms".into(),
+                label: "/sso/sendSms".into(),
+                host: Some("beta.acme.test".into()),
+                path_pattern: "/sso/sendSms".into(),
+                reason: "Do not trigger SMS gateway".into(),
+                source: "api".into(),
+                created_at_ms: 2_000,
+                active: true,
+            },
+        )
+        .unwrap();
+    store
+        .record_deferred_direction(
+            ActorRole::Lead,
+            "lead-1",
+            DeferredDirection {
+                id: "def-focus-beta".into(),
+                workstream: "Beta origin testing".into(),
+                kind: DeferralKind::Deferred,
+                reason: "Focus narrowed to alpha".into(),
+                affected_scope: origin_b.into(),
+                related_intent_ids: vec!["int-beta-focus".into()],
+                actor: ActorRole::Lead,
+                created_at_ms: 2_000,
+                updated_at_ms: 2_000,
+                resolved: false,
+            },
+        )
+        .unwrap();
+
+    // Out-of-focus `deferred_by_focus` intents must NOT count against active-focus `hold_deferred_intents_count`!
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.completion_audit().hold_deferred_intents_count, 0);
+    }
+
+    // Clearing `focus_targets` auto-reopens `int-beta-focus` (and resolves `def-focus-beta`), while
+    // keeping `int-beta-banned` in `HoldDeferred` because its URL is denied by `policy.denied_by`!
+    let widened = store
+        .update_focus_targets(
+            ActorRole::Operator,
+            "operator",
+            Vec::new(),
+            "Expand focus to all scope origins",
+        )
+        .unwrap();
+    assert_eq!(widened.intents["int-beta-focus"].status, IntentStatus::Open);
+    assert!(!widened.intents["int-beta-focus"].deferred_by_focus);
+    assert!(widened.intents["int-beta-focus"].hold_reason.is_none());
+    assert!(widened.deferred_directions["def-focus-beta"].resolved);
+    assert_eq!(
+        widened.intents["int-beta-banned"].status,
+        IntentStatus::HoldDeferred
+    );
+
+    // Prune those two beta intents and place an in-focus intent into explicit `HoldDeferred` (`deferred_by_focus = false`)
+    // to verify `C1` `NeedsOperatorReview` quiescence & Operator wakeup!
+    for id in ["int-beta-focus", "int-beta-banned"] {
+        let mut pruned = widened.intents[id].clone();
+        pruned.status = IntentStatus::Pruned;
+        pruned.prune_reason = Some("cleanup for C1 check".into());
+        store
+            .upsert_intent(ActorRole::Operator, "operator", pruned)
+            .unwrap();
+    }
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-held-op".into(),
+                title: "Destructive refund flow".into(),
+                description: "Awaiting operator confirmation before refund probe".into(),
+                target: Some(origin_a.into()),
+                status: IntentStatus::HoldDeferred,
+                deferred_by_focus: false,
+                hold_reason: Some("Awaiting operator confirmation".into()),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        assert!(
+            st.next_claimable_intents("w1", 10_000, 10)
+                .iter()
+                .all(|i| i.id != "int-held-op")
+        );
+        let audit = st.completion_audit();
+        assert_eq!(audit.hold_deferred_intents_count, 1);
+        assert!(!audit.is_coverage_satisfied);
+        assert!(
+            audit
+                .gate_blocked_intents
+                .iter()
+                .any(|s| s.contains("int-held-op") && s.contains("[hold_deferred]"))
+        );
+    }
+
+    // 6. `C1` Gate Note Cutoff: record `PARTIAL_COMPLETION_GATE_NOTE_ID` -> enters `NeedsOperatorReview`;
+    //    passive `EndpointsObserved` + `AnomalyLeadRecorded` stay quiescent in `NeedsOperatorReview`;
+    //    Operator `ChatMessageRecorded` and `bump_credential_epoch` wake back to `Active`!
+    store
+        .record_note(
+            ActorRole::Runtime,
+            "runtime-gate",
+            CognitionNote {
+                id: PARTIAL_COMPLETION_GATE_NOTE_ID.into(),
+                kind: NoteKind::Strategy,
+                target: None,
+                content: "Paused pending operator review of held intent".into(),
+                artifact_hashes: BTreeSet::new(),
+                calibrated_confirmed: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().completion_audit().phase,
+        CaseExecutionPhase::NeedsOperatorReview
+    );
+
+    // Passive `EndpointsObserved` & `AnomalyLeadRecorded` by Worker/Runtime MUST NOT wake `NeedsOperatorReview`!
+    store
+        .append_latest(
+            ActorRole::Runtime,
+            "runtime-1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![EndpointObservation {
+                    method: "GET".into(),
+                    origin: origin_a.into(),
+                    path: "/api/v1/ping".into(),
+                    path_template: "/api/v1/ping".into(),
+                    operation: "*".into(),
+                    role: "user_a".into(),
+                    vector: String::new(),
+                    status: Some(200),
+                    signal: EndpointSignal::Allowed,
+                    content_type: Some("application/json".into()),
+                    body_len: 12,
+                    actor: ActorRole::Worker,
+                    execution_id: None,
+                    artifact_hash: Some(art_1.hash.clone()),
+                    intent_id: None,
+                    on_wire: true,
+                    observed_at_ms: 3_000,
+                    req_header_names: BTreeSet::new(),
+                    req_body_keys: BTreeSet::new(),
+                    response_envelope_deny_hint: false,
+                }],
+            },
+        )
+        .unwrap();
+    store
+        .record_anomaly_lead(
+            ActorRole::Worker,
+            "w1",
+            AnomalyLead {
+                id: "lead-passive-1".into(),
+                kind: AnomalyLeadKind::ErrorOracleFastVerify,
+                surface_key: format!("GET {origin_a}/api/v1/ping"),
+                summary: "Passive stack hint".into(),
+                evidence_artifact_hashes: [art_1.hash.clone()].into(),
+                ..AnomalyLead::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().completion_audit().phase,
+        CaseExecutionPhase::NeedsOperatorReview,
+        "Passive EndpointsObserved / AnomalyLeadRecorded must keep NeedsOperatorReview quiescent!"
+    );
+
+    // Operator chat message advances `last_operator_action_revision` and wakes `NeedsOperatorReview` -> `Active`!
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            ChatMessage {
+                id: "msg-op-1".into(),
+                role: ChatRole::Operator,
+                content: "Proceed with the refund check using sandbox card".into(),
+                steering: true,
+                timestamp_ms: 4_000,
+                artifact_hashes: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().completion_audit().phase,
+        CaseExecutionPhase::Active,
+        "Operator ChatMessageRecorded must wake NeedsOperatorReview back to Active!"
+    );
+
+    // Re-settle gate note -> `NeedsOperatorReview`, then verify `bump_credential_epoch` also wakes to `Active`!
+    store
+        .record_note(
+            ActorRole::Runtime,
+            "runtime-gate",
+            CognitionNote {
+                id: PARTIAL_COMPLETION_GATE_NOTE_ID.into(),
+                kind: NoteKind::Strategy,
+                target: None,
+                content: "Paused again".into(),
+                artifact_hashes: BTreeSet::new(),
+                calibrated_confirmed: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_arc().unwrap().completion_audit().phase,
+        CaseExecutionPhase::NeedsOperatorReview
+    );
+    let mut cloned_state = (*store.read_arc().unwrap()).clone();
+    let next_rev = cloned_state.revision + 1;
+    cloned_state.bump_credential_epoch(next_rev);
+    assert_eq!(
+        cloned_state.completion_audit().phase,
+        CaseExecutionPhase::Active,
+        "bump_credential_epoch must advance last_operator_action_revision and wake NeedsOperatorReview to Active!"
+    );
+}

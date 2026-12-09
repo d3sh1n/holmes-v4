@@ -629,6 +629,9 @@ pub fn evaluate_e8_completion_gate_with_options(
     }
 
     let audit = state.completion_audit();
+    if audit.phase == holmes_kernel::CaseExecutionPhase::NeedsOperatorReview {
+        return None;
+    }
     let v45_honest_gate = falsification_gate || falsification_critic;
     if audit.active_or_claimed_intents != 0
         || audit.guard_parked_intents_count != 0
@@ -673,7 +676,8 @@ pub fn evaluate_e8_completion_gate_with_options(
     if !v45_honest_gate {
         if (audit.settled_intents_count == 0
             && !has_exhausted_intent
-            && audit.explicit_blocked_edges.is_empty())
+            && audit.explicit_blocked_edges.is_empty()
+            && audit.hold_deferred_intents_count == 0)
             || audit.parked_intents_count != 0
         {
             return None;
@@ -683,6 +687,7 @@ pub fn evaluate_e8_completion_gate_with_options(
         && audit.gate_blocked_intents.is_empty()
         && audit.explicit_blocked_edges.is_empty()
         && audit.parked_intents_count == 0
+        && audit.hold_deferred_intents_count == 0
     {
         return None;
     }
@@ -701,12 +706,20 @@ pub fn evaluate_e8_completion_gate_with_options(
             !state.is_surface_blocked_without_delta(s, false, false, state.credential_epoch)
         })
         .collect();
+    let unblocked_incomplete_ops: Vec<&String> = audit
+        .incomplete_non_wildcard_ops
+        .iter()
+        .filter(|s| {
+            !state.is_surface_blocked_without_delta(s, false, false, state.credential_epoch)
+        })
+        .collect();
     let has_sweepable_gaps = if directed_mode {
         !audit.open_risk_follow_ups.is_empty()
     } else {
         !v45_honest_gate
             || !unblocked_unprobed_writes.is_empty()
             || !unblocked_auth_gaps.is_empty()
+            || !unblocked_incomplete_ops.is_empty()
             || !audit.open_risk_follow_ups.is_empty()
             || audit.unprobed_read_endpoints_count > 0
             || audit.unprobed_operations_count > 0
@@ -716,10 +729,29 @@ pub fn evaluate_e8_completion_gate_with_options(
                 && audit.gate_blocked_intents.is_empty()
                 && audit.explicit_blocked_edges.is_empty())
     };
-    let sweep_allowed_for_epoch = cursors.completion_sweep_runs == 0
+    let epoch_changed = cursors
+        .last_completion_sweep_epoch
+        .is_some_and(|prev_epoch| state.credential_epoch > prev_epoch);
+    let runs_in_epoch = if epoch_changed {
+        0
+    } else {
+        cursors.completion_sweep_runs
+    };
+    let rev_progressed = epoch_changed
         || cursors
-            .last_completion_sweep_epoch
-            .is_none_or(|prev_epoch| state.credential_epoch > prev_epoch);
+            .last_completion_sweep_rev
+            .is_none_or(|prev_rev| state.revision > prev_rev);
+    let prior_sweep_died_without_verdict = runs_in_epoch > 0
+        && state.intents.values().any(|i| {
+            i.id.starts_with("int-completion-sweep-")
+                && i.status == IntentStatus::Exhausted
+                && i.settlement_verdict.is_none()
+                && cursors
+                    .last_completion_sweep_rev
+                    .is_none_or(|prev_rev| i.updated_at_revision >= prev_rev)
+        });
+    let sweep_allowed_for_epoch = runs_in_epoch == 0
+        || (runs_in_epoch < 3 && rev_progressed && !prior_sweep_died_without_verdict);
 
     if !audit.is_coverage_satisfied
         && endpoint_or_risk_ledger_enabled
@@ -740,6 +772,7 @@ pub fn evaluate_e8_completion_gate_with_options(
                 .iter()
                 .copied()
                 .chain(unblocked_auth_gaps.iter().copied())
+                .chain(unblocked_incomplete_ops.iter().copied())
                 .chain(audit.open_risk_follow_ups.iter())
                 .find_map(|s| extract_first_audit_origin(s))
                 .filter(|orig| state.focus_targets.is_empty() || state.matches_focus_targets(orig))
@@ -769,6 +802,18 @@ pub fn evaluate_e8_completion_gate_with_options(
             facts_parts.push(format!(
                 "single_role_auth_gaps({}): [{}]",
                 unblocked_auth_gaps.len(),
+                items.join(", ")
+            ));
+        }
+        if !directed_mode && !unblocked_incomplete_ops.is_empty() {
+            let items: Vec<String> = unblocked_incomplete_ops
+                .iter()
+                .take(4)
+                .map(|s| clip_utf8_bytes(s, 96))
+                .collect();
+            facts_parts.push(format!(
+                "incomplete_ops({}): [{}]",
+                unblocked_incomplete_ops.len(),
                 items.join(", ")
             ));
         }
@@ -840,6 +885,7 @@ pub fn evaluate_e8_completion_gate_with_options(
     let has_explicit_blocked_set = !audit.explicit_blocked_edges.is_empty()
         || !audit.gate_blocked_intents.is_empty()
         || !audit.opaque_surfaces.is_empty()
+        || audit.hold_deferred_intents_count > 0
         || (v45_honest_gate && verdictless_exhausted_count > 0);
 
     if v45_honest_gate || has_explicit_blocked_set {
@@ -915,15 +961,17 @@ pub fn evaluate_e8_completion_gate_with_options(
                     preview.join("; ")
                 };
                 let summary_banner = format!(
-                    "{header} 活跃队列已排空，按「可达完测集 vs 显式受阻集」二分审计转入人工复核（未标记完测结案）：可达已评估操作 `{}` 处 | 显式受阻边(`explicit_blocked_edges`) `{}` 处 [`{}`] | 未测写端点(`unprobed_write_endpoints`) `{}` 处 | 单角色鉴权缺口(`single_role_auth_gaps`) `{}` 处 | 待跟进风险格(`open_risk_follow_ups`) `{}` 格 | 不透明受阻面(`opaque_surfaces`) `{}` 处 | 前置受阻意图(`gate_blocked_intents`) `{}` 项 | 无裁决耗尽意图 `{}` 项 | 审计存疑(`critic_inconclusive`) `{}`。",
+                    "{header} 活跃队列已排空，按「可达完测集 vs 显式受阻集」二分审计转入人工复核（未标记完测结案）：可达已评估操作 `{}` 处 | 显式受阻边(`explicit_blocked_edges`) `{}` 处 [`{}`] | 未测写端点(`unprobed_write_endpoints`) `{}` 处 | 单角色鉴权缺口(`single_role_auth_gaps`) `{}` 处 | 未闭环操作(`incomplete_non_wildcard_ops`) `{}` 处 | 待跟进风险格(`open_risk_follow_ups`) `{}` 格 | 不透明受阻面(`opaque_surfaces`) `{}` 处 | 前置受阻意图(`gate_blocked_intents`) `{}` 项 | 聚焦挂起意图(`hold_deferred_intents`) `{}` 项 | 无裁决耗尽意图 `{}` 项 | 审计存疑(`critic_inconclusive`) `{}`。",
                     audit.handler_evaluated_operations_count,
                     audit.explicit_blocked_edges.len(),
                     blocked_edges_summary,
                     audit.unprobed_write_endpoints.len(),
                     audit.single_role_auth_gaps.len(),
+                    audit.incomplete_non_wildcard_ops.len(),
                     audit.open_risk_follow_ups.len(),
                     audit.opaque_surfaces.len(),
                     audit.gate_blocked_intents.len(),
+                    audit.hold_deferred_intents_count,
                     verdictless_exhausted_count,
                     audit.critic_inconclusive,
                 );

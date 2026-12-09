@@ -921,6 +921,44 @@ impl TurnHooks for WorkerTurnHooks<'_> {
     }
 }
 
+pub(crate) fn effective_worker_sticky_branch<'a>(
+    intent: &Intent,
+    sticky_branch: Option<&'a StickyBranchState>,
+) -> Option<&'a StickyBranchState> {
+    if intent.escalation_tier == 1 {
+        None
+    } else {
+        sticky_branch
+    }
+}
+
+pub(crate) fn compute_worker_active_turn_budget(
+    intent: &Intent,
+    max_worker_turns_per_intent: usize,
+    recon_seed_turn_budget: usize,
+) -> usize {
+    let is_fast_oracle_verify =
+        intent.kind == IntentKind::Verify && intent.id.starts_with("int-oracle-verify-");
+    let base_turn_budget = if intent.fast_settlement_only {
+        2
+    } else if intent.id.starts_with("int-seed-recon-") {
+        max_worker_turns_per_intent.min(recon_seed_turn_budget.max(1))
+    } else if is_fast_oracle_verify {
+        max_worker_turns_per_intent.clamp(1, 4)
+    } else if intent.kind == IntentKind::ModuleMap {
+        max_worker_turns_per_intent.clamp(1, 10)
+    } else if intent.kind == IntentKind::DeepStrike {
+        max_worker_turns_per_intent.clamp(1, 12)
+    } else {
+        max_worker_turns_per_intent
+    };
+    if !intent.fast_settlement_only && intent.escalation_tier == 1 {
+        base_turn_budget.saturating_add(4)
+    } else {
+        base_turn_budget
+    }
+}
+
 /// Execute ONE already-claimed `Intent` attempt inside `GraphReactor`'s `JoinSet`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_worker_attempt(
@@ -1042,7 +1080,7 @@ pub async fn execute_worker_attempt(
             max_mounted_playbooks: worker_tuning.max_mounted_playbooks,
             ablation: config.ablation,
             appendix: config.system_prompt_appendix.as_deref(),
-            sticky_branch: sticky_branch.as_ref(),
+            sticky_branch: effective_worker_sticky_branch(&intent, sticky_branch.as_ref()),
         },
     );
     if let Some(ref sc_block) = setup_chain_block
@@ -1090,21 +1128,11 @@ pub async fn execute_worker_attempt(
         deep_strike_last_findings_count: init_findings_count,
         deep_strike_last_prims_count: init_prims_count,
     };
-    let active_turn_budget = if intent.fast_settlement_only {
-        2
-    } else if intent.id.starts_with("int-seed-recon-") {
-        config
-            .max_worker_turns_per_intent
-            .min(frozen_evo.tuning.recon_seed_turn_budget.max(1))
-    } else if is_fast_oracle_verify {
-        config.max_worker_turns_per_intent.clamp(1, 4)
-    } else if intent.kind == IntentKind::ModuleMap {
-        config.max_worker_turns_per_intent.clamp(1, 10)
-    } else if intent.kind == IntentKind::DeepStrike {
-        config.max_worker_turns_per_intent.clamp(1, 12)
-    } else {
-        config.max_worker_turns_per_intent
-    };
+    let active_turn_budget = compute_worker_active_turn_budget(
+        &intent,
+        config.max_worker_turns_per_intent,
+        frozen_evo.tuning.recon_seed_turn_budget,
+    );
     let runner_cfg = TurnRunnerConfig {
         broker: broker.clone(),
         usage: Some(usage),
@@ -1617,7 +1645,10 @@ pub async fn execute_worker_attempt(
         let capsule_target = broker.store().read_arc().ok().and_then(|cur_st| {
             let cur_int = cur_st.intents.get(&intent.id)?;
             let untouched = cur_int.lineage_capsule_hash == intent.lineage_capsule_hash;
-            let is_closed = !matches!(cur_int.status, IntentStatus::Open | IntentStatus::Claimed);
+            let is_closed = !matches!(
+                cur_int.status,
+                IntentStatus::Open | IntentStatus::Claimed | IntentStatus::HoldDeferred
+            );
             let is_escalated_open = escalated_early
                 && cur_int.status == IntentStatus::Open
                 && cur_int.escalation_tier >= 2
@@ -1643,8 +1674,10 @@ pub async fn execute_worker_attempt(
                 let Some(cur_int) = cur_st.intents.get(&intent.id) else {
                     break;
                 };
-                let is_closed =
-                    !matches!(cur_int.status, IntentStatus::Open | IntentStatus::Claimed);
+                let is_closed = !matches!(
+                    cur_int.status,
+                    IntentStatus::Open | IntentStatus::Claimed | IntentStatus::HoldDeferred
+                );
                 let is_escalated_open = escalated_early
                     && cur_int.status == IntentStatus::Open
                     && cur_int.escalation_tier >= 2

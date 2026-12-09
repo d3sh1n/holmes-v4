@@ -732,6 +732,7 @@ async fn wave4_milestone_architect_wakeups_and_e8_two_set_honest_blocked_edge_co
     ));
     cur_e8.completion_sweep_runs = 1;
     cur_e8.last_completion_sweep_epoch = Some(0);
+    cur_e8.last_completion_sweep_rev = Some(st_sweep.revision);
     assert!(
         !matches!(
             evaluate_e8_completion_gate_with_options(
@@ -748,8 +749,54 @@ async fn wave4_milestone_architect_wakeups_and_e8_two_set_honest_blocked_edge_co
             ),
             Some(CompletionGateDecision::SeedCoverageSweep { .. })
         ),
-        "2nd sweep in the same credential_epoch=0 must be blocked"
+        "Immediate re-sweep at the same revision without state progress must be blocked"
     );
+
+    assert!(st_sweep.revision > 0);
+    cur_e8.last_completion_sweep_rev = Some(0);
+    for allowed_runs in [1u8, 2u8] {
+        cur_e8.completion_sweep_runs = allowed_runs;
+        assert!(
+            matches!(
+                evaluate_e8_completion_gate_with_options(
+                    &st_sweep,
+                    true,
+                    false,
+                    true,
+                    true,
+                    false,
+                    &EvolutionTuning::default(),
+                    &idle,
+                    &cur_e8,
+                    false,
+                ),
+                Some(CompletionGateDecision::SeedCoverageSweep { .. })
+            ),
+            "Bounded sweep {} (< 3) must be allowed when state revision progressed",
+            allowed_runs + 1
+        );
+    }
+
+    cur_e8.completion_sweep_runs = 3;
+    assert!(
+        !matches!(
+            evaluate_e8_completion_gate_with_options(
+                &st_sweep,
+                true,
+                false,
+                true,
+                true,
+                false,
+                &EvolutionTuning::default(),
+                &idle,
+                &cur_e8,
+                false,
+            ),
+            Some(CompletionGateDecision::SeedCoverageSweep { .. })
+        ),
+        "4th sweep in the same credential_epoch=0 must be blocked by the 3-sweep cap"
+    );
+
     st_sweep.credential_epoch = 1;
     assert!(
         matches!(
@@ -767,7 +814,7 @@ async fn wave4_milestone_architect_wakeups_and_e8_two_set_honest_blocked_edge_co
             ),
             Some(CompletionGateDecision::SeedCoverageSweep { .. })
         ),
-        "Advancing credential_epoch=1 must unlock 1 bounded sweep for newly unlocked surfaces"
+        "Advancing credential_epoch=1 must unlock bounded sweeps again for newly unlocked surfaces"
     );
 
     // (c) End-to-end `MissionEngine` with reachable surface settled + explicit `BlockedEdge`:
@@ -1022,6 +1069,7 @@ async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_
             body_keys: BTreeSet::new(),
             req_shape_hashes: BTreeSet::from([42u64]),
             required_axes: BTreeSet::from([RequiredAxis::ParamErrorOracle]),
+            suggested_axes: BTreeSet::new(),
             evaluated_axes: BTreeSet::from([RequiredAxis::ParamErrorOracle]),
             roles_probed: BTreeSet::from(["user_a".into()]),
             roles_2xx: BTreeSet::from(["user_a".into()]),
@@ -1041,6 +1089,7 @@ async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_
             body_keys: BTreeSet::new(),
             req_shape_hashes: BTreeSet::new(),
             required_axes: BTreeSet::from([RequiredAxis::ParamErrorOracle]),
+            suggested_axes: BTreeSet::new(),
             evaluated_axes: BTreeSet::new(),
             roles_probed: BTreeSet::from(["none".into()]),
             roles_2xx: BTreeSet::new(),
@@ -1106,4 +1155,398 @@ async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_
         "int-authn-contract",
         "When 0 non-DeepStrike intents are waiting, work-conserving Valve 4 must allow worker-3 to claim DeepStrike!"
     );
+}
+
+#[tokio::test]
+async fn stage1_orphan_lease_reaper_tier1_clean_context_and_quiescent_needs_operator_review() {
+    use crate::context::{ContextCompiler, StickyBranchState, WorkerCompileParams};
+    use crate::graph::nodes::worker::{
+        compute_worker_active_turn_budget, effective_worker_sticky_branch,
+    };
+    use crate::graph::reactor::reap_expired_orphan_claimed_leases;
+    use holmes_kernel::{
+        BlockedEdge, CaseExecutionPhase, CognitionNote, EvolutionSnapshot, NoteKind,
+        PARTIAL_COMPLETION_GATE_NOTE_ID, SettlementVerdict,
+    };
+
+    struct CountingIdleProvider {
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for CountingIdleProvider {
+        fn provider_name(&self) -> &str {
+            "counting-idle-mock"
+        }
+        async fn complete(&self, _req: ChatRequest) -> crate::Result<LlmResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(LlmResponse {
+                text: "acknowledged".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let origin = "https://stage1-quiescent.acme.test";
+    let tmp = tempfile::tempdir().unwrap();
+
+    // =========================================================================
+    // 1. `#5` Orphan Expired `Claimed` Lease Auto-Reclamation in `GraphReactor`
+    // =========================================================================
+    let lease_store = CaseStore::new(tmp.path().join("case-lease-reaper"));
+    lease_store
+        .open_case(
+            "case-lease-reaper",
+            "Verify orphan Claimed lease auto-reclamation",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (lease_tx, _) = broadcast::channel(64);
+    let lease_broker =
+        RuntimeBroker::new(lease_store.clone(), ApprovalHub::new(), lease_tx).unwrap();
+
+    // Seed two expired `Claimed` intents: one with `attempt_count = 1` (reopens to `Open`)
+    // and one with `attempt_count = 3` (reaches `>= 4` -> `Exhausted`).
+    lease_store
+        .upsert_intent(
+            ActorRole::Runtime,
+            "seed",
+            Intent {
+                id: "int-orphan-reopen".into(),
+                title: "Orphan retryable intent".into(),
+                description: "Should reopen on expired lease".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.into()),
+                priority: 100,
+                status: IntentStatus::Claimed,
+                claimed_by: Some("worker-ghost-1".into()),
+                lease_expires_at_ms: Some(1_000),
+                attempt_count: 1,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    lease_store
+        .upsert_intent(
+            ActorRole::Runtime,
+            "seed",
+            Intent {
+                id: "int-orphan-exhaust".into(),
+                title: "Orphan capped intent".into(),
+                description: "Should exhaust after 4th orphan attempt".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                priority: 90,
+                status: IntentStatus::Claimed,
+                claimed_by: Some("worker-ghost-2".into()),
+                lease_expires_at_ms: Some(1_000),
+                attempt_count: 3,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // Active inflight workers holding those intents MUST NOT be reaped even if wall-clock passed `1_000`:
+    let mut active_inf = TopologyInflight::default();
+    active_inf
+        .active_worker_intents
+        .insert("worker-live".into(), "int-orphan-reopen".into());
+    active_inf.busy_workers.insert("worker-ghost-2".into());
+    assert_eq!(
+        reap_expired_orphan_claimed_leases(&lease_broker, &active_inf, 5_000),
+        0,
+        "In-flight worker leases must never be reaped while the worker task is active"
+    );
+
+    // Launch `MissionEngine` (`enable_swarm = false`, `enable_strategist = false`) and verify
+    // `GraphReactor::evaluate_and_dispatch` automatically reclaims both expired orphan leases!
+    let mut lease_cfg =
+        MissionConfig::with_single_provider(Arc::new(IdleMockProvider), "mock-lease-reaper");
+    lease_cfg.enable_swarm = false;
+    lease_cfg.enable_strategist = false;
+    lease_cfg.auto_verify_findings = false;
+    let lease_handle = MissionEngine::start(lease_broker.clone(), McpRegistry::new(), lease_cfg)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let st = lease_store.read_arc().unwrap();
+            if st.intents["int-orphan-reopen"].status == IntentStatus::Open
+                && st.intents["int-orphan-exhaust"].status == IntentStatus::Exhausted
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("GraphReactor must auto-reclaim expired orphan Claimed leases");
+    lease_handle.stop_and_wait(Duration::from_secs(2)).await;
+    {
+        let st = lease_store.read_arc().unwrap();
+        let reopened = &st.intents["int-orphan-reopen"];
+        assert_eq!(reopened.status, IntentStatus::Open);
+        assert_eq!(reopened.attempt_count, 2);
+        assert!(reopened.claimed_by.is_none());
+        assert!(reopened.lease_expires_at_ms.is_none());
+
+        let exhausted = &st.intents["int-orphan-exhaust"];
+        assert_eq!(exhausted.status, IntentStatus::Exhausted);
+        assert_eq!(exhausted.attempt_count, 4);
+        assert!(exhausted.claimed_by.is_none());
+        assert!(exhausted.lease_expires_at_ms.is_none());
+        assert!(
+            exhausted
+                .outcome_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("Exhausted"))
+        );
+    }
+
+    // =========================================================================
+    // 2. `#11` `escalation_tier == 1` Clean Context (`sticky_branch == None`) + `+4` Turn Budget
+    // =========================================================================
+    let sticky = StickyBranchState {
+        intent_id: "int-parent-polluted".into(),
+        intent_title: "Prior attempt".into(),
+        target: Some(origin.into()),
+        primitive_ids: BTreeSet::new(),
+        takeaway: "POLLUTED_PRIOR_STICKY_TAKEAWAY".into(),
+        recent_calls: vec!["http_request GET /old".into()],
+    };
+    let mut tier_intent = Intent {
+        id: "int-tier1-fresh".into(),
+        title: "Fresh-eyes retry".into(),
+        description: "Re-evaluate surface cleanly".into(),
+        kind: IntentKind::DeepDive,
+        target: Some(origin.into()),
+        parent_intent_id: Some("int-parent-polluted".into()),
+        priority: 100,
+        status: IntentStatus::Claimed,
+        escalation_tier: 0,
+        ..Intent::default()
+    };
+    assert!(effective_worker_sticky_branch(&tier_intent, Some(&sticky)).is_some());
+    assert_eq!(compute_worker_active_turn_budget(&tier_intent, 12, 8), 12);
+    let st_snap = lease_store.read_arc().unwrap();
+    let evo = EvolutionSnapshot::default_seeded();
+    let compiled_t0 = ContextCompiler::compile_worker_turn(
+        &st_snap,
+        &lease_broker,
+        WorkerCompileParams {
+            worker_id: "worker-1",
+            intent: &tier_intent,
+            intent_ws_rel: "intents/int-tier1-fresh",
+            evolution: &evo,
+            max_mounted_playbooks: 2,
+            ablation: AblationSwitches::all_on(),
+            appendix: None,
+            sticky_branch: effective_worker_sticky_branch(&tier_intent, Some(&sticky)),
+        },
+    );
+    let t0_msg = match &compiled_t0.initial_messages[0] {
+        LlmMessage::User { content } => content.as_str(),
+        other => panic!("expected user msg, got {other:?}"),
+    };
+    assert!(t0_msg.contains("[STICKY BRANCH HOT CONTEXT"));
+    assert!(t0_msg.contains("POLLUTED_PRIOR_STICKY_TAKEAWAY"));
+
+    tier_intent.escalation_tier = 1;
+    assert!(
+        effective_worker_sticky_branch(&tier_intent, Some(&sticky)).is_none(),
+        "escalation_tier == 1 must suppress sticky_branch for clean Fresh-Eyes context"
+    );
+    assert_eq!(
+        compute_worker_active_turn_budget(&tier_intent, 12, 8),
+        16,
+        "escalation_tier == 1 must grant +4 Fresh-Eyes bonus turns"
+    );
+    let compiled_t1 = ContextCompiler::compile_worker_turn(
+        &st_snap,
+        &lease_broker,
+        WorkerCompileParams {
+            worker_id: "worker-1",
+            intent: &tier_intent,
+            intent_ws_rel: "intents/int-tier1-fresh",
+            evolution: &evo,
+            max_mounted_playbooks: 2,
+            ablation: AblationSwitches::all_on(),
+            appendix: None,
+            sticky_branch: effective_worker_sticky_branch(&tier_intent, Some(&sticky)),
+        },
+    );
+    let t1_msg = match &compiled_t1.initial_messages[0] {
+        LlmMessage::User { content } => content.as_str(),
+        other => panic!("expected user msg, got {other:?}"),
+    };
+    assert!(!t1_msg.contains("[STICKY BRANCH HOT CONTEXT"));
+    assert!(!t1_msg.contains("POLLUTED_PRIOR_STICKY_TAKEAWAY"));
+
+    tier_intent.fast_settlement_only = true;
+    assert_eq!(
+        compute_worker_active_turn_budget(&tier_intent, 12, 8),
+        2,
+        "fast_settlement_only must remain capped at 2 turns even when escalation_tier == 1"
+    );
+
+    // =========================================================================
+    // 3. `C1` Quiescent `NeedsOperatorReview`: zero background trigger firing until Operator wakes Case
+    // =========================================================================
+    let c1_store = CaseStore::new(tmp.path().join("case-c1-quiescent"));
+    c1_store
+        .open_case(
+            "case-c1-quiescent",
+            "Verify C1 NeedsOperatorReview zero background triggers",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let art_seed = c1_store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "text/plain",
+            "recon",
+            b"HTTP/1.1 200 OK\r\n\r\nok",
+        )
+        .unwrap();
+    c1_store
+        .upsert_intent(
+            ActorRole::Runtime,
+            "seed",
+            Intent {
+                id: "int-seed-recon-1".into(),
+                title: "Initial recon".into(),
+                description: "Baseline recon".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.into()),
+                priority: 100,
+                status: IntentStatus::Completed,
+                evidence_artifact_hashes: [art_seed.hash.clone()].into(),
+                settlement_verdict: Some(SettlementVerdict::ReconMapped {
+                    summary: "Mapped public landing".into(),
+                    surface_artifact_hashes: [art_seed.hash].into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    c1_store
+        .upsert_blocked_edge(
+            ActorRole::Runtime,
+            "sso-gate",
+            BlockedEdge {
+                surface_key: format!("POST {origin}/api/sso/login"),
+                required_capability: "auth_session".into(),
+                reason: "Requires Operator SSO login credentials".into(),
+                credential_epoch: 0,
+                waived: false,
+            },
+        )
+        .unwrap();
+
+    let (c1_tx, _) = broadcast::channel(64);
+    let c1_broker = RuntimeBroker::new(c1_store.clone(), ApprovalHub::new(), c1_tx).unwrap();
+    let counting_prov = Arc::new(CountingIdleProvider {
+        calls: AtomicUsize::new(0),
+    });
+    let mut c1_cfg = MissionConfig::with_single_provider(
+        Arc::clone(&counting_prov) as Arc<dyn LlmProvider>,
+        "mock-c1",
+    );
+    c1_cfg.enable_swarm = true;
+    c1_cfg.enable_strategist = true;
+    c1_cfg.auto_verify_findings = false;
+    c1_cfg.ablation = AblationSwitches {
+        falsification_critic: false,
+        ..AblationSwitches::all_on()
+    };
+
+    let c1_handle = MissionEngine::start(c1_broker.clone(), McpRegistry::new(), c1_cfg)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let st = c1_store.read_arc().unwrap();
+            if st.notes.contains_key(PARTIAL_COMPLETION_GATE_NOTE_ID)
+                && st.completion_audit().phase == CaseExecutionPhase::NeedsOperatorReview
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Case must enter NeedsOperatorReview");
+
+    // Wait for any initial inflight task before NeedsOperatorReview to drain, then snapshot counts.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while c1_handle.is_any_actor_busy() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let calls_at_quiescence = counting_prov.calls.load(Ordering::SeqCst);
+    let msgs_at_quiescence = c1_store.read_arc().unwrap().chat_messages.len();
+
+    // Advance revision with a non-Operator `Runtime` note while in `NeedsOperatorReview`:
+    // ZERO LLM calls or duplicate partial banners may fire!
+    c1_store
+        .record_note(
+            ActorRole::Runtime,
+            "background-telemetry",
+            CognitionNote {
+                id: "note-bg-ping".into(),
+                kind: NoteKind::Modeling,
+                target: Some(origin.into()),
+                content: "Non-operator revision tick".into(),
+                artifact_hashes: BTreeSet::new(),
+                calibrated_confirmed: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        c1_store.read_arc().unwrap().completion_audit().phase,
+        CaseExecutionPhase::NeedsOperatorReview
+    );
+    assert_eq!(
+        counting_prov.calls.load(Ordering::SeqCst),
+        calls_at_quiescence,
+        "NeedsOperatorReview must remain 100% quiescent with zero background LLM calls"
+    );
+    assert_eq!(
+        c1_store.read_arc().unwrap().chat_messages.len(),
+        msgs_at_quiescence,
+        "NeedsOperatorReview must emit zero duplicate partial convergence banners"
+    );
+
+    // Operator sends chat -> advances `last_operator_action_revision`, exits `NeedsOperatorReview`, and wakes Lead!
+    c1_handle
+        .send_chat("Operator provided guidance: inspect public documentation routes")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if counting_prov.calls.load(Ordering::SeqCst) > calls_at_quiescence {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Operator chat must wake Lead from quiescent NeedsOperatorReview");
+    assert!(c1_store.read_arc().unwrap().last_operator_action_revision > 0);
+
+    c1_handle.stop_and_wait(Duration::from_secs(2)).await;
 }

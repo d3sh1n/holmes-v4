@@ -137,6 +137,8 @@ pub struct ToolExecutor {
     pub(super) evolution_snapshot: Option<Arc<holmes_kernel::EvolutionSnapshot>>,
     /// Tracks intents that already received the 1-shot active-turn symmetric anti-masking nudge.
     pub(super) anti_masking_nudged_intents: Arc<Mutex<BTreeSet<String>>>,
+    /// Tracks intents that already received the 1-shot mandatory physical axis reminder on `complete_intent`.
+    pub(super) mandatory_axis_nudged_intents: Arc<Mutex<BTreeSet<String>>>,
     /// Tracks `(actor_id, finding_id)` pairs that already received the 1-shot dry-run body preview diagnostic.
     pub(super) dry_run_nudged_findings: Arc<Mutex<BTreeSet<String>>>,
 }
@@ -169,6 +171,7 @@ impl ToolExecutor {
             reactor_managed_verifiers: false,
             evolution_snapshot: None,
             anti_masking_nudged_intents: Arc::new(Mutex::new(BTreeSet::new())),
+            mandatory_axis_nudged_intents: Arc::new(Mutex::new(BTreeSet::new())),
             dry_run_nudged_findings: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }

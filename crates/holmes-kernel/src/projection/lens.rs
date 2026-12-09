@@ -481,6 +481,7 @@ impl CaseState {
                     IntentStatus::Open
                         | IntentStatus::Claimed
                         | IntentStatus::Parked
+                        | IntentStatus::HoldDeferred
                         | IntentStatus::Exhausted
                 )
             })

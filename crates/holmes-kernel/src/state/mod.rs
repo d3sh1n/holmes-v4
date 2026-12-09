@@ -182,6 +182,8 @@ pub struct CaseState {
     #[serde(default)]
     pub credential_epoch: u64,
     #[serde(default, skip_serializing)]
+    pub last_operator_action_revision: u64,
+    #[serde(default, skip_serializing)]
     pub unauth_gate_candidates: BTreeMap<(String, u16, String), BTreeSet<FiveDimOperationKey>>,
     #[serde(default, skip_serializing)]
     pub origin_5xx_skeletons: BTreeMap<(String, String), BTreeSet<String>>,
@@ -248,6 +250,7 @@ impl Default for CaseState {
             anomaly_leads: BTreeMap::new(),
             blocked_edges: BTreeMap::new(),
             credential_epoch: 0,
+            last_operator_action_revision: 0,
             unauth_gate_candidates: BTreeMap::new(),
             origin_5xx_skeletons: BTreeMap::new(),
         }

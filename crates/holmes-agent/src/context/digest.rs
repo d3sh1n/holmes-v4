@@ -49,7 +49,7 @@ pub fn strategist_cognitive_signature(state: &CaseState) -> u64 {
         // doesn't wake Strategist before any discovery occurs.
         let status_bucket: u8 = match intent.status {
             IntentStatus::Open | IntentStatus::Claimed => 0,
-            IntentStatus::Parked => 1,
+            IntentStatus::Parked | IntentStatus::HoldDeferred => 1,
             IntentStatus::Completed => 2,
             IntentStatus::Merged => 3,
             IntentStatus::Pruned => 4,
@@ -238,7 +238,7 @@ pub fn build_worker_switch_tools_note(switches: AblationSwitches) -> String {
     }
     if switches.risk_coverage_ledger {
         parts.push(
-            "- `record_anomaly_lead` & `complete_intent(verified_risk_areas=[...])`: wire-exercised risk coverages fold automatically in 0 tokens; declare high-signal Stage-2 escalation leads via `record_anomaly_lead` and pass any extra payload-verified risk areas via `verified_risk_areas` on `complete_intent`.",
+            "- `record_anomaly_lead` & `complete_intent(verified_surface_coverages=[...], satisfied_axes=[...])`: `ParamErrorOracle` folds on handler reach while tested risk areas and axes are declared explicitly; declare Stage-2 escalation leads via `record_anomaly_lead` and pair tested `(surface_key, risk_area)` closures via `verified_surface_coverages` (or `verified_risk_areas` on single-surface intents).",
         );
     }
     if parts.is_empty() {

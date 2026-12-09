@@ -10,13 +10,13 @@ use crate::tools::{
 };
 use holmes_kernel::{
     ActorRole, AnomalyLead, AnomalyLeadKind, BlockedEdge, CaseState, CaseStore, DeadEnd,
-    EndpointSignal, Event, FindingStatus, Gap, GapStatus, IntentKind, IntentStatus,
-    OpaqueBlockerKind, RiskCoverageEntry, RiskCoverageOutcome, SurfaceProfile,
-    endpoint_path_template,
+    EndpointSignal, Event, FindingStatus, FiveDimOperationKey, Gap, GapStatus, IntentKind,
+    IntentStatus, OpaqueBlockerKind, PenetrationDepth, RequiredAxis, RiskCoverageEntry,
+    RiskCoverageOutcome, SurfaceProfile, endpoint_path_template,
 };
 use holmes_runtime::RuntimeEvent;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 fn infer_opaque_blocker_from_state(
@@ -429,646 +429,653 @@ impl ToolExecutor {
                     validation_intent.tactical_phase =
                         cur_state.derive_tactical_phase(&validation_intent);
 
-                    let (verdict, resolved_surfaces, auto_downgraded, mode2_disposition) =
-                        if let Some(raw_verdict_val) = explicit_verdict_opt {
-                            // Mode 1: Explicit `verdict` object — preserve 100% strict validation
-                            // (`is_error = true` on `validate_settlement_verdict` failure, Self-Check #12).
-                            let resolved_verdict_val = resolve_verdict_json_with_fallbacks(
-                                &cur_state,
-                                raw_verdict_val,
-                                &resolved_art_hashes,
-                            );
-                            let v: holmes_kernel::SettlementVerdict =
-                                parse_settlement_verdict_value(resolved_verdict_val)?;
-                            let surfaces = cur_state
-                                .validate_settlement_verdict(
-                                    ctx.actor,
-                                    &validation_intent,
-                                    &v,
-                                    tuning.max_open_seams_per_verdict,
-                                )
-                                .map_err(|e| e.to_string())?;
-                            let _ = self.broker.apply_session_wire_footprint(
+                    let (
+                        verdict,
+                        resolved_surfaces,
+                        auto_downgraded,
+                        mode2_disposition,
+                        footprint,
+                        all_valid_hashes,
+                        effective_touched_ops,
+                    ) = if let Some(raw_verdict_val) = explicit_verdict_opt {
+                        // Mode 1: Explicit `verdict` object — preserve 100% strict validation
+                        // (`is_error = true` on `validate_settlement_verdict` failure, Self-Check #12).
+                        let resolved_verdict_val = resolve_verdict_json_with_fallbacks(
+                            &cur_state,
+                            raw_verdict_val,
+                            &resolved_art_hashes,
+                        );
+                        let v: holmes_kernel::SettlementVerdict =
+                            parse_settlement_verdict_value(resolved_verdict_val)?;
+                        let surfaces = cur_state
+                            .validate_settlement_verdict(
                                 ctx.actor,
-                                &ctx.actor_id,
-                                &intent_id,
-                            );
-                            (v, surfaces, false, None)
-                        } else {
-                            // Mode 2: Flat `disposition` (or legacy top-level `outcome` without `verdict`).
-                            let footprint = self
-                                .broker
-                                .apply_session_wire_footprint(ctx.actor, &ctx.actor_id, &intent_id)
-                                .unwrap_or_default();
-                            cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                                &validation_intent,
+                                &v,
+                                tuning.max_open_seams_per_verdict,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let footprint = self
+                            .broker
+                            .apply_session_wire_footprint(ctx.actor, &ctx.actor_id, &intent_id)
+                            .unwrap_or_default();
+                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
 
-                            let mut all_valid_hashes: BTreeSet<String> = resolved_art_hashes
-                                .iter()
-                                .filter(|h| {
-                                    h.len() == 64
-                                        && (cur_state.artifacts.contains_key(*h)
-                                            || cur_state
-                                                .resolve_observation_by_artifact(h)
-                                                .is_some())
-                                })
-                                .cloned()
-                                .collect();
-                            for h in &footprint.wire_artifact_hashes {
-                                if h.len() == 64
-                                    && (cur_state.artifacts.contains_key(h)
+                        let verdict_hashes = collect_verdict_artifact_hashes(&v);
+                        let mut all_valid_hashes: BTreeSet<String> = resolved_art_hashes
+                            .iter()
+                            .chain(verdict_hashes.iter())
+                            .chain(footprint.wire_artifact_hashes.iter())
+                            .chain(cur_intent_init.evidence_artifact_hashes.iter())
+                            .filter(|h| {
+                                h.len() == 64
+                                    && (cur_state.artifacts.contains_key(*h)
                                         || cur_state.resolve_observation_by_artifact(h).is_some())
-                                {
-                                    all_valid_hashes.insert(h.clone());
-                                }
-                            }
-                            for h in &cur_intent_init.evidence_artifact_hashes {
-                                if h.len() == 64
-                                    && (cur_state.artifacts.contains_key(h)
-                                        || cur_state.resolve_observation_by_artifact(h).is_some())
-                                {
-                                    all_valid_hashes.insert(h.clone());
-                                }
-                            }
-                            for h in &all_valid_hashes {
-                                if cur_state.artifacts.contains_key(h) {
-                                    validation_intent.evidence_artifact_hashes.insert(h.clone());
-                                }
-                            }
-                            validation_intent.tactical_phase =
-                                cur_state.derive_tactical_phase(&validation_intent);
-
-                            // Fold optional `verified_risk_areas` into `CaseStore` when wire-validated.
-                            let verified_areas = opt_str_vec(&args, "verified_risk_areas");
-                            if !verified_areas.is_empty() && !all_valid_hashes.is_empty() {
-                                let mut cand_surfaces: BTreeSet<String> = BTreeSet::new();
-                                for h in &all_valid_hashes {
-                                    if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
-                                        && obs.on_wire
-                                    {
-                                        let sk =
-                                            holmes_kernel::FiveDimOperationKey::from_observation(
-                                                &obs,
-                                                cur_state.credential_epoch,
-                                            )
-                                            .surface_label();
-                                        if !sk.is_empty() && !sk.contains('#') {
-                                            cand_surfaces.insert(clip_utf8_bytes(&sk, 256));
-                                        }
-                                    }
-                                }
-                                if cand_surfaces.is_empty()
-                                    && let Ok(sk) = resolve_or_canonicalize_risk_surface_key(
-                                        &cur_state,
-                                        &target_str,
-                                        &all_valid_hashes,
-                                    )
-                                {
-                                    cand_surfaces.insert(sk);
-                                }
-                                let reason_txt = clip_utf8_bytes(
-                                    top_summary
-                                        .as_deref()
-                                        .unwrap_or("Verified risk area during complete_intent"),
-                                    500,
+                            })
+                            .cloned()
+                            .collect();
+                        let mut effective_touched_ops: BTreeSet<FiveDimOperationKey> =
+                            footprint.touched_operations.clone();
+                        for h in resolved_art_hashes
+                            .iter()
+                            .chain(verdict_hashes.iter())
+                            .chain(footprint.wire_artifact_hashes.iter())
+                        {
+                            if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+                                && obs.on_wire
+                            {
+                                effective_touched_ops.insert(
+                                    FiveDimOperationKey::from_observation(
+                                        &obs,
+                                        cur_state.credential_epoch,
+                                    ),
                                 );
-                                let mut recorded_any = false;
-                                for raw_ra in verified_areas {
-                                    let Some(norm_ra) = holmes_kernel::normalize_risk_area(&raw_ra)
-                                    else {
-                                        continue;
-                                    };
-                                    for sk in &cand_surfaces {
-                                        let owner_ctrl = if norm_ra == "idor_bac" {
-                                            footprint.owner_control_by_op.get(sk).cloned()
-                                        } else {
-                                            None
-                                        };
-                                        let entry = RiskCoverageEntry {
-                                            surface_key: sk.clone(),
-                                            risk_area: norm_ra.to_string(),
-                                            outcome: RiskCoverageOutcome::NoIssueObserved,
-                                            reason: reason_txt.clone(),
-                                            artifact_hashes: all_valid_hashes
-                                                .iter()
-                                                .filter(|h| cur_state.artifacts.contains_key(*h))
-                                                .take(holmes_kernel::MAX_ARTIFACT_REFS)
-                                                .cloned()
-                                                .collect(),
-                                            finding_id: None,
-                                            owner_control_artifact_hash: owner_ctrl,
-                                            readback_artifact_hash: None,
-                                            inferred_guard_mechanism: None,
-                                            recorded_by: ctx.actor_id.clone(),
-                                            updated_at_revision: 0,
-                                        };
-                                        if entry.validate().is_ok()
-                                            && cur_state
-                                                .validate_risk_coverage_wire_evidence(&entry)
-                                                .is_ok()
-                                            && store
-                                                .record_risk_coverage(
-                                                    ctx.actor,
-                                                    &ctx.actor_id,
-                                                    entry,
-                                                )
-                                                .is_ok()
-                                        {
-                                            recorded_any = true;
-                                        }
-                                    }
-                                }
-                                if recorded_any {
-                                    cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                                if h.len() == 64 {
+                                    all_valid_hashes.insert(h.clone());
                                 }
                             }
+                        }
+                        self.apply_explicit_intent_closures(
+                            ctx,
+                            store,
+                            &args,
+                            &intent_id,
+                            &target_str,
+                            top_summary.as_deref(),
+                            &footprint,
+                            &all_valid_hashes,
+                            &effective_touched_ops,
+                        )?;
+                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                        (
+                            v,
+                            surfaces,
+                            false,
+                            None,
+                            footprint,
+                            all_valid_hashes,
+                            effective_touched_ops,
+                        )
+                    } else {
+                        // Mode 2: Flat `disposition` (or legacy top-level `outcome` without `verdict`).
+                        let footprint = self
+                            .broker
+                            .apply_session_wire_footprint(ctx.actor, &ctx.actor_id, &intent_id)
+                            .unwrap_or_default();
+                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
 
-                            let raw_disp = opt_str(&args, "disposition")
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty());
-                            let raw_outcome = opt_str(&args, "outcome")
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty());
+                        let mut all_valid_hashes: BTreeSet<String> = resolved_art_hashes
+                            .iter()
+                            .filter(|h| {
+                                h.len() == 64
+                                    && (cur_state.artifacts.contains_key(*h)
+                                        || cur_state.resolve_observation_by_artifact(h).is_some())
+                            })
+                            .cloned()
+                            .collect();
+                        for h in &footprint.wire_artifact_hashes {
+                            if h.len() == 64
+                                && (cur_state.artifacts.contains_key(h)
+                                    || cur_state.resolve_observation_by_artifact(h).is_some())
+                            {
+                                all_valid_hashes.insert(h.clone());
+                            }
+                        }
+                        for h in &cur_intent_init.evidence_artifact_hashes {
+                            if h.len() == 64
+                                && (cur_state.artifacts.contains_key(h)
+                                    || cur_state.resolve_observation_by_artifact(h).is_some())
+                            {
+                                all_valid_hashes.insert(h.clone());
+                            }
+                        }
+                        let mut effective_touched_ops: BTreeSet<FiveDimOperationKey> =
+                            footprint.touched_operations.clone();
+                        for h in resolved_art_hashes
+                            .iter()
+                            .chain(footprint.wire_artifact_hashes.iter())
+                        {
+                            if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+                                && obs.on_wire
+                            {
+                                effective_touched_ops.insert(
+                                    FiveDimOperationKey::from_observation(
+                                        &obs,
+                                        cur_state.credential_epoch,
+                                    ),
+                                );
+                            }
+                        }
+                        for h in &all_valid_hashes {
+                            if cur_state.artifacts.contains_key(h) {
+                                validation_intent.evidence_artifact_hashes.insert(h.clone());
+                            }
+                        }
+                        validation_intent.tactical_phase =
+                            cur_state.derive_tactical_phase(&validation_intent);
 
-                            if raw_disp.is_none() {
-                                let Some(ref out_s) = raw_outcome else {
-                                    return Err(
+                        self.apply_explicit_intent_closures(
+                            ctx,
+                            store,
+                            &args,
+                            &intent_id,
+                            &target_str,
+                            top_summary.as_deref(),
+                            &footprint,
+                            &all_valid_hashes,
+                            &effective_touched_ops,
+                        )?;
+                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
+
+                        let raw_disp = opt_str(&args, "disposition")
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty());
+                        let raw_outcome = opt_str(&args, "outcome")
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty());
+
+                        if raw_disp.is_none() {
+                            let Some(ref out_s) = raw_outcome else {
+                                return Err(
                                     "complete_intent requires `disposition` (`recon_mapped | finding_logged | defended | business_rule_verified | lead_escalated | blocked`)"
                                         .into(),
                                 );
-                                };
-                                if out_s == "completed"
-                                    && !ctx.in_settlement_phase
-                                    && all_valid_hashes.is_empty()
-                                {
-                                    return Err(
+                            };
+                            if out_s == "completed"
+                                && !ctx.in_settlement_phase
+                                && all_valid_hashes.is_empty()
+                            {
+                                return Err(
                                     "falsification_gate requires `complete_intent` to supply `disposition` with on-wire probe evidence (cannot close an untouched intent as `completed`)"
                                         .into(),
                                 );
-                                }
                             }
+                        }
 
-                            let session_finding_ids: BTreeSet<String> = cur_state
-                                .findings
-                                .values()
-                                .filter(|f| {
-                                    f.status != FindingStatus::Rejected
-                                        && (f.proposed_by == ctx.actor_id
-                                            || (!all_valid_hashes.is_empty()
-                                                && !f
-                                                    .artifact_hashes
-                                                    .is_disjoint(&all_valid_hashes)))
-                                })
-                                .map(|f| f.id.clone())
-                                .collect();
+                        let session_finding_ids: BTreeSet<String> = cur_state
+                            .findings
+                            .values()
+                            .filter(|f| {
+                                f.status != FindingStatus::Rejected
+                                    && (f.proposed_by == ctx.actor_id
+                                        || (!all_valid_hashes.is_empty()
+                                            && !f.artifact_hashes.is_disjoint(&all_valid_hashes)))
+                            })
+                            .map(|f| f.id.clone())
+                            .collect();
 
-                            let eff_disp = match raw_disp.as_deref() {
-                                Some(
-                                    d @ ("recon_mapped"
-                                    | "finding_logged"
-                                    | "defended"
-                                    | "business_rule_verified"
-                                    | "lead_escalated"
-                                    | "blocked"),
-                                ) => d.to_string(),
-                                Some(other) => {
-                                    return Err(format!(
-                                        "invalid `disposition` '{other}'; allowed: recon_mapped, finding_logged, defended, business_rule_verified, lead_escalated, blocked"
-                                    ));
+                        let eff_disp = match raw_disp.as_deref() {
+                            Some(
+                                d @ ("recon_mapped"
+                                | "finding_logged"
+                                | "defended"
+                                | "business_rule_verified"
+                                | "lead_escalated"
+                                | "blocked"),
+                            ) => d.to_string(),
+                            Some(other) => {
+                                return Err(format!(
+                                    "invalid `disposition` '{other}'; allowed: recon_mapped, finding_logged, defended, business_rule_verified, lead_escalated, blocked"
+                                ));
+                            }
+                            None => match raw_outcome.as_deref() {
+                                Some("parked" | "dead_end") => "blocked".to_string(),
+                                Some("escalate") => "lead_escalated".to_string(),
+                                Some("completed") => {
+                                    if !session_finding_ids.is_empty() {
+                                        "finding_logged".to_string()
+                                    } else if matches!(
+                                        cur_intent_init.kind,
+                                        IntentKind::Explore | IntentKind::ModuleMap
+                                    ) {
+                                        "recon_mapped".to_string()
+                                    } else {
+                                        "defended".to_string()
+                                    }
                                 }
-                                None => match raw_outcome.as_deref() {
-                                    Some("parked" | "dead_end") => "blocked".to_string(),
-                                    Some("escalate") => "lead_escalated".to_string(),
-                                    Some("completed") => {
-                                        if !session_finding_ids.is_empty() {
-                                            "finding_logged".to_string()
-                                        } else if matches!(
-                                            cur_intent_init.kind,
-                                            IntentKind::Explore | IntentKind::ModuleMap
-                                        ) {
-                                            "recon_mapped".to_string()
-                                        } else {
-                                            "defended".to_string()
-                                        }
-                                    }
-                                    Some(other) => {
-                                        return Err(format!("invalid `outcome` '{other}'"));
-                                    }
-                                    None => "blocked".to_string(),
-                                },
-                            };
+                                Some(other) => {
+                                    return Err(format!("invalid `outcome` '{other}'"));
+                                }
+                                None => "blocked".to_string(),
+                            },
+                        };
 
-                            if raw_outcome.as_deref() == Some("dead_end") {
-                                let has_non_opaque = all_valid_hashes.iter().any(|h| {
+                        if raw_outcome.as_deref() == Some("dead_end") {
+                            let has_non_opaque =
+                                all_valid_hashes.iter().any(|h| {
                                     cur_state.resolve_observation_by_artifact(h).is_some_and(
                                         |obs| !cur_state.is_obs_default_outer_gate_block(&obs),
                                     )
                                 });
-                                if has_non_opaque {
-                                    let _ = store.record_dead_end(
-                                        ctx.actor,
-                                        &ctx.actor_id,
-                                        DeadEnd {
-                                            fingerprint: format!("intent:{intent_id}"),
-                                            target: target_str.clone(),
-                                            reason: clip_utf8_bytes(
-                                                top_summary.as_deref().unwrap_or("Dead end"),
-                                                240,
-                                            ),
-                                            artifact_hashes: all_valid_hashes
-                                                .iter()
-                                                .filter(|h| cur_state.artifacts.contains_key(*h))
-                                                .take(holmes_kernel::MAX_ARTIFACT_REFS)
-                                                .cloned()
-                                                .collect(),
-                                            recorded_at_revision: 0,
-                                        },
-                                    );
-                                    cur_state = store.read_arc().map_err(|e| e.to_string())?;
-                                }
+                            if has_non_opaque {
+                                let _ = store.record_dead_end(
+                                    ctx.actor,
+                                    &ctx.actor_id,
+                                    DeadEnd {
+                                        fingerprint: format!("intent:{intent_id}"),
+                                        target: target_str.clone(),
+                                        reason: clip_utf8_bytes(
+                                            top_summary.as_deref().unwrap_or("Dead end"),
+                                            240,
+                                        ),
+                                        artifact_hashes: all_valid_hashes
+                                            .iter()
+                                            .filter(|h| cur_state.artifacts.contains_key(*h))
+                                            .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                                            .cloned()
+                                            .collect(),
+                                        recorded_at_revision: 0,
+                                    },
+                                );
+                                cur_state = store.read_arc().map_err(|e| e.to_string())?;
                             }
+                        }
 
-                            let summary_text = top_summary
-                                .clone()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| format!("Settled {intent_id} ({eff_disp})"));
-                            let capped_hashes: BTreeSet<String> = all_valid_hashes
-                                .iter()
-                                .filter(|h| cur_state.artifacts.contains_key(*h))
-                                .take(holmes_kernel::MAX_ARTIFACT_REFS)
-                                .cloned()
-                                .collect();
-                            let is_recon_intent = matches!(
-                                cur_intent_init.kind,
-                                IntentKind::Explore | IntentKind::ModuleMap
-                            );
-                            let build_fallback_verdict =
-                                |st: &CaseState, blocker_override: Option<OpaqueBlockerKind>| {
-                                    if is_recon_intent && !capped_hashes.is_empty() {
-                                        holmes_kernel::SettlementVerdict::ReconMapped {
-                                            summary: clip_utf8_bytes(&summary_text, 500),
-                                            surface_artifact_hashes: capped_hashes.clone(),
-                                        }
-                                    } else {
-                                        let mut blk = blocker_override.unwrap_or_else(|| {
-                                            infer_opaque_blocker_from_state(
-                                                st,
-                                                &all_valid_hashes,
-                                                blocker_cap.as_deref(),
-                                            )
-                                        });
-                                        if blk.is_transient() {
-                                            blk = OpaqueBlockerKind::Soft404OrFault;
-                                        }
-                                        holmes_kernel::SettlementVerdict::Opaque {
-                                            blocker: blk,
-                                            pivot_plan: clip_utf8_bytes(&summary_text, 500),
-                                            raw_hashes: capped_hashes.clone(),
-                                        }
+                        let summary_text = top_summary
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("Settled {intent_id} ({eff_disp})"));
+                        let capped_hashes: BTreeSet<String> = all_valid_hashes
+                            .iter()
+                            .filter(|h| cur_state.artifacts.contains_key(*h))
+                            .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                            .cloned()
+                            .collect();
+                        let is_recon_intent = matches!(
+                            cur_intent_init.kind,
+                            IntentKind::Explore | IntentKind::ModuleMap
+                        );
+                        let build_fallback_verdict =
+                            |st: &CaseState, blocker_override: Option<OpaqueBlockerKind>| {
+                                if is_recon_intent && !capped_hashes.is_empty() {
+                                    holmes_kernel::SettlementVerdict::ReconMapped {
+                                        summary: clip_utf8_bytes(&summary_text, 500),
+                                        surface_artifact_hashes: capped_hashes.clone(),
                                     }
-                                };
-
-                            let mut downgraded = false;
-                            let chosen_verdict = match eff_disp.as_str() {
-                                "finding_logged" => {
-                                    if session_finding_ids.is_empty() {
-                                        if !ctx.in_settlement_phase {
-                                            return Err(
-                                            "disposition='finding_logged' requires registering at least one Finding via `propose_finding` first."
-                                                .into(),
-                                        );
-                                        }
-                                        downgraded = true;
-                                        build_fallback_verdict(&cur_state, None)
-                                    } else {
-                                        let mut ev = capped_hashes.clone();
-                                        for fid in &session_finding_ids {
-                                            if let Some(f) = cur_state.findings.get(fid) {
-                                                for fh in &f.artifact_hashes {
-                                                    if ev.len() < holmes_kernel::MAX_ARTIFACT_REFS {
-                                                        ev.insert(fh.clone());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        holmes_kernel::SettlementVerdict::Broken {
-                                            finding_ids: session_finding_ids
-                                                .iter()
-                                                .take(32)
-                                                .cloned()
-                                                .collect(),
-                                            evidence_hashes: ev,
-                                        }
-                                    }
-                                }
-
-                                "recon_mapped" | "lead_escalated" => {
-                                    if !session_finding_ids.is_empty() && !is_recon_intent {
-                                        let mut ev = capped_hashes.clone();
-                                        for fid in &session_finding_ids {
-                                            if let Some(f) = cur_state.findings.get(fid) {
-                                                for fh in &f.artifact_hashes {
-                                                    if ev.len() < holmes_kernel::MAX_ARTIFACT_REFS {
-                                                        ev.insert(fh.clone());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        holmes_kernel::SettlementVerdict::Broken {
-                                            finding_ids: session_finding_ids
-                                                .iter()
-                                                .take(32)
-                                                .cloned()
-                                                .collect(),
-                                            evidence_hashes: ev,
-                                        }
-                                    } else if is_recon_intent {
-                                        holmes_kernel::SettlementVerdict::ReconMapped {
-                                            summary: clip_utf8_bytes(&summary_text, 500),
-                                            surface_artifact_hashes: capped_hashes.clone(),
-                                        }
-                                    } else {
-                                        build_fallback_verdict(&cur_state, None)
-                                    }
-                                }
-
-                                "defended" | "business_rule_verified" => {
-                                    let on_wire_hashes: BTreeSet<String> = all_valid_hashes
-                                        .iter()
-                                        .filter(|h| {
-                                            cur_state
-                                                .resolve_observation_by_artifact(h)
-                                                .is_some_and(|o| o.on_wire)
-                                        })
-                                        .cloned()
-                                        .collect();
-                                    if eff_disp == "business_rule_verified"
-                                        && on_wire_hashes.is_empty()
-                                        && !ctx.in_settlement_phase
-                                    {
-                                        return Err(
-                                        "disposition='business_rule_verified' requires at least 1 on-wire `evidence_hashes` artifact."
-                                            .into(),
-                                    );
-                                    }
-
-                                    // Collect missing symmetric headers/body keys from session footprint + state observations.
-                                    let mut missing_sym: BTreeSet<String> = BTreeSet::new();
-                                    for hdrs in footprint.missing_symmetric_headers_by_op.values() {
-                                        for h in hdrs {
-                                            missing_sym.insert(h.clone());
-                                        }
-                                    }
-                                    for keys in footprint.missing_symmetric_body_keys_by_op.values()
-                                    {
-                                        for k in keys {
-                                            missing_sym.insert(k.clone());
-                                        }
-                                    }
-
-                                    let mut guard_hashes: BTreeSet<String> = BTreeSet::new();
-                                    for gh_set in footprint.guard_deny_by_op.values() {
-                                        for gh in gh_set {
-                                            if cur_state.artifacts.contains_key(gh)
-                                                || cur_state
-                                                    .resolve_observation_by_artifact(gh)
-                                                    .is_some()
-                                            {
-                                                guard_hashes.insert(gh.clone());
-                                            }
-                                        }
-                                    }
-                                    let mut owner_hash_opt: Option<String> = footprint
-                                        .owner_control_by_op
-                                        .values()
-                                        .find(|h| {
-                                            cur_state.artifacts.contains_key(*h)
-                                                || cur_state
-                                                    .resolve_observation_by_artifact(h)
-                                                    .is_some()
-                                        })
-                                        .cloned();
-
-                                    // Pair observations directly from `cur_state` when `guard_hashes` or `owner_hash_opt`
-                                    // spans exchanges captured outside `footprint.guard_deny_by_op`.
-                                    for h in &on_wire_hashes {
-                                        if let Some(obs) =
-                                            cur_state.resolve_observation_by_artifact(h)
-                                        {
-                                            let is_guard_deny = !cur_state
-                                                .is_obs_default_business_success(&obs)
-                                                && !cur_state.is_obs_default_outer_gate_block(&obs);
-                                            if is_guard_deny {
-                                                guard_hashes.insert(h.clone());
-                                                // Check Case-wide owner 2xx baseline parity on same (origin, path_template, method).
-                                                let g_orig =
-                                                    holmes_kernel::normalize_web_origin_url(
-                                                        &obs.origin,
-                                                    )
-                                                    .unwrap_or_else(|| {
-                                                        obs.origin.trim().to_string()
-                                                    });
-                                                let g_hdrs: BTreeSet<String> = obs
-                                                    .req_header_names
-                                                    .iter()
-                                                    .map(|x| x.trim().to_ascii_lowercase())
-                                                    .collect();
-                                                for rec in cur_state.executions.values().rev() {
-                                                    let Some(ref o_obs) = rec.endpoint else {
-                                                        continue;
-                                                    };
-                                                    let o_orig =
-                                                        holmes_kernel::normalize_web_origin_url(
-                                                            &o_obs.origin,
-                                                        )
-                                                        .unwrap_or_else(|| {
-                                                            o_obs.origin.trim().to_string()
-                                                        });
-                                                    if o_orig == g_orig
-                                                        && o_obs.path_template == obs.path_template
-                                                        && o_obs
-                                                            .method
-                                                            .eq_ignore_ascii_case(&obs.method)
-                                                        && !o_obs
-                                                            .role
-                                                            .eq_ignore_ascii_case(&obs.role)
-                                                        && cur_state
-                                                            .is_obs_default_business_success(o_obs)
-                                                    {
-                                                        if owner_hash_opt.is_none() {
-                                                            owner_hash_opt = o_obs
-                                                                .artifact_hash
-                                                                .clone()
-                                                                .or_else(|| {
-                                                                    rec.artifact_hashes
-                                                                        .iter()
-                                                                        .next()
-                                                                        .cloned()
-                                                                });
-                                                        }
-                                                        for mh in o_obs
-                                                            .non_credential_custom_headers()
-                                                            .difference(&g_hdrs)
-                                                        {
-                                                            missing_sym.insert(mh.clone());
-                                                        }
-                                                        for mk in o_obs
-                                                            .req_body_keys
-                                                            .difference(&obs.req_body_keys)
-                                                        {
-                                                            missing_sym.insert(mk.clone());
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if guard_hashes.is_empty()
-                                        && eff_disp == "business_rule_verified"
-                                    {
-                                        for h in on_wire_hashes.iter().take(16) {
-                                            guard_hashes.insert(h.clone());
-                                        }
-                                    }
-
-                                    if !missing_sym.is_empty() {
-                                        let missing_vec: Vec<String> =
-                                            missing_sym.into_iter().collect();
-                                        if eff_disp == "defended" && !ctx.in_settlement_phase {
-                                            let first_nudge = self
-                                                .anti_masking_nudged_intents
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .insert(intent_id.clone());
-                                            if first_nudge {
-                                                return Err(format!(
-                                                    "Anti-masking check: owner 2xx baseline carried headers/keys {:?} omitted in cross-role probe. Replay 1 symmetric request with matching headers/keys, or settle with disposition='blocked'.",
-                                                    missing_vec
-                                                ));
-                                            }
-                                        }
-                                        downgraded = true;
-                                        build_fallback_verdict(
-                                            &cur_state,
-                                            Some(OpaqueBlockerKind::CsrfOrSignature),
+                                } else {
+                                    let mut blk = blocker_override.unwrap_or_else(|| {
+                                        infer_opaque_blocker_from_state(
+                                            st,
+                                            &all_valid_hashes,
+                                            blocker_cap.as_deref(),
                                         )
-                                    } else {
-                                        let cand_narrowed =
-                                            holmes_kernel::SettlementVerdict::Narrowed {
-                                                inferred_guard_mechanism: clip_utf8_bytes(
-                                                    &summary_text,
-                                                    500,
-                                                ),
-                                                open_seams: Vec::new(),
-                                                guard_evidence_hashes: guard_hashes
-                                                    .into_iter()
-                                                    .take(holmes_kernel::MAX_ARTIFACT_REFS)
-                                                    .collect(),
-                                                owner_control_artifact_hash: owner_hash_opt,
-                                                canary_artifact_hash: None,
-                                                readback_artifact_hash: None,
-                                                charter_ref: None,
-                                            };
-                                        match cur_state.validate_settlement_verdict(
-                                            ctx.actor,
-                                            &validation_intent,
-                                            &cand_narrowed,
-                                            tuning.max_open_seams_per_verdict,
-                                        ) {
-                                            Ok(_) => cand_narrowed,
-                                            Err(err) => {
-                                                let err_s = err.to_string();
-                                                let is_sym_parity_err = err_s.contains(
-                                                    "omitted custom/anti-CSRF request headers",
-                                                ) || err_s
-                                                    .contains("omitted top-level JSON body keys")
-                                                    || err_s
-                                                        .contains("omitted Content-Type header");
-                                                if is_sym_parity_err
-                                                    && eff_disp == "defended"
-                                                    && !ctx.in_settlement_phase
-                                                {
-                                                    let first_nudge = self
-                                                        .anti_masking_nudged_intents
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner())
-                                                        .insert(intent_id.clone());
-                                                    if first_nudge {
-                                                        return Err(format!(
-                                                            "Anti-masking check: {err_s} Replay 1 symmetric request with matching headers/keys, or settle with disposition='blocked'."
-                                                        ));
-                                                    }
-                                                }
-                                                downgraded = true;
-                                                let blk = if is_sym_parity_err {
-                                                    Some(OpaqueBlockerKind::CsrfOrSignature)
-                                                } else {
-                                                    None
-                                                };
-                                                build_fallback_verdict(&cur_state, blk)
-                                            }
-                                        }
+                                    });
+                                    if blk.is_transient() {
+                                        blk = OpaqueBlockerKind::Soft404OrFault;
                                     }
-                                }
-
-                                _ => {
-                                    // `"blocked"` (and legacy `"parked"` / `"dead_end"`):
-                                    let use_gate_blocked = raw_outcome.as_deref() == Some("parked")
-                                        || blocker_cap
-                                            .as_deref()
-                                            .is_some_and(blocker_looks_like_capability_tag);
-                                    if use_gate_blocked {
-                                        let cap_clean = blocker_cap
-                                            .clone()
-                                            .map(|c| clip_utf8_bytes(c.trim(), 128))
-                                            .filter(|c| !c.is_empty());
-                                        if let Some(ref cap) = cap_clean
-                                            && !target_str.is_empty()
-                                            && target_str != "unknown"
-                                        {
-                                            let _ = store.upsert_blocked_edge(
-                                                ctx.actor,
-                                                &ctx.actor_id,
-                                                BlockedEdge {
-                                                    surface_key: clip_utf8_bytes(&target_str, 512),
-                                                    required_capability: cap.clone(),
-                                                    reason: clip_utf8_bytes(&summary_text, 500),
-                                                    credential_epoch: cur_state.credential_epoch,
-                                                    waived: false,
-                                                },
-                                            );
-                                            cur_state =
-                                                store.read_arc().map_err(|e| e.to_string())?;
-                                        }
-                                        holmes_kernel::SettlementVerdict::GateBlocked {
-                                            blocker_capability: cap_clean,
-                                            reason: clip_utf8_bytes(&summary_text, 500),
-                                        }
-                                    } else {
-                                        build_fallback_verdict(&cur_state, None)
+                                    holmes_kernel::SettlementVerdict::Opaque {
+                                        blocker: blk,
+                                        pivot_plan: clip_utf8_bytes(&summary_text, 500),
+                                        raw_hashes: capped_hashes.clone(),
                                     }
                                 }
                             };
 
-                            match cur_state.validate_settlement_verdict(
-                                ctx.actor,
-                                &validation_intent,
-                                &chosen_verdict,
-                                tuning.max_open_seams_per_verdict,
-                            ) {
-                                Ok(surfaces) => {
-                                    (chosen_verdict, surfaces, downgraded, Some(eff_disp))
+                        let mut downgraded = false;
+                        let chosen_verdict = match eff_disp.as_str() {
+                            "finding_logged" => {
+                                if session_finding_ids.is_empty() {
+                                    if !ctx.in_settlement_phase {
+                                        return Err(
+                                            "disposition='finding_logged' requires registering at least one Finding via `propose_finding` first."
+                                                .into(),
+                                        );
+                                    }
+                                    downgraded = true;
+                                    build_fallback_verdict(&cur_state, None)
+                                } else {
+                                    let mut ev = capped_hashes.clone();
+                                    for fid in &session_finding_ids {
+                                        if let Some(f) = cur_state.findings.get(fid) {
+                                            for fh in &f.artifact_hashes {
+                                                if ev.len() < holmes_kernel::MAX_ARTIFACT_REFS {
+                                                    ev.insert(fh.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    holmes_kernel::SettlementVerdict::Broken {
+                                        finding_ids: session_finding_ids
+                                            .iter()
+                                            .take(32)
+                                            .cloned()
+                                            .collect(),
+                                        evidence_hashes: ev,
+                                    }
                                 }
-                                Err(_) => {
-                                    let safe_opaque = holmes_kernel::SettlementVerdict::Opaque {
-                                        blocker: OpaqueBlockerKind::UnknownDialect,
-                                        pivot_plan: clip_utf8_bytes(&summary_text, 500),
-                                        raw_hashes: BTreeSet::new(),
-                                    };
-                                    (safe_opaque, Vec::new(), true, Some(eff_disp))
+                            }
+
+                            "recon_mapped" | "lead_escalated" => {
+                                if !session_finding_ids.is_empty() && !is_recon_intent {
+                                    let mut ev = capped_hashes.clone();
+                                    for fid in &session_finding_ids {
+                                        if let Some(f) = cur_state.findings.get(fid) {
+                                            for fh in &f.artifact_hashes {
+                                                if ev.len() < holmes_kernel::MAX_ARTIFACT_REFS {
+                                                    ev.insert(fh.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    holmes_kernel::SettlementVerdict::Broken {
+                                        finding_ids: session_finding_ids
+                                            .iter()
+                                            .take(32)
+                                            .cloned()
+                                            .collect(),
+                                        evidence_hashes: ev,
+                                    }
+                                } else if is_recon_intent {
+                                    holmes_kernel::SettlementVerdict::ReconMapped {
+                                        summary: clip_utf8_bytes(&summary_text, 500),
+                                        surface_artifact_hashes: capped_hashes.clone(),
+                                    }
+                                } else {
+                                    build_fallback_verdict(&cur_state, None)
+                                }
+                            }
+
+                            "defended" | "business_rule_verified" => {
+                                let on_wire_hashes: BTreeSet<String> = all_valid_hashes
+                                    .iter()
+                                    .filter(|h| {
+                                        cur_state
+                                            .resolve_observation_by_artifact(h)
+                                            .is_some_and(|o| o.on_wire)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if eff_disp == "business_rule_verified"
+                                    && on_wire_hashes.is_empty()
+                                    && !ctx.in_settlement_phase
+                                {
+                                    return Err(
+                                        "disposition='business_rule_verified' requires at least 1 on-wire `evidence_hashes` artifact."
+                                            .into(),
+                                    );
+                                }
+
+                                // Collect missing symmetric headers/body keys from session footprint + state observations.
+                                let mut missing_sym: BTreeSet<String> = BTreeSet::new();
+                                for hdrs in footprint.missing_symmetric_headers_by_op.values() {
+                                    for h in hdrs {
+                                        missing_sym.insert(h.clone());
+                                    }
+                                }
+                                for keys in footprint.missing_symmetric_body_keys_by_op.values() {
+                                    for k in keys {
+                                        missing_sym.insert(k.clone());
+                                    }
+                                }
+
+                                let mut guard_hashes: BTreeSet<String> = BTreeSet::new();
+                                for gh_set in footprint.guard_deny_by_op.values() {
+                                    for gh in gh_set {
+                                        if cur_state.artifacts.contains_key(gh)
+                                            || cur_state
+                                                .resolve_observation_by_artifact(gh)
+                                                .is_some()
+                                        {
+                                            guard_hashes.insert(gh.clone());
+                                        }
+                                    }
+                                }
+                                let mut owner_hash_opt: Option<String> = footprint
+                                    .owner_control_by_op
+                                    .values()
+                                    .find(|h| {
+                                        cur_state.artifacts.contains_key(*h)
+                                            || cur_state
+                                                .resolve_observation_by_artifact(h)
+                                                .is_some()
+                                    })
+                                    .cloned();
+
+                                // Pair observations directly from `cur_state` when `guard_hashes` or `owner_hash_opt`
+                                // spans exchanges captured outside `footprint.guard_deny_by_op`.
+                                for h in &on_wire_hashes {
+                                    if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+                                    {
+                                        let is_guard_deny = !cur_state
+                                            .is_obs_default_business_success(&obs)
+                                            && !cur_state.is_obs_default_outer_gate_block(&obs);
+                                        if is_guard_deny {
+                                            guard_hashes.insert(h.clone());
+                                            // Check Case-wide owner 2xx baseline parity on same (origin, path_template, method).
+                                            let g_orig = holmes_kernel::normalize_web_origin_url(
+                                                &obs.origin,
+                                            )
+                                            .unwrap_or_else(|| obs.origin.trim().to_string());
+                                            let g_hdrs: BTreeSet<String> = obs
+                                                .req_header_names
+                                                .iter()
+                                                .map(|x| x.trim().to_ascii_lowercase())
+                                                .collect();
+                                            for rec in cur_state.executions.values().rev() {
+                                                let Some(ref o_obs) = rec.endpoint else {
+                                                    continue;
+                                                };
+                                                let o_orig =
+                                                    holmes_kernel::normalize_web_origin_url(
+                                                        &o_obs.origin,
+                                                    )
+                                                    .unwrap_or_else(|| {
+                                                        o_obs.origin.trim().to_string()
+                                                    });
+                                                if o_orig == g_orig
+                                                    && o_obs.path_template == obs.path_template
+                                                    && o_obs
+                                                        .method
+                                                        .eq_ignore_ascii_case(&obs.method)
+                                                    && !o_obs.role.eq_ignore_ascii_case(&obs.role)
+                                                    && cur_state
+                                                        .is_obs_default_business_success(o_obs)
+                                                {
+                                                    if owner_hash_opt.is_none() {
+                                                        owner_hash_opt = o_obs
+                                                            .artifact_hash
+                                                            .clone()
+                                                            .or_else(|| {
+                                                                rec.artifact_hashes
+                                                                    .iter()
+                                                                    .next()
+                                                                    .cloned()
+                                                            });
+                                                    }
+                                                    for mh in o_obs
+                                                        .non_credential_custom_headers()
+                                                        .difference(&g_hdrs)
+                                                    {
+                                                        missing_sym.insert(mh.clone());
+                                                    }
+                                                    for mk in o_obs
+                                                        .req_body_keys
+                                                        .difference(&obs.req_body_keys)
+                                                    {
+                                                        missing_sym.insert(mk.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if guard_hashes.is_empty() && eff_disp == "business_rule_verified" {
+                                    for h in on_wire_hashes.iter().take(16) {
+                                        guard_hashes.insert(h.clone());
+                                    }
+                                }
+
+                                if !missing_sym.is_empty() {
+                                    let missing_vec: Vec<String> =
+                                        missing_sym.into_iter().collect();
+                                    if eff_disp == "defended" && !ctx.in_settlement_phase {
+                                        let first_nudge = self
+                                            .anti_masking_nudged_intents
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(intent_id.clone());
+                                        if first_nudge {
+                                            return Err(format!(
+                                                "Anti-masking check: owner 2xx baseline carried headers/keys {:?} omitted in cross-role probe. Replay 1 symmetric request with matching headers/keys, or settle with disposition='blocked'.",
+                                                missing_vec
+                                            ));
+                                        }
+                                    }
+                                    downgraded = true;
+                                    build_fallback_verdict(
+                                        &cur_state,
+                                        Some(OpaqueBlockerKind::CsrfOrSignature),
+                                    )
+                                } else {
+                                    let cand_narrowed =
+                                        holmes_kernel::SettlementVerdict::Narrowed {
+                                            inferred_guard_mechanism: clip_utf8_bytes(
+                                                &summary_text,
+                                                500,
+                                            ),
+                                            open_seams: Vec::new(),
+                                            guard_evidence_hashes: guard_hashes
+                                                .into_iter()
+                                                .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                                                .collect(),
+                                            owner_control_artifact_hash: owner_hash_opt,
+                                            canary_artifact_hash: None,
+                                            readback_artifact_hash: None,
+                                            charter_ref: None,
+                                        };
+                                    match cur_state.validate_settlement_verdict(
+                                        ctx.actor,
+                                        &validation_intent,
+                                        &cand_narrowed,
+                                        tuning.max_open_seams_per_verdict,
+                                    ) {
+                                        Ok(_) => cand_narrowed,
+                                        Err(err) => {
+                                            let err_s = err.to_string();
+                                            let is_sym_parity_err = err_s.contains(
+                                                "omitted custom/anti-CSRF request headers",
+                                            ) || err_s
+                                                .contains("omitted top-level JSON body keys")
+                                                || err_s.contains("omitted Content-Type header");
+                                            if is_sym_parity_err
+                                                && eff_disp == "defended"
+                                                && !ctx.in_settlement_phase
+                                            {
+                                                let first_nudge = self
+                                                    .anti_masking_nudged_intents
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .insert(intent_id.clone());
+                                                if first_nudge {
+                                                    return Err(format!(
+                                                        "Anti-masking check: {err_s} Replay 1 symmetric request with matching headers/keys, or settle with disposition='blocked'."
+                                                    ));
+                                                }
+                                            }
+                                            downgraded = true;
+                                            let blk = if is_sym_parity_err {
+                                                Some(OpaqueBlockerKind::CsrfOrSignature)
+                                            } else {
+                                                None
+                                            };
+                                            build_fallback_verdict(&cur_state, blk)
+                                        }
+                                    }
+                                }
+                            }
+
+                            _ => {
+                                // `"blocked"` (and legacy `"parked"` / `"dead_end"`):
+                                let use_gate_blocked = raw_outcome.as_deref() == Some("parked")
+                                    || blocker_cap
+                                        .as_deref()
+                                        .is_some_and(blocker_looks_like_capability_tag);
+                                if use_gate_blocked {
+                                    let cap_clean = blocker_cap
+                                        .clone()
+                                        .map(|c| clip_utf8_bytes(c.trim(), 128))
+                                        .filter(|c| !c.is_empty());
+                                    if let Some(ref cap) = cap_clean
+                                        && !target_str.is_empty()
+                                        && target_str != "unknown"
+                                    {
+                                        let _ = store.upsert_blocked_edge(
+                                            ctx.actor,
+                                            &ctx.actor_id,
+                                            BlockedEdge {
+                                                surface_key: clip_utf8_bytes(&target_str, 512),
+                                                required_capability: cap.clone(),
+                                                reason: clip_utf8_bytes(&summary_text, 500),
+                                                credential_epoch: cur_state.credential_epoch,
+                                                waived: false,
+                                            },
+                                        );
+                                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                                    }
+                                    holmes_kernel::SettlementVerdict::GateBlocked {
+                                        blocker_capability: cap_clean,
+                                        reason: clip_utf8_bytes(&summary_text, 500),
+                                    }
+                                } else {
+                                    build_fallback_verdict(&cur_state, None)
                                 }
                             }
                         };
+
+                        match cur_state.validate_settlement_verdict(
+                            ctx.actor,
+                            &validation_intent,
+                            &chosen_verdict,
+                            tuning.max_open_seams_per_verdict,
+                        ) {
+                            Ok(surfaces) => (
+                                chosen_verdict,
+                                surfaces,
+                                downgraded,
+                                Some(eff_disp),
+                                footprint,
+                                all_valid_hashes,
+                                effective_touched_ops,
+                            ),
+                            Err(_) => {
+                                let safe_opaque = holmes_kernel::SettlementVerdict::Opaque {
+                                    blocker: OpaqueBlockerKind::UnknownDialect,
+                                    pivot_plan: clip_utf8_bytes(&summary_text, 500),
+                                    raw_hashes: BTreeSet::new(),
+                                };
+                                (
+                                    safe_opaque,
+                                    Vec::new(),
+                                    true,
+                                    Some(eff_disp),
+                                    footprint,
+                                    all_valid_hashes,
+                                    effective_touched_ops,
+                                )
+                            }
+                        }
+                    };
 
                     if let holmes_kernel::SettlementVerdict::GateBlocked {
                         ref blocker_capability,
@@ -1108,6 +1115,96 @@ impl ToolExecutor {
                                     updated_at_revision: 0,
                                 },
                             );
+                        }
+                    }
+
+                    let eff_risk_area = merge_risk_area
+                        .clone()
+                        .or_else(|| cur_intent_init.risk_area.clone());
+
+                    // 1-Shot Mandatory Physical Axis Reminder (`B1`):
+                    if !ctx.in_settlement_phase
+                        && !matches!(
+                            verdict,
+                            holmes_kernel::SettlementVerdict::Broken { .. }
+                                | holmes_kernel::SettlementVerdict::Opaque { .. }
+                                | holmes_kernel::SettlementVerdict::GateBlocked { .. }
+                        )
+                    {
+                        let latest_check = store.read_arc().map_err(|e| e.to_string())?;
+                        let has_intent_finding = latest_check.findings.values().any(|f| {
+                            f.status != FindingStatus::Rejected
+                                && ((!all_valid_hashes.is_empty()
+                                    && (!f.artifact_hashes.is_disjoint(&all_valid_hashes)
+                                        || f.instances.iter().any(|inst| {
+                                            !inst.artifact_hashes.is_disjoint(&all_valid_hashes)
+                                        })))
+                                    || (f.proposed_by == ctx.actor_id
+                                        && f.proposed_at_revision
+                                            >= cur_intent_init.updated_at_revision))
+                        });
+                        if !has_intent_finding {
+                            let mut narrowed_idor_closed_surfaces: BTreeSet<String> =
+                                BTreeSet::new();
+                            if let holmes_kernel::SettlementVerdict::Narrowed {
+                                ref inferred_guard_mechanism,
+                                ref guard_evidence_hashes,
+                                ref owner_control_artifact_hash,
+                                ref readback_artifact_hash,
+                                ..
+                            } = verdict
+                                && self.ablation.risk_coverage_ledger
+                                && eff_risk_area.as_deref() == Some("idor_bac")
+                            {
+                                for rc in build_validated_narrowed_risk_entries(
+                                    &latest_check,
+                                    &ctx.actor_id,
+                                    "idor_bac",
+                                    inferred_guard_mechanism,
+                                    guard_evidence_hashes,
+                                    owner_control_artifact_hash,
+                                    readback_artifact_hash,
+                                    &footprint.owner_control_by_op,
+                                ) {
+                                    narrowed_idor_closed_surfaces.insert(rc.surface_key);
+                                }
+                            }
+                            let mut unclosed_summary: Vec<String> = Vec::new();
+                            for op_key in &effective_touched_ops {
+                                if let Some(rec) = latest_check.penetration_ledger.get(op_key)
+                                    && rec.depth == PenetrationDepth::HandlerReached
+                                {
+                                    let missing: Vec<RequiredAxis> = rec
+                                        .required_axes
+                                        .difference(&rec.evaluated_axes)
+                                        .copied()
+                                        .filter(|ax| {
+                                            !(*ax == RequiredAxis::AuthzCrossRole
+                                                && narrowed_idor_closed_surfaces
+                                                    .contains(&op_key.surface_label()))
+                                        })
+                                        .collect();
+                                    if !missing.is_empty() {
+                                        unclosed_summary.push(format!(
+                                            "{} (missing {:?})",
+                                            op_key.surface_label(),
+                                            missing
+                                        ));
+                                    }
+                                }
+                            }
+                            if !unclosed_summary.is_empty()
+                                && self
+                                    .mandatory_axis_nudged_intents
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(intent_id.clone())
+                            {
+                                return Err(format!(
+                                    "Mandatory physical axis reminder (1-shot): touched operation(s) {:?} reached handler but still have unclosed mandatory physical axes. Run the cross-role probe and pass `verified_surface_coverages` / `satisfied_axes`, or pass `not_applicable_axes` with rationale in `summary` if structurally single-principal/public.",
+                                    unclosed_summary
+                                ));
+                            }
                         }
                     }
 
@@ -1228,6 +1325,7 @@ impl ToolExecutor {
                                     cur_intent.status = IntentStatus::Open;
                                     cur_intent.attempt_count =
                                         cur_intent.attempt_count.saturating_add(1);
+                                    cur_intent.escalation_tier = cur_intent.escalation_tier.max(1);
                                     cur_intent.outcome_summary = Some(clip_utf8_bytes(
                                         &format!("[TRANSIENT OPAQUE {:?}] {}", blocker, pivot_plan),
                                         480,
@@ -1323,7 +1421,6 @@ impl ToolExecutor {
                     }
 
                     // Post-settlement ledger projections (`Narrowed` RiskCoverageEntry & `Opaque` DeferredDirection).
-                    let eff_risk_area = merge_risk_area.or(cur_intent_init.risk_area);
                     if let holmes_kernel::SettlementVerdict::Narrowed {
                         ref inferred_guard_mechanism,
                         ref guard_evidence_hashes,
@@ -1334,50 +1431,17 @@ impl ToolExecutor {
                         && self.ablation.risk_coverage_ledger
                         && let Some(ra) = eff_risk_area
                     {
-                        let mut surface_keys: BTreeSet<String> = resolved_surfaces
-                            .iter()
-                            .map(|(orig, path_tmpl, _)| {
-                                clip_utf8_bytes(&format!("{orig}{path_tmpl}"), 256)
-                            })
-                            .filter(|s| !s.is_empty() && !s.contains('#'))
-                            .collect();
-                        if surface_keys.is_empty()
-                            && !target_str.is_empty()
-                            && target_str != "unknown"
-                            && !target_str.contains('#')
-                        {
-                            surface_keys.insert(clip_utf8_bytes(&target_str, 256));
-                        }
-                        let art_set: BTreeSet<String> = guard_evidence_hashes
-                            .iter()
-                            .filter(|h| cur_state.artifacts.contains_key(*h))
-                            .cloned()
-                            .collect();
-                        let owner_h = owner_control_artifact_hash
-                            .as_ref()
-                            .filter(|h| cur_state.artifacts.contains_key(*h))
-                            .cloned();
-                        let readback_h = readback_artifact_hash
-                            .as_ref()
-                            .filter(|h| cur_state.artifacts.contains_key(*h))
-                            .cloned();
-                        for sk in surface_keys {
-                            let rc_entry = RiskCoverageEntry {
-                                surface_key: sk,
-                                risk_area: ra.clone(),
-                                outcome: RiskCoverageOutcome::NoIssueObserved,
-                                reason: clip_utf8_bytes(inferred_guard_mechanism, 500),
-                                artifact_hashes: art_set.clone(),
-                                finding_id: None,
-                                owner_control_artifact_hash: owner_h.clone(),
-                                readback_artifact_hash: readback_h.clone(),
-                                inferred_guard_mechanism: Some(clip_utf8_bytes(
-                                    inferred_guard_mechanism,
-                                    256,
-                                )),
-                                recorded_by: ctx.actor_id.clone(),
-                                updated_at_revision: 0,
-                            };
+                        let latest_state = store.read_arc().map_err(|e| e.to_string())?;
+                        for rc_entry in build_validated_narrowed_risk_entries(
+                            &latest_state,
+                            &ctx.actor_id,
+                            &ra,
+                            inferred_guard_mechanism,
+                            guard_evidence_hashes,
+                            owner_control_artifact_hash,
+                            readback_artifact_hash,
+                            &footprint.owner_control_by_op,
+                        ) {
                             if let Ok(st_rc) =
                                 store.record_risk_coverage(ctx.actor, &ctx.actor_id, rc_entry)
                             {
@@ -1717,6 +1781,676 @@ impl ToolExecutor {
             other => Err(format!("unknown settlement tool '{other}'")),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_explicit_intent_closures(
+        &self,
+        ctx: &ToolContext,
+        store: &CaseStore,
+        args: &Value,
+        intent_id: &str,
+        target_str: &str,
+        top_summary: Option<&str>,
+        footprint: &holmes_runtime::SessionWireFootprint,
+        all_valid_hashes: &BTreeSet<String>,
+        effective_touched_ops: &BTreeSet<FiveDimOperationKey>,
+    ) -> std::result::Result<(), String> {
+        let mut cur_state = store.read_arc().map_err(|e| e.to_string())?;
+        let reason_txt = clip_utf8_bytes(
+            top_summary.unwrap_or("Verified risk area during complete_intent"),
+            500,
+        );
+
+        let mut has_explicit_surface_coverages = false;
+        if let Some(raw_vsc) = args
+            .get("verified_surface_coverages")
+            .filter(|v| !v.is_null())
+        {
+            let Some(items) = raw_vsc.as_array() else {
+                if !ctx.in_settlement_phase {
+                    return Err(
+                        "`verified_surface_coverages` must be an array of `{\"surface_key\", \"risk_area\", \"evidence_hashes\"}` objects"
+                            .into(),
+                    );
+                }
+                return Ok(());
+            };
+            has_explicit_surface_coverages = !items.is_empty();
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_object() {
+                    if !ctx.in_settlement_phase {
+                        return Err(format!(
+                            "verified_surface_coverages[{idx}] must be an object with `surface_key`, `risk_area`, and `evidence_hashes`"
+                        ));
+                    }
+                    continue;
+                }
+                let Some(raw_sk) = opt_str(item, "surface_key")
+                    .or_else(|| opt_str(item, "target"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    if !ctx.in_settlement_phase {
+                        return Err(format!(
+                            "verified_surface_coverages[{idx}] requires non-empty `surface_key`"
+                        ));
+                    }
+                    continue;
+                };
+                let Some(raw_ra) = opt_str(item, "risk_area")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    if !ctx.in_settlement_phase {
+                        return Err(format!(
+                            "verified_surface_coverages[{idx}] requires non-empty `risk_area`"
+                        ));
+                    }
+                    continue;
+                };
+                let norm_ra = match normalize_risk_area(&raw_ra) {
+                    Ok(ra) => ra,
+                    Err(e) => {
+                        if !ctx.in_settlement_phase {
+                            return Err(format!("verified_surface_coverages[{idx}]: {e}"));
+                        }
+                        continue;
+                    }
+                };
+                let mut raw_item_hashes = opt_str_set(item, "evidence_hashes");
+                raw_item_hashes.extend(opt_str_set(item, "artifact_hashes"));
+                let mut item_hashes: BTreeSet<String> =
+                    resolve_artifact_hashes(&cur_state, raw_item_hashes)
+                        .into_iter()
+                        .filter(|h| cur_state.artifacts.contains_key(h))
+                        .collect();
+                if item_hashes.is_empty() {
+                    for h in all_valid_hashes {
+                        if cur_state.artifacts.contains_key(h)
+                            && let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+                            && obs.on_wire
+                            && observation_matches_surface_key(&cur_state, &obs, &raw_sk)
+                        {
+                            item_hashes.insert(h.clone());
+                        }
+                    }
+                }
+                let sk = match resolve_or_canonicalize_risk_surface_key(
+                    &cur_state,
+                    &raw_sk,
+                    &item_hashes,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if !ctx.in_settlement_phase {
+                            return Err(format!("verified_surface_coverages[{idx}]: {e}"));
+                        }
+                        continue;
+                    }
+                };
+                if item_hashes.is_empty() {
+                    for h in all_valid_hashes {
+                        if cur_state.artifacts.contains_key(h)
+                            && let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+                            && obs.on_wire
+                            && observation_matches_surface_key(&cur_state, &obs, &sk)
+                        {
+                            item_hashes.insert(h.clone());
+                        }
+                    }
+                }
+                let owner_ctrl = if norm_ra == "idor_bac" {
+                    opt_str(item, "owner_control_artifact_hash")
+                        .map(|r| resolve_single_artifact_hash(&cur_state, &r))
+                        .filter(|h| cur_state.artifacts.contains_key(h))
+                        .or_else(|| footprint.owner_control_by_op.get(&sk).cloned())
+                        .or_else(|| footprint.owner_control_by_op.get(&raw_sk).cloned())
+                        .or_else(|| {
+                            item_hashes.iter().find_map(|h| {
+                                let obs = cur_state.resolve_observation_by_artifact(h)?;
+                                let op_lbl = FiveDimOperationKey::from_observation(
+                                    &obs,
+                                    cur_state.credential_epoch,
+                                )
+                                .surface_label();
+                                footprint.owner_control_by_op.get(&op_lbl).cloned()
+                            })
+                        })
+                        .filter(|h| cur_state.artifacts.contains_key(h))
+                } else {
+                    None
+                };
+                let readback_h = opt_str(item, "readback_artifact_hash")
+                    .map(|r| resolve_single_artifact_hash(&cur_state, &r))
+                    .filter(|h| cur_state.artifacts.contains_key(h));
+                let entry = RiskCoverageEntry {
+                    surface_key: sk,
+                    risk_area: norm_ra,
+                    outcome: RiskCoverageOutcome::NoIssueObserved,
+                    reason: reason_txt.clone(),
+                    artifact_hashes: item_hashes
+                        .into_iter()
+                        .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                        .collect(),
+                    finding_id: None,
+                    owner_control_artifact_hash: owner_ctrl,
+                    readback_artifact_hash: readback_h,
+                    inferred_guard_mechanism: None,
+                    recorded_by: ctx.actor_id.clone(),
+                    updated_at_revision: 0,
+                };
+                if let Err(e) = entry
+                    .validate()
+                    .and_then(|()| cur_state.validate_risk_coverage_wire_evidence(&entry))
+                {
+                    if !ctx.in_settlement_phase {
+                        return Err(format!(
+                            "verified_surface_coverages[{idx}] (`{}` / `{}`) failed wire-evidence validation: {e}",
+                            entry.surface_key, entry.risk_area
+                        ));
+                    }
+                    continue;
+                }
+                match store.record_risk_coverage(ctx.actor, &ctx.actor_id, entry) {
+                    Ok(st) => cur_state = st,
+                    Err(e) if !ctx.in_settlement_phase => return Err(e.to_string()),
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let verified_areas = opt_str_vec(args, "verified_risk_areas");
+        if !verified_areas.is_empty() && !has_explicit_surface_coverages {
+            let mut cand_surfaces: BTreeSet<String> = BTreeSet::new();
+            for op_key in effective_touched_ops {
+                let sk = op_key.surface_label();
+                if !sk.is_empty() && !sk.contains('#') {
+                    cand_surfaces.insert(clip_utf8_bytes(&sk, 256));
+                }
+            }
+            for h in all_valid_hashes {
+                if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+                    && obs.on_wire
+                {
+                    let sk =
+                        FiveDimOperationKey::from_observation(&obs, cur_state.credential_epoch)
+                            .surface_label();
+                    if !sk.is_empty() && !sk.contains('#') {
+                        cand_surfaces.insert(clip_utf8_bytes(&sk, 256));
+                    }
+                }
+            }
+            if cand_surfaces.is_empty()
+                && !all_valid_hashes.is_empty()
+                && let Ok(sk) = resolve_or_canonicalize_risk_surface_key(
+                    &cur_state,
+                    target_str,
+                    all_valid_hashes,
+                )
+            {
+                cand_surfaces.insert(sk);
+            }
+            if cand_surfaces.len() > 1 {
+                if !ctx.in_settlement_phase {
+                    return Err(format!(
+                        "complete_intent touched {} distinct operation surfaces ({:?}); flat `verified_risk_areas` is forbidden across multiple surfaces to prevent Cartesian false-closure. Pass `verified_surface_coverages: [{{\"surface_key\": \"...\", \"risk_area\": \"...\", \"evidence_hashes\": [\"...\"]}}]` pairing each surface with its specific wire evidence.",
+                        cand_surfaces.len(),
+                        cand_surfaces
+                    ));
+                }
+            } else if let Some(sk) = cand_surfaces.iter().next() {
+                for raw_ra in verified_areas {
+                    let Some(norm_ra) = holmes_kernel::normalize_risk_area(&raw_ra) else {
+                        continue;
+                    };
+                    let owner_ctrl = if norm_ra == "idor_bac" {
+                        footprint.owner_control_by_op.get(sk).cloned()
+                    } else {
+                        None
+                    };
+                    let entry = RiskCoverageEntry {
+                        surface_key: sk.clone(),
+                        risk_area: norm_ra.to_string(),
+                        outcome: RiskCoverageOutcome::NoIssueObserved,
+                        reason: reason_txt.clone(),
+                        artifact_hashes: all_valid_hashes
+                            .iter()
+                            .filter(|h| cur_state.artifacts.contains_key(*h))
+                            .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                            .cloned()
+                            .collect(),
+                        finding_id: None,
+                        owner_control_artifact_hash: owner_ctrl,
+                        readback_artifact_hash: None,
+                        inferred_guard_mechanism: None,
+                        recorded_by: ctx.actor_id.clone(),
+                        updated_at_revision: 0,
+                    };
+                    if entry.validate().is_ok()
+                        && cur_state
+                            .validate_risk_coverage_wire_evidence(&entry)
+                            .is_ok()
+                        && let Ok(st) = store.record_risk_coverage(ctx.actor, &ctx.actor_id, entry)
+                    {
+                        cur_state = st;
+                    }
+                }
+            }
+        }
+
+        // Physically fold `ParamErrorOracle` for any non-outer-gate `on_wire` artifact explicitly
+        // cited in `complete_intent` (e.g. cross-intent `guard_evidence_hashes` / `evidence_hashes`
+        // captured prior to `autochain` claim) provided no unhandled error oracle fired on that op.
+        cur_state = store.read_arc().map_err(|e| e.to_string())?;
+        for op_key in effective_touched_ops {
+            let already_has_param_oracle = cur_state
+                .penetration_ledger
+                .get(op_key)
+                .is_some_and(|rec| rec.evaluated_axes.contains(&RequiredAxis::ParamErrorOracle));
+            if already_has_param_oracle {
+                continue;
+            }
+            let op_surface = op_key.surface_label();
+            if footprint
+                .error_oracles
+                .iter()
+                .any(|eo| eo.surface_key == op_surface)
+            {
+                continue;
+            }
+            let mut op_clean_hashes: BTreeSet<String> = BTreeSet::new();
+            let mut saw_inline_oracle = false;
+            for h in all_valid_hashes {
+                if !cur_state.artifacts.contains_key(h) {
+                    continue;
+                }
+                if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+                    && obs.on_wire
+                    && !cur_state.is_obs_default_outer_gate_block(&obs)
+                {
+                    let obs_key =
+                        FiveDimOperationKey::from_observation(&obs, cur_state.credential_epoch);
+                    if obs_key.origin.eq_ignore_ascii_case(&op_key.origin)
+                        && obs_key.path_template == op_key.path_template
+                        && obs_key.method.eq_ignore_ascii_case(&op_key.method)
+                        && obs_key.operation == op_key.operation
+                    {
+                        if let Ok(bytes) = store.read_artifact(h)
+                            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                            && let Some(rb) = val
+                                .pointer("/response/body")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    val.pointer("/response/body_preview")
+                                        .and_then(Value::as_str)
+                                })
+                            && holmes_runtime::detect_error_oracle_signature(rb).is_some()
+                        {
+                            saw_inline_oracle = true;
+                            break;
+                        }
+                        if op_clean_hashes.len() < 8 {
+                            op_clean_hashes.insert(h.clone());
+                        }
+                    }
+                }
+            }
+            if !saw_inline_oracle
+                && !op_clean_hashes.is_empty()
+                && let Ok(st) = store.record_operation_axes_evaluated(
+                    ctx.actor,
+                    &ctx.actor_id,
+                    op_key.clone(),
+                    BTreeSet::from([RequiredAxis::ParamErrorOracle]),
+                    op_clean_hashes,
+                )
+            {
+                cur_state = st;
+            }
+        }
+
+        let raw_satisfied = opt_str_vec(args, "satisfied_axes");
+        let raw_na = opt_str_vec(args, "not_applicable_axes");
+        if !raw_satisfied.is_empty() || !raw_na.is_empty() {
+            let mut satisfied_axes: BTreeSet<RequiredAxis> = BTreeSet::new();
+            for raw in raw_satisfied {
+                let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+                match serde_json::from_value::<RequiredAxis>(Value::String(norm)) {
+                    Ok(ax) => {
+                        satisfied_axes.insert(ax);
+                    }
+                    Err(e) => {
+                        if !ctx.in_settlement_phase {
+                            return Err(format!("invalid axis '{}' in `satisfied_axes`: {e}", raw));
+                        }
+                    }
+                }
+            }
+            let mut not_applicable_axes: BTreeSet<RequiredAxis> = BTreeSet::new();
+            for raw in raw_na {
+                let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+                match serde_json::from_value::<RequiredAxis>(Value::String(norm)) {
+                    Ok(ax) => {
+                        not_applicable_axes.insert(ax);
+                    }
+                    Err(e) => {
+                        if !ctx.in_settlement_phase {
+                            return Err(format!(
+                                "invalid axis '{}' in `not_applicable_axes`: {e}",
+                                raw
+                            ));
+                        }
+                    }
+                }
+            }
+            if !not_applicable_axes.is_empty() && top_summary.is_none() && !ctx.in_settlement_phase
+            {
+                return Err(
+                    "`not_applicable_axes` requires a non-empty rationale in `summary` explaining why the mandatory axis is structurally not applicable."
+                        .into(),
+                );
+            }
+            cur_state = store.read_arc().map_err(|e| e.to_string())?;
+            let has_cross_role_wire_axis = footprint
+                .exercised_axes
+                .iter()
+                .any(|e| matches!(e, holmes_runtime::ExercisedWireAxis::CrossRoleReplay { .. }));
+            for op_key in effective_touched_ops {
+                let mut op_hashes: BTreeSet<String> = BTreeSet::new();
+                let mut obs_roles: BTreeSet<String> = BTreeSet::new();
+                for h in all_valid_hashes {
+                    if !cur_state.artifacts.contains_key(h) {
+                        continue;
+                    }
+                    if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+                        && obs.on_wire
+                        && !cur_state.is_obs_default_outer_gate_block(&obs)
+                    {
+                        let obs_key =
+                            FiveDimOperationKey::from_observation(&obs, cur_state.credential_epoch);
+                        if obs_key.origin.eq_ignore_ascii_case(&op_key.origin)
+                            && obs_key.path_template == op_key.path_template
+                            && obs_key.method.eq_ignore_ascii_case(&op_key.method)
+                            && obs_key.operation == op_key.operation
+                        {
+                            obs_roles.insert(obs.role.trim().to_ascii_lowercase());
+                            if op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS {
+                                op_hashes.insert(h.clone());
+                            }
+                        }
+                    }
+                }
+                if op_hashes.is_empty() {
+                    for ex in cur_state.executions.values().rev() {
+                        if ex.intent_id.as_deref() != Some(intent_id) {
+                            continue;
+                        }
+                        let Some(ref obs) = ex.endpoint else {
+                            continue;
+                        };
+                        if !obs.on_wire || cur_state.is_obs_default_outer_gate_block(obs) {
+                            continue;
+                        }
+                        let obs_key =
+                            FiveDimOperationKey::from_observation(obs, cur_state.credential_epoch);
+                        if obs_key.origin.eq_ignore_ascii_case(&op_key.origin)
+                            && obs_key.path_template == op_key.path_template
+                            && obs_key.method.eq_ignore_ascii_case(&op_key.method)
+                            && obs_key.operation == op_key.operation
+                        {
+                            obs_roles.insert(obs.role.trim().to_ascii_lowercase());
+                            if let Some(ref ah) = obs.artifact_hash
+                                && cur_state.artifacts.contains_key(ah)
+                                && op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS
+                            {
+                                op_hashes.insert(ah.clone());
+                            } else {
+                                for ah in &ex.artifact_hashes {
+                                    if cur_state.artifacts.contains_key(ah)
+                                        && op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS
+                                    {
+                                        op_hashes.insert(ah.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if op_hashes.is_empty() {
+                    continue;
+                }
+                let mut axes_to_mark: BTreeSet<RequiredAxis> = BTreeSet::new();
+                for ax in &satisfied_axes {
+                    if *ax == RequiredAxis::AuthzCrossRole {
+                        let ledger_multi_role = cur_state
+                            .penetration_ledger
+                            .get(op_key)
+                            .is_some_and(|rec| rec.roles_probed.len() >= 2);
+                        if !ledger_multi_role && obs_roles.len() < 2 && !has_cross_role_wire_axis {
+                            if !ctx.in_settlement_phase {
+                                return Err(format!(
+                                    "cannot mark `authz_cross_role` in `satisfied_axes` on `{}`: fewer than 2 distinct roles were probed on-wire for this operation. Run a cross-role probe (e.g. `auth_diff_probe` or `http_request` with a second `auth_profile` / `'none'`), or pass `not_applicable_axes: [\"authz_cross_role\"]` with rationale in `summary`.",
+                                    op_key.surface_label()
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                    axes_to_mark.insert(*ax);
+                }
+                if top_summary.is_some() {
+                    for ax in &not_applicable_axes {
+                        axes_to_mark.insert(*ax);
+                    }
+                }
+                if !axes_to_mark.is_empty() {
+                    match store.record_operation_axes_evaluated(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        op_key.clone(),
+                        axes_to_mark,
+                        op_hashes,
+                    ) {
+                        Ok(st) => cur_state = st,
+                        Err(e) if !ctx.in_settlement_phase => return Err(e.to_string()),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn collect_verdict_artifact_hashes(verdict: &holmes_kernel::SettlementVerdict) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    match verdict {
+        holmes_kernel::SettlementVerdict::ReconMapped {
+            surface_artifact_hashes,
+            ..
+        } => {
+            out.extend(surface_artifact_hashes.iter().cloned());
+        }
+        holmes_kernel::SettlementVerdict::Broken {
+            evidence_hashes, ..
+        } => {
+            out.extend(evidence_hashes.iter().cloned());
+        }
+        holmes_kernel::SettlementVerdict::Narrowed {
+            guard_evidence_hashes,
+            owner_control_artifact_hash,
+            canary_artifact_hash,
+            readback_artifact_hash,
+            ..
+        } => {
+            out.extend(guard_evidence_hashes.iter().cloned());
+            if let Some(h) = owner_control_artifact_hash {
+                out.insert(h.clone());
+            }
+            if let Some(h) = canary_artifact_hash {
+                out.insert(h.clone());
+            }
+            if let Some(h) = readback_artifact_hash {
+                out.insert(h.clone());
+            }
+        }
+        holmes_kernel::SettlementVerdict::Opaque { raw_hashes, .. } => {
+            out.extend(raw_hashes.iter().cloned());
+        }
+        holmes_kernel::SettlementVerdict::GateBlocked { .. } => {}
+    }
+    out
+}
+
+fn observation_matches_surface_key(
+    state: &CaseState,
+    obs: &holmes_kernel::EndpointObservation,
+    sk: &str,
+) -> bool {
+    let sk_trimmed = sk.trim();
+    if sk_trimmed.is_empty() {
+        return false;
+    }
+    if let Some((_, bracket_rest)) = sk_trimmed.rsplit_once('[')
+        && let Some((op_part, _)) = bracket_rest.split_once(']')
+    {
+        let explicit_op = op_part.trim();
+        if !explicit_op.is_empty()
+            && explicit_op != "*"
+            && !obs.operation.eq_ignore_ascii_case(explicit_op)
+        {
+            return false;
+        }
+    }
+    let obs_op_label =
+        FiveDimOperationKey::from_observation(obs, state.credential_epoch).surface_label();
+    if obs_op_label.eq_ignore_ascii_case(sk_trimmed) {
+        return true;
+    }
+    let obs_orig = holmes_kernel::normalize_web_origin_url(&obs.origin)
+        .unwrap_or_else(|| obs.origin.trim().to_string());
+    let obs_route = format!("{obs_orig}{}", obs.path_template);
+    let obs_method_route = format!("{} {obs_route}", obs.method.to_ascii_uppercase());
+    if obs_method_route.eq_ignore_ascii_case(sk_trimmed) {
+        return true;
+    }
+    if !sk_trimmed.contains(' ') && obs_route.eq_ignore_ascii_case(sk_trimmed) {
+        return true;
+    }
+    if let Some(sk_canon) = state.canonicalize_surface_spec(sk_trimmed, None) {
+        if obs_method_route.eq_ignore_ascii_case(&sk_canon)
+            || obs_op_label.eq_ignore_ascii_case(&sk_canon)
+            || (!sk_canon.contains(' ') && obs_route.eq_ignore_ascii_case(&sk_canon))
+        {
+            return true;
+        }
+        if let Some(obs_canon) = state.canonicalize_surface_spec(&obs_op_label, None)
+            && obs_canon.eq_ignore_ascii_case(&sk_canon)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_validated_narrowed_risk_entries(
+    state: &CaseState,
+    actor_id: &str,
+    risk_area: &str,
+    inferred_guard_mechanism: &str,
+    guard_evidence_hashes: &BTreeSet<String>,
+    owner_control_artifact_hash: &Option<String>,
+    readback_artifact_hash: &Option<String>,
+    footprint_owner_by_op: &BTreeMap<String, String>,
+) -> Vec<RiskCoverageEntry> {
+    let mut hashes_by_surface: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut route_by_surface: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    for h in guard_evidence_hashes {
+        if !state.artifacts.contains_key(h) {
+            continue;
+        }
+        if let Some(obs) = state.resolve_observation_by_artifact(h)
+            && obs.on_wire
+            && !state.is_obs_default_outer_gate_block(&obs)
+        {
+            let op_k = FiveDimOperationKey::from_observation(&obs, state.credential_epoch);
+            let sk = clip_utf8_bytes(&op_k.surface_label(), 256);
+            if !sk.is_empty() && !sk.contains('#') {
+                hashes_by_surface
+                    .entry(sk.clone())
+                    .or_default()
+                    .insert(h.clone());
+                route_by_surface.entry(sk).or_insert((
+                    op_k.origin,
+                    op_k.path_template,
+                    op_k.method,
+                ));
+            }
+        }
+    }
+    let owner_candidate = owner_control_artifact_hash
+        .as_ref()
+        .filter(|h| state.artifacts.contains_key(*h))
+        .cloned();
+    let readback_h = readback_artifact_hash
+        .as_ref()
+        .filter(|h| state.artifacts.contains_key(*h))
+        .cloned();
+    let mut out = Vec::new();
+    for (sk, mut art_set) in hashes_by_surface {
+        let mut surface_owner_h: Option<String> = None;
+        if let Some((s_orig, s_tmpl, s_meth)) = route_by_surface.get(&sk) {
+            if let Some(ref oh) = owner_candidate
+                && let Some(o_obs) = state.resolve_observation_by_artifact(oh)
+            {
+                let o_orig = holmes_kernel::normalize_web_origin_url(&o_obs.origin)
+                    .unwrap_or_else(|| o_obs.origin.trim().to_string());
+                if o_orig.eq_ignore_ascii_case(s_orig)
+                    && o_obs.path_template == *s_tmpl
+                    && o_obs.method.eq_ignore_ascii_case(s_meth)
+                {
+                    surface_owner_h = Some(oh.clone());
+                }
+            }
+            if surface_owner_h.is_none()
+                && let Some(fp_oh) = footprint_owner_by_op.get(&sk)
+                && state.artifacts.contains_key(fp_oh)
+            {
+                surface_owner_h = Some(fp_oh.clone());
+            }
+        }
+        if let Some(ref oh) = surface_owner_h
+            && art_set.len() < holmes_kernel::MAX_ARTIFACT_REFS
+        {
+            art_set.insert(oh.clone());
+        }
+        let rc_entry = RiskCoverageEntry {
+            surface_key: sk,
+            risk_area: risk_area.to_string(),
+            outcome: RiskCoverageOutcome::NoIssueObserved,
+            reason: clip_utf8_bytes(inferred_guard_mechanism, 500),
+            artifact_hashes: art_set
+                .into_iter()
+                .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                .collect(),
+            finding_id: None,
+            owner_control_artifact_hash: surface_owner_h,
+            readback_artifact_hash: readback_h.clone(),
+            inferred_guard_mechanism: Some(clip_utf8_bytes(inferred_guard_mechanism, 256)),
+            recorded_by: actor_id.to_string(),
+            updated_at_revision: 0,
+        };
+        if rc_entry.validate().is_ok()
+            && state
+                .validate_risk_coverage_wire_evidence(&rc_entry)
+                .is_ok()
+        {
+            out.push(rc_entry);
+        }
+    }
+    out
 }
 
 pub(super) fn normalize_opaque_blocker_spelling(raw: &str) -> String {

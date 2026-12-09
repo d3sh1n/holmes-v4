@@ -24,7 +24,8 @@ use crate::events::{Event, LedgerEntry};
 use crate::mind_palace::{EpisodicCard, MindPalaceStore};
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, ChatMessage,
-    CrystallizedTool, DenyRule, ExecutionRecord, Finding, TargetSpec, VerificationReceipt,
+    CrystallizedTool, DenyRule, ExecutionRecord, Finding, FiveDimOperationKey, RequiredAxis,
+    TargetSpec, VerificationReceipt,
 };
 use crate::projection::{
     AnchorView, AttackGraphView, BlackboardView, CaseOverview, EndpointCoverageFilter,
@@ -1063,7 +1064,10 @@ impl CaseStore {
             }
             let mut next = cur.clone();
             next.status = new_status;
-            if matches!(new_status, IntentStatus::Open | IntentStatus::Parked) {
+            if matches!(
+                new_status,
+                IntentStatus::Open | IntentStatus::Parked | IntentStatus::HoldDeferred
+            ) {
                 next.claimed_by = None;
                 next.lease_expires_at_ms = None;
             }
@@ -1582,6 +1586,41 @@ impl CaseStore {
         edge: crate::cognition::BlockedEdge,
     ) -> Result<Arc<CaseState>> {
         self.append_latest(actor, actor_id, Event::BlockedEdgeUpserted { edge })
+    }
+
+    pub fn record_operation_axes_evaluated(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        operation: FiveDimOperationKey,
+        axes: BTreeSet<RequiredAxis>,
+        evidence_hashes: BTreeSet<String>,
+    ) -> Result<Arc<CaseState>> {
+        let operation = FiveDimOperationKey::new(
+            &operation.origin,
+            &operation.path_template,
+            &operation.method,
+            &operation.operation,
+            operation.credential_epoch,
+        );
+        let state = self.read_arc()?;
+        if !axes.is_empty()
+            && state
+                .penetration_ledger
+                .get(&operation)
+                .is_some_and(|rec| axes.is_subset(&rec.evaluated_axes))
+        {
+            return Ok(state);
+        }
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OperationAxesEvaluated {
+                operation,
+                axes,
+                evidence_hashes,
+            },
+        )
     }
 }
 

@@ -2677,7 +2677,10 @@ async fn issue_100_program_sync_idempotency_set_focus_targets_atomic_trace_and_t
     {
         let st = store.read_arc().unwrap();
         assert_eq!(st.focus_targets, vec!["prod.example.com"]);
-        assert_eq!(st.intents["int-uat-1"].status, IntentStatus::Pruned);
+        assert_eq!(st.intents["int-uat-1"].status, IntentStatus::HoldDeferred);
+        assert!(st.intents["int-uat-1"].deferred_by_focus);
+        assert!(st.intents["int-uat-1"].hold_reason.is_some());
+        assert!(st.intents["int-uat-1"].prune_reason.is_none());
         assert_eq!(st.intents["int-prod-1"].status, IntentStatus::Open);
         assert!(
             !st.deferred_directions.is_empty(),
@@ -2689,6 +2692,31 @@ async fn issue_100_program_sync_idempotency_set_focus_targets_atomic_trace_and_t
             .map(|i| i.id.as_str())
             .collect();
         assert_eq!(claimable, vec!["int-prod-1"]);
+    }
+
+    let lift_focus = executor
+        .execute(
+            &lead_ctx,
+            "set_focus_targets",
+            json!({
+                "targets": [],
+                "reason": "Operator lifted focus restriction"
+            }),
+        )
+        .await;
+    assert!(
+        !lift_focus.is_error,
+        "lifting focus_targets failed: {}",
+        lift_focus.content
+    );
+    let lift_val: serde_json::Value = serde_json::from_str(&lift_focus.content).unwrap();
+    assert_eq!(lift_val["reopened_intents"], json!(["int-uat-1"]));
+    {
+        let st_lifted = store.read_arc().unwrap();
+        assert!(st_lifted.focus_targets.is_empty());
+        assert_eq!(st_lifted.intents["int-uat-1"].status, IntentStatus::Open);
+        assert!(!st_lifted.intents["int-uat-1"].deferred_by_focus);
+        assert!(st_lifted.intents["int-uat-1"].hold_reason.is_none());
     }
 
     // 3. Atomic 16 threads × 50 calls `append_case_trace_to_dir` + legacy `}{` line recovery!

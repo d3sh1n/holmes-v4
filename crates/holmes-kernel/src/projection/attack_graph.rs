@@ -223,6 +223,8 @@ impl CaseState {
             let score = self.intent_search_score(intent);
             let st_str = if intent.status == IntentStatus::Open && !ready {
                 format!("dag_blocked · S{score}")
+            } else if intent.status == IntentStatus::HoldDeferred {
+                format!("HOLD_DEFERRED · S{score}")
             } else {
                 format!(
                     "{} · S{score}",

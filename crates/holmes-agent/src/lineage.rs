@@ -259,6 +259,7 @@ fn outcome_label(status: IntentStatus) -> &'static str {
         IntentStatus::Exhausted => "exhausted",
         IntentStatus::Open => "reopened",
         IntentStatus::Parked => "parked",
+        IntentStatus::HoldDeferred => "hold_deferred",
         IntentStatus::Pruned => "pruned",
         IntentStatus::Merged => "merged",
         IntentStatus::Claimed => "claimed",

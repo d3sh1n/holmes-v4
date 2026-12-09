@@ -969,9 +969,7 @@ async fn wave2_passive_fixture_harvesting_tombstoning_and_login_2xx_auto_persist
 #[tokio::test]
 async fn wave2_wire_footprint_extractor_fn1_symmetry_setup_chain_oracles_and_coverage() {
     use crate::ExercisedWireAxis;
-    use holmes_kernel::{
-        FiveDimOperationKey, PenetrationDepth, RequiredAxis, RiskCoverageEntry, RiskCoverageOutcome,
-    };
+    use holmes_kernel::{FiveDimOperationKey, PenetrationDepth, RequiredAxis};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1128,11 +1126,8 @@ async fn wave2_wire_footprint_extractor_fn1_symmetry_setup_chain_oracles_and_cov
         "omitting owner JSON body key `reason` must be flagged in missing_symmetric_body_keys_by_op!"
     );
     assert!(
-        !fp_masked
-            .validated_risk_coverages
-            .iter()
-            .any(|c| c.risk_area == "idor_bac"),
-        "asymmetric FN1 403 must NEVER produce a validated idor_bac NoIssueObserved coverage!"
+        fp_masked.validated_risk_coverages.is_empty(),
+        "v4.2 WireTelemetryExtractor must NEVER synthesize automatic RiskCoverageEntry items"
     );
 
     // --- Phase B (Full symmetric cross-role + `lock -> apply` causal setup_chain + SQL error oracle) ---
@@ -1256,53 +1251,21 @@ async fn wave2_wire_footprint_extractor_fn1_symmetry_setup_chain_oracles_and_cov
         fp_full.error_oracles[0].matched_signature
     );
 
-    // Every `VerifiedCoverageCandidate` MUST pass `CaseState::validate_risk_coverage_wire_evidence`!
-    let live_state = broker.store().read_arc().unwrap();
     assert!(
-        fp_full
-            .validated_risk_coverages
-            .iter()
-            .any(|c| c.target == cancel_surface
-                && c.risk_area == "idor_bac"
-                && c.outcome == RiskCoverageOutcome::NoIssueObserved),
-        "symmetric cross-role 403 paired with 200 owner control must yield validated idor_bac coverage: {:?}",
-        fp_full.validated_risk_coverages
+        fp_full.validated_risk_coverages.is_empty(),
+        "v4.2 WireTelemetryExtractor must NEVER synthesize automatic RiskCoverageEntry items"
     );
-    assert!(
-        !fp_full
-            .validated_risk_coverages
-            .iter()
-            .any(|c| c.risk_area == "sqli"),
-        "endpoint triggering a SQL error oracle must NEVER be marked NoIssueObserved for sqli!"
-    );
-    for cand in &fp_full.validated_risk_coverages {
-        let entry = RiskCoverageEntry {
-            surface_key: cand.target.clone(),
-            risk_area: cand.risk_area.clone(),
-            outcome: cand.outcome,
-            reason: cand.summary.clone(),
-            artifact_hashes: cand.evidence_hashes.clone(),
-            ..RiskCoverageEntry::default()
-        };
-        live_state
-            .validate_risk_coverage_wire_evidence(&entry)
-            .expect(
-                "every VerifiedCoverageCandidate must pass validate_risk_coverage_wire_evidence",
-            );
-    }
-    drop(live_state);
 
-    // `apply_session_wire_footprint` folds `[kernel-footprint` coverages AND satisfied `RequiredAxis` into `CaseStore`!
+    // `apply_session_wire_footprint` records ZERO `RiskCoverageEntry` items and persists
+    // satisfied `ParamErrorOracle` via `Event::OperationAxesEvaluated` into `CaseStore`!
     broker
         .apply_session_wire_footprint(ActorRole::Runtime, "runtime-broker", "int-full-session")
         .unwrap();
     let folded = broker.store().read_arc().unwrap();
-    let cov_key = format!("{cancel_surface}#idor_bac");
-    let stored_cov = folded
-        .risk_coverage
-        .get(&cov_key)
-        .expect("apply_session_wire_footprint must record idor_bac RiskCoverageEntry");
-    assert!(stored_cov.reason.starts_with("[kernel-footprint"));
+    assert!(
+        folded.risk_coverage.is_empty(),
+        "apply_session_wire_footprint must write ZERO NoIssueObserved entries to risk_coverage (no fake info_leak/idor_bac/business_logic auto-stamping)"
+    );
     let cancel_op_key = FiveDimOperationKey::new(
         &origin,
         "/api/v1/orders/{id}/cancel",
@@ -1314,14 +1277,231 @@ async fn wave2_wire_footprint_extractor_fn1_symmetry_setup_chain_oracles_and_cov
     assert!(
         cancel_rec
             .evaluated_axes
-            .contains(&RequiredAxis::AuthzCrossRole)
-            && cancel_rec
-                .evaluated_axes
-                .contains(&RequiredAxis::ParamErrorOracle),
-        "apply_session_wire_footprint must fold satisfied RequiredAxis into CaseState.penetration_ledger: {:?}",
+            .contains(&RequiredAxis::ParamErrorOracle),
+        "apply_session_wire_footprint must fold satisfied ParamErrorOracle into CaseState.penetration_ledger: {:?}",
         cancel_rec.evaluated_axes
     );
+    assert!(
+        !cancel_rec
+            .evaluated_axes
+            .contains(&RequiredAxis::AuthzCrossRole),
+        "v4.2 WireTelemetryExtractor must NOT auto-satisfy AuthzCrossRole via Layer-0 HTTP status guessing"
+    );
     assert!(cancel_rec.depth >= PenetrationDepth::HandlerReached);
+
+    if let Some(search_op_key) = fp_full
+        .touched_operations
+        .iter()
+        .find(|k| k.path_template == "/api/v1/products/search")
+    {
+        assert!(
+            !folded.penetration_ledger[search_op_key]
+                .evaluated_axes
+                .contains(&RequiredAxis::ParamErrorOracle),
+            "operation with active DetectedErrorOracle must not auto-satisfy ParamErrorOracle"
+        );
+    }
+    drop(folded);
+
+    let replayed = CaseStore::new(&case_dir);
+    assert!(
+        replayed.read_arc().unwrap().penetration_ledger[&cancel_op_key]
+            .evaluated_axes
+            .contains(&RequiredAxis::ParamErrorOracle),
+        "replayed CaseStore from disk must deterministically restore evaluated_axes via Event::OperationAxesEvaluated"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn v42_stage1_wire_telemetry_never_auto_closes_blind_sqli_ssrf_or_mass_assignment() {
+    use crate::ExercisedWireAxis;
+    use holmes_kernel::RiskCoverageOutcome;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let req_line = raw.lines().next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path_q = parts.next().unwrap_or("/");
+                let raw_lc = raw.to_ascii_lowercase();
+                let has_evil_origin = raw_lc.contains("origin: https://evil.example");
+
+                let (status, extra_headers, body) = if method == "GET"
+                    && path_q.starts_with("/api/v1/books")
+                {
+                    ("200 OK", "", r#"{"items":[]}"#)
+                } else if method == "POST" && path_q.starts_with("/api/v1/profile/avatar") {
+                    ("200 OK", "", r#"{"updated":true}"#)
+                } else if method == "POST" && path_q == "/api/v1/users/profile" {
+                    ("200 OK", "", r#"{"saved":true}"#)
+                } else if method == "GET" && path_q == "/api/v1/account/me" && has_evil_origin {
+                    (
+                        "200 OK",
+                        "Access-Control-Allow-Origin: https://evil.example\r\nAccess-Control-Allow-Credentials: true\r\n",
+                        r#"{"user":"alice","email":"alice@example.com"}"#,
+                    )
+                } else {
+                    ("200 OK", "", r#"{"ok":true}"#)
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-v42-stage1-no-autoclose");
+    let origin = format!("http://127.0.0.1:{port}");
+    let broker = setup_broker(
+        &case_dir,
+        vec![TargetSpec::WebOrigin {
+            origin: origin.clone(),
+            notes: None,
+        }],
+        BoundaryPolicy::authorized_assessment_default(),
+    );
+
+    // 1. Single-quote benign query (`q=O'Reilly`) and time-based blind SQLi probe (`q=1' AND SLEEP(5)--`)
+    //    both returning `200 OK {"items":[]}` without a stack trace.
+    broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/api/v1/books?q=O%27Reilly"),
+                intent_id: Some("int-v42-stage1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/api/v1/books?q=1%27%20AND%20SLEEP(5)--"),
+                intent_id: Some("int-v42-stage1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2. Blind SSRF probe (`avatar_url=http://127.0.0.1:8080/internal`) returning `200 OK {"updated":true}`
+    //    without `ami-id` echo.
+    broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "POST".into(),
+                url: format!("{origin}/api/v1/profile/avatar"),
+                intent_id: Some("int-v42-stage1".into()),
+                headers: BTreeMap::from([(
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                )]),
+                body: Some("avatar_url=http%3A%2F%2F127.0.0.1%3A8080%2Finternal".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Write-only mass-assignment probe (`{"name":"alice","role":"admin","is_admin":true}`)
+    //    returning `200 OK {"saved":true}` (requiring `GET` readback to verify).
+    broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "POST".into(),
+                url: format!("{origin}/api/v1/users/profile"),
+                intent_id: Some("int-v42-stage1".into()),
+                headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+                body: Some(r#"{"name":"alice","role":"admin","is_admin":true}"#.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 4. Cross-origin `Origin: https://evil.example` reflected with `Access-Control-Allow-Credentials: true`.
+    broker
+        .http_request(
+            ActorRole::Worker,
+            "worker-1",
+            HttpProbeRequest {
+                method: "GET".into(),
+                url: format!("{origin}/api/v1/account/me"),
+                intent_id: Some("int-v42-stage1".into()),
+                headers: BTreeMap::from([("Origin".into(), "https://evil.example".into())]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let fp = broker
+        .apply_session_wire_footprint(ActorRole::Runtime, "runtime-broker", "int-v42-stage1")
+        .unwrap();
+
+    assert!(
+        fp.validated_risk_coverages.is_empty(),
+        "v4.2 WireTelemetryExtractor must synthesize ZERO VerifiedCoverageCandidate items, got: {:?}",
+        fp.validated_risk_coverages
+    );
+    assert!(
+        fp.exercised_axes.iter().any(|axis| matches!(
+            axis,
+            ExercisedWireAxis::CorsOriginProbe {
+                origins,
+                credentialed_reflection: true,
+            } if origins.contains("https://evil.example")
+        )),
+        "expected CorsOriginProbe {{ credentialed_reflection: true }} in exercised_axes, got: {:?}",
+        fp.exercised_axes
+    );
+
+    let state = broker.store().read_arc().unwrap();
+    assert!(
+        !state.risk_coverage.values().any(|e| matches!(
+            e.risk_area.as_str(),
+            "sqli" | "info_leak" | "ssrf" | "mass_assignment"
+        )),
+        "blind SQLi / SSRF / mass-assignment probes must write ZERO RiskCoverageEntry items, got: {:?}",
+        state.risk_coverage
+    );
+    assert!(
+        !state
+            .risk_coverage
+            .values()
+            .any(|e| e.outcome == RiskCoverageOutcome::NoIssueObserved),
+        "Layer-0 wire telemetry must write ZERO NoIssueObserved entries, got: {:?}",
+        state.risk_coverage
+    );
+    assert!(state.risk_coverage.is_empty());
 
     srv.abort();
 }

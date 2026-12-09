@@ -3598,3 +3598,579 @@ async fn wave3_v41_two_mode_settlement_captcha_gate_lead_probes_profiles_and_con
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn stage1_multi_surface_coverages_mandatory_axis_nudge_and_strategist_reopen_guard() {
+    use crate::engine::AblationSwitches;
+    use holmes_kernel::{FiveDimOperationKey, PenetrationDepth, RequiredAxis, RiskCoverageOutcome};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let raw_path = parts.next().unwrap_or("/");
+                let path = raw_path.split('?').next().unwrap_or(raw_path);
+                let req_lc = req_str.to_ascii_lowercase();
+                let is_user_a = req_lc.contains("bearer tok-stage1-a");
+                let is_user_b = req_lc.contains("bearer tok-stage1-b");
+
+                let (status, body) = match (method, path) {
+                    ("GET", "/api/orders/1002") => {
+                        if is_user_b {
+                            (200, "{\"order_id\":1002,\"owner\":\"user_b\",\"total\":95}")
+                        } else if is_user_a {
+                            (403, "{\"error\":\"forbidden_not_order_owner\"}")
+                        } else {
+                            (401, "{\"error\":\"unauthorized\"}")
+                        }
+                    }
+                    ("GET", "/api/invoices/2001") => {
+                        if is_user_a {
+                            (
+                                200,
+                                "{\"invoice_id\":2001,\"note\":\"escaped &lt;script&gt;\"}",
+                            )
+                        } else if is_user_b {
+                            (403, "{\"error\":\"forbidden_not_invoice_owner\"}")
+                        } else {
+                            (401, "{\"error\":\"unauthorized\"}")
+                        }
+                    }
+                    ("GET", "/api/projects/77") => {
+                        if is_user_a {
+                            (200, "{\"project_id\":77,\"owner\":\"user_a\"}")
+                        } else if is_user_b {
+                            (403, "{\"error\":\"project_access_denied\"}")
+                        } else {
+                            (401, "{\"error\":\"unauthorized\"}")
+                        }
+                    }
+                    ("GET", "/api/public/catalog") => {
+                        (200, "{\"items\":[\"sku-1\",\"sku-2\"],\"public\":true}")
+                    }
+                    ("GET", "/api/rate-limited") => (429, "{\"error\":\"too_many_requests\"}"),
+                    _ => (404, "{\"error\":\"not_found\"}"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-stage1"));
+    store
+        .open_case(
+            "case-stage1",
+            "Stage 1 explicit closures, 1-shot physical axis reminder, and Strategist reopen guard",
+            vec![loopback_origin_target(&origin)],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new())
+        .with_ablation(AblationSwitches::all_on());
+
+    for (role, tok) in [
+        ("user_a", "Bearer tok-stage1-a"),
+        ("user_b", "Bearer tok-stage1-b"),
+    ] {
+        let out = exec
+            .execute(
+                &ToolContext::new(ActorRole::Operator, "operator", None),
+                "save_auth_profile",
+                json!({
+                    "role": role,
+                    "header_name": "Authorization",
+                    "header_value": tok,
+                    "origin": &origin
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+
+    // =========================================================================
+    // 1. Multi-surface `complete_intent` rejects flat `verified_risk_areas`
+    //    while accepting paired `verified_surface_coverages`!
+    // =========================================================================
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-multi-surf".into(),
+                title: "Map orders and invoices endpoints".into(),
+                description: "Test orders & invoices".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(origin.clone()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .claim_intent(
+            store.read_arc().unwrap().revision,
+            "int-multi-surf",
+            "worker-1",
+            120_000,
+        )
+        .unwrap();
+    let w_multi = ToolContext::new(ActorRole::Worker, "worker-1", Some("int-multi-surf".into()));
+
+    let ord_owner = exec
+        .execute(
+            &w_multi,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/orders/1002"),
+                "auth_profile": "user_b"
+            }),
+        )
+        .await;
+    let h_ord_owner = serde_json::from_str::<Value>(&ord_owner.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ord_atk = exec
+        .execute(
+            &w_multi,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/orders/1002"),
+                "auth_profile": "user_a"
+            }),
+        )
+        .await;
+    let h_ord_atk = serde_json::from_str::<Value>(&ord_atk.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let inv_a = exec
+        .execute(
+            &w_multi,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/invoices/2001?q=%3Cscript%3E1%3C/script%3E"),
+                "auth_profile": "user_a"
+            }),
+        )
+        .await;
+    let h_inv_a = serde_json::from_str::<Value>(&inv_a.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inv_b = exec
+        .execute(
+            &w_multi,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/invoices/2001"),
+                "auth_profile": "user_b"
+            }),
+        )
+        .await;
+    let h_inv_b = serde_json::from_str::<Value>(&inv_b.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Flat `verified_risk_areas` MUST fail across 2 distinct touched surfaces:
+    let flat_err = exec
+        .execute(
+            &w_multi,
+            "complete_intent",
+            json!({
+                "disposition": "recon_mapped",
+                "summary": "Tested orders and invoices",
+                "verified_risk_areas": ["xss"]
+            }),
+        )
+        .await;
+    assert!(
+        flat_err.is_error
+            && flat_err
+                .content
+                .contains("flat `verified_risk_areas` is forbidden across multiple surfaces"),
+        "Multi-surface flat verified_risk_areas must be rejected: {}",
+        flat_err.content
+    );
+    assert!(
+        store.read_arc().unwrap().risk_coverage.is_empty(),
+        "Rejected multi-surface flat verified_risk_areas must not Cartesian-write risk_coverage"
+    );
+
+    // Paired `verified_surface_coverages` + `satisfied_axes` succeeds and records exact pairs:
+    let paired_ok = exec
+        .execute(
+            &w_multi,
+            "complete_intent",
+            json!({
+                "disposition": "recon_mapped",
+                "summary": "Verified cross-role 403 on orders and invoices plus HTML-escaped XSS reflection on invoices",
+                "verified_surface_coverages": [
+                    {
+                        "surface_key": format!("GET {origin}/api/orders/{{id}}"),
+                        "risk_area": "idor_bac",
+                        "evidence_hashes": [&h_ord_owner, &h_ord_atk]
+                    },
+                    {
+                        "surface_key": format!("GET {origin}/api/invoices/{{id}}"),
+                        "risk_area": "idor_bac",
+                        "evidence_hashes": [&h_inv_a, &h_inv_b]
+                    },
+                    {
+                        "surface_key": format!("GET {origin}/api/invoices/{{id}}"),
+                        "risk_area": "xss",
+                        "evidence_hashes": [&h_inv_a]
+                    }
+                ],
+                "satisfied_axes": ["authz_cross_role"]
+            }),
+        )
+        .await;
+    assert!(
+        !paired_ok.is_error,
+        "Paired verified_surface_coverages + satisfied_axes must succeed: {}",
+        paired_ok.content
+    );
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.intents["int-multi-surf"].status, IntentStatus::Completed);
+        assert!(st.risk_coverage.values().any(|rc| {
+            rc.risk_area == "idor_bac"
+                && rc.surface_key.contains("/api/orders/{id}")
+                && rc.outcome == RiskCoverageOutcome::NoIssueObserved
+        }));
+        assert!(st.risk_coverage.values().any(|rc| {
+            rc.risk_area == "xss"
+                && rc.surface_key.contains("/api/invoices/{id}")
+                && rc.outcome == RiskCoverageOutcome::NoIssueObserved
+        }));
+        assert!(
+            !st.risk_coverage
+                .values()
+                .any(|rc| { rc.risk_area == "xss" && rc.surface_key.contains("/api/orders/{id}") })
+        );
+    }
+
+    // =========================================================================
+    // 2. 1-Shot Mandatory `AuthzCrossRole` Reminder (`B1`) on multi-role `HandlerReached` op
+    // =========================================================================
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-axis-nudge".into(),
+                title: "Map projects module".into(),
+                description: "Map /api/projects/{id}".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(format!("{origin}/api/projects/77")),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .claim_intent(
+            store.read_arc().unwrap().revision,
+            "int-axis-nudge",
+            "worker-2",
+            120_000,
+        )
+        .unwrap();
+    let w_nudge = ToolContext::new(ActorRole::Worker, "worker-2", Some("int-axis-nudge".into()));
+
+    let proj_a = exec
+        .execute(
+            &w_nudge,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/projects/77"),
+                "auth_profile": "user_a"
+            }),
+        )
+        .await;
+    let h_proj_a = serde_json::from_str::<Value>(&proj_a.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unverified `satisfied_axes: ["authz_cross_role"]` with only 1 role probed MUST fail:
+    let fake_sat_err = exec
+        .execute(
+            &w_nudge,
+            "complete_intent",
+            json!({
+                "disposition": "recon_mapped",
+                "summary": "Only probed user_a",
+                "evidence_hashes": [&h_proj_a],
+                "satisfied_axes": ["authz_cross_role"]
+            }),
+        )
+        .await;
+    assert!(
+        fake_sat_err.is_error && fake_sat_err.content.contains("fewer than 2 distinct roles"),
+        "Unverified authz_cross_role without 2nd role must fail: {}",
+        fake_sat_err.content
+    );
+
+    // 1st plain `complete_intent` without closing `AuthzCrossRole` triggers the 1-shot reminder:
+    let first_nudge = exec
+        .execute(
+            &w_nudge,
+            "complete_intent",
+            json!({
+                "disposition": "recon_mapped",
+                "summary": "Mapped GET /api/projects/77 under user_a",
+                "evidence_hashes": [&h_proj_a]
+            }),
+        )
+        .await;
+    assert!(
+        first_nudge.is_error
+            && first_nudge
+                .content
+                .contains("Mandatory physical axis reminder (1-shot)"),
+        "1st complete_intent on multi-role HandlerReached op with unclosed AuthzCrossRole must nudge: {}",
+        first_nudge.content
+    );
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-axis-nudge"].status,
+        IntentStatus::Claimed
+    );
+
+    // Worker responds to the 1-shot nudge by probing with `user_b` and passing `satisfied_axes`:
+    let proj_b = exec
+        .execute(
+            &w_nudge,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/projects/77"),
+                "auth_profile": "user_b"
+            }),
+        )
+        .await;
+    let h_proj_b = serde_json::from_str::<Value>(&proj_b.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let after_probe_ok = exec
+        .execute(
+            &w_nudge,
+            "complete_intent",
+            json!({
+                "disposition": "recon_mapped",
+                "summary": "Verified user_a 200 vs user_b 403 on GET /api/projects/{id}",
+                "evidence_hashes": [&h_proj_a, &h_proj_b],
+                "satisfied_axes": ["authz_cross_role"]
+            }),
+        )
+        .await;
+    assert!(
+        !after_probe_ok.is_error,
+        "complete_intent after cross-role probe must succeed: {}",
+        after_probe_ok.content
+    );
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.intents["int-axis-nudge"].status, IntentStatus::Completed);
+        let proj_key = FiveDimOperationKey::new(
+            &origin,
+            "/api/projects/{id}",
+            "GET",
+            "*",
+            st.credential_epoch,
+        );
+        let rec = &st.penetration_ledger[&proj_key];
+        assert!(rec.evaluated_axes.contains(&RequiredAxis::AuthzCrossRole));
+        assert_eq!(rec.depth, PenetrationDepth::Evaluated);
+    }
+
+    // Transient `Opaque` (`WafOrRateLimit` / HTTP 429) retry escalates to `escalation_tier >= 1`:
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-transient-429".into(),
+                title: "Probe rate-limited route".into(),
+                description: "Check /api/rate-limited".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(format!("{origin}/api/rate-limited")),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .claim_intent(
+            store.read_arc().unwrap().revision,
+            "int-transient-429",
+            "worker-3",
+            120_000,
+        )
+        .unwrap();
+    let w_429 = ToolContext::new(
+        ActorRole::Worker,
+        "worker-3",
+        Some("int-transient-429".into()),
+    );
+    let r_429 = exec
+        .execute(
+            &w_429,
+            "http_request",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/rate-limited")
+            }),
+        )
+        .await;
+    let h_429 = serde_json::from_str::<Value>(&r_429.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let opq_retry = exec
+        .execute(
+            &w_429,
+            "complete_intent",
+            json!({
+                "verdict": {
+                    "kind": "opaque",
+                    "blocker": "waf_or_rate_limit",
+                    "pivot_plan": "Backoff and retry with clean Fresh-Eyes Tier-1 context",
+                    "raw_hashes": [&h_429]
+                }
+            }),
+        )
+        .await;
+    assert!(!opq_retry.is_error, "{}", opq_retry.content);
+    {
+        let st = store.read_arc().unwrap();
+        let retried = &st.intents["int-transient-429"];
+        assert_eq!(retried.status, IntentStatus::Open);
+        assert_eq!(retried.attempt_count, 1);
+        assert_eq!(retried.escalation_tier, 1);
+    }
+
+    // =========================================================================
+    // 3. `#6` `Strategist` blocked from reopening terminal `Completed` / `Pruned` intents
+    // =========================================================================
+    let strat_ctx = ToolContext::new(ActorRole::Strategist, "strategist-1", None);
+    let lead_ctx = ToolContext::new(ActorRole::Lead, "lead-1", None);
+
+    let reopen_completed = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-axis-nudge",
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(
+        reopen_completed.is_error
+            && reopen_completed
+                .content
+                .contains("cannot reopen terminal Completed intent"),
+        "Strategist must be blocked from reopening Completed intent: {}",
+        reopen_completed.content
+    );
+
+    let create_to_prune = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-temp",
+                "title": "Unattempted duplicate route check",
+                "description": "Probe /api/public/catalog",
+                "target": format!("{origin}/api/public/catalog"),
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(!create_to_prune.is_error, "{}", create_to_prune.content);
+    let prune_ok = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-temp",
+                "status": "pruned",
+                "prune_reason": "Superseded by consolidated module map"
+            }),
+        )
+        .await;
+    assert!(!prune_ok.is_error, "{}", prune_ok.content);
+
+    let reopen_pruned = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-temp",
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(
+        reopen_pruned.is_error
+            && reopen_pruned
+                .content
+                .contains("cannot reopen terminal Pruned intent"),
+        "Strategist must be blocked from reopening Pruned intent: {}",
+        reopen_pruned.content
+    );
+
+    let lead_reopen = exec
+        .execute(
+            &lead_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-temp",
+                "status": "open"
+            }),
+        )
+        .await;
+    assert!(
+        !lead_reopen.is_error,
+        "Lead must remain authorized to reopen a Pruned intent: {}",
+        lead_reopen.content
+    );
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-strat-temp"].status,
+        IntentStatus::Open
+    );
+
+    srv.abort();
+}

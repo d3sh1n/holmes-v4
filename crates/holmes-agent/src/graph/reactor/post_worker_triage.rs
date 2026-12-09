@@ -119,6 +119,7 @@ impl GraphReactor {
             }
             GraphTaskOutcome::Worker(out) => {
                 self.inflight.busy_workers.remove(&out.worker_id);
+                self.inflight.active_worker_intents.remove(&out.worker_id);
                 if let Some(sb) = out.sticky_branch {
                     self.worker_sticky.insert(out.worker_id.clone(), sb);
                 } else {

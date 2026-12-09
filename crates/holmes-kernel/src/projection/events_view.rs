@@ -474,6 +474,20 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
                 edge.reason
             ),
         ),
+        Event::OperationAxesEvaluated {
+            operation,
+            axes,
+            evidence_hashes,
+        } => {
+            artifacts.extend(evidence_hashes.iter().cloned());
+            let surface = operation.surface_label();
+            let axis_names: Vec<String> = axes.iter().map(|ax| format!("{ax:?}")).collect();
+            (
+                surface.clone(),
+                Some(surface.clone()),
+                format!("[axes: {}] {surface}", axis_names.join(", ")),
+            )
+        }
         Event::Unknown => (
             String::new(),
             None,

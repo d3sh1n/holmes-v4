@@ -574,7 +574,15 @@ fn build_five_dim_objective_coverage_delta(
             .difference(&rec.evaluated_axes)
             .map(format_required_axis_short)
             .collect();
-        if rec.depth == PenetrationDepth::Evaluated && remaining.is_empty() {
+        let suggested_remaining: Vec<String> = rec
+            .suggested_axes
+            .difference(&rec.evaluated_axes)
+            .map(format_required_axis_short)
+            .collect();
+        if rec.depth == PenetrationDepth::Evaluated
+            && remaining.is_empty()
+            && suggested_remaining.is_empty()
+        {
             continue;
         }
         let evaluated_list: Vec<String> = rec
@@ -589,10 +597,15 @@ fn build_five_dim_objective_coverage_delta(
             PenetrationDepth::OuterGated => 3,
             PenetrationDepth::Evaluated => 4,
         };
+        let suggested_suffix = if suggested_remaining.is_empty() {
+            String::new()
+        } else {
+            format!(" | suggested=[{}]", suggested_remaining.join(","))
+        };
         delta_rows.push((
             rank,
             format!(
-                "- {} | depth={:?} | evaluated=[{}] | remaining=[{}]",
+                "- {} | depth={:?} | evaluated=[{}] | remaining=[{}]{suggested_suffix}",
                 op_key.surface_label(),
                 rec.depth,
                 evaluated_list.join(","),

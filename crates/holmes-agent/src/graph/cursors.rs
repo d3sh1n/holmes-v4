@@ -63,6 +63,8 @@ pub struct GraphCursors {
     pub last_module_batch_drained_count: usize,
     #[serde(default)]
     pub last_completion_sweep_epoch: Option<u64>,
+    #[serde(default)]
+    pub last_completion_sweep_rev: Option<u64>,
 }
 
 fn read_private_file_to_string(path: &Path) -> Option<String> {
@@ -255,7 +257,10 @@ pub fn load_or_init_graph_cursors(
             .values()
             .filter(|i| {
                 i.kind == holmes_kernel::IntentKind::ModuleMap
-                    && !matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                    && !matches!(
+                        i.status,
+                        IntentStatus::Open | IntentStatus::Claimed | IntentStatus::HoldDeferred
+                    )
             })
             .count(),
         ..GraphCursors::default()

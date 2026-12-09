@@ -222,6 +222,19 @@ impl ToolExecutor {
                 let mut status = explicit_status
                     .or_else(|| existing.as_ref().map(|e| e.status))
                     .unwrap_or(IntentStatus::Open);
+                if let Some(ref ex) = existing
+                    && matches!(
+                        ex.status,
+                        IntentStatus::Completed | IntentStatus::Pruned | IntentStatus::Merged
+                    )
+                    && status == IntentStatus::Open
+                    && matches!(ctx.actor, ActorRole::Worker | ActorRole::Strategist)
+                {
+                    return Err(format!(
+                        "{:?} cannot reopen terminal {:?} intent '{}' back to Open; spawn a delta-backed follow-up intent or ask Lead/Operator",
+                        ctx.actor, ex.status, ex.id
+                    ));
+                }
                 let merged_into = opt_str(&args, "merged_into")
                     .or_else(|| existing.as_ref().and_then(|e| e.merged_into.clone()));
                 let prune_reason = opt_str(&args, "prune_reason")
@@ -778,6 +791,19 @@ impl ToolExecutor {
                     parked_by_guard: existing
                         .as_ref()
                         .is_some_and(|e| e.parked_by_guard && status == IntentStatus::Parked),
+                    deferred_by_focus: if status == IntentStatus::HoldDeferred {
+                        existing.as_ref().is_some_and(|e| e.deferred_by_focus)
+                    } else {
+                        false
+                    },
+                    hold_reason: if status == IntentStatus::HoldDeferred {
+                        opt_str(&args, "hold_reason")
+                            .map(|s| clip_utf8_bytes(s.trim(), 480))
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| existing.as_ref().and_then(|e| e.hold_reason.clone()))
+                    } else {
+                        None
+                    },
                     // Preserve engine-attached capsule on existing intent; caller never forges one.
                     lineage_capsule_hash: existing
                         .as_ref()
@@ -864,9 +890,25 @@ impl ToolExecutor {
                     }
                 }
 
+                let pre_focus_deferred_ids: BTreeSet<String> = cur_state
+                    .intents
+                    .values()
+                    .filter(|i| i.status == IntentStatus::HoldDeferred && i.deferred_by_focus)
+                    .map(|i| i.id.clone())
+                    .collect();
+
                 let mut state = store
                     .update_focus_targets(ctx.actor, &ctx.actor_id, raw_targets, &reason)
                     .map_err(|e| e.to_string())?;
+                let reopened_intent_ids: Vec<String> = pre_focus_deferred_ids
+                    .into_iter()
+                    .filter(|id| {
+                        state
+                            .intents
+                            .get(id)
+                            .is_some_and(|i| i.status == IntentStatus::Open)
+                    })
+                    .collect();
 
                 let pause_out_of_focus = args
                     .get("pause_out_of_focus_intents")
@@ -888,10 +930,12 @@ impl ToolExecutor {
                         if let Some(ref t) = intent.target {
                             deferred_scopes.insert(t.clone());
                         }
-                        intent.status = IntentStatus::Pruned;
+                        intent.status = IntentStatus::HoldDeferred;
                         intent.claimed_by = None;
                         intent.lease_expires_at_ms = None;
-                        intent.prune_reason = Some(clip_utf8_bytes(
+                        intent.deferred_by_focus = true;
+                        intent.prune_reason = None;
+                        intent.hold_reason = Some(clip_utf8_bytes(
                             &format!(
                                 "Deferred by set_focus_targets ({}): outside active focus [{}]",
                                 reason,
@@ -959,6 +1003,7 @@ impl ToolExecutor {
                         "focus_targets": state.focus_targets,
                         "pause_out_of_focus_intents": pause_out_of_focus,
                         "deferred_intents": deferred_intent_ids,
+                        "reopened_intents": reopened_intent_ids,
                         "deferral_id": recorded_deferral_id,
                     }),
                     None,

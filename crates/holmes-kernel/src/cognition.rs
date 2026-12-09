@@ -590,6 +590,7 @@ pub enum IntentStatus {
     Open,
     Claimed,
     Parked,
+    HoldDeferred,
     Exhausted,
     Completed,
     Pruned,
@@ -656,6 +657,10 @@ pub struct Intent {
     /// never by incidental `PrimitiveRecorded` events or model-authored summary prefixes).
     #[serde(default)]
     pub parked_by_guard: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_by_focus: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<String>,
     /// Optional Goal ID this Intent was explicitly scheduled to advance (`#91`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
@@ -707,6 +712,8 @@ impl Default for Intent {
             attempt_count: 0,
             escalation_tier: 0,
             parked_by_guard: false,
+            deferred_by_focus: false,
+            hold_reason: None,
             goal_id: None,
             domain_cell: None,
             risk_area: None,
@@ -753,6 +760,12 @@ impl Intent {
         }
         if let Some(ref dc) = self.domain_cell {
             ensure(valid_text(dc, 256), "intent domain_cell is invalid")?;
+        }
+        if let Some(ref hr) = self.hold_reason {
+            ensure(
+                valid_text(hr, MAX_SUMMARY_BYTES),
+                "intent hold_reason is invalid",
+            )?;
         }
         if let Some(ref ra) = self.risk_area {
             let area = ra.trim();

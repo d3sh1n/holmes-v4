@@ -131,6 +131,8 @@ impl CaseState {
         }
         if intent.escalation_tier >= 2 {
             score += 8;
+        } else if intent.escalation_tier == 1 {
+            score += 4;
         }
 
         // 4. Forget-Gate Decay when linked Hypothesis has stale upstream ProductModel/Invariant.
@@ -329,6 +331,7 @@ impl CaseState {
                         || intent.lease_expires_at_ms.is_none_or(|exp| exp <= now_ms)
                 }
                 IntentStatus::Parked
+                | IntentStatus::HoldDeferred
                 | IntentStatus::Exhausted
                 | IntentStatus::Completed
                 | IntentStatus::Pruned
@@ -812,8 +815,20 @@ impl CaseState {
         let total_steps = (self.executions.len() as f64).max(1.0);
         let ucb_explore = 1.414 * ((1.0 + total_steps).ln() / (1.0 + n_eff as f64)).sqrt();
         let phi_lead = if has_lead_or_dataflow { 1.25 } else { 0.0 };
+        let unclosed_suggested = rec_opt
+            .map(|r| r.suggested_axes.difference(&r.evaluated_axes).count())
+            .unwrap_or(0);
+        let phi_suggested = if rec_opt.is_some_and(|r| r.depth == PenetrationDepth::Evaluated) {
+            0.0
+        } else {
+            (unclosed_suggested.min(4) as f64) * 0.08
+        };
         let denom = expected_cost.max(0.25);
 
-        (omega_goal * omega_unlock * rho_real * (mu_impact + ucb_explore + phi_lead)) / denom
+        (omega_goal
+            * omega_unlock
+            * rho_real
+            * (mu_impact + ucb_explore + phi_lead + phi_suggested))
+            / denom
     }
 }

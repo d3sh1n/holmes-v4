@@ -78,6 +78,7 @@ pub struct TopologyInflight {
     pub critic_busy: bool,
     pub estate_busy: bool,
     pub busy_workers: BTreeSet<String>,
+    pub active_worker_intents: BTreeMap<String, String>,
     pub active_verifiers: BTreeSet<String>,
 }
 

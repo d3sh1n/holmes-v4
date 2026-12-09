@@ -110,8 +110,10 @@ pub fn is_initial_phase1_recon_intent(intent: &Intent) -> bool {
 /// True when a Phase-1 reconnaissance intent has transitioned out of `Open | Claimed` into
 /// `Completed` OR settled with a structured `settlement_verdict`.
 pub fn is_recon_intent_settled(intent: &Intent) -> bool {
-    !matches!(intent.status, IntentStatus::Open | IntentStatus::Claimed)
-        && (intent.status == IntentStatus::Completed || intent.settlement_verdict.is_some())
+    !matches!(
+        intent.status,
+        IntentStatus::Open | IntentStatus::Claimed | IntentStatus::HoldDeferred
+    ) && (intent.status == IntentStatus::Completed || intent.settlement_verdict.is_some())
 }
 
 /// Deadlock-free `E5:recon_fanout` detector (`v4.1` Wave 4):
@@ -151,7 +153,10 @@ pub fn settled_module_map_count(state: &CaseState) -> usize {
         .values()
         .filter(|i| {
             i.kind == IntentKind::ModuleMap
-                && !matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                && !matches!(
+                    i.status,
+                    IntentStatus::Open | IntentStatus::Claimed | IntentStatus::HoldDeferred
+                )
         })
         .count()
 }

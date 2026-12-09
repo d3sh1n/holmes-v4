@@ -12,8 +12,8 @@ use crate::mind_palace::EpisodicCard;
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, ChatMessage,
     CrystallizedTool, DeferredDirection, DiscoveredAsset, DomainFixture, EndpointObservation,
-    ExecutionRecord, Finding, FindingCurationPatch, ImportedTrafficSummary, RiskCoverageEntry,
-    TargetSpec, VerificationReceipt,
+    ExecutionRecord, Finding, FindingCurationPatch, FiveDimOperationKey, ImportedTrafficSummary,
+    RequiredAxis, RiskCoverageEntry, TargetSpec, VerificationReceipt,
 };
 
 /// One tamper-evident line in `events.jsonl`.
@@ -335,6 +335,12 @@ pub enum Event {
     BlockedEdgeUpserted {
         edge: BlockedEdge,
     },
+    OperationAxesEvaluated {
+        operation: FiveDimOperationKey,
+        axes: BTreeSet<RequiredAxis>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        evidence_hashes: BTreeSet<String>,
+    },
     /// Replay-only forward-compatibility catch-all (`#83`): strictly rejected with `Error::Denied`
     /// on live `CaseState::apply`, tolerated cleanly during cold replay (`apply_replay`).
     #[serde(other)]
@@ -393,6 +399,7 @@ impl Event {
             Self::AnomalyLeadRecorded { .. } => "anomaly_lead_recorded",
             Self::DomainFixturesUpdated { .. } => "domain_fixtures_updated",
             Self::BlockedEdgeUpserted { .. } => "blocked_edge_upserted",
+            Self::OperationAxesEvaluated { .. } => "operation_axes_evaluated",
             Self::Unknown => "unknown",
         }
     }

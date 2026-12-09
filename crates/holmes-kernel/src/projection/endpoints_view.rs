@@ -1035,7 +1035,10 @@ impl CaseState {
             .filter(|i| {
                 matches!(
                     i.status,
-                    IntentStatus::Open | IntentStatus::Claimed | IntentStatus::Parked
+                    IntentStatus::Open
+                        | IntentStatus::Claimed
+                        | IntentStatus::Parked
+                        | IntentStatus::HoldDeferred
                 )
             })
             .collect();
@@ -1150,6 +1153,13 @@ impl CaseState {
                         format!("CLAIMED({})", i.claimed_by.as_deref().unwrap_or("?"))
                     }
                     IntentStatus::Parked => format!("PARKED(needs={:?})", i.required_capabilities),
+                    IntentStatus::HoldDeferred => match i.hold_reason.as_deref() {
+                        Some(reason) if !reason.trim().is_empty() => {
+                            format!("HOLD_DEFERRED({})", clip_utf8(reason.trim(), 60))
+                        }
+                        _ if i.deferred_by_focus => "HOLD_DEFERRED(focus)".to_string(),
+                        _ => "HOLD_DEFERRED".to_string(),
+                    },
                     IntentStatus::Open if !ready => format!(
                         "DAG_BLOCKED(deps={:?}, caps={:?})",
                         i.depends_on_intent_ids, i.required_capabilities

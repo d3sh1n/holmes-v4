@@ -476,6 +476,7 @@ pub fn detect_semantic_duplicate_intent(
                     no_verdict_exhausted += 1;
                 }
             }
+            IntentStatus::HoldDeferred => {}
             _ => {}
         }
     }

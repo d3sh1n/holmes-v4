@@ -9,13 +9,14 @@ use crate::graph::nodes::{
 };
 use crate::graph::triggers::{
     ArchitectMilestone, CompletionGateDecision, ESTATE_PROJECTION_DEBOUNCE, LeadWakeupDecision,
-    StrategistDecision, collect_recon_fanout_triggers, detect_active_architect_milestone,
-    evaluate_e0_origin_baseline_seed_with_options, evaluate_e1_lead_checkpoint_wakeup,
-    evaluate_e2_worker_intent_claim, evaluate_e3_pending_verification,
-    evaluate_e4_urgent_micro_curator, evaluate_e5_strategist_schedule,
-    evaluate_e6_drain_auto_curator, evaluate_e7_estate_delta_project,
-    evaluate_e8_completion_gate_with_options, has_semantic_estate_delta,
-    is_information_scarcity_pivot_ready, plan_post_worker_anomaly_triage,
+    StrategistDecision, TopologyInflight, collect_recon_fanout_triggers,
+    detect_active_architect_milestone, evaluate_e0_origin_baseline_seed_with_options,
+    evaluate_e1_lead_checkpoint_wakeup, evaluate_e2_worker_intent_claim,
+    evaluate_e3_pending_verification, evaluate_e4_urgent_micro_curator,
+    evaluate_e5_strategist_schedule, evaluate_e6_drain_auto_curator,
+    evaluate_e7_estate_delta_project, evaluate_e8_completion_gate_with_options,
+    has_semantic_estate_delta, is_information_scarcity_pivot_ready,
+    plan_post_worker_anomaly_triage,
 };
 use crate::loop_engine::{InFlightGuard, WORKER_INTENT_LEASE_MS};
 use crate::stall_guard::{GuardAction, GuardCache, detect_and_notify_stalled_workstreams};
@@ -213,13 +214,23 @@ impl GraphReactor {
             return;
         };
         if state.operational_state == CaseOperationalState::Active {
-            let _ = detect_and_notify_stalled_workstreams(
-                &self.broker,
-                now_ms(),
-                self.config.workstream_stall_notify_ms,
-            );
-            if let Ok(s) = self.broker.store().read_arc() {
+            let cur_now_ms = now_ms();
+            if reap_expired_orphan_claimed_leases(&self.broker, &self.inflight, cur_now_ms) > 0
+                && let Ok(s) = self.broker.store().read_arc()
+            {
                 state = s;
+            }
+            if state.completion_audit().phase
+                != holmes_kernel::CaseExecutionPhase::NeedsOperatorReview
+            {
+                let _ = detect_and_notify_stalled_workstreams(
+                    &self.broker,
+                    cur_now_ms,
+                    self.config.workstream_stall_notify_ms,
+                );
+                if let Ok(s) = self.broker.store().read_arc() {
+                    state = s;
+                }
             }
         }
 
@@ -250,12 +261,19 @@ impl GraphReactor {
             self.last_completion_gate_op_cursor = cur_op_msgs;
             self.reset_completion_gate_cycle();
         }
+        if state.last_operator_action_revision > self.last_completion_gate_op_action_rev {
+            self.last_completion_gate_op_action_rev = state.last_operator_action_revision;
+            self.reset_completion_gate_cycle();
+            self.reset_metacognitive_pivot_cycle();
+        }
         if state.targets.len() > self.last_completion_gate_target_count {
             self.last_completion_gate_target_count = state.targets.len();
             self.reset_completion_gate_cycle();
         }
         if state.credential_epoch > self.last_completion_gate_credential_epoch {
             self.last_completion_gate_credential_epoch = state.credential_epoch;
+            self.cursors.completion_sweep_runs = 0;
+            self.cursors.last_completion_sweep_rev = None;
             self.cursors.completion_announced_in_cycle = false;
             self.cursors.e8_critic_rounds_in_cycle = 0;
             self.mark_cursors_dirty();
@@ -279,8 +297,14 @@ impl GraphReactor {
             }
         }
 
+        let is_quiescent_operator_review = state.completion_audit().phase
+            == holmes_kernel::CaseExecutionPhase::NeedsOperatorReview;
+
         // E2: Idle Swarm Worker intent claims (plus decoupled pre-trip E5-Meta stall-streak pivot)
-        if self.config.enable_swarm && state.operational_state == CaseOperationalState::Active {
+        if !is_quiescent_operator_review
+            && self.config.enable_swarm
+            && state.operational_state == CaseOperationalState::Active
+        {
             if self.config.ablation.stall_guard
                 && self.config.enable_strategist
                 && !self.cursors.metacognitive_pivot_used_in_cycle
@@ -309,6 +333,11 @@ impl GraphReactor {
                     self.reset_completion_gate_cycle();
                 }
                 if loop_op_msgs > self.cursors.strategist_seen_op_msgs {
+                    self.reset_metacognitive_pivot_cycle();
+                }
+                if cur_st.last_operator_action_revision > self.last_completion_gate_op_action_rev {
+                    self.last_completion_gate_op_action_rev = cur_st.last_operator_action_revision;
+                    self.reset_completion_gate_cycle();
                     self.reset_metacognitive_pivot_cycle();
                 }
                 let mut claim = evaluate_e2_worker_intent_claim(
@@ -417,6 +446,9 @@ impl GraphReactor {
                 ) {
                     Ok(_) => {
                         self.inflight.busy_workers.insert(wid.clone());
+                        self.inflight
+                            .active_worker_intents
+                            .insert(wid.clone(), intent.id.clone());
                         self.worker_inflight.fetch_add(1, Ordering::SeqCst);
                         self.emit_dispatch_trace("E2", &wid, rev);
                         let sticky = self.worker_sticky.get(&wid).cloned();
@@ -462,29 +494,34 @@ impl GraphReactor {
         }
 
         // E3: Reactive clean-context Verifier dispatch
-        let ver_targets = evaluate_e3_pending_verification(
-            &state,
-            self.config.auto_verify_findings,
-            &self.inflight,
-            &self.cursors,
-        );
-        if !ver_targets.is_empty() {
-            for vt in ver_targets {
-                self.spawn_verifier_for_key(vt.key, Some(vt.spec_hash), "E3", state.revision);
+        if !is_quiescent_operator_review {
+            let ver_targets = evaluate_e3_pending_verification(
+                &state,
+                self.config.auto_verify_findings,
+                &self.inflight,
+                &self.cursors,
+            );
+            if !ver_targets.is_empty() {
+                for vt in ver_targets {
+                    self.spawn_verifier_for_key(vt.key, Some(vt.spec_hash), "E3", state.revision);
+                }
+                self.flush_cursors_async();
             }
-            self.flush_cursors_async();
         }
 
         // E4: Urgent Micro-Curator (fires immediately even while workers are busy)
-        if let Some(plan) = evaluate_e4_urgent_micro_curator(
-            &state,
-            self.config.ablation.auto_curator,
-            &self.inflight,
-            &self.cursors,
-        ) && try_claim_curator_job(
-            &state.case_id,
-            "事件驱动 Micro-Curator 已激活（实时修补 NeedsRepair 复现规约 / 同源候选归并）…",
-        ) {
+        if !is_quiescent_operator_review
+            && let Some(plan) = evaluate_e4_urgent_micro_curator(
+                &state,
+                self.config.ablation.auto_curator,
+                &self.inflight,
+                &self.cursors,
+            )
+            && try_claim_curator_job(
+                &state.case_id,
+                "事件驱动 Micro-Curator 已激活（实时修补 NeedsRepair 复现规约 / 同源候选归并）…",
+            )
+        {
             let still_active = !*self.cancel_rx.borrow()
                 && self
                     .broker
@@ -544,7 +581,7 @@ impl GraphReactor {
                 "E1:resume_inbox",
                 state.revision,
             );
-        } else if self.lead_session.is_some() {
+        } else if !is_quiescent_operator_review && self.lead_session.is_some() {
             let lead_has_engaged = self.lead_session.as_ref().is_some_and(|s| s.has_engaged);
             match evaluate_e1_lead_checkpoint_wakeup(
                 &state,
@@ -573,10 +610,13 @@ impl GraphReactor {
                     self.lead_checkpoint_timer = None;
                 }
             }
+        } else if is_quiescent_operator_review {
+            self.lead_checkpoint_timer = None;
+            self.strategist_cooldown_timer = None;
         }
 
         // Coalesced 500ms E5 Semantic Architect wakeup on initial Phase-1 recon settlement
-        if self.config.enable_strategist {
+        if !is_quiescent_operator_review && self.config.enable_strategist {
             let (newly_completed_recon, should_schedule_fanout) =
                 collect_recon_fanout_triggers(&state, &self.cursors);
             if !newly_completed_recon.is_empty() || should_schedule_fanout {
@@ -591,7 +631,10 @@ impl GraphReactor {
         }
 
         // E5: Low-frequency 3-Milestone Semantic Architect & Async Strategist schedule (defers while Lead is busy)
-        if self.config.enable_strategist && !self.inflight.strategist_busy {
+        if !is_quiescent_operator_review
+            && self.config.enable_strategist
+            && !self.inflight.strategist_busy
+        {
             if self.inflight.lead_busy {
                 self.strategist_cooldown_timer = None;
             } else {
@@ -753,15 +796,18 @@ impl GraphReactor {
         }
 
         // E6: Queue-drain Auto-Curator (requires ALL actors idle)
-        if let Some(trigger_rev) = evaluate_e6_drain_auto_curator(
-            &state,
-            self.config.ablation.auto_curator,
-            &self.inflight,
-            &self.cursors,
-        ) && try_claim_curator_job(
-            &state.case_id,
-            "自动编审官 Curator 已激活（队列排空自动合并同根因漏洞与修复规约）…",
-        ) {
+        if !is_quiescent_operator_review
+            && let Some(trigger_rev) = evaluate_e6_drain_auto_curator(
+                &state,
+                self.config.ablation.auto_curator,
+                &self.inflight,
+                &self.cursors,
+            )
+            && try_claim_curator_job(
+                &state.case_id,
+                "自动编审官 Curator 已激活（队列排空自动合并同根因漏洞与修复规约）…",
+            )
+        {
             let still_active = !*self.cancel_rx.borrow()
                 && self
                     .broker
@@ -787,7 +833,10 @@ impl GraphReactor {
         }
 
         // E8: Coverage-backed Completion Gate (defers while E6 Curator is consolidating findings)
-        if !self.inflight.curator_busy && !self.inflight.critic_busy {
+        if !is_quiescent_operator_review
+            && !self.inflight.curator_busy
+            && !self.inflight.critic_busy
+        {
             let has_pending_wakeup_timer = self.lead_checkpoint_timer.is_some()
                 || self.strategist_cooldown_timer.is_some()
                 || self.strategist_error_backoff_until.is_some()
@@ -828,9 +877,17 @@ impl GraphReactor {
                         title,
                         description,
                     } => {
+                        if self
+                            .cursors
+                            .last_completion_sweep_epoch
+                            .is_some_and(|prev| state.credential_epoch > prev)
+                        {
+                            self.cursors.completion_sweep_runs = 0;
+                        }
                         self.cursors.completion_sweep_runs =
                             self.cursors.completion_sweep_runs.saturating_add(1);
                         self.cursors.last_completion_sweep_epoch = Some(state.credential_epoch);
+                        self.cursors.last_completion_sweep_rev = Some(state.revision);
                         let mut sweep_idx = usize::from(self.cursors.completion_sweep_runs);
                         while state
                             .intents
@@ -859,6 +916,7 @@ impl GraphReactor {
                             "completion-gate",
                             intent,
                         ) {
+                            self.cursors.last_completion_sweep_rev = Some(st.revision);
                             let _ = self.broker.events().send(
                                 holmes_runtime::RuntimeEvent::CaseUpdated {
                                     case_id: st.case_id.clone(),
@@ -973,4 +1031,70 @@ impl GraphReactor {
             self.flush_cursors_async();
         }
     }
+}
+
+pub(crate) fn reap_expired_orphan_claimed_leases(
+    broker: &holmes_runtime::RuntimeBroker,
+    inflight: &TopologyInflight,
+    cur_now_ms: u64,
+) -> usize {
+    let Ok(state) = broker.store().read_arc() else {
+        return 0;
+    };
+    if state.operational_state != CaseOperationalState::Active {
+        return 0;
+    }
+    let orphans: Vec<holmes_kernel::Intent> = state
+        .intents
+        .values()
+        .filter(|intent| {
+            intent.status == IntentStatus::Claimed
+                && intent
+                    .lease_expires_at_ms
+                    .is_some_and(|exp| exp <= cur_now_ms)
+                && !inflight
+                    .active_worker_intents
+                    .values()
+                    .any(|iid| iid == &intent.id)
+                && intent
+                    .claimed_by
+                    .as_deref()
+                    .is_none_or(|w| !inflight.busy_workers.contains(w))
+        })
+        .cloned()
+        .collect();
+    let mut reaped = 0usize;
+    let mut last_st = None;
+    for intent in orphans {
+        let mut reclaimed = intent.clone();
+        reclaimed.claimed_by = None;
+        reclaimed.lease_expires_at_ms = None;
+        reclaimed.attempt_count = intent.attempt_count.saturating_add(1);
+        if reclaimed.attempt_count >= 4 {
+            reclaimed.status = IntentStatus::Exhausted;
+            reclaimed.outcome_summary = Some(format!(
+                "[LEASE REAPER] Orphan Claimed lease expired after {} attempts without active worker; marked Exhausted.",
+                reclaimed.attempt_count
+            ));
+        } else {
+            reclaimed.status = IntentStatus::Open;
+        }
+        if let Ok(st) = broker.store().upsert_intent(
+            holmes_kernel::ActorRole::Runtime,
+            "lease-reaper",
+            reclaimed,
+        ) {
+            reaped += 1;
+            last_st = Some(st);
+        }
+    }
+    if let Some(st) = last_st {
+        let _ = broker
+            .events()
+            .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                case_id: st.case_id.clone(),
+                revision: st.revision,
+            });
+    }
+    reaped
 }

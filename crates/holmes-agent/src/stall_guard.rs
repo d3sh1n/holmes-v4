@@ -1158,6 +1158,7 @@ pub fn detect_and_notify_stalled_workstreams(
             IntentStatus::Parked if !is_guard_parked(intent) => {
                 bucket.open_intent_ids.push(intent.id.clone());
             }
+            IntentStatus::HoldDeferred => {}
             _ => {}
         }
     }

@@ -43,7 +43,8 @@ pub use finding::{
 pub use fixtures::{DomainFixture, DomainFixtureBag, MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE};
 pub use hypergraph::{
     FiveDimOperationKey, OperationPenetrationRecord, OuterGateEquivalenceClass, PenetrationDepth,
-    RequiredAxis, compute_request_shape_hash, derive_required_axes,
+    RequiredAxis, compute_request_shape_hash, derive_physical_required_axes, derive_required_axes,
+    derive_suggested_axes, is_self_scoped_operation,
 };
 #[cfg(test)]
 pub(crate) use policy::path_pattern_matches;

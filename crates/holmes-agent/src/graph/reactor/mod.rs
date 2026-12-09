@@ -4,6 +4,9 @@ mod critic;
 mod dispatch;
 mod post_worker_triage;
 
+#[cfg(test)]
+pub(crate) use dispatch::reap_expired_orphan_claimed_leases;
+
 use crate::Result;
 use crate::context::{StickyBranchState, operator_chat_cursor};
 use crate::engine::MissionConfig;
@@ -141,6 +144,7 @@ pub struct GraphReactor {
     strategist_error_backoff_until: Option<tokio::time::Instant>,
     pivot_pre_open_intents: Option<BTreeSet<String>>,
     last_completion_gate_op_cursor: usize,
+    last_completion_gate_op_action_rev: u64,
     last_completion_gate_target_count: usize,
     last_completion_gate_credential_epoch: u64,
     last_estate_dispatched_rev: u64,
@@ -343,6 +347,7 @@ impl GraphReactor {
         let init_state = init.broker.store().read_arc().unwrap_or_default();
         let recon_len = Self::stat_recon_len(&init.broker);
         let init_rev = init_state.revision;
+        let init_op_action_rev = init_state.last_operator_action_revision;
         let init_target_count = init_state.targets.len();
         let init_cred_epoch = init_state.credential_epoch;
         let cursors = load_or_init_graph_cursors(&logs_dir, &init_state, recon_len);
@@ -400,6 +405,7 @@ impl GraphReactor {
             strategist_error_backoff_until: None,
             pivot_pre_open_intents: None,
             last_completion_gate_op_cursor: init_completion_op_cursor,
+            last_completion_gate_op_action_rev: init_op_action_rev,
             last_completion_gate_target_count: init_target_count,
             last_completion_gate_credential_epoch: init_cred_epoch,
             last_estate_dispatched_rev: 0,
@@ -668,6 +674,9 @@ impl GraphReactor {
                     self.last_completion_gate_op_cursor = self
                         .last_completion_gate_op_cursor
                         .max(operator_chat_cursor(&st));
+                    self.last_completion_gate_op_action_rev = self
+                        .last_completion_gate_op_action_rev
+                        .max(st.last_operator_action_revision);
                 }
                 self.reset_completion_gate_cycle();
                 if content == RESUME_SIGNAL_TOKEN {
@@ -686,6 +695,9 @@ impl GraphReactor {
                     self.last_completion_gate_op_cursor = self
                         .last_completion_gate_op_cursor
                         .max(operator_chat_cursor(&st));
+                    self.last_completion_gate_op_action_rev = self
+                        .last_completion_gate_op_action_rev
+                        .max(st.last_operator_action_revision);
                 }
                 self.reset_completion_gate_cycle();
                 self.resume_pending.store(false, Ordering::SeqCst);
@@ -705,6 +717,9 @@ impl GraphReactor {
                     self.last_completion_gate_op_cursor = self
                         .last_completion_gate_op_cursor
                         .max(operator_chat_cursor(&st));
+                    self.last_completion_gate_op_action_rev = self
+                        .last_completion_gate_op_action_rev
+                        .max(st.last_operator_action_revision);
                 }
                 self.reset_completion_gate_cycle();
                 if self.lead_session.is_some() {
@@ -772,11 +787,13 @@ impl GraphReactor {
     fn reset_completion_gate_cycle(&mut self) {
         if self.cursors.completion_sweep_runs != 0
             || self.cursors.last_completion_sweep_epoch.is_some()
+            || self.cursors.last_completion_sweep_rev.is_some()
             || self.cursors.completion_announced_in_cycle
             || self.cursors.e8_critic_rounds_in_cycle != 0
         {
             self.cursors.completion_sweep_runs = 0;
             self.cursors.last_completion_sweep_epoch = None;
+            self.cursors.last_completion_sweep_rev = None;
             self.cursors.completion_announced_in_cycle = false;
             self.cursors.e8_critic_rounds_in_cycle = 0;
             self.mark_cursors_dirty();
@@ -822,17 +839,20 @@ impl GraphReactor {
         {
             let now = now_ms();
             let now_inst = tokio::time::Instant::now();
-            if self.config.enable_swarm {
-                for i in state.intents.values() {
-                    if i.status == IntentStatus::Claimed
-                        && let Some(exp) = i.lease_expires_at_ms
-                        && i.claimed_by
-                            .as_deref()
-                            .is_none_or(|owner| !self.inflight.busy_workers.contains(owner))
-                    {
-                        let wait_ms = exp.saturating_sub(now).max(10);
-                        consider(now_inst + Duration::from_millis(wait_ms));
-                    }
+            for i in state.intents.values() {
+                if i.status == IntentStatus::Claimed
+                    && let Some(exp) = i.lease_expires_at_ms
+                    && !self
+                        .inflight
+                        .active_worker_intents
+                        .values()
+                        .any(|iid| iid == &i.id)
+                    && i.claimed_by
+                        .as_deref()
+                        .is_none_or(|owner| !self.inflight.busy_workers.contains(owner))
+                {
+                    let wait_ms = exp.saturating_sub(now).max(10);
+                    consider(now_inst + Duration::from_millis(wait_ms));
                 }
             }
             if self.config.workstream_stall_notify_ms > 0
@@ -840,6 +860,8 @@ impl GraphReactor {
                     .intents
                     .values()
                     .any(|i| matches!(i.status, IntentStatus::Open | IntentStatus::Parked))
+                && state.completion_audit().phase
+                    != holmes_kernel::CaseExecutionPhase::NeedsOperatorReview
             {
                 let check_ms = self.config.workstream_stall_notify_ms.clamp(100, 30_000);
                 consider(now_inst + Duration::from_millis(check_ms));

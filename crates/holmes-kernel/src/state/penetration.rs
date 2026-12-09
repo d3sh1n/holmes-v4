@@ -10,8 +10,8 @@ use crate::model::{
     EndpointCoverageNode, EndpointObservation, EndpointSignal, FindingStatus, FiveDimOperationKey,
     MAX_ENDPOINT_NODES, OperationPenetrationRecord, OuterGateEquivalenceClass, PenetrationDepth,
     RequiredAxis, RiskCoverageEntry, RiskCoverageOutcome, compute_request_shape_hash,
-    derive_required_axes, endpoint_path_template, is_static_asset_path, is_synthetic_role,
-    normalize_web_origin_url,
+    derive_physical_required_axes, derive_suggested_axes, endpoint_path_template,
+    is_static_asset_path, is_synthetic_role, normalize_web_origin_url,
 };
 
 impl CaseState {
@@ -28,6 +28,7 @@ impl CaseState {
         let prev_epoch = self.credential_epoch;
         let next_epoch = prev_epoch.saturating_add(1);
         self.credential_epoch = next_epoch;
+        self.last_operator_action_revision = self.last_operator_action_revision.max(revision);
 
         let auth_roles_count = self.known_auth_roles_count();
         let carry: Vec<OperationPenetrationRecord> = self
@@ -42,17 +43,24 @@ impl CaseState {
             self.penetration_ledger
                 .entry(next_key.clone())
                 .or_insert_with(|| {
-                    let next_required = derive_required_axes(
+                    let mut next_suggested = old_rec.suggested_axes.clone();
+                    next_suggested.extend(derive_suggested_axes(
                         &next_key.method,
                         &next_key.path_template,
                         &old_rec.param_names,
                         &old_rec.body_keys,
                         auth_roles_count,
-                    );
+                    ));
                     match old_rec.depth {
                         PenetrationDepth::Unprobed | PenetrationDepth::OuterGated => {
+                            let next_required = derive_physical_required_axes(
+                                &next_key.operation,
+                                auth_roles_count,
+                                false,
+                            );
                             OperationPenetrationRecord {
                                 required_axes: next_required,
+                                suggested_axes: next_suggested,
                                 key: next_key,
                                 depth: PenetrationDepth::Unprobed,
                                 outer_gate_class_id: None,
@@ -70,6 +78,12 @@ impl CaseState {
                         PenetrationDepth::SchemaRejected
                         | PenetrationDepth::HandlerReached
                         | PenetrationDepth::Evaluated => {
+                            let has_authenticated_2xx = !old_rec.roles_2xx.is_empty();
+                            let next_required = derive_physical_required_axes(
+                                &next_key.operation,
+                                auth_roles_count,
+                                has_authenticated_2xx,
+                            );
                             let next_depth = if old_rec.depth == PenetrationDepth::Evaluated
                                 && !next_required.is_subset(&old_rec.evaluated_axes)
                             {
@@ -79,6 +93,7 @@ impl CaseState {
                             };
                             OperationPenetrationRecord {
                                 required_axes: next_required,
+                                suggested_axes: next_suggested,
                                 key: next_key,
                                 depth: next_depth,
                                 outer_gate_class_id: None,
@@ -111,7 +126,23 @@ impl CaseState {
     }
 
     pub fn known_auth_roles_count(&self) -> usize {
+        self.known_auth_roles_count_with(None)
+    }
+
+    fn known_auth_roles_count_with(&self, extra_2xx_role: Option<&str>) -> usize {
         let mut roles = self.live_2xx_auth_roles();
+        for rec in self.penetration_ledger.values() {
+            for r in &rec.roles_2xx {
+                if !is_synthetic_role(r) {
+                    roles.insert(r.trim().to_ascii_lowercase());
+                }
+            }
+        }
+        if let Some(extra) = extra_2xx_role
+            && !is_synthetic_role(extra)
+        {
+            roles.insert(extra.trim().to_ascii_lowercase());
+        }
         for f in self.fixture_bag.active_fixtures() {
             if !is_synthetic_role(&f.owner_role) {
                 roles.insert(f.owner_role.trim().to_ascii_lowercase());
@@ -123,6 +154,34 @@ impl CaseState {
             .filter(|p| !p.invalidated && p.verified && capability_matches(&p.kind, "auth_session"))
             .count();
         roles.len().max(verified_auth_prims)
+    }
+
+    pub(super) fn refresh_current_epoch_required_axes(&mut self) {
+        let auth_roles_count = self.known_auth_roles_count();
+        let epoch = self.credential_epoch;
+        for rec in self.penetration_ledger.values_mut() {
+            if rec.key.credential_epoch != epoch {
+                continue;
+            }
+            rec.required_axes = derive_physical_required_axes(
+                &rec.key.operation,
+                auth_roles_count,
+                !rec.roles_2xx.is_empty(),
+            );
+            rec.suggested_axes.extend(derive_suggested_axes(
+                &rec.key.method,
+                &rec.key.path_template,
+                &rec.param_names,
+                &rec.body_keys,
+                auth_roles_count,
+            ));
+            if rec.depth == PenetrationDepth::Evaluated
+                && !rec.required_axes.is_subset(&rec.evaluated_axes)
+            {
+                rec.depth = PenetrationDepth::HandlerReached;
+            }
+            rec.refresh_evaluated_promotion();
+        }
     }
 
     pub(super) fn default_obs_skeleton_hash(obs: &EndpointObservation) -> String {
@@ -265,7 +324,10 @@ impl CaseState {
         );
 
         let is_biz_2xx = self.is_obs_default_business_success(obs);
-        let auth_roles_count = self.known_auth_roles_count();
+        let prev_auth_roles_count = self.known_auth_roles_count();
+        let auth_roles_count = self.known_auth_roles_count_with(
+            (is_biz_2xx && is_authenticated).then_some(obs.role.as_str()),
+        );
         let surface_label = op_key.surface_label();
 
         let (final_depth, shape_count) = {
@@ -278,13 +340,6 @@ impl CaseState {
                 });
             rec.param_names.extend(obs_params.iter().cloned());
             rec.body_keys.extend(obs.req_body_keys.iter().cloned());
-            rec.required_axes = derive_required_axes(
-                &op_key.method,
-                &op_key.path_template,
-                &rec.param_names,
-                &rec.body_keys,
-                auth_roles_count,
-            );
             if obs.on_wire
                 && !matches!(
                     obs.signal,
@@ -307,11 +362,31 @@ impl CaseState {
             if is_biz_2xx && is_authenticated {
                 rec.roles_2xx.insert(obs.role.clone());
             }
+            rec.required_axes = derive_physical_required_axes(
+                &op_key.operation,
+                auth_roles_count,
+                !rec.roles_2xx.is_empty(),
+            );
+            rec.suggested_axes.extend(derive_suggested_axes(
+                &op_key.method,
+                &op_key.path_template,
+                &rec.param_names,
+                &rec.body_keys,
+                auth_roles_count,
+            ));
             rec.depth = rec.depth.max(obs_depth);
+            if rec.depth == PenetrationDepth::Evaluated
+                && !rec.required_axes.is_subset(&rec.evaluated_axes)
+            {
+                rec.depth = PenetrationDepth::HandlerReached;
+            }
             rec.last_updated_revision = revision;
             rec.refresh_evaluated_promotion();
             (rec.depth, rec.req_shape_hashes.len())
         };
+        if prev_auth_roles_count < 2 && auth_roles_count >= 2 {
+            self.refresh_current_epoch_required_axes();
+        }
 
         // Track 5xx skeleton clusters per origin for Valve 3 (`origin_degraded` >= 30% endpoints).
         if obs.on_wire && obs.status.is_some_and(|s| (500..600).contains(&s)) {

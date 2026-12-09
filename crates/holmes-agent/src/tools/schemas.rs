@@ -459,9 +459,18 @@ impl ToolExecutor {
                 }),
             });
             if matches!(role, ActorRole::Lead | ActorRole::Worker) {
+                const PHYSICAL_AXES_ENUM: &[&str] = &[
+                    "param_error_oracle",
+                    "authz_cross_role",
+                    "input_injection_or_traversal",
+                    "outbound_url_fetch",
+                    "mass_assignment_echo",
+                    "numeric_sign_boundary",
+                    "token_or_crypto_integrity",
+                ];
                 defs.push(ToolDefinition {
                     name: "complete_intent".into(),
-                    description: "Settle your active Intent cleanly with a flat `disposition` (`recon_mapped | finding_logged | defended | business_rule_verified | lead_escalated | blocked`) and concise `summary`; wire-exercised axes and risk coverages fold automatically.".into(),
+                    description: "Settle your active Intent cleanly with a flat `disposition` (`recon_mapped | finding_logged | defended | business_rule_verified | lead_escalated | blocked`) and concise `summary`; `ParamErrorOracle` folds on handler reach while tested risk areas and physical axes are declared explicitly.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -479,12 +488,47 @@ impl ToolExecutor {
                             },
                             "summary": {
                                 "type": "string",
-                                "description": "Concise 1-2 sentence summary of verified behavior, findings, leads, or blocker"
+                                "description": "Concise 1-2 sentence summary of verified behavior, findings, leads, non-applicable axis rationale, or blocker"
                             },
                             "evidence_hashes": {
                                 "type": "array",
                                 "items": { "type": "string" },
                                 "description": "Optional BLAKE3 on-wire artifact hashes backing the disposition"
+                            },
+                            "verified_surface_coverages": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "surface_key": { "type": "string" },
+                                        "risk_area": {
+                                            "type": "string",
+                                            "enum": CANONICAL_RISK_AREAS
+                                        },
+                                        "evidence_hashes": {
+                                            "type": "array",
+                                            "items": { "type": "string" }
+                                        }
+                                    },
+                                    "required": ["surface_key", "risk_area", "evidence_hashes"]
+                                },
+                                "description": "Explicitly paired `(surface_key, risk_area)` negative/defended closures empirically verified on-wire during this Intent"
+                            },
+                            "satisfied_axes": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "enum": PHYSICAL_AXES_ENUM
+                                },
+                                "description": "Physical inspection axes empirically exercised and evaluated on-wire during this Intent"
+                            },
+                            "not_applicable_axes": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "enum": PHYSICAL_AXES_ENUM
+                                },
+                                "description": "Mandatory physical axes structurally not applicable to the touched route(s) (e.g. `authz_cross_role` on a public/shared route), backed by `summary`"
                             },
                             "verified_risk_areas": {
                                 "type": "array",
@@ -492,7 +536,7 @@ impl ToolExecutor {
                                     "type": "string",
                                     "enum": CANONICAL_RISK_AREAS
                                 },
-                                "description": "Optional additional risk areas empirically verified on-wire during this Intent"
+                                "description": "Shorthand risk areas empirically verified on-wire, allowed ONLY when the Intent touched a single 5-D operation surface (use `verified_surface_coverages` across multiple surfaces)"
                             },
                             "blocker": {
                                 "type": "string",
@@ -643,7 +687,7 @@ impl ToolExecutor {
                             "target": { "type": "string" },
                             "goal_id": { "type": "string", "description": "Optional Goal ID that this Intent advances (e.g. 'goal-1')" },
                             "priority": { "type": "integer" },
-                            "status": { "type": "string", "enum": ["open", "claimed", "parked", "exhausted", "completed", "pruned", "merged"] },
+                            "status": { "type": "string", "enum": ["open", "claimed", "parked", "hold_deferred", "exhausted", "completed", "pruned", "merged"] },
                             "depends_on_intent_ids": { "type": "array", "items": { "type": "string" } },
                             "required_capabilities": { "type": "array", "items": { "type": "string" } },
                             "source_primitive_ids": { "type": "array", "items": { "type": "string" } },
