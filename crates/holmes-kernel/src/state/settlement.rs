@@ -258,6 +258,32 @@ impl CaseState {
         obs.effective_envelope_verdict()
     }
 
+    /// Strict physical-anchor variant of [`Self::effective_obs_envelope_verdict`] used on
+    /// negative-defense exclusion paths (`Narrowed`, `NoIssueObserved` / `RuledOut`, and
+    /// `has_positive_baseline_for_method`): ignores `CalibrationSource::System1Advisory`
+    /// promotions so heuristic System1 guesses can never fabricate a positive defense baseline.
+    pub fn effective_obs_envelope_verdict_strict_physical(
+        &self,
+        obs: &EndpointObservation,
+    ) -> EnvelopeVerdict {
+        let norm_origin =
+            normalize_web_origin_url(&obs.origin).unwrap_or_else(|| obs.origin.trim().to_string());
+        let cal = self.origin_envelope_calibrations.get(&norm_origin);
+        if let Some(code) = obs.business_code.as_deref() {
+            if cal.is_some_and(|c| c.denied_codes.contains(code)) {
+                return EnvelopeVerdict::BusinessDenied;
+            }
+            if obs.effective_envelope_verdict() == EnvelopeVerdict::Ambiguous
+                && cal.is_some_and(|c| {
+                    c.success_codes.get(code) == Some(&CalibrationSource::PhysicalAnchor)
+                })
+            {
+                return EnvelopeVerdict::BusinessSuccess;
+            }
+        }
+        obs.effective_envelope_verdict()
+    }
+
     pub fn resolve_observation_by_artifact(&self, hash: &str) -> Option<EndpointObservation> {
         let trimmed = hash.trim();
         if trimmed.is_empty() {
@@ -315,6 +341,26 @@ impl CaseState {
             && self.effective_obs_envelope_verdict(obs) == EnvelopeVerdict::BusinessSuccess
     }
 
+    /// Strict physical-anchor 2xx `BusinessSuccess` check for negative-defense baselines
+    /// (`Narrowed` / `NoIssueObserved` / `RuledOut` / `has_positive_baseline_for_method`).
+    pub fn is_obs_strict_physical_business_success(&self, obs: &EndpointObservation) -> bool {
+        obs.on_wire
+            && obs.status.is_some_and(|s| (200..300).contains(&s))
+            && !matches!(
+                obs.signal,
+                EndpointSignal::Soft404
+                    | EndpointSignal::Soft500
+                    | EndpointSignal::WafBlock
+                    | EndpointSignal::Denied
+                    | EndpointSignal::NeedsApproval
+                    | EndpointSignal::TransportError
+                    | EndpointSignal::Discovered
+            )
+            && !self.is_obs_origin_fault(obs)
+            && self.effective_obs_envelope_verdict_strict_physical(obs)
+                == EnvelopeVerdict::BusinessSuccess
+    }
+
     pub fn is_obs_default_outer_gate_block(&self, obs: &EndpointObservation) -> bool {
         !obs.on_wire
             || obs.status.is_none()
@@ -347,7 +393,7 @@ impl CaseState {
         if let Some(bucket) = self.method_wire_index.get(&key) {
             return bucket
                 .iter()
-                .any(|obs| self.is_obs_default_business_success(obs));
+                .any(|obs| self.is_obs_strict_physical_business_success(obs));
         }
         // Snapshot fallback when transient `method_wire_index` was not populated:
         for rec in self.executions.values() {
@@ -358,11 +404,11 @@ impl CaseState {
                     && obs.path_template == path_template
                     && obs.method.eq_ignore_ascii_case(&m_up)
                 {
-                    if self.is_obs_default_business_success(obs) {
+                    if self.is_obs_strict_physical_business_success(obs) {
                         return true;
                     }
                     if obs.on_wire
-                        && self.effective_obs_envelope_verdict(obs)
+                        && self.effective_obs_envelope_verdict_strict_physical(obs)
                             == EnvelopeVerdict::BusinessDenied
                     {
                         return false;
@@ -637,7 +683,7 @@ impl CaseState {
                         ))
                     })?;
                     ensure(
-                        self.is_obs_default_business_success(&obs),
+                        self.is_obs_strict_physical_business_success(&obs),
                         format!(
                             "Narrowed owner_control_artifact_hash '{oh}' must be an on-wire 2xx BusinessSuccess without deny envelope or Soft404/Soft500"
                         ),
@@ -661,7 +707,7 @@ impl CaseState {
                         ))
                     })?;
                     ensure(
-                        self.is_obs_default_business_success(&obs),
+                        self.is_obs_strict_physical_business_success(&obs),
                         "Narrowed canary_artifact_hash must resolve to an on-wire 2xx BusinessSuccess observation",
                     )?;
                     Some(obs)
@@ -722,7 +768,7 @@ impl CaseState {
                     );
                     let canary_same_role_ok = canary_obs.as_ref().is_some_and(|co| {
                         co.role.eq_ignore_ascii_case(&guard_obs.role)
-                            && self.is_obs_default_business_success(co)
+                            && self.is_obs_strict_physical_business_success(co)
                     });
 
                     match guard_obs.status {
@@ -943,7 +989,7 @@ impl CaseState {
                     ))
                 })?;
                 ensure(
-                    self.is_obs_default_business_success(&owner_obs),
+                    self.is_obs_strict_physical_business_success(&owner_obs),
                     "owner_control_artifact_hash must resolve to a 2xx BusinessSuccess observation",
                 )?;
                 let mut last_err = None;
@@ -984,7 +1030,7 @@ impl CaseState {
                 let mut last_err = None;
                 let mut matched = false;
                 'outer: for owner_cand in &auth_obs {
-                    if !self.is_obs_default_business_success(owner_cand) {
+                    if !self.is_obs_strict_physical_business_success(owner_cand) {
                         continue;
                     }
                     for guard_cand in &auth_obs {

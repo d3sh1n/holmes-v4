@@ -4398,6 +4398,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         fast_model: None,
         web_intel: None,
         max_output_tokens: None,
+        max_concurrency: None,
         headers: Default::default(),
     };
     let work = self_check_dir("wire");

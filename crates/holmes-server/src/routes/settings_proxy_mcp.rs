@@ -47,6 +47,9 @@ pub(super) async fn save_provider(
     let has_max_tokens_field = raw
         .as_object()
         .is_some_and(|m| m.contains_key("max_output_tokens") || m.contains_key("max_tokens"));
+    let has_max_concurrency_field = raw
+        .as_object()
+        .is_some_and(|m| m.contains_key("max_concurrency"));
     let has_headers_field = raw.as_object().is_some_and(|m| m.contains_key("headers"));
     let mut cfg: ProviderConfig = serde_json::from_value(raw).map_err(|e| {
         api_err(
@@ -76,6 +79,9 @@ pub(super) async fn save_provider(
         }
         if !has_max_tokens_field {
             cfg.max_output_tokens = existing.max_output_tokens;
+        }
+        if !has_max_concurrency_field {
+            cfg.max_concurrency = existing.max_concurrency;
         }
         if !has_headers_field {
             cfg.headers = existing.headers.clone();
@@ -113,6 +119,8 @@ pub(super) struct TestProviderReq {
     #[serde(default)]
     fast_model: Option<String>,
     #[serde(default)]
+    max_concurrency: Option<usize>,
+    #[serde(default)]
     headers: BTreeMap<String, String>,
 }
 
@@ -134,6 +142,7 @@ pub(super) async fn test_provider(
         fast_model: req.fast_model,
         web_intel: None,
         max_output_tokens: None,
+        max_concurrency: req.max_concurrency,
         headers: req.headers,
     };
     {

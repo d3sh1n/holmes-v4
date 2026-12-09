@@ -1028,9 +1028,7 @@ pub async fn execute_worker_attempt(
         actor: ActorRole::Worker,
         actor_id: worker_id.clone(),
         active_intent_id: Some(intent.id.clone()),
-        surface_profile: (matches!(intent.kind, IntentKind::ModuleMap | IntentKind::DeepStrike)
-            || is_fast_oracle_verify)
-            .then_some(intent.surface_profile),
+        surface_profile: is_fast_oracle_verify.then_some(holmes_kernel::SurfaceProfile::HttpCore),
         ..ToolContext::default()
     };
     let intent_ws_rel = broker.ensure_intent_workspace(&intent.id);

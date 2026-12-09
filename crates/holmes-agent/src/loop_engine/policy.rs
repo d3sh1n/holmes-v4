@@ -58,8 +58,11 @@ impl ModelRoute {
 pub enum OperationalGate {
     /// Swarm Worker: sleep cleanly while `Paused` (keeping lease alive), exit if `Stopped`.
     WaitWhilePaused,
-    /// Lead & Auto-Curator: exit phase immediately whenever `operational_state != Active`.
+    /// Auto-Lead & Auto-Curator: exit phase immediately whenever `operational_state != Active`.
     RequireActive,
+    /// Explicit Operator-initiated Lead invocation (`S5.H-A` `A4`): continues across `Active <-> Paused`
+    /// (with target I/O blocked at `RuntimeBroker`), exits only when `Stopped`.
+    ActiveOrPaused,
     /// Manual Curator, Strategist 2-turn commit burst, BlindJudge: only `cancel_rx` applies.
     IgnoreState,
 }

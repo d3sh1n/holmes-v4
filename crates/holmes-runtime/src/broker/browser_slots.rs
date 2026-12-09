@@ -229,20 +229,23 @@ impl RuntimeBroker {
         }
         .await;
 
+        let slot_blocked_kind = slot.last_blocked_denial_kind();
         let _ = slot.close().await;
 
         let (dom, final_url, dialogs) = match render_res {
             Ok(v) => v,
             Err(RuntimeError::Denied(msg)) => {
-                let denial_kind = if msg.contains("Denied by operator ban hold") {
-                    DenialKind::PendingChatHold
-                } else if msg.contains("operator ban") {
-                    DenialKind::HardDenyRule
-                } else if msg.contains("Case Scope") {
-                    DenialKind::OutOfScope
-                } else {
-                    DenialKind::RiskGateDenied
-                };
+                let denial_kind = slot_blocked_kind.unwrap_or_else(|| {
+                    if state.policy.denied_by(&host, parsed.path()).is_some() {
+                        DenialKind::HardDenyRule
+                    } else if state.policy.held_by(&host, parsed.path()).is_some() {
+                        DenialKind::PendingChatHold
+                    } else if !state.is_network_in_scope(&host, port) {
+                        DenialKind::OutOfScope
+                    } else {
+                        DenialKind::RiskGateDenied
+                    }
+                });
                 let err = RuntimeError::Denied(msg);
                 let _ = self.store.record_execution(ExecutionRecord {
                     id: exec_id,

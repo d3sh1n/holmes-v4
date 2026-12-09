@@ -1012,7 +1012,9 @@ impl ToolExecutor {
                                                         .eq_ignore_ascii_case(&obs.method)
                                                     && !o_obs.role.eq_ignore_ascii_case(&obs.role)
                                                     && cur_state
-                                                        .is_obs_default_business_success(o_obs)
+                                                        .is_obs_strict_physical_business_success(
+                                                            o_obs,
+                                                        )
                                                 {
                                                     if owner_hash_opt.is_none() {
                                                         owner_hash_opt = o_obs

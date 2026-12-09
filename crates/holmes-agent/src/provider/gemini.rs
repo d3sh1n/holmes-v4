@@ -9,17 +9,21 @@ use tokio::sync::Semaphore;
 
 use super::openai_compat::{has_opencode_header, is_opencode_endpoint};
 use super::streaming_retry::{
-    MAX_RETRY_DELAY_SECS, apply_custom_and_opencode_headers, compute_reasoning_exhausted,
-    effective_max_tokens, finalize_response_with_request, format_stream_error_json,
-    is_retryable_stream_error_message, read_sse_data_stream, send_and_read_text_with_retry,
-    send_with_retry, should_retry_stream_error, wrap_delta_tracker,
+    AttemptOutputSnapshot, MAX_RETRY_DELAY_SECS, apply_custom_and_opencode_headers,
+    compute_reasoning_exhausted, effective_max_tokens,
+    estimate_chat_request_input_tokens_conservative, finalize_response_with_request,
+    format_stream_error_json, is_retryable_stream_error_message, read_sse_data_stream,
+    send_and_read_text_with_retry_permitted, send_with_retry_permitted,
+    should_retry_mid_stream_disconnect, should_retry_stream_error, sleep_without_permit,
+    wrap_delta_tracker,
 };
 use super::{
     ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, LruCallStore,
     System1RawRequest, System1RawResponse, System1TokenLogprob, TokenUsage, ToolCall,
     ToolChoicePolicy, select_provider_semaphore, shared_provider_semaphore,
-    shared_vip_provider_semaphore,
+    shared_provider_semaphore_with_limit, shared_vip_provider_semaphore,
 };
+use crate::trace::estimate_tokens_conservative;
 use crate::{AgentError, Result};
 
 // ---------------------------------------------------------------------------
@@ -40,6 +44,7 @@ pub struct GeminiProvider {
 #[derive(Default)]
 pub struct GeminiStreamAccumulator {
     text: String,
+    thought_text: String,
     saw_thought: bool,
     finish_reason: Option<String>,
     tool_calls: Vec<ToolCall>,
@@ -107,6 +112,12 @@ impl GeminiStreamAccumulator {
                 if is_thought {
                     self.saw_thought = true;
                     non_text_progress = true;
+                    if let Some(tp) = part.get("text").and_then(Value::as_str)
+                        && !tp.is_empty()
+                        && self.thought_text.len() < 131_072
+                    {
+                        self.thought_text.push_str(tp);
+                    }
                 }
                 if !is_thought
                     && let Some(piece) = part.get("text").and_then(Value::as_str)
@@ -152,6 +163,38 @@ impl GeminiStreamAccumulator {
             if non_text_progress && let Some(cb) = on_delta {
                 cb("");
             }
+        }
+    }
+
+    pub(crate) fn output_snapshot(&self, emitted_flag: bool) -> AttemptOutputSnapshot {
+        let reasoning_chars = self.thought_text.chars().count();
+        let text_chars = self.text.chars().count();
+        let tool_chars: usize = self
+            .tool_calls
+            .iter()
+            .map(|tc| tc.name.chars().count() + tc.arguments.to_string().chars().count())
+            .sum();
+        let emitted_chars = reasoning_chars + text_chars + tool_chars;
+        let est_out = estimate_tokens_conservative(&self.thought_text)
+            .saturating_add(estimate_tokens_conservative(&self.text))
+            .saturating_add(
+                self.tool_calls
+                    .iter()
+                    .map(|tc| {
+                        estimate_tokens_conservative(&tc.name)
+                            .saturating_add(estimate_tokens_conservative(&tc.arguments.to_string()))
+                    })
+                    .sum::<u64>(),
+            )
+            .max(self.usage.output_tokens);
+        let saw_reasoning = self.saw_thought || !self.thought_text.is_empty();
+        let has_tools = !self.tool_calls.is_empty();
+        AttemptOutputSnapshot {
+            had_any_progress: emitted_flag || emitted_chars > 0 || saw_reasoning || has_tools,
+            reasoning_only: saw_reasoning && self.text.is_empty() && !has_tools,
+            degenerated: false,
+            emitted_chars,
+            est_output_tokens: est_out,
         }
     }
 
@@ -226,6 +269,12 @@ impl GeminiProvider {
 
     pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
         self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    pub fn with_max_concurrency(mut self, max_concurrency: Option<usize>) -> Self {
+        self.semaphore =
+            shared_provider_semaphore_with_limit(&self.base_url, &self.api_key, max_concurrency);
         self
     }
 
@@ -571,10 +620,7 @@ impl LlmProvider for GeminiProvider {
     }
 
     async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {
-        let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
-            .acquire()
-            .await
-            .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
+        let sem = select_provider_semaphore(&self.semaphore, &self.vip_semaphore);
         let url = if self.base_url.contains(":generateContent") {
             self.base_url.clone()
         } else {
@@ -582,7 +628,7 @@ impl LlmProvider for GeminiProvider {
         };
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
-        let (status, text) = send_and_read_text_with_retry(&self.name, || {
+        let (status, text) = send_and_read_text_with_retry_permitted(sem, &self.name, || {
             self.decorate_request(self.client.post(&url).json(&payload))
         })
         .await?;
@@ -611,10 +657,7 @@ impl LlmProvider for GeminiProvider {
         if on_delta.is_none() {
             return self.complete(request).await;
         }
-        let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
-            .acquire()
-            .await
-            .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
+        let sem = select_provider_semaphore(&self.semaphore, &self.vip_semaphore);
         let url = if self.base_url.contains(":streamGenerateContent") {
             self.base_url.clone()
         } else {
@@ -629,15 +672,18 @@ impl LlmProvider for GeminiProvider {
         let emitted = Arc::new(AtomicBool::new(false));
         let tracked_cb = wrap_delta_tracker(on_delta.as_ref(), &emitted);
 
-        for stream_attempt in 0..=3usize {
+        let mut pre_delta_retries = 0usize;
+        let mut mid_stream_retries = 0usize;
+        loop {
             emitted.store(false, Ordering::Relaxed);
-            let resp = send_with_retry(&self.name, || {
+            let (resp, attempt_permit) = send_with_retry_permitted(sem, &self.name, || {
                 self.decorate_request(self.client.post(&url).json(&payload))
             })
             .await?;
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                drop(attempt_permit);
                 let preview: String = text.chars().take(600).collect();
                 return Err(AgentError::Provider(format!(
                     "{} returned HTTP {status}: {preview}",
@@ -657,6 +703,7 @@ impl LlmProvider for GeminiProvider {
                 Ok(true)
             })
             .await;
+            let snap = acc.output_snapshot(emitted.load(Ordering::Relaxed));
 
             let final_res = match stream_outcome {
                 Ok(summary) => {
@@ -666,6 +713,7 @@ impl LlmProvider for GeminiProvider {
                             && let Ok(body) = serde_json::from_str::<Value>(trimmed)
                             && let Ok(parsed) = Self::parse_response(&body)
                         {
+                            drop(attempt_permit);
                             if let Some(cb) = &tracked_cb
                                 && !parsed.text.is_empty()
                             {
@@ -684,32 +732,56 @@ impl LlmProvider for GeminiProvider {
                 }
                 Err(err) => Err(err),
             };
+            drop(attempt_permit);
 
             match final_res {
                 Ok(done) => return Ok(finalize_response_with_request(done, request.max_tokens)),
                 Err(err)
                     if !emitted.load(Ordering::Relaxed)
-                        && should_retry_stream_error(&err.to_string(), stream_attempt) =>
+                        && !snap.had_any_progress
+                        && should_retry_stream_error(&err.to_string(), pre_delta_retries) =>
                 {
                     let msg = err.to_string();
                     let delay_secs = if is_retryable_stream_error_message(&msg) {
-                        (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)
+                        (2u64 << pre_delta_retries).min(MAX_RETRY_DELAY_SECS)
                     } else {
-                        1u64 << stream_attempt
+                        1u64 << pre_delta_retries
                     };
                     tracing::warn!(
                         provider = %self.name,
-                        attempt = stream_attempt + 1,
+                        attempt = pre_delta_retries + 1,
                         delay_secs = delay_secs,
                         error = %err,
-                        "Gemini SSE stream failed before any delta; retrying"
+                        "Gemini SSE stream failed before any delta; released permit and retrying"
                     );
-                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    sleep_without_permit(Duration::from_secs(delay_secs)).await;
+                    pre_delta_retries += 1;
+                }
+                Err(err)
+                    if crate::loop_engine::is_headless_retryable_stream()
+                        && should_retry_mid_stream_disconnect(&err, &snap, mid_stream_retries) =>
+                {
+                    let est_in = estimate_chat_request_input_tokens_conservative(&request);
+                    crate::loop_engine::notify_aborted_stream_retry(
+                        est_in,
+                        snap.est_output_tokens.max(1),
+                    );
+                    let delay_secs = (1u64 << mid_stream_retries).min(MAX_RETRY_DELAY_SECS);
+                    tracing::warn!(
+                        provider = %self.name,
+                        mid_retry = mid_stream_retries + 1,
+                        reasoning_only = snap.reasoning_only,
+                        emitted_chars = snap.emitted_chars,
+                        delay_secs = delay_secs,
+                        error = %err,
+                        "headless Gemini SSE stream disconnected mid-stream; released permit and retrying"
+                    );
+                    sleep_without_permit(Duration::from_secs(delay_secs)).await;
+                    mid_stream_retries += 1;
                 }
                 Err(err) => return Err(err),
             }
         }
-        unreachable!()
     }
 }
 

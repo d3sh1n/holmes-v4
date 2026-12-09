@@ -20,15 +20,15 @@ use tokio::sync::watch;
 
 use crate::context::{
     COMPACTION_KEEP_TAIL, COMPACTION_THRESHOLD_CHARS, COMPACTION_THRESHOLD_MESSAGES,
-    STALE_TOOL_OUTPUT_TURN_AGE, compact_history_sliding, estimate_history_chars,
-    fold_stale_tool_outputs_in_history, fold_tool_output,
+    compact_history_sliding, estimate_history_chars, fold_tool_output,
 };
 use crate::loop_engine::policy::{
     LoopOutcome, LoopPhase, ModelRoute, OperationalGate, PhaseSpec, PhaseStopReason, PriorityLane,
     RateLimitRetryPolicy, SettlementSpec, TokenEscalationPolicy,
 };
 use crate::loop_engine::watchdog::{
-    VipInflightGuard, complete_streaming_with_idle_watchdog, yield_to_active_lead,
+    VipInflightGuard, complete_streaming_with_idle_watchdog_tracked,
+    is_llm_queue_wait_timeout_error, yield_to_active_lead,
 };
 use crate::provider::{
     ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, ToolCall, ToolChoicePolicy,
@@ -449,7 +449,7 @@ impl TurnRunner {
         };
         let call_started = Instant::now();
         let _vip_guard = spec.vip_priority.then(VipInflightGuard::new);
-        match complete_streaming_with_idle_watchdog(
+        let (res, aborted) = complete_streaming_with_idle_watchdog_tracked(
             spec.provider.as_ref(),
             req,
             spec.idle_timeout,
@@ -457,8 +457,11 @@ impl TurnRunner {
             spec.vip_priority,
             None,
         )
-        .await
-        {
+        .await;
+        if let Some(ref tracker) = spec.usage {
+            tracker.record_aborted_stream_stats(&aborted);
+        }
+        match res {
             Ok(resp) => {
                 if let Some(ref tracker) = spec.usage {
                     if let Some(ref broker) = spec.broker {
@@ -468,12 +471,13 @@ impl TurnRunner {
                     }
                 }
                 if let Some(ref tr) = spec.trace {
-                    tr.record_llm_call(
+                    tr.record_llm_call_with_aborted(
                         &spec.model,
                         1,
                         call_started.elapsed().as_millis() as u64,
                         prompt_chars,
                         false,
+                        aborted,
                         Ok(&resp),
                     );
                 }
@@ -481,12 +485,13 @@ impl TurnRunner {
             }
             Err(err_str) => {
                 if let Some(ref tr) = spec.trace {
-                    tr.record_llm_call(
+                    tr.record_llm_call_with_aborted(
                         &spec.model,
                         1,
                         call_started.elapsed().as_millis() as u64,
                         prompt_chars,
                         false,
+                        aborted,
                         Err(&err_str),
                     );
                 }
@@ -507,77 +512,15 @@ impl TurnRunner {
         let mut turn_budget = params.initial_turn_budget;
         let mut empty_retries = 0usize;
         let mut rate_limit_retries = 0usize;
+        let mut queue_wait_retries = 0usize;
         let mut current_max_tokens = params.token_policy.initial_max_tokens;
         let mut active_tools: Vec<ToolDefinition> = frozen_tools.to_vec();
 
         while turn_index < turn_budget {
-            if *cancel_rx.borrow() {
-                return (PhaseStopReason::Cancelled, turn_index, turn_budget);
-            }
-            if cfg
-                .lease_lost
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::SeqCst))
+            if let Some(stop) =
+                Self::check_turn_preconditions(cfg, params.phase, messages, cancel_rx, hooks).await
             {
-                return (PhaseStopReason::LeaseLost, turn_index, turn_budget);
-            }
-
-            // 1. Operational state gate (`Active` / `Paused` / `Stopped`):
-            match cfg.operational_gate {
-                OperationalGate::WaitWhilePaused => {
-                    while let Ok(st_op) = cfg.broker.store().read_arc() {
-                        if st_op.operational_state == CaseOperationalState::Active {
-                            break;
-                        }
-                        if st_op.operational_state != CaseOperationalState::Paused {
-                            hooks.on_operational_not_active(
-                                params.phase,
-                                st_op.operational_state,
-                                messages,
-                            );
-                            return (
-                                PhaseStopReason::OperationalNotActive(st_op.operational_state),
-                                turn_index,
-                                turn_budget,
-                            );
-                        }
-                        tokio::select! {
-                            changed = cancel_rx.changed() => {
-                                if changed.is_err() || *cancel_rx.borrow() {
-                                    return (PhaseStopReason::Cancelled, turn_index, turn_budget);
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                        }
-                    }
-                    if *cancel_rx.borrow() {
-                        return (PhaseStopReason::Cancelled, turn_index, turn_budget);
-                    }
-                    if cfg
-                        .lease_lost
-                        .as_ref()
-                        .is_some_and(|f| f.load(Ordering::SeqCst))
-                    {
-                        return (PhaseStopReason::LeaseLost, turn_index, turn_budget);
-                    }
-                }
-                OperationalGate::RequireActive => {
-                    if let Ok(st_cur) = cfg.broker.store().read_arc()
-                        && st_cur.operational_state != CaseOperationalState::Active
-                    {
-                        hooks.on_operational_not_active(
-                            params.phase,
-                            st_cur.operational_state,
-                            messages,
-                        );
-                        return (
-                            PhaseStopReason::OperationalNotActive(st_cur.operational_state),
-                            turn_index,
-                            turn_budget,
-                        );
-                    }
-                }
-                OperationalGate::IgnoreState => {}
+                return (stop, turn_index, turn_budget);
             }
 
             // 2. Pre-turn hook (mid-run steering/chat absorption, operator ban check, etc.):
@@ -596,10 +539,8 @@ impl TurnRunner {
             }
             turn_budget = bt_ctx.turn_budget;
 
-            // 3. Stale 4-turn tool-output capsule folding & sliding-window history compaction:
-            if params.enable_sliding_compaction {
-                let _ = fold_stale_tool_outputs_in_history(messages, STALE_TOOL_OUTPUT_TURN_AGE);
-            }
+            // 3. Zero-mutation multi-turn history (`S1`): never mutate older `ToolResult` entries
+            //    in-place per turn; compact only when hitting the sliding-window watermark (`140k` chars / `48` msgs).
             let mut compacted_this_turn = false;
             if params.enable_sliding_compaction
                 && (messages.len() >= COMPACTION_THRESHOLD_MESSAGES
@@ -643,61 +584,93 @@ impl TurnRunner {
                 active_tools = updated_tools;
             }
             let tool_choice = hooks.prepare_turn(tctx, messages).await;
-
-            // 6. Priority lane + ModelRoute + Streaming Idle Watchdog + Trace & Usage:
-            let vip_priority = match cfg.priority_lane {
-                PriorityLane::VipForeground => true,
-                PriorityLane::BackgroundYielding { ref lead_inflight } => {
-                    yield_to_active_lead(lead_inflight, cancel_rx).await;
-                    false
-                }
-                PriorityLane::Standard => false,
-            };
-
             let prompt_chars = cfg.system.len() + estimate_history_chars(messages);
-            let llm_outcome = Self::invoke_routed_llm(
-                cfg,
-                &params,
-                messages,
-                active_tools.clone(),
-                tool_choice,
-                current_max_tokens,
-                vip_priority,
-                turn_index,
-                prompt_chars,
-                compacted_this_turn,
-                hooks,
-            )
-            .await;
 
-            let (resp, used_model) = match llm_outcome {
-                Ok(pair) => pair,
-                Err(err_str) => {
-                    if let Some(rl) = params.rate_limit_retry {
-                        let is_rate_limited = err_str.contains("429")
-                            || err_str.contains("Too Many Requests")
-                            || err_str.contains("1305");
-                        if is_rate_limited
-                            && rate_limit_retries < rl.max_retries
+            // 6. Priority lane + ModelRoute + Four-Budget Watchdog + History-Preserving Queue/429 Retry:
+            let (resp, used_model) = loop {
+                let vip_priority = match cfg.priority_lane {
+                    PriorityLane::VipForeground => true,
+                    PriorityLane::BackgroundYielding { ref lead_inflight } => {
+                        yield_to_active_lead(lead_inflight, cancel_rx).await;
+                        false
+                    }
+                    PriorityLane::Standard => false,
+                };
+
+                let llm_outcome = Self::invoke_routed_llm(
+                    cfg,
+                    &params,
+                    messages,
+                    active_tools.clone(),
+                    tool_choice,
+                    current_max_tokens,
+                    vip_priority,
+                    turn_index,
+                    prompt_chars,
+                    compacted_this_turn,
+                    hooks,
+                )
+                .await;
+
+                match llm_outcome {
+                    Ok(pair) => break pair,
+                    Err(err_str) => {
+                        if is_llm_queue_wait_timeout_error(&err_str)
+                            && queue_wait_retries < 2
                             && !*cancel_rx.borrow()
                         {
-                            rate_limit_retries += 1;
-                            let delay = Duration::from_secs(
-                                rl.base_backoff_secs * rate_limit_retries as u64,
-                            );
-                            tokio::select! {
-                                _ = cancel_rx.changed() => {
-                                    if *cancel_rx.borrow() {
-                                        return (PhaseStopReason::Cancelled, turn_index, turn_budget);
-                                    }
-                                }
-                                _ = tokio::time::sleep(delay) => {}
+                            queue_wait_retries += 1;
+                            if let Some(stop) = Self::check_turn_preconditions(
+                                cfg,
+                                params.phase,
+                                messages,
+                                cancel_rx,
+                                hooks,
+                            )
+                            .await
+                            {
+                                return (stop, turn_index, turn_budget);
                             }
                             continue;
                         }
+                        if let Some(rl) = params.rate_limit_retry {
+                            let is_rate_limited = err_str.contains("429")
+                                || err_str.contains("Too Many Requests")
+                                || err_str.contains("1305")
+                                || err_str.contains("1302");
+                            if is_rate_limited
+                                && rate_limit_retries < rl.max_retries
+                                && !*cancel_rx.borrow()
+                            {
+                                rate_limit_retries += 1;
+                                let delay = Duration::from_secs(
+                                    rl.base_backoff_secs * rate_limit_retries as u64,
+                                );
+                                tokio::select! {
+                                    _ = cancel_rx.changed() => {
+                                        if *cancel_rx.borrow() {
+                                            return (PhaseStopReason::Cancelled, turn_index, turn_budget);
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                                if let Some(stop) = Self::check_turn_preconditions(
+                                    cfg,
+                                    params.phase,
+                                    messages,
+                                    cancel_rx,
+                                    hooks,
+                                )
+                                .await
+                                {
+                                    return (stop, turn_index, turn_budget);
+                                }
+                                continue;
+                            }
+                        }
+                        hooks.on_llm_error(params.phase, turn_index, &err_str);
+                        return (PhaseStopReason::LlmError(err_str), turn_index, turn_budget);
                     }
-                    hooks.on_llm_error(params.phase, turn_index, &err_str);
-                    return (PhaseStopReason::LlmError(err_str), turn_index, turn_budget);
                 }
             };
 
@@ -829,6 +802,84 @@ impl TurnRunner {
         (PhaseStopReason::BudgetExhausted, turn_index, turn_budget)
     }
 
+    async fn check_turn_preconditions<H: TurnHooks>(
+        cfg: &TurnRunnerConfig,
+        phase: LoopPhase,
+        messages: &mut Vec<LlmMessage>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        hooks: &mut H,
+    ) -> Option<PhaseStopReason> {
+        if *cancel_rx.borrow() {
+            return Some(PhaseStopReason::Cancelled);
+        }
+        if cfg
+            .lease_lost
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            return Some(PhaseStopReason::LeaseLost);
+        }
+
+        match cfg.operational_gate {
+            OperationalGate::WaitWhilePaused => {
+                while let Ok(st_op) = cfg.broker.store().read_arc() {
+                    if st_op.operational_state == CaseOperationalState::Active {
+                        break;
+                    }
+                    if st_op.operational_state != CaseOperationalState::Paused {
+                        hooks.on_operational_not_active(phase, st_op.operational_state, messages);
+                        return Some(PhaseStopReason::OperationalNotActive(
+                            st_op.operational_state,
+                        ));
+                    }
+                    tokio::select! {
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                return Some(PhaseStopReason::Cancelled);
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                }
+                if *cancel_rx.borrow() {
+                    return Some(PhaseStopReason::Cancelled);
+                }
+                if cfg
+                    .lease_lost
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::SeqCst))
+                {
+                    return Some(PhaseStopReason::LeaseLost);
+                }
+            }
+            OperationalGate::RequireActive => {
+                if let Ok(st_cur) = cfg.broker.store().read_arc()
+                    && st_cur.operational_state != CaseOperationalState::Active
+                {
+                    hooks.on_operational_not_active(phase, st_cur.operational_state, messages);
+                    return Some(PhaseStopReason::OperationalNotActive(
+                        st_cur.operational_state,
+                    ));
+                }
+            }
+            OperationalGate::ActiveOrPaused => {
+                if let Ok(st_cur) = cfg.broker.store().read_arc()
+                    && !matches!(
+                        st_cur.operational_state,
+                        CaseOperationalState::Active | CaseOperationalState::Paused
+                    )
+                {
+                    hooks.on_operational_not_active(phase, st_cur.operational_state, messages);
+                    return Some(PhaseStopReason::OperationalNotActive(
+                        st_cur.operational_state,
+                    ));
+                }
+            }
+            OperationalGate::IgnoreState => {}
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn invoke_routed_llm<H: TurnHooks>(
         cfg: &TurnRunnerConfig,
@@ -858,9 +909,9 @@ impl TurnRunner {
                     max_tokens: Some(max_tokens),
                 };
                 let started = Instant::now();
-                let res = {
+                let (res, aborted) = {
                     let _vip = vip_priority.then(VipInflightGuard::new);
-                    complete_streaming_with_idle_watchdog(
+                    complete_streaming_with_idle_watchdog_tracked(
                         provider.as_ref(),
                         req,
                         params.idle_timeout,
@@ -870,28 +921,33 @@ impl TurnRunner {
                     )
                     .await
                 };
+                if let Some(ref tracker) = cfg.usage {
+                    tracker.record_aborted_stream_stats(&aborted);
+                }
                 match res {
                     Ok(resp) => {
                         if let Some(ref tracker) = cfg.usage {
                             record_and_emit_usage(&cfg.broker, tracker, &resp.usage);
                         }
-                        params.trace.record_llm_call(
+                        params.trace.record_llm_call_with_aborted(
                             model,
                             turn_index + 1,
                             started.elapsed().as_millis() as u64,
                             prompt_chars,
                             compacted_this_turn,
+                            aborted,
                             Ok(&resp),
                         );
                         Ok((resp, model.clone()))
                     }
                     Err(err_str) => {
-                        params.trace.record_llm_call(
+                        params.trace.record_llm_call_with_aborted(
                             model,
                             turn_index + 1,
                             started.elapsed().as_millis() as u64,
                             prompt_chars,
                             compacted_this_turn,
+                            aborted,
                             Err(&err_str),
                         );
                         Err(err_str)
@@ -915,9 +971,9 @@ impl TurnRunner {
                     max_tokens: Some(max_tokens),
                 };
                 let primary_started = Instant::now();
-                let primary_res = {
+                let (primary_res, primary_aborted) = {
                     let _vip = vip_priority.then(VipInflightGuard::new);
-                    complete_streaming_with_idle_watchdog(
+                    complete_streaming_with_idle_watchdog_tracked(
                         primary_provider.as_ref(),
                         primary_req,
                         params.idle_timeout,
@@ -927,32 +983,38 @@ impl TurnRunner {
                     )
                     .await
                 };
+                if let Some(ref tracker) = cfg.usage {
+                    tracker.record_aborted_stream_stats(&primary_aborted);
+                }
                 match primary_res {
                     Ok(resp) => {
                         if let Some(ref tracker) = cfg.usage {
                             record_and_emit_usage(&cfg.broker, tracker, &resp.usage);
                         }
-                        params.trace.record_llm_call(
+                        params.trace.record_llm_call_with_aborted(
                             primary_model,
                             turn_index + 1,
                             primary_started.elapsed().as_millis() as u64,
                             prompt_chars,
                             compacted_this_turn,
+                            primary_aborted,
                             Ok(&resp),
                         );
                         Ok((resp, primary_model.clone()))
                     }
                     Err(primary_err) => {
-                        params.trace.record_llm_call(
+                        params.trace.record_llm_call_with_aborted(
                             primary_model,
                             turn_index + 1,
                             primary_started.elapsed().as_millis() as u64,
                             prompt_chars,
                             compacted_this_turn,
+                            primary_aborted,
                             Err(&primary_err),
                         );
-                        let can_fallback =
-                            !fallback_model.trim().is_empty() && fallback_model != primary_model;
+                        let can_fallback = !fallback_model.trim().is_empty()
+                            && fallback_model != primary_model
+                            && !is_llm_queue_wait_timeout_error(&primary_err);
                         if !can_fallback {
                             return Err(primary_err);
                         }
@@ -972,9 +1034,9 @@ impl TurnRunner {
                             max_tokens: Some(max_tokens),
                         };
                         let fb_started = Instant::now();
-                        let fb_res = {
+                        let (fb_res, fb_aborted) = {
                             let _vip = vip_priority.then(VipInflightGuard::new);
-                            complete_streaming_with_idle_watchdog(
+                            complete_streaming_with_idle_watchdog_tracked(
                                 fallback_provider.as_ref(),
                                 fb_req,
                                 params.idle_timeout,
@@ -984,29 +1046,34 @@ impl TurnRunner {
                             )
                             .await
                         };
+                        if let Some(ref tracker) = cfg.usage {
+                            tracker.record_aborted_stream_stats(&fb_aborted);
+                        }
                         let fb_trace = cfg.fallback_trace.as_ref().unwrap_or(&params.trace);
                         match fb_res {
                             Ok(fb_resp) => {
                                 if let Some(ref tracker) = cfg.usage {
                                     record_and_emit_usage(&cfg.broker, tracker, &fb_resp.usage);
                                 }
-                                fb_trace.record_llm_call(
+                                fb_trace.record_llm_call_with_aborted(
                                     fallback_model,
                                     turn_index + 1,
                                     fb_started.elapsed().as_millis() as u64,
                                     prompt_chars,
                                     compacted_this_turn,
+                                    fb_aborted,
                                     Ok(&fb_resp),
                                 );
                                 Ok((fb_resp, fallback_model.clone()))
                             }
                             Err(fb_err) => {
-                                fb_trace.record_llm_call(
+                                fb_trace.record_llm_call_with_aborted(
                                     fallback_model,
                                     turn_index + 1,
                                     fb_started.elapsed().as_millis() as u64,
                                     prompt_chars,
                                     compacted_this_turn,
+                                    fb_aborted,
                                     Err(&fb_err),
                                 );
                                 Err(fb_err)

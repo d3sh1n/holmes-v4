@@ -14,6 +14,29 @@ use crate::provider::{LlmResponse, TokenUsage, ToolCall};
 const MAX_TRACE_JSONL_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_LEDGER_CHAT_BYTES: usize = 60_000;
 
+/// Conservative character-set-aware token estimator (`S3.3`):
+/// `ceil(n_ascii / 4.0 + n_non_ascii * 1.0)` so Chinese / non-ASCII reasoning text is never underestimated.
+pub fn estimate_tokens_conservative(text: &str) -> u64 {
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    ((ascii as f64 / 4.0) + (non_ascii as f64)).ceil() as u64
+}
+
+/// Aborted mid-stream disconnect retry statistics (`S3.3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbortedStreamStats {
+    pub retries: u64,
+    pub est_input_tokens: u64,
+    pub est_output_tokens: u64,
+}
+
 /// Cumulative token consumption snapshot exposed to `holmes-server` and live UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageSnapshot {
@@ -28,6 +51,12 @@ pub struct UsageSnapshot {
     pub system1_calls: u64,
     #[serde(default)]
     pub system1_high_stakes_calls: u64,
+    #[serde(default)]
+    pub aborted_stream_retries: u64,
+    #[serde(default)]
+    pub est_aborted_input_tokens: u64,
+    #[serde(default)]
+    pub est_aborted_output_tokens: u64,
 }
 
 #[derive(Default)]
@@ -39,6 +68,9 @@ pub struct UsageTracker {
     llm_calls: AtomicU64,
     system1_calls: AtomicU64,
     system1_high_stakes_calls: AtomicU64,
+    aborted_stream_retries: AtomicU64,
+    est_aborted_input_tokens: AtomicU64,
+    est_aborted_output_tokens: AtomicU64,
 }
 
 impl UsageTracker {
@@ -68,7 +100,22 @@ impl UsageTracker {
             llm_calls: calls,
             system1_calls: self.system1_calls.load(Ordering::Relaxed),
             system1_high_stakes_calls: self.system1_high_stakes_calls.load(Ordering::Relaxed),
+            aborted_stream_retries: self.aborted_stream_retries.load(Ordering::Relaxed),
+            est_aborted_input_tokens: self.est_aborted_input_tokens.load(Ordering::Relaxed),
+            est_aborted_output_tokens: self.est_aborted_output_tokens.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn record_aborted_stream_stats(&self, stats: &AbortedStreamStats) {
+        if stats.retries == 0 && stats.est_input_tokens == 0 && stats.est_output_tokens == 0 {
+            return;
+        }
+        self.aborted_stream_retries
+            .fetch_add(stats.retries, Ordering::Relaxed);
+        self.est_aborted_input_tokens
+            .fetch_add(stats.est_input_tokens, Ordering::Relaxed);
+        self.est_aborted_output_tokens
+            .fetch_add(stats.est_output_tokens, Ordering::Relaxed);
     }
 
     /// Record an underlying Layer-1 System-1 HTTP call. Increments BOTH total `llm_calls`/tokens
@@ -108,6 +155,9 @@ impl UsageTracker {
             llm_calls: calls,
             system1_calls: s1_calls,
             system1_high_stakes_calls: s1_high,
+            aborted_stream_retries: self.aborted_stream_retries.load(Ordering::Relaxed),
+            est_aborted_input_tokens: self.est_aborted_input_tokens.load(Ordering::Relaxed),
+            est_aborted_output_tokens: self.est_aborted_output_tokens.load(Ordering::Relaxed),
         }
     }
 
@@ -120,6 +170,9 @@ impl UsageTracker {
             llm_calls: self.llm_calls.load(Ordering::Relaxed),
             system1_calls: self.system1_calls.load(Ordering::Relaxed),
             system1_high_stakes_calls: self.system1_high_stakes_calls.load(Ordering::Relaxed),
+            aborted_stream_retries: self.aborted_stream_retries.load(Ordering::Relaxed),
+            est_aborted_input_tokens: self.est_aborted_input_tokens.load(Ordering::Relaxed),
+            est_aborted_output_tokens: self.est_aborted_output_tokens.load(Ordering::Relaxed),
         }
     }
 }
@@ -367,6 +420,28 @@ impl TraceRecorder {
         compacted: bool,
         outcome: std::result::Result<&LlmResponse, &str>,
     ) {
+        self.record_llm_call_with_aborted(
+            model,
+            turn,
+            latency_ms,
+            prompt_chars,
+            compacted,
+            AbortedStreamStats::default(),
+            outcome,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_llm_call_with_aborted(
+        &self,
+        model: &str,
+        turn: usize,
+        latency_ms: u64,
+        prompt_chars: usize,
+        compacted: bool,
+        aborted: AbortedStreamStats,
+        outcome: std::result::Result<&LlmResponse, &str>,
+    ) {
         let mut obj = serde_json::Map::new();
         obj.insert("ts_ms".into(), json!(holmes_kernel::unix_millis()));
         obj.insert("kind".into(), json!("llm_call"));
@@ -384,6 +459,17 @@ impl TraceRecorder {
         obj.insert("model".into(), json!(model));
         obj.insert("turn".into(), json!(turn));
         obj.insert("latency_ms".into(), json!(latency_ms));
+        if aborted.retries > 0 || aborted.est_input_tokens > 0 || aborted.est_output_tokens > 0 {
+            obj.insert("aborted_stream_retries".into(), json!(aborted.retries));
+            obj.insert(
+                "est_aborted_input_tokens".into(),
+                json!(aborted.est_input_tokens),
+            );
+            obj.insert(
+                "est_aborted_output_tokens".into(),
+                json!(aborted.est_output_tokens),
+            );
+        }
         match outcome {
             Ok(resp) => {
                 let tc_names: Vec<&str> = resp.tool_calls.iter().map(|t| t.name.as_str()).collect();

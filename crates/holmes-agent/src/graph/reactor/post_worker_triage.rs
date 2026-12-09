@@ -637,23 +637,64 @@ impl GraphReactor {
                 self.flush_cursors_async();
 
                 // Immediately drain any unconsumed chat/steer queued right as Lead finished!
-                let next_queued = if let Ok(chat) = out.session.chat_rx.try_recv() {
-                    if chat == RESUME_SIGNAL_TOKEN {
-                        self.resume_pending.store(false, Ordering::SeqCst);
+                let cur_op_state = self
+                    .broker
+                    .store()
+                    .read_arc()
+                    .map(|s| s.operational_state)
+                    .unwrap_or(CaseOperationalState::Active);
+                if cur_op_state == CaseOperationalState::Stopped {
+                    while let Ok(chat) = out.session.chat_rx.try_recv() {
+                        if chat == RESUME_SIGNAL_TOKEN {
+                            self.resume_pending.store(false, Ordering::SeqCst);
+                        }
+                        self.dec_lead_inflight();
                     }
-                    Some((chat, false))
-                } else if let Some(overflow) = self.lead_overflow_chats.pop_front() {
-                    Some((overflow, false))
-                } else if let Ok(steer) = out.session.steer_rx.try_recv() {
-                    self.lead_inflight.fetch_add(1, Ordering::SeqCst);
-                    Some((format!("[OPERATOR STEERING] {steer}"), false))
+                    while let Some(overflow) = self.lead_overflow_chats.pop_front() {
+                        if overflow == RESUME_SIGNAL_TOKEN {
+                            self.resume_pending.store(false, Ordering::SeqCst);
+                        }
+                        self.dec_lead_inflight();
+                    }
+                    while out.session.steer_rx.try_recv().is_ok() {}
+                    self.lead_session = Some(out.session);
                 } else {
-                    None
-                };
-                self.lead_session = Some(out.session);
-                if let Some((msg, is_auto)) = next_queued {
-                    let rev = self.broker.store().current_revision();
-                    self.dispatch_lead(msg, is_auto, "cmd:queued", rev);
+                    let mut next_queued: Option<(String, bool)> = None;
+                    while let Ok(chat) = out.session.chat_rx.try_recv() {
+                        if chat == RESUME_SIGNAL_TOKEN {
+                            self.resume_pending.store(false, Ordering::SeqCst);
+                            if cur_op_state == CaseOperationalState::Paused {
+                                self.dec_lead_inflight();
+                                continue;
+                            }
+                        }
+                        next_queued = Some((chat, false));
+                        break;
+                    }
+                    if next_queued.is_none() {
+                        while let Some(overflow) = self.lead_overflow_chats.pop_front() {
+                            if overflow == RESUME_SIGNAL_TOKEN {
+                                self.resume_pending.store(false, Ordering::SeqCst);
+                                if cur_op_state == CaseOperationalState::Paused {
+                                    self.dec_lead_inflight();
+                                    continue;
+                                }
+                            }
+                            next_queued = Some((overflow, false));
+                            break;
+                        }
+                    }
+                    if next_queued.is_none()
+                        && let Ok(steer) = out.session.steer_rx.try_recv()
+                    {
+                        self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                        next_queued = Some((format!("[OPERATOR STEERING] {steer}"), false));
+                    }
+                    self.lead_session = Some(out.session);
+                    if let Some((msg, is_auto)) = next_queued {
+                        let rev = self.broker.store().current_revision();
+                        self.dispatch_lead(msg, is_auto, "cmd:queued", rev);
+                    }
                 }
             }
             GraphTaskOutcome::Worker(out) => {

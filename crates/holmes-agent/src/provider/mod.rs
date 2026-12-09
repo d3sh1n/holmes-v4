@@ -19,7 +19,9 @@ pub use openai_compat::{
 };
 #[cfg(test)]
 pub(crate) use streaming_retry::{
-    format_stream_error_json, parse_tool_args_json_with_reason, should_retry_stream_error,
+    AttemptOutputSnapshot, MAX_MID_STREAM_RETRY_EMITTED_CHARS, format_stream_error_json,
+    parse_tool_args_json_with_reason, should_retry_mid_stream_disconnect,
+    should_retry_stream_error,
 };
 pub use system1::{
     AmbiguousEnvelopeClass, AmbiguousEnvelopeEvaluation, CalibrationTier, ChatHoldEvaluation,
@@ -40,17 +42,51 @@ use self::openai_compat::has_opencode_header;
 use crate::Result;
 
 const DEFAULT_LLM_CONCURRENCY: usize = 4;
+const CODING_PLAN_DEFAULT_LLM_CONCURRENCY: usize = 2;
 
-/// Process-wide per-(endpoint, api_key) concurrency limiter so Lead + Strategist + Swarm Workers
-/// sharing one provider key (e.g. BigModel GLM Coding API) queue smoothly in-memory instead of
-/// stampeding into `HTTP 429` concurrency rejections. Override via `HOLMES_LLM_CONCURRENCY`.
-fn shared_provider_semaphore(base_url: &str, api_key: &str) -> Arc<Semaphore> {
-    static SEMAPHORES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
-    let limit = std::env::var("HOLMES_LLM_CONCURRENCY")
+/// Path-sensitive detector for rate-capped Coding Plan endpoints (`S4.2` / `M7`):
+/// matches `/api/coding/` paths and BigModel / Z.ai `/api/anthropic` Coding Plan endpoints,
+/// while leaving standard pay-per-token paths (e.g. `open.bigmodel.cn/api/paas/v4`) at `4`.
+pub fn is_coding_plan_endpoint(base_url: &str) -> bool {
+    let lc = base_url.trim().to_ascii_lowercase();
+    lc.contains("/api/coding/")
+        || lc.contains("open.bigmodel.cn/api/anthropic")
+        || lc.contains("api.z.ai/api/anthropic")
+}
+
+/// Resolve regular-lane LLM concurrency (`ProviderConfig.max_concurrency` > `HOLMES_LLM_CONCURRENCY`
+/// > Coding Plan path-adaptive default `2` vs standard `4`).
+pub fn resolve_provider_concurrency(base_url: &str, configured_max: Option<usize>) -> usize {
+    if let Some(cfg_n) = configured_max.filter(|&n| n >= 1) {
+        return cfg_n.clamp(1, 64);
+    }
+    if let Some(env_n) = std::env::var("HOLMES_LLM_CONCURRENCY")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, 64))
-        .unwrap_or(DEFAULT_LLM_CONCURRENCY);
+        .filter(|&n| n >= 1)
+    {
+        return env_n.clamp(1, 64);
+    }
+    if is_coding_plan_endpoint(base_url) {
+        CODING_PLAN_DEFAULT_LLM_CONCURRENCY
+    } else {
+        DEFAULT_LLM_CONCURRENCY
+    }
+}
+
+/// Process-wide per-(endpoint, api_key, limit) concurrency limiter so Lead + Strategist + Swarm Workers
+/// sharing one provider key queue smoothly in-memory instead of stampeding into `HTTP 429`.
+fn shared_provider_semaphore(base_url: &str, api_key: &str) -> Arc<Semaphore> {
+    shared_provider_semaphore_with_limit(base_url, api_key, None)
+}
+
+fn shared_provider_semaphore_with_limit(
+    base_url: &str,
+    api_key: &str,
+    configured_max: Option<usize>,
+) -> Arc<Semaphore> {
+    static SEMAPHORES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
+    let limit = resolve_provider_concurrency(base_url, configured_max);
     let key = format!("{}|{}|{limit}", base_url.trim_end_matches('/'), api_key);
     let map = SEMAPHORES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -201,6 +237,10 @@ pub struct ProviderConfig {
     /// Optional per-provider output token budget override (`#91` Item 6).
     #[serde(default, alias = "max_tokens", skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Optional per-provider regular-lane concurrency override (`S4.2`; takes precedence over
+    /// `HOLMES_LLM_CONCURRENCY` and path-adaptive defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
     /// Optional custom HTTP headers (e.g. `x-opencode-session`, `x-opencode-project`,
     /// or custom proxy routing headers, `#96`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -219,6 +259,7 @@ impl Default for ProviderConfig {
             fast_model: None,
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: BTreeMap::new(),
         }
     }
@@ -400,18 +441,21 @@ pub fn build_provider(cfg: &ProviderConfig) -> Result<Arc<dyn LlmProvider>> {
                 cfg.base_url.clone(),
                 cfg.api_key.clone(),
             )?
+            .with_max_concurrency(cfg.max_concurrency)
             .with_max_output_tokens(cfg.max_output_tokens)
             .with_opencode_mode(opencode_auto)
             .with_extra_headers(cfg.headers.clone()),
         )),
         ProviderKind::Anthropic => Ok(Arc::new(
             AnthropicProvider::new(cfg.name.clone(), cfg.base_url.clone(), cfg.api_key.clone())?
+                .with_max_concurrency(cfg.max_concurrency)
                 .with_max_output_tokens(cfg.max_output_tokens)
                 .with_opencode_mode(opencode_auto)
                 .with_extra_headers(cfg.headers.clone()),
         )),
         ProviderKind::Gemini => Ok(Arc::new(
             GeminiProvider::new(cfg.name.clone(), cfg.base_url.clone(), cfg.api_key.clone())?
+                .with_max_concurrency(cfg.max_concurrency)
                 .with_max_output_tokens(cfg.max_output_tokens)
                 .with_extra_headers(cfg.headers.clone()),
         )),

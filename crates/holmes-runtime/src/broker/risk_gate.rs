@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use holmes_kernel::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, CaseOperationalState, CaseState,
-    RiskActionClass, RiskTier, TargetSpec, endpoint_path_template,
+    DenialKind, RiskActionClass, RiskTier, TargetSpec, endpoint_path_template,
 };
 use url::Url;
 use uuid::Uuid;
@@ -25,23 +25,39 @@ impl RuntimeBroker {
     // -----------------------------------------------------------------------
 
     pub(crate) fn ensure_runnable(&self, actor: ActorRole) -> Result<Arc<CaseState>> {
-        let state = self.store.read_arc()?;
+        self.ensure_runnable_typed(actor).map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn ensure_runnable_typed(
+        &self,
+        actor: ActorRole,
+    ) -> std::result::Result<Arc<CaseState>, (RuntimeError, DenialKind)> {
+        let state = self
+            .store
+            .read_arc()
+            .map_err(|e| (RuntimeError::from(e), DenialKind::RiskGateDenied))?;
         let allowed_state = state.operational_state == CaseOperationalState::Active
             || (state.operational_state == CaseOperationalState::Paused
                 && actor == ActorRole::Verifier);
         if !allowed_state {
-            return Err(RuntimeError::Denied(format!(
-                "Case '{}' is {:?}; execution blocked",
-                state.case_id, state.operational_state
-            )));
+            return Err((
+                RuntimeError::Denied(format!(
+                    "Case '{}' is {:?}; execution blocked",
+                    state.case_id, state.operational_state
+                )),
+                DenialKind::CaseNotRunnable,
+            ));
         }
         if actor != ActorRole::Verifier
             && let Some(max) = state.policy.max_executions
             && state.executions.len() as u64 >= max
         {
-            return Err(RuntimeError::Denied(format!(
-                "Case execution budget ({max}) exhausted; ask operator to raise policy limit"
-            )));
+            return Err((
+                RuntimeError::Denied(format!(
+                    "Case execution budget ({max}) exhausted; ask operator to raise policy limit"
+                )),
+                DenialKind::RiskGateDenied,
+            ));
         }
         Ok(state)
     }
@@ -329,15 +345,6 @@ pub(crate) fn pending_chat_hold_error(hold: &holmes_kernel::PendingChatHold) -> 
         "Denied by operator ban hold (TRANSIENT PENDING CONFIRMATION — NOT a permanent ban; pivot to other routes now, intent auto-reopens if released): `{}` ({})",
         hold.label, hold.reason
     ))
-}
-
-pub(crate) fn is_case_not_runnable_error(err: &RuntimeError) -> bool {
-    matches!(
-        err,
-        RuntimeError::Denied(msg)
-            if msg.contains("; execution blocked")
-                && (msg.contains(" is Paused") || msg.contains(" is Stopped"))
-    )
 }
 
 fn is_compound_shell_command(cmd: &str) -> bool {

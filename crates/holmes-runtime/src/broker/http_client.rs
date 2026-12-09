@@ -18,8 +18,8 @@ use super::{
     HttpBatchItemOutcome, HttpBatchResponse, HttpProbeRequest, HttpProbeResponse,
     MAX_HTTP_BATCH_CONCURRENCY, MAX_HTTP_BATCH_ITEMS, MAX_HTTP_CAPTURE_BYTES,
     MAX_JS_BUNDLE_CAPTURE_BYTES, MAX_REDIRECT_HOPS, RuntimeBroker, check_sms_flood_guard,
-    classify_http_action, commit_sms_dispatch, is_case_not_runnable_error, operator_ban_error,
-    pending_chat_hold_error, resolve_and_validate_target_addrs_with_proxy,
+    classify_http_action, commit_sms_dispatch, operator_ban_error, pending_chat_hold_error,
+    resolve_and_validate_target_addrs_with_proxy,
 };
 use crate::sandbox::LocalWorkspaceSandbox;
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
@@ -260,31 +260,21 @@ impl RuntimeBroker {
         }
 
         // Re-read fresh Case state after slot-lock and approval wait (#53.6).
-        let state = match self
-            .ensure_runnable(actor)
-            .map_err(|e| {
-                let kind = if is_case_not_runnable_error(&e) {
-                    DenialKind::CaseNotRunnable
-                } else {
-                    DenialKind::RiskGateDenied
-                };
-                (e, kind)
-            })
-            .and_then(|fresh| {
-                if let Some(rule) = fresh.policy.denied_by(&host, parsed.path()) {
-                    return Err((operator_ban_error(rule), DenialKind::HardDenyRule));
-                }
-                if let Some(hold) = fresh.policy.held_by(&host, parsed.path()) {
-                    return Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold));
-                }
-                if !fresh.is_network_in_scope(&host, port) && !fresh.policy.is_osint_host(&host) {
-                    return Err((
-                        RuntimeError::Denied(format!("target '{host}' is no longer in Case Scope")),
-                        DenialKind::OutOfScope,
-                    ));
-                }
-                Ok(fresh)
-            }) {
+        let state = match self.ensure_runnable_typed(actor).and_then(|fresh| {
+            if let Some(rule) = fresh.policy.denied_by(&host, parsed.path()) {
+                return Err((operator_ban_error(rule), DenialKind::HardDenyRule));
+            }
+            if let Some(hold) = fresh.policy.held_by(&host, parsed.path()) {
+                return Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold));
+            }
+            if !fresh.is_network_in_scope(&host, port) && !fresh.policy.is_osint_host(&host) {
+                return Err((
+                    RuntimeError::Denied(format!("target '{host}' is no longer in Case Scope")),
+                    DenialKind::OutOfScope,
+                ));
+            }
+            Ok(fresh)
+        }) {
             Ok(fresh) => fresh,
             Err((err, denial_kind)) => {
                 let endpoint = denied_observation(

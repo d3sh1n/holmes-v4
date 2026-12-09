@@ -9,19 +9,22 @@ use tokio::sync::Semaphore;
 
 use super::anthropic::{AnthropicProvider, AnthropicStreamAccumulator};
 use super::streaming_retry::{
-    MAX_RETRY_DELAY_SECS, apply_custom_and_opencode_headers, compute_reasoning_exhausted,
-    degenerated_tool_arg_value, effective_max_tokens, fallback_max_tokens_on_400,
+    AttemptOutputSnapshot, MAX_RETRY_DELAY_SECS, apply_custom_and_opencode_headers,
+    compute_reasoning_exhausted, degenerated_tool_arg_value, effective_max_tokens,
+    estimate_chat_request_input_tokens_conservative, fallback_max_tokens_on_400,
     finalize_response_with_request, format_stream_error_json, has_degenerate_tool_arg_tail,
     is_retryable_stream_error_message, join_url_suffix, parse_tool_args_json_with_reason,
-    read_sse_data_stream, send_and_read_text_with_retry, send_with_retry,
-    should_retry_stream_error, split_url_path_and_query, wrap_delta_tracker,
+    read_sse_data_stream, send_and_read_text_with_retry_permitted, send_with_retry_permitted,
+    should_retry_mid_stream_disconnect, should_retry_stream_error, sleep_without_permit,
+    split_url_path_and_query, wrap_delta_tracker,
 };
 use super::{
     ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, LruCallStore,
     System1RawRequest, System1RawResponse, System1TokenLogprob, TokenUsage, ToolCall,
     ToolChoicePolicy, active_llm_session_id, select_provider_semaphore, shared_provider_semaphore,
-    shared_vip_provider_semaphore,
+    shared_provider_semaphore_with_limit, shared_vip_provider_semaphore,
 };
+use crate::trace::estimate_tokens_conservative;
 use crate::{AgentError, Result};
 
 pub fn is_opencode_endpoint(base_url: &str) -> bool {
@@ -250,6 +253,41 @@ impl OpenAiStreamAccumulator {
         !self.degenerated_slots.is_empty()
     }
 
+    pub(crate) fn output_snapshot(&self, emitted_flag: bool) -> AttemptOutputSnapshot {
+        let reasoning_chars = self.reasoning.chars().count();
+        let text_chars = self.text.chars().count();
+        let tool_chars: usize = self
+            .tool_calls
+            .values()
+            .map(|(_, n, a)| n.chars().count() + a.chars().count())
+            .sum();
+        let emitted_chars = reasoning_chars + text_chars + tool_chars;
+        let est_out = estimate_tokens_conservative(&self.reasoning)
+            .saturating_add(estimate_tokens_conservative(&self.text))
+            .saturating_add(
+                self.tool_calls
+                    .values()
+                    .map(|(_, n, a)| {
+                        estimate_tokens_conservative(n)
+                            .saturating_add(estimate_tokens_conservative(a))
+                    })
+                    .sum::<u64>(),
+            )
+            .max(self.usage.output_tokens);
+        let saw_reasoning = self.saw_reasoning_tokens || !self.reasoning.is_empty();
+        let has_tools = self
+            .tool_calls
+            .values()
+            .any(|(_, n, a)| !n.is_empty() || !a.is_empty());
+        AttemptOutputSnapshot {
+            had_any_progress: emitted_flag || emitted_chars > 0 || saw_reasoning || has_tools,
+            reasoning_only: saw_reasoning && self.text.is_empty() && !has_tools,
+            degenerated: self.has_stream_degeneration(),
+            emitted_chars,
+            est_output_tokens: est_out,
+        }
+    }
+
     pub fn push_chunk_checked(
         &mut self,
         provider_name: &str,
@@ -324,6 +362,7 @@ impl OpenAiStreamAccumulator {
 #[derive(Default)]
 pub struct ResponsesStreamAccumulator {
     text: String,
+    reasoning: String,
     saw_reasoning: bool,
     calls: BTreeMap<usize, (String, String, String)>,
     degenerated_slots: BTreeSet<usize>,
@@ -342,6 +381,12 @@ impl ResponsesStreamAccumulator {
         let ev_type = val.get("type").and_then(Value::as_str);
         if ev_type.is_some_and(|t| t.contains("reasoning")) {
             self.saw_reasoning = true;
+            if let Some(piece) = val.get("delta").and_then(Value::as_str)
+                && !piece.is_empty()
+                && self.reasoning.len() < 131_072
+            {
+                self.reasoning.push_str(piece);
+            }
             if let Some(cb) = on_delta {
                 cb("");
             }
@@ -486,6 +531,41 @@ impl ResponsesStreamAccumulator {
         !self.degenerated_slots.is_empty()
     }
 
+    pub(crate) fn output_snapshot(&self, emitted_flag: bool) -> AttemptOutputSnapshot {
+        let reasoning_chars = self.reasoning.chars().count();
+        let text_chars = self.text.chars().count();
+        let tool_chars: usize = self
+            .calls
+            .values()
+            .map(|(_, n, a)| n.chars().count() + a.chars().count())
+            .sum();
+        let emitted_chars = reasoning_chars + text_chars + tool_chars;
+        let est_out = estimate_tokens_conservative(&self.reasoning)
+            .saturating_add(estimate_tokens_conservative(&self.text))
+            .saturating_add(
+                self.calls
+                    .values()
+                    .map(|(_, n, a)| {
+                        estimate_tokens_conservative(n)
+                            .saturating_add(estimate_tokens_conservative(a))
+                    })
+                    .sum::<u64>(),
+            )
+            .max(self.usage.output_tokens);
+        let saw_reasoning = self.saw_reasoning || !self.reasoning.is_empty();
+        let has_tools = self
+            .calls
+            .values()
+            .any(|(_, n, a)| !n.is_empty() || !a.is_empty());
+        AttemptOutputSnapshot {
+            had_any_progress: emitted_flag || emitted_chars > 0 || saw_reasoning || has_tools,
+            reasoning_only: saw_reasoning && self.text.is_empty() && !has_tools,
+            degenerated: self.has_stream_degeneration(),
+            emitted_chars,
+            est_output_tokens: est_out,
+        }
+    }
+
     pub fn push_event_checked(
         &mut self,
         provider_name: &str,
@@ -571,6 +651,12 @@ impl OpenAiCompatibleProvider {
             opencode_mode,
             extra_headers: BTreeMap::new(),
         })
+    }
+
+    pub fn with_max_concurrency(mut self, max_concurrency: Option<usize>) -> Self {
+        self.semaphore =
+            shared_provider_semaphore_with_limit(&self.base_url, &self.api_key, max_concurrency);
+        self
     }
 
     pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
@@ -1244,10 +1330,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
     }
 
     async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {
-        let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
-            .acquire()
-            .await
-            .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
+        let sem = select_provider_semaphore(&self.semaphore, &self.vip_semaphore);
         let (url, proto) =
             resolve_openai_wire_route(&self.base_url, &request.model, self.opencode_mode);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
@@ -1257,7 +1340,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             if strip_cache_key && let Some(m) = payload.as_object_mut() {
                 m.remove("prompt_cache_key");
             }
-            let (status, text) = send_and_read_text_with_retry(&self.name, || {
+            let (status, text) = send_and_read_text_with_retry_permitted(sem, &self.name, || {
                 let r = self.client.post(&url).json(&payload);
                 self.decorate_request(r, proto)
             })
@@ -1313,10 +1396,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         if on_delta.is_none() {
             return self.complete(request).await;
         }
-        let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
-            .acquire()
-            .await
-            .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
+        let sem = select_provider_semaphore(&self.semaphore, &self.vip_semaphore);
         let (url, proto) =
             resolve_openai_wire_route(&self.base_url, &request.model, self.opencode_mode);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
@@ -1331,10 +1411,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let mut strip_cache_key = false;
         let mut max_tok_downgrades = 0u8;
-        let mut stream_attempt = 0usize;
-        while stream_attempt <= 3 {
+        let mut pre_delta_retries = 0usize;
+        let mut mid_stream_retries = 0usize;
+        loop {
             emitted.store(false, Ordering::Relaxed);
-            let resp = send_with_retry(&self.name, || {
+            let (resp, attempt_permit) = send_with_retry_permitted(sem, &self.name, || {
                 let r = self.client.post(&url).json(&payload);
                 self.decorate_request(r, proto)
             })
@@ -1342,6 +1423,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                drop(attempt_permit);
                 if status == reqwest::StatusCode::BAD_REQUEST
                     && !strip_cache_key
                     && payload.get("prompt_cache_key").is_some()
@@ -1392,7 +1474,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if ct.contains("application/json") {
-                let body: Value = resp.json().await?;
+                let body_res = resp.json::<Value>().await;
+                drop(attempt_permit);
+                let body = body_res?;
                 let parsed = Self::parse_body_for_protocol(&body, proto)?;
                 if let Some(cb) = &tracked_cb
                     && !parsed.text.is_empty()
@@ -1402,7 +1486,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 return Ok(finalize_response_with_request(parsed, request.max_tokens));
             }
 
-            let final_res = match proto {
+            let (final_res, snap) = match proto {
                 OpenAiWireProtocol::ChatCompletions => {
                     let mut acc = OpenAiStreamAccumulator::default();
                     let stream_outcome = read_sse_data_stream(resp, |data| {
@@ -1417,13 +1501,15 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         Ok(!acc.has_stream_degeneration())
                     })
                     .await;
-                    match stream_outcome {
+                    let snap = acc.output_snapshot(emitted.load(Ordering::Relaxed));
+                    let res = match stream_outcome {
                         Ok(summary) if !summary.saw_data_frame => {
                             let trimmed = summary.non_sse_preview.trim();
                             if trimmed.starts_with('{')
                                 && let Ok(body) = serde_json::from_str::<Value>(trimmed)
                                 && let Ok(parsed) = Self::parse_response(&body)
                             {
+                                drop(attempt_permit);
                                 if let Some(cb) = &tracked_cb
                                     && !parsed.text.is_empty()
                                 {
@@ -1439,7 +1525,8 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         }
                         Ok(summary) => acc.finish_checked(&self.name, summary.saw_done_marker),
                         Err(err) => Err(err),
-                    }
+                    };
+                    (res, snap)
                 }
                 OpenAiWireProtocol::AnthropicMessages => {
                     let mut acc = AnthropicStreamAccumulator::default();
@@ -1455,13 +1542,15 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         Ok(!acc.has_stream_degeneration())
                     })
                     .await;
-                    match stream_outcome {
+                    let snap = acc.output_snapshot(emitted.load(Ordering::Relaxed));
+                    let res = match stream_outcome {
                         Ok(summary) if !summary.saw_data_frame => {
                             let trimmed = summary.non_sse_preview.trim();
                             if trimmed.starts_with('{')
                                 && let Ok(body) = serde_json::from_str::<Value>(trimmed)
                                 && let Ok(parsed) = AnthropicProvider::parse_response(&body)
                             {
+                                drop(attempt_permit);
                                 if let Some(cb) = &tracked_cb
                                     && !parsed.text.is_empty()
                                 {
@@ -1477,7 +1566,8 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         }
                         Ok(summary) => acc.finish_checked(&self.name, summary.saw_done_marker),
                         Err(err) => Err(err),
-                    }
+                    };
+                    (res, snap)
                 }
                 OpenAiWireProtocol::Responses => {
                     let mut acc = ResponsesStreamAccumulator::default();
@@ -1493,13 +1583,15 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         Ok(!acc.has_stream_degeneration())
                     })
                     .await;
-                    match stream_outcome {
+                    let snap = acc.output_snapshot(emitted.load(Ordering::Relaxed));
+                    let res = match stream_outcome {
                         Ok(summary) if !summary.saw_data_frame => {
                             let trimmed = summary.non_sse_preview.trim();
                             if trimmed.starts_with('{')
                                 && let Ok(body) = serde_json::from_str::<Value>(trimmed)
                                 && let Ok(parsed) = Self::parse_responses_body(&body)
                             {
+                                drop(attempt_permit);
                                 if let Some(cb) = &tracked_cb
                                     && !parsed.text.is_empty()
                                 {
@@ -1515,36 +1607,60 @@ impl LlmProvider for OpenAiCompatibleProvider {
                         }
                         Ok(summary) => acc.finish_checked(&self.name, summary.saw_done_marker),
                         Err(err) => Err(err),
-                    }
+                    };
+                    (res, snap)
                 }
             };
+            drop(attempt_permit);
 
             match final_res {
                 Ok(done) => return Ok(finalize_response_with_request(done, request.max_tokens)),
                 Err(err)
                     if !emitted.load(Ordering::Relaxed)
-                        && should_retry_stream_error(&err.to_string(), stream_attempt) =>
+                        && !snap.had_any_progress
+                        && should_retry_stream_error(&err.to_string(), pre_delta_retries) =>
                 {
                     let msg = err.to_string();
                     let delay_secs = if is_retryable_stream_error_message(&msg) {
-                        (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)
+                        (2u64 << pre_delta_retries).min(MAX_RETRY_DELAY_SECS)
                     } else {
-                        1u64 << stream_attempt
+                        1u64 << pre_delta_retries
                     };
                     tracing::warn!(
                         provider = %self.name,
-                        attempt = stream_attempt + 1,
+                        attempt = pre_delta_retries + 1,
                         delay_secs = delay_secs,
                         error = %err,
-                        "SSE stream failed before any delta; retrying"
+                        "SSE stream failed before any delta; released permit and retrying"
                     );
-                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                    stream_attempt += 1;
+                    sleep_without_permit(Duration::from_secs(delay_secs)).await;
+                    pre_delta_retries += 1;
+                }
+                Err(err)
+                    if crate::loop_engine::is_headless_retryable_stream()
+                        && should_retry_mid_stream_disconnect(&err, &snap, mid_stream_retries) =>
+                {
+                    let est_in = estimate_chat_request_input_tokens_conservative(&request);
+                    crate::loop_engine::notify_aborted_stream_retry(
+                        est_in,
+                        snap.est_output_tokens.max(1),
+                    );
+                    let delay_secs = (1u64 << mid_stream_retries).min(MAX_RETRY_DELAY_SECS);
+                    tracing::warn!(
+                        provider = %self.name,
+                        mid_retry = mid_stream_retries + 1,
+                        reasoning_only = snap.reasoning_only,
+                        emitted_chars = snap.emitted_chars,
+                        delay_secs = delay_secs,
+                        error = %err,
+                        "headless SSE stream disconnected mid-stream; released permit and retrying"
+                    );
+                    sleep_without_permit(Duration::from_secs(delay_secs)).await;
+                    mid_stream_retries += 1;
                 }
                 Err(err) => return Err(err),
             }
         }
-        unreachable!()
     }
 }
 

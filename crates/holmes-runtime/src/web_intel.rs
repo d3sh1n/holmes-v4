@@ -1065,20 +1065,10 @@ impl RuntimeBroker {
         intent_id: Option<String>,
         error: Option<String>,
         usage: Option<WebIntelUsage>,
+        denial_kind: Option<DenialKind>,
     ) {
         let denial_kind = if status == ExecutionStatus::Denied {
-            let msg = error.as_deref().unwrap_or("");
-            Some(if msg.contains("Denied by operator ban hold") {
-                DenialKind::PendingChatHold
-            } else if msg.contains("operator ban") {
-                DenialKind::HardDenyRule
-            } else if msg.contains("; execution blocked")
-                && (msg.contains(" is Paused") || msg.contains(" is Stopped"))
-            {
-                DenialKind::CaseNotRunnable
-            } else {
-                DenialKind::RiskGateDenied
-            })
+            Some(denial_kind.unwrap_or(DenialKind::RiskGateDenied))
         } else {
             None
         };
@@ -1494,6 +1484,7 @@ impl RuntimeBroker {
                     intent_id.map(str::to_string),
                     Some(reason.clone()),
                     None,
+                    Some(DenialKind::RiskGateDenied),
                 );
                 return Err(reason);
             }
@@ -1539,6 +1530,7 @@ impl RuntimeBroker {
             intent_id.map(str::to_string),
             Some(reason.to_string()),
             clean_usage,
+            (status == ExecutionStatus::Denied).then_some(DenialKind::RiskGateDenied),
         );
     }
 
@@ -1589,6 +1581,7 @@ impl RuntimeBroker {
             intent_id.map(str::to_string),
             None,
             Some(sanitized),
+            None,
         );
         Ok(meta)
     }

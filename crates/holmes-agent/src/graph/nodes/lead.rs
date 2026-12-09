@@ -29,9 +29,12 @@ use crate::provider::{
     OperatorChatHoldIntent, ToolCall, ToolChoicePolicy, ToolDefinition,
 };
 use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor};
-use crate::trace::{MAX_LEDGER_CHAT_BYTES, TraceRecorder, UsageTracker, clip_chat_for_ledger};
+use crate::trace::{
+    MAX_LEDGER_CHAT_BYTES, TraceRecorder, UsageTracker, append_case_trace, clip_chat_for_ledger,
+};
 
 pub const RESUME_SIGNAL_TOKEN: &str = "\x00__HOLMES_CASE_RESUMED__";
+pub const PAUSED_GOVERNANCE_BANNER: &str = "[CASE PAUSED — LEDGER & SCOPE GOVERNANCE ONLY: Target traffic, shell/browser execution, and background Swarm/Strategist/Curator/Verifier dispatches are suspended. Answer operator questions, inspect workspace/findings, manage scope bans/holds, or update goals/intents; remind the operator to click Resume to restart active testing.]";
 
 pub fn record_lead_reply_with_sitrep(
     broker: &RuntimeBroker,
@@ -639,6 +642,11 @@ impl TurnHooks for LeadTurnHooks<'_> {
         messages: &mut Vec<LlmMessage>,
     ) -> BeforeTurnFlow {
         if bt.phase == LoopPhase::Active {
+            let is_paused_now = self
+                .broker
+                .store()
+                .read_arc()
+                .is_ok_and(|s| s.operational_state == CaseOperationalState::Paused);
             while let Ok(steer) = self.steer_rx.try_recv() {
                 self.reset_auto_wakeups = true;
                 messages.push(LlmMessage::User {
@@ -657,6 +665,9 @@ impl TurnHooks for LeadTurnHooks<'_> {
                 messages.push(LlmMessage::User {
                     content: format!("[LIVE OPERATOR MESSAGE] {chat_mid}"),
                 });
+            }
+            if is_paused_now {
+                bt.turn_budget = bt.turn_budget.min(4);
             }
         }
         BeforeTurnFlow::Continue
@@ -834,6 +845,32 @@ impl TurnHooks for LeadTurnHooks<'_> {
             };
         }
         if tc.name == "dispatch_curator" {
+            if let Ok(st_now) = self.broker.store().read_arc()
+                && st_now.operational_state != CaseOperationalState::Active
+            {
+                append_case_trace(
+                    self.broker,
+                    &json!({
+                        "ts_ms": now_ms(),
+                        "kind": "graph_dispatch_suppressed",
+                        "command": "lead_tool:dispatch_curator",
+                        "operational_state": st_now.operational_state,
+                        "trigger_rev": st_now.revision,
+                    }),
+                );
+                return ToolExecutionOutput {
+                    content: json!({
+                        "dispatched": false,
+                        "paused": st_now.operational_state == CaseOperationalState::Paused,
+                        "operational_state": st_now.operational_state,
+                        "actor": "curator-1",
+                        "note": "Case is not Active; background Curator/Verifier tasks are suspended until Resume. Use `list_findings_detail` / `curate_findings` directly for ledger edits."
+                    })
+                    .to_string(),
+                    is_error: false,
+                    proposed_finding_id: None,
+                };
+            }
             let focus = tc
                 .arguments
                 .get("focus")
@@ -943,21 +980,16 @@ pub async fn execute_lead_invocation(
     let broker = executor.broker().clone();
     let mut reset_auto_wakeups = !is_auto_checkpoint;
 
-    if let Ok(state) = broker.store().read_arc()
-        && state.operational_state != CaseOperationalState::Active
+    let cur_op_state = broker
+        .store()
+        .read_arc()
+        .map(|s| s.operational_state)
+        .unwrap_or(CaseOperationalState::Active);
+
+    if cur_op_state == CaseOperationalState::Stopped
+        || (cur_op_state == CaseOperationalState::Paused
+            && (is_auto_checkpoint || incoming == RESUME_SIGNAL_TOKEN))
     {
-        if state.operational_state == CaseOperationalState::Paused
-            && incoming != RESUME_SIGNAL_TOKEN
-        {
-            session.paused_inbox.push(incoming);
-            if session.paused_inbox.len() == 1 {
-                record_system_reply(
-                    &broker,
-                    "Case is currently paused — your directive is queued and will execute automatically as soon as you click Resume."
-                        .into(),
-                );
-            }
-        }
         return LeadRunOutcome {
             session,
             reset_auto_wakeups,
@@ -965,22 +997,26 @@ pub async fn execute_lead_invocation(
         };
     }
 
-    let incoming = if incoming == RESUME_SIGNAL_TOKEN {
-        reset_auto_wakeups = true;
-        if session.paused_inbox.is_empty() {
-            "[CASE RESUMED] Case resumed by operator. Inspect `[LIVE ATTACK GRAPH WAR-BOARD]` and `RECON_STATE.md`, summarize live progress (including `### 被搁置方向`) for the operator, register any confirmed defects not yet in `findings`, and continue full-spectrum assessment."
-                .to_string()
+    let incoming = if cur_op_state == CaseOperationalState::Active {
+        if incoming == RESUME_SIGNAL_TOKEN {
+            reset_auto_wakeups = true;
+            if session.paused_inbox.is_empty() {
+                "[CASE RESUMED] Case resumed by operator. Inspect `[LIVE ATTACK GRAPH WAR-BOARD]` and `RECON_STATE.md`, summarize live progress (including `### 被搁置方向`) for the operator, register any confirmed defects not yet in `findings`, and continue full-spectrum assessment."
+                    .to_string()
+            } else {
+                let queued = std::mem::take(&mut session.paused_inbox).join("\n\n");
+                format!("[CASE RESUMED — QUEUED OPERATOR DIRECTIVES]\n{queued}")
+            }
+        } else if !session.paused_inbox.is_empty() {
+            let mut all = std::mem::take(&mut session.paused_inbox);
+            all.push(incoming);
+            format!(
+                "[CASE RESUMED — QUEUED OPERATOR DIRECTIVES]\n{}",
+                all.join("\n\n")
+            )
         } else {
-            let queued = std::mem::take(&mut session.paused_inbox).join("\n\n");
-            format!("[CASE RESUMED — QUEUED OPERATOR DIRECTIVES]\n{queued}")
+            incoming
         }
-    } else if !session.paused_inbox.is_empty() {
-        let mut all = std::mem::take(&mut session.paused_inbox);
-        all.push(incoming);
-        format!(
-            "[CASE RESUMED — QUEUED OPERATOR DIRECTIVES]\n{}",
-            all.join("\n\n")
-        )
     } else {
         incoming
     };
@@ -1030,6 +1066,11 @@ pub async fn execute_lead_invocation(
             incoming
         }
     };
+    let turn_msg = if cur_op_state == CaseOperationalState::Paused {
+        format!("{PAUSED_GOVERNANCE_BANNER}\n\n{turn_msg}")
+    } else {
+        turn_msg
+    };
     session.history.push(LlmMessage::User { content: turn_msg });
 
     let _ = executor.mcp().all_tools().await;
@@ -1047,10 +1088,15 @@ pub async fn execute_lead_invocation(
         );
         session.last_web_intel_channel = cur_web_intel_channel;
     }
-    let initial_turn_budget = if config.enable_swarm && config.max_lead_turns_per_message > 8 {
+    let base_turn_budget = if config.enable_swarm && config.max_lead_turns_per_message > 8 {
         8
     } else {
         config.max_lead_turns_per_message
+    };
+    let initial_turn_budget = if cur_op_state == CaseOperationalState::Paused {
+        base_turn_budget.min(4)
+    } else {
+        base_turn_budget
     };
     let lead_max_out = executor
         .effective_tuning()
@@ -1116,7 +1162,11 @@ pub async fn execute_lead_invocation(
             provider: Arc::clone(&config.models.strong_provider),
             model: config.models.strong_model.clone(),
         },
-        operational_gate: OperationalGate::RequireActive,
+        operational_gate: if is_auto_checkpoint {
+            OperationalGate::RequireActive
+        } else {
+            OperationalGate::ActiveOrPaused
+        },
         trace: lead_trace,
         fallback_trace: None,
         lease_lost: None,
@@ -1148,14 +1198,22 @@ pub async fn execute_lead_invocation(
         hooks.lead_replied_or_aborted = true;
     }
     if !hooks.lead_replied_or_aborted && !hooks.settled_with_summary {
-        record_lead_reply_with_sitrep(
-            &broker,
+        let fallback_reply = if broker
+            .store()
+            .read_arc()
+            .is_ok_and(|s| s.operational_state == CaseOperationalState::Paused)
+        {
+            format!(
+                "已完成暂停态下本轮 {} 步账本与边界治理；后台流量与 Swarm Worker 仍处于挂起状态，准备就绪后请点击 Resume 恢复主动测试。",
+                outcome.final_active_turn_budget
+            )
+        } else {
             format!(
                 "已完成本轮 {} 步主控调度与证据落盘，后台 Swarm Worker 正继续并发推进任务队列（如需补充指令或追问某条链路可随时发送消息）。",
                 outcome.final_active_turn_budget
-            ),
-            true,
-        );
+            )
+        };
+        record_lead_reply_with_sitrep(&broker, fallback_reply, true);
     }
     let final_reset = hooks.reset_auto_wakeups;
     drop(hooks);

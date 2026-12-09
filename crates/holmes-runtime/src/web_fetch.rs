@@ -11,7 +11,7 @@
 use std::time::{Duration, Instant};
 
 use holmes_kernel::{
-    ActorRole, CaseState, ExecutionStatus, WEB_FETCH_TOOL, WEB_INTEL_FETCH_MEDIA_TYPE,
+    ActorRole, CaseState, DenialKind, ExecutionStatus, WEB_FETCH_TOOL, WEB_INTEL_FETCH_MEDIA_TYPE,
     WebIntelUsage,
 };
 use serde::{Deserialize, Serialize};
@@ -237,7 +237,7 @@ impl RuntimeBroker {
 
         let (url, _lease) = match self.web_fetch_admission(&state, &req) {
             Ok(admitted) => admitted,
-            Err((target, reason)) => {
+            Err((target, denial_kind, reason)) => {
                 self.record_intel_execution(
                     actor,
                     actor_id,
@@ -252,6 +252,7 @@ impl RuntimeBroker {
                     req.intent_id.clone(),
                     Some(reason.clone()),
                     None,
+                    Some(denial_kind),
                 );
                 return Err(RuntimeError::Denied(reason));
             }
@@ -281,6 +282,7 @@ impl RuntimeBroker {
                 req.intent_id.clone(),
                 None,
                 Some(WebIntelUsage::default()),
+                None,
             );
             return Ok(WebFetchResponse {
                 url: url.to_string(),
@@ -345,6 +347,7 @@ impl RuntimeBroker {
                     req.intent_id.clone(),
                     None,
                     Some(usage),
+                    None,
                 );
                 Ok(WebFetchResponse {
                     url: req.url.trim().to_string(),
@@ -386,6 +389,7 @@ impl RuntimeBroker {
                         &[],
                         req.intent_id.clone(),
                         Some(reason.clone()),
+                        None,
                         None,
                     );
                     RuntimeError::Denied(reason)
@@ -435,6 +439,7 @@ impl RuntimeBroker {
                     req.intent_id.clone(),
                     None,
                     Some(WebIntelUsage::default()),
+                    None,
                 );
                 Ok(WebFetchResponse {
                     url: url.to_string(),
@@ -450,7 +455,7 @@ impl RuntimeBroker {
                     cross_host_redirect: None,
                 })
             }
-            Err(error) => {
+            Err((denial_kind, error)) => {
                 let status = if matches!(error, RuntimeError::Denied(_)) {
                     ExecutionStatus::Denied
                 } else {
@@ -470,6 +475,7 @@ impl RuntimeBroker {
                     req.intent_id.clone(),
                     Some(error.to_string()),
                     None,
+                    denial_kind,
                 );
                 Err(error)
             }
@@ -484,16 +490,18 @@ impl RuntimeBroker {
         &self,
         state: &CaseState,
         req: &WebFetchRequest,
-    ) -> std::result::Result<(Url, IntelBudgetLease), (Option<String>, String)> {
+    ) -> std::result::Result<(Url, IntelBudgetLease), (Option<String>, DenialKind, String)> {
         if !state.policy.web_intel.enabled {
             return Err((
                 None,
+                DenialKind::RiskGateDenied,
                 "web_intel is disabled by Case policy; the Operator must enable BoundaryPolicy.web_intel first".into(),
             ));
         }
         let parsed = Url::parse(req.url.trim()).map_err(|_| {
             (
                 None,
+                DenialKind::RiskGateDenied,
                 format!(
                     "invalid web_fetch URL '{}'",
                     clip_bytes(req.url.trim(), 200)
@@ -503,13 +511,19 @@ impl RuntimeBroker {
         let host = host_of(&parsed);
         let test_routed = self.web_intel_test_endpoint_for(&host).is_some()
             || self.web_intel_test_lookup(&host).is_some();
-        let url = normalize_intel_url(req.url.as_str(), test_routed)
-            .map_err(|e| (Some(host.clone()), e.to_string()))?;
+        let url = normalize_intel_url(req.url.as_str(), test_routed).map_err(|e| {
+            (
+                Some(host.clone()),
+                DenialKind::RiskGateDenied,
+                e.to_string(),
+            )
+        })?;
         if state.is_network_in_scope(&host, url.port_or_known_default())
             || state.is_network_in_scope(&host, None)
         {
             return Err((
                 Some(host),
+                DenialKind::RiskGateDenied,
                 "that URL is an in-scope target; use http_request so the exchange lands on the endpoint ledger".into(),
             ));
         }
@@ -520,17 +534,19 @@ impl RuntimeBroker {
                 ("focus_topic", req.focus_topic.as_deref().unwrap_or("")),
             ],
         ) {
-            return Err((Some(host), reason));
+            return Err((Some(host), DenialKind::RiskGateDenied, reason));
         }
         if let Some(rule) = state.policy.denied_by(&host, url.path()) {
             return Err((
                 Some(host),
+                DenialKind::HardDenyRule,
                 crate::broker::operator_ban_error(rule).to_string(),
             ));
         }
         if let Some(hold) = state.policy.held_by(&host, url.path()) {
             return Err((
                 Some(host),
+                DenialKind::PendingChatHold,
                 crate::broker::pending_chat_hold_error(hold).to_string(),
             ));
         }
@@ -544,6 +560,7 @@ impl RuntimeBroker {
         if !allowlisted {
             return Err((
                 Some(host.clone()),
+                DenialKind::RiskGateDenied,
                 format!(
                     "host '{host}' is neither a citation of an earlier web_search nor on web_intel.fetch_allowed_hosts"
                 ),
@@ -551,12 +568,20 @@ impl RuntimeBroker {
         }
         let (_fresh, lease) = self
             .try_reserve_intel_budget(IntelBudgetKind::Fetch)
-            .map_err(|reason| (Some(host), reason))?;
+            .map_err(|reason| (Some(host), DenialKind::RiskGateDenied, reason))?;
         Ok((url, lease))
     }
 
     /// Perform the request, following same-host redirects only.
-    async fn web_fetch_once(&self, state: &CaseState, url: &Url) -> Result<FetchOutcome> {
+    async fn web_fetch_once(
+        &self,
+        state: &CaseState,
+        url: &Url,
+    ) -> std::result::Result<FetchOutcome, (Option<DenialKind>, RuntimeError)> {
+        let map_rt = |err: RuntimeError| -> (Option<DenialKind>, RuntimeError) {
+            let kind = matches!(err, RuntimeError::Denied(_)).then_some(DenialKind::RiskGateDenied);
+            (kind, err)
+        };
         // A URL that was itself granted by a redirect never grants another hop, whatever
         // same-host redirects happen in between.
         let grants_hop = !state.is_derived_intel_url(url.as_str());
@@ -565,15 +590,20 @@ impl RuntimeBroker {
         loop {
             let host = host_of(&current);
             let port = current.port_or_known_default().unwrap_or(443);
-            let (request_url, addrs) = self.strict_target(&current, &host, port).await?;
-            let client =
-                self.pinned_client(request_url.host_str().unwrap_or(&host), addrs.as_deref())?;
+            let (request_url, addrs) = self
+                .strict_target(&current, &host, port)
+                .await
+                .map_err(map_rt)?;
+            let client = self
+                .pinned_client(request_url.host_str().unwrap_or(&host), addrs.as_deref())
+                .map_err(map_rt)?;
             let response = client
                 .get(request_url)
                 .header(reqwest::header::ACCEPT, INTEL_ACCEPT)
                 .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
                 .send()
-                .await?;
+                .await
+                .map_err(|e| (None, RuntimeError::from(e)))?;
             let status = response.status().as_u16();
             if !(300..=399).contains(&status) {
                 let content_type = response
@@ -582,8 +612,9 @@ impl RuntimeBroker {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("text/html")
                     .to_string();
-                let (bytes, on_wire_truncated) =
-                    read_capped(response, MAX_INTEL_FETCH_BYTES).await?;
+                let (bytes, on_wire_truncated) = read_capped(response, MAX_INTEL_FETCH_BYTES)
+                    .await
+                    .map_err(map_rt)?;
                 return Ok(FetchOutcome::Page {
                     final_url: current,
                     status,
@@ -594,9 +625,12 @@ impl RuntimeBroker {
             }
             hops += 1;
             if hops > MAX_INTEL_REDIRECT_HOPS {
-                return Err(RuntimeError::Denied(format!(
-                    "web_fetch gave up after {MAX_INTEL_REDIRECT_HOPS} redirect hops"
-                )));
+                return Err((
+                    Some(DenialKind::RiskGateDenied),
+                    RuntimeError::Denied(format!(
+                        "web_fetch gave up after {MAX_INTEL_REDIRECT_HOPS} redirect hops"
+                    )),
+                ));
             }
             let Some(location) = response
                 .headers()
@@ -604,29 +638,41 @@ impl RuntimeBroker {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
             else {
-                return Err(RuntimeError::Denied(format!(
-                    "HTTP {status} without a Location header from {current}"
-                )));
+                return Err((
+                    Some(DenialKind::RiskGateDenied),
+                    RuntimeError::Denied(format!(
+                        "HTTP {status} without a Location header from {current}"
+                    )),
+                ));
             };
-            let next = current
-                .join(&location)
-                .map_err(|_| RuntimeError::Denied("invalid redirect location".into()))?;
+            let next = current.join(&location).map_err(|_| {
+                (
+                    Some(DenialKind::RiskGateDenied),
+                    RuntimeError::Denied("invalid redirect location".into()),
+                )
+            })?;
             let next_host = host_of(&next);
             let test_routed = self.web_intel_test_endpoint_for(&next_host).is_some()
                 || self.web_intel_test_lookup(&next_host).is_some();
-            let next = normalize_intel_url(next.as_str(), test_routed)?;
+            let next = normalize_intel_url(next.as_str(), test_routed).map_err(map_rt)?;
             let same_host = next_host.eq_ignore_ascii_case(&host)
                 && next.scheme() == current.scheme()
                 && next.port_or_known_default() == current.port_or_known_default();
             if same_host {
                 if let Some(rule) = state.policy.denied_by(&host, next.path()) {
-                    return Err(RuntimeError::Denied(format!(
-                        "redirect target is blocked by operator ban '{}'",
-                        rule.label
-                    )));
+                    return Err((
+                        Some(DenialKind::HardDenyRule),
+                        RuntimeError::Denied(format!(
+                            "redirect target is blocked by operator ban '{}'",
+                            rule.label
+                        )),
+                    ));
                 }
                 if let Some(hold) = state.policy.held_by(&host, next.path()) {
-                    return Err(crate::broker::pending_chat_hold_error(hold));
+                    return Err((
+                        Some(DenialKind::PendingChatHold),
+                        crate::broker::pending_chat_hold_error(hold),
+                    ));
                 }
                 current = next;
                 continue;

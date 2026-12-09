@@ -526,6 +526,7 @@ async fn issue_90_search_provider_appends_at_end_and_web_intel_policy_round_trip
         fast_model: None,
         web_intel: None,
         max_output_tokens: None,
+        max_concurrency: None,
         headers: Default::default(),
     };
     let ids = |providers: &[ProviderConfig]| -> Vec<String> {

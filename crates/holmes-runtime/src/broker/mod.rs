@@ -40,9 +40,8 @@ pub(crate) use http_client::{detect_binary_response, read_bounded_response_body}
 #[cfg(test)]
 pub(crate) use risk_gate::verifier_command_action_class;
 pub(crate) use risk_gate::{
-    check_sms_flood_guard, commit_sms_dispatch, is_case_not_runnable_error,
-    load_persisted_sms_dispatches, operator_ban_error, pending_chat_hold_error,
-    resolve_and_validate_target_addrs_with_proxy,
+    check_sms_flood_guard, commit_sms_dispatch, load_persisted_sms_dispatches, operator_ban_error,
+    pending_chat_hold_error, resolve_and_validate_target_addrs_with_proxy,
 };
 pub use risk_gate::{
     classify_http_action, classify_non_operator_command, is_account_destruction_endpoint,

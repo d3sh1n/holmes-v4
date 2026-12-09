@@ -8,4 +8,5 @@ mod policy_intel_bench;
 mod provider_streaming;
 mod provider_system1;
 mod swarm_lead_e2e;
+mod v4_2_1_kv_cache_and_governance;
 mod web_surface_browser;

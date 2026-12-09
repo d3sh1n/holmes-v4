@@ -48,10 +48,16 @@ struct PersistedTraceStats {
     #[serde(default)]
     total_cached_input_tokens: u64,
     #[serde(default)]
+    aborted_stream_retries: u64,
+    #[serde(default)]
+    est_aborted_input_tokens: u64,
+    #[serde(default)]
+    est_aborted_output_tokens: u64,
+    #[serde(default)]
     by_actor: BTreeMap<String, [u64; 5]>,
 }
 
-const TRACE_STATS_SCHEMA_VERSION: u32 = 4;
+const TRACE_STATS_SCHEMA_VERSION: u32 = 5;
 
 const V41_BUDGET_TARGET_TOKENS: u64 = 3_700_000;
 
@@ -132,6 +138,11 @@ impl PersistedTraceStats {
                 self.total_input_tokens += inp;
                 self.total_output_tokens += out;
                 self.total_cached_input_tokens += cached_inp;
+                self.aborted_stream_retries += v["aborted_stream_retries"].as_u64().unwrap_or(0);
+                self.est_aborted_input_tokens +=
+                    v["est_aborted_input_tokens"].as_u64().unwrap_or(0);
+                self.est_aborted_output_tokens +=
+                    v["est_aborted_output_tokens"].as_u64().unwrap_or(0);
                 if v["compacted"].as_bool().unwrap_or(false) {
                     self.compactions += 1;
                 }

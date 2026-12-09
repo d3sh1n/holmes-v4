@@ -794,6 +794,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             ),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -811,6 +812,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             fast_model: Some("gpt-4.1-mini".into()),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -832,6 +834,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             ),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -848,6 +851,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             fast_model: Some("claude-3-5-haiku-latest".into()),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -867,6 +871,7 @@ fn load_or_seed_providers(root_dir: &Path) -> Vec<ProviderConfig> {
             fast_model: Some("gemini-2.5-flash".into()),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -899,6 +904,7 @@ pub(crate) fn xai_search_provider(
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
         max_output_tokens: None,
+        max_concurrency: None,
         headers: Default::default(),
     }
 }

@@ -225,12 +225,14 @@ impl GraphReactor {
                 .and_then(|es| es.load_snapshot().ok())
                 .unwrap_or_else(holmes_kernel::EvolutionSnapshot::default_seeded),
         );
+        let _ = mcp.all_tools().await;
         let executor = ToolExecutor::new(broker.clone(), mcp)
             .with_extra_tools(config.extra_tools.clone())
             .with_ablation(config.ablation)
             .with_web_intel(config.web_intel.clone())
             .with_reactor_managed_verifiers(true)
-            .with_evolution_snapshot(Some(Arc::clone(&frozen_evolution)));
+            .with_evolution_snapshot(Some(Arc::clone(&frozen_evolution)))
+            .with_per_mission_mcp_freeze();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let usage = Arc::new(UsageTracker::default());
@@ -534,6 +536,32 @@ impl GraphReactor {
         );
     }
 
+    pub(super) fn dec_lead_inflight(&self) {
+        let _ = self
+            .lead_inflight
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+
+    pub(super) fn emit_suppressed_command_trace(
+        &self,
+        command: &str,
+        op_state: CaseOperationalState,
+        trigger_rev: u64,
+    ) {
+        append_case_trace(
+            &self.broker,
+            &json!({
+                "ts_ms": now_ms(),
+                "kind": "graph_dispatch_suppressed",
+                "command": command,
+                "operational_state": op_state,
+                "trigger_rev": trigger_rev,
+            }),
+        );
+    }
+
     pub async fn run(mut self) {
         self.evaluate_and_dispatch();
         loop {
@@ -690,8 +718,31 @@ impl GraphReactor {
 
     async fn handle_command(&mut self, cmd: GraphCommand) {
         let mut cur_rev = self.broker.store().current_revision();
+        let cur_op_state = self
+            .broker
+            .store()
+            .read_arc()
+            .map(|s| s.operational_state)
+            .unwrap_or(CaseOperationalState::Active);
         match cmd {
             GraphCommand::SendChat(content) => {
+                if content == RESUME_SIGNAL_TOKEN {
+                    self.resume_pending.store(false, Ordering::SeqCst);
+                }
+                if cur_op_state == CaseOperationalState::Stopped {
+                    self.dec_lead_inflight();
+                    self.emit_suppressed_command_trace("SendChat", cur_op_state, cur_rev);
+                    return;
+                }
+                if cur_op_state == CaseOperationalState::Paused && content == RESUME_SIGNAL_TOKEN {
+                    self.dec_lead_inflight();
+                    self.emit_suppressed_command_trace(
+                        "SendChat:resume_while_paused",
+                        cur_op_state,
+                        cur_rev,
+                    );
+                    return;
+                }
                 if content != RESUME_SIGNAL_TOKEN {
                     let _ = maybe_auto_release_single_path_chat_holds(
                         &self.broker,
@@ -710,9 +761,6 @@ impl GraphReactor {
                         .max(st.last_operator_action_revision);
                 }
                 self.reset_completion_gate_cycle();
-                if content == RESUME_SIGNAL_TOKEN {
-                    self.resume_pending.store(false, Ordering::SeqCst);
-                }
                 if self.lead_session.is_some() {
                     self.dispatch_lead(content, false, "cmd:chat", cur_rev);
                 } else if let Err(mpsc::error::TrySendError::Full(c)) =
@@ -722,6 +770,23 @@ impl GraphReactor {
                 }
             }
             GraphCommand::DispatchUnrecorded(content) => {
+                if content == RESUME_SIGNAL_TOKEN {
+                    self.resume_pending.store(false, Ordering::SeqCst);
+                }
+                if cur_op_state == CaseOperationalState::Stopped {
+                    self.dec_lead_inflight();
+                    self.emit_suppressed_command_trace("DispatchUnrecorded", cur_op_state, cur_rev);
+                    return;
+                }
+                if cur_op_state == CaseOperationalState::Paused && content == RESUME_SIGNAL_TOKEN {
+                    self.dec_lead_inflight();
+                    self.emit_suppressed_command_trace(
+                        "DispatchUnrecorded:resume_while_paused",
+                        cur_op_state,
+                        cur_rev,
+                    );
+                    return;
+                }
                 if let Ok(st) = self.broker.store().read_arc() {
                     self.last_completion_gate_op_cursor = self
                         .last_completion_gate_op_cursor
@@ -731,9 +796,6 @@ impl GraphReactor {
                         .max(st.last_operator_action_revision);
                 }
                 self.reset_completion_gate_cycle();
-                if content == RESUME_SIGNAL_TOKEN {
-                    self.resume_pending.store(false, Ordering::SeqCst);
-                }
                 if self.lead_session.is_some() {
                     self.dispatch_lead(content, false, "cmd:chat", cur_rev);
                 } else if let Err(mpsc::error::TrySendError::Full(c)) =
@@ -743,6 +805,12 @@ impl GraphReactor {
                 }
             }
             GraphCommand::NotifyResumed => {
+                self.resume_pending.store(false, Ordering::SeqCst);
+                if cur_op_state != CaseOperationalState::Active {
+                    self.dec_lead_inflight();
+                    self.emit_suppressed_command_trace("NotifyResumed", cur_op_state, cur_rev);
+                    return;
+                }
                 if let Ok(st) = self.broker.store().read_arc() {
                     self.last_completion_gate_op_cursor = self
                         .last_completion_gate_op_cursor
@@ -752,7 +820,6 @@ impl GraphReactor {
                         .max(st.last_operator_action_revision);
                 }
                 self.reset_completion_gate_cycle();
-                self.resume_pending.store(false, Ordering::SeqCst);
                 if self.lead_session.is_some() {
                     self.dispatch_lead(
                         RESUME_SIGNAL_TOKEN.to_string(),
@@ -765,6 +832,10 @@ impl GraphReactor {
                 }
             }
             GraphCommand::Steer(steer) => {
+                if cur_op_state == CaseOperationalState::Stopped {
+                    self.emit_suppressed_command_trace("Steer", cur_op_state, cur_rev);
+                    return;
+                }
                 let _ =
                     maybe_auto_release_single_path_chat_holds(&self.broker, &self.system1, &steer)
                         .await;
@@ -791,6 +862,10 @@ impl GraphReactor {
                 }
             }
             GraphCommand::VerifyFinding(key) => {
+                if cur_op_state != CaseOperationalState::Active {
+                    self.emit_suppressed_command_trace("VerifyFinding", cur_op_state, cur_rev);
+                    return;
+                }
                 if !self.inflight.active_verifiers.contains(&key) {
                     self.spawn_verifier_for_key(key, None, "cmd:verify_finding", cur_rev);
                 }
@@ -799,6 +874,16 @@ impl GraphReactor {
                 focus,
                 already_claimed,
             } => {
+                if cur_op_state != CaseOperationalState::Active {
+                    if already_claimed {
+                        abort_claimed_curator_job(
+                            &self.mission_case_id,
+                            "案件处于暂停或停止态，已跳过后台 Curator 派发",
+                        );
+                    }
+                    self.emit_suppressed_command_trace("DispatchCurator", cur_op_state, cur_rev);
+                    return;
+                }
                 if !self.inflight.curator_busy {
                     let cid = self
                         .broker

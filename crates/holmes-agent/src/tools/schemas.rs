@@ -1,7 +1,10 @@
 //! Tool ABI contracts and JSON Schema definitions per actor role and mission context.
 
 use super::browser_auth::is_native_browser_tool;
-use super::{CANONICAL_RISK_AREAS, CURATED_CHROME_HOOK_TOOLS, ToolContext, ToolExecutor};
+use super::{
+    CANONICAL_RISK_AREAS, CURATED_CHROME_HOOK_TOOLS, ToolContext, ToolExecutor,
+    is_exec_gated_tool_name,
+};
 use crate::provider::ToolDefinition;
 use crate::web_intel::{web_fetch_definition, web_search_definition};
 use holmes_kernel::{ActorRole, CaseState, SurfaceProfile};
@@ -1059,7 +1062,7 @@ impl ToolExecutor {
             ]);
         }
 
-        let mcp_tools = self.mcp.all_tools_sync();
+        let mcp_tools = self.effective_mcp_tools();
         let has_mcp_chrome_hook = mcp_tools.iter().any(|info| info.server == "chrome-hook");
 
         // Expose the 13 first-class native Rust CDP `browser_*` tools to `Lead` and `Worker` (`#93`)
@@ -1068,7 +1071,7 @@ impl ToolExecutor {
             defs.extend(native_browser_tool_definitions());
         }
 
-        // Attach dynamically discovered external MCP tools and optional mission-scoped
+        // Attach deterministically sorted/frozen external MCP tools and optional mission-scoped
         // extension tools for execution-capable actors.
         if allow_exec {
             for info in mcp_tools {
@@ -1088,72 +1091,34 @@ impl ToolExecutor {
             }
         }
 
+        // `#94` Item 1 + `S2.1`: In tainted contexts, truncate ONLY `Zone C` exec-gated tools at the
+        // tail without mutating `fs_write`'s schema in `Zone A` (execution-layer `ToolExecutor::execute`
+        // hard-blocks `fs_write(run_now_args)` before writing to disk), keeping `Zone A + Zone B`
+        // 100% byte-identical across tainted and untainted Intents!
         if state.web_intel_exec_gate_active_for(
             ctx.actor,
             &ctx.actor_id,
             ctx.active_intent_id.as_deref(),
         ) {
-            defs.retain(|d| {
-                if matches!(
-                    d.name.as_str(),
-                    "shell_exec"
-                        | "crystallize_tool"
-                        | "run_crystallized_tool"
-                        | "run_global_operator"
-                        | "nominate_global_operator"
-                        | "browser_open_real"
-                        | "browser_attach"
-                ) {
-                    return false;
-                }
-                if d.name.starts_with("mcp__") {
-                    return d.name == "mcp__chrome-hook__browser_close"
-                        || d.name.ends_with("__browser_close");
-                }
-                true
-            });
-            for d in &mut defs {
-                if d.name == "fs_write"
-                    && let Some(props) = d
-                        .parameters
-                        .get_mut("properties")
-                        .and_then(Value::as_object_mut)
-                {
-                    props.remove("run_now_args");
-                }
-            }
+            defs.retain(|d| !is_exec_gated_tool_name(d.name.as_str()));
         }
+
+        let extra_order: std::collections::HashMap<String, usize> = self
+            .extra_tools
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.definition().name, idx))
+            .collect();
 
         if role == ActorRole::Worker
             && let Some(profile) = ctx.surface_profile
         {
-            let extra_names: std::collections::BTreeSet<String> = self
-                .extra_tools
-                .iter()
-                .map(|e| e.definition().name)
-                .collect();
             defs.retain(|d| {
                 let n = d.name.as_str();
-                if extra_names.contains(n) {
+                if extra_order.contains_key(n) {
                     return true;
                 }
-                let is_http_core = matches!(
-                    n,
-                    "web_surface_probe"
-                        | "http_request"
-                        | "http_batch"
-                        | "auth_diff_probe"
-                        | "search_traffic"
-                        | "read_endpoint_coverage"
-                        | "calibrate_origin_baseline"
-                        | "fs_read"
-                        | "fs_write"
-                        | "propose_finding"
-                        | "record_primitive"
-                        | "save_auth_profile"
-                        | "record_anomaly_lead"
-                        | "complete_intent"
-                ) || (web_intel_on && matches!(n, "web_search" | "web_fetch"));
+                let is_http_core = is_zone_a_http_core_tool(n, web_intel_on);
                 match profile {
                     SurfaceProfile::HttpCore => is_http_core,
                     SurfaceProfile::BrowserDom => {
@@ -1176,12 +1141,130 @@ impl ToolExecutor {
                     }
                 }
             });
-            defs.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+
+        // `S2.1`: Deterministically order tools into `Zone A (HttpCore) -> Zone B (Non-Gated) ->
+        // Zone C (ExecGatedSuffix + sorted MCP) -> extra_tools`, guaranteeing `[System + Zone A]`
+        // and `[System + Zone A + Zone B]` exact KV Cache prefix sharing across all Worker & Lead runs!
+        if matches!(
+            role,
+            ActorRole::Worker | ActorRole::Lead | ActorRole::Verifier
+        ) {
+            defs.sort_by(|a, b| {
+                let ka = tool_three_zone_sort_key(
+                    a.name.as_str(),
+                    web_intel_on,
+                    extra_order.get(a.name.as_str()).copied(),
+                );
+                let kb = tool_three_zone_sort_key(
+                    b.name.as_str(),
+                    web_intel_on,
+                    extra_order.get(b.name.as_str()).copied(),
+                );
+                ka.cmp(&kb)
+            });
             defs.dedup_by(|a, b| a.name == b.name);
         }
 
         defs
     }
+}
+
+fn is_zone_a_http_core_tool(name: &str, web_intel_on: bool) -> bool {
+    zone_a_tool_slot(name, web_intel_on).is_some()
+}
+
+fn zone_a_tool_slot(name: &str, web_intel_on: bool) -> Option<usize> {
+    match name {
+        "web_surface_probe" => Some(0),
+        "http_request" => Some(1),
+        "http_batch" => Some(2),
+        "auth_diff_probe" => Some(3),
+        "search_traffic" => Some(4),
+        "read_endpoint_coverage" => Some(5),
+        "calibrate_origin_baseline" => Some(6),
+        "fs_read" => Some(7),
+        "fs_write" => Some(8),
+        "propose_finding" => Some(9),
+        "record_primitive" => Some(10),
+        "save_auth_profile" => Some(11),
+        "record_anomaly_lead" => Some(12),
+        "complete_intent" => Some(13),
+        "web_search" if web_intel_on => Some(14),
+        "web_fetch" if web_intel_on => Some(15),
+        _ => None,
+    }
+}
+
+fn tool_three_zone_sort_key(
+    name: &str,
+    web_intel_on: bool,
+    extra_idx: Option<usize>,
+) -> (u8, usize, &str) {
+    // Mission-scoped `extra_tools` always stay pinned strictly after `Zone C`.
+    if let Some(idx) = extra_idx {
+        return (3, idx, name);
+    }
+    // `Zone A`: Fixed 14 `HttpCore` tools (+ `web_search` / `web_fetch` when `web_intel_on`).
+    if let Some(slot) = zone_a_tool_slot(name, web_intel_on) {
+        return (0, slot, name);
+    }
+    // `Zone C`: `ExecGatedSuffix` (7 exec-gated built-ins in fixed order + sorted external `mcp__*`).
+    if is_exec_gated_tool_name(name) {
+        let slot = match name {
+            "shell_exec" => 0,
+            "crystallize_tool" => 1,
+            "run_crystallized_tool" => 2,
+            "run_global_operator" => 3,
+            "nominate_global_operator" => 4,
+            "browser_open_real" => 5,
+            "browser_attach" => 6,
+            _ => 100, // External non-`browser_close` `mcp__*` sorted deterministically by `name`
+        };
+        return (2, slot, name);
+    }
+    // `Zone B`: Non-gated extended tools in deterministic fixed order (`browser_close` MCP at end of Zone B).
+    let zone_b_slot = match name {
+        "fs_list" => 0,
+        "fs_search" => 1,
+        "browser_render" => 2,
+        "browser_launch" => 3,
+        "browser_navigate" => 4,
+        "browser_snapshot_actions" => 5,
+        "browser_action" => 6,
+        "browser_eval" => 7,
+        "browser_cookies_set" => 8,
+        "browser_network_dump" => 9,
+        "browser_replay" => 10,
+        "browser_screenshot" => 11,
+        "browser_sessions" => 12,
+        "browser_close" => 13,
+        "oob_probe" => 14,
+        "dns_lookup" => 15,
+        "discover_asset" => 16,
+        "invalidate_primitive" => 17,
+        "record_dead_end" => 18,
+        "record_cognition_note" => 19,
+        "upsert_hypothesis" => 20,
+        "search_mind_palace" => 21,
+        "query_estate_graph" => 22,
+        "record_risk_coverage" => 23,
+        "read_blackboard" => 24,
+        "manage_scope_ban" => 25,
+        "upsert_intent" => 26,
+        "upsert_goal" => 27,
+        "upsert_gap" => 28,
+        "upsert_product_model" => 29,
+        "upsert_invariant" => 30,
+        "defer_direction" => 31,
+        "set_focus_targets" => 32,
+        "list_findings_detail" => 33,
+        "curate_findings" => 34,
+        "dispatch_curator" => 35,
+        _ if name.starts_with("mcp__") => 90,
+        _ => 80,
+    };
+    (1, zone_b_slot, name)
 }
 
 pub(super) fn http_batch_tool_def() -> ToolDefinition {

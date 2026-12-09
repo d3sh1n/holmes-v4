@@ -955,6 +955,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             fast_model,
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -976,6 +977,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -995,6 +997,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
                 .filter(|s| !s.trim().is_empty()),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -1016,6 +1019,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -1035,6 +1039,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -1056,6 +1061,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }
@@ -1078,6 +1084,7 @@ fn resolve_bench_provider_from_env() -> Result<ProviderConfig, Box<dyn std::erro
             ),
             web_intel: None,
             max_output_tokens: None,
+            max_concurrency: None,
             headers: Default::default(),
         });
     }

@@ -6,11 +6,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
-use super::{DeltaCallback, LlmResponse, ToolCall, current_llm_project_id, current_llm_session_id};
+use super::{
+    ChatRequest, DeltaCallback, LlmMessage, LlmResponse, ToolCall, current_llm_project_id,
+    current_llm_session_id,
+};
+use crate::trace::estimate_tokens_conservative;
 use crate::{AgentError, Result};
 
 const MAX_TRANSIENT_RETRIES: usize = 5;
 pub(super) const MAX_RETRY_DELAY_SECS: u64 = 25;
+/// Hard ceiling on emitted characters beyond which a mid-stream disconnect will NOT retry (`S3.2`).
+pub(crate) const MAX_MID_STREAM_RETRY_EMITTED_CHARS: usize = 16_000;
 /// Maximum consecutive whitespace characters allowed inside a single streaming tool-call
 /// argument before aborting runaway repetition degeneration (`#94` Item 7).
 const MAX_CONSECUTIVE_TOOL_ARG_WHITESPACE: usize = 1024;
@@ -177,20 +183,48 @@ fn is_transient_status(code: u16) -> bool {
     matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
-pub(super) async fn send_with_retry<F>(
+/// Single-HTTP-attempt RAII permit guard (`S4.1`): notifies the active four-budget watchdog on
+/// queue entry and permit acquisition, and must be dropped explicitly BEFORE any backoff sleep.
+pub(super) struct TrackedProviderPermit<'a> {
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+pub(super) async fn acquire_tracked_provider_permit<'a>(
+    sem: &'a tokio::sync::Semaphore,
+) -> Result<TrackedProviderPermit<'a>> {
+    crate::loop_engine::notify_llm_queue_wait_entered();
+    let permit = sem
+        .acquire()
+        .await
+        .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
+    crate::loop_engine::notify_llm_permit_acquired();
+    Ok(TrackedProviderPermit { _permit: permit })
+}
+
+pub(super) async fn sleep_without_permit(delay: Duration) {
+    crate::loop_engine::notify_llm_backoff_entered();
+    tokio::time::sleep(delay).await;
+}
+
+/// Acquire a single-attempt semaphore permit per HTTP request, immediately dropping the permit
+/// before any `429 / 5xx` or network-error backoff sleep (`S4.1`). Returns both the response and
+/// the held permit so callers can finish reading the body/stream before releasing it.
+pub(super) async fn send_with_retry_permitted<'a, F>(
+    sem: &'a tokio::sync::Semaphore,
     provider_name: &str,
     mut make_req: F,
-) -> Result<reqwest::Response>
+) -> Result<(reqwest::Response, TrackedProviderPermit<'a>)>
 where
     F: FnMut() -> reqwest::RequestBuilder,
 {
     let mut attempt = 0usize;
     loop {
+        let permit = acquire_tracked_provider_permit(sem).await?;
         match make_req().send().await {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if !is_transient_status(code) || attempt >= MAX_TRANSIENT_RETRIES {
-                    return Ok(resp);
+                    return Ok((resp, permit));
                 }
                 let retry_after_ms = resp
                     .headers()
@@ -198,6 +232,8 @@ where
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok())
                     .map(|s| s.clamp(1, MAX_RETRY_DELAY_SECS) * 1000);
+                drop(resp);
+                drop(permit);
                 let jitter_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| u64::from(d.subsec_nanos() % 750))
@@ -214,12 +250,13 @@ where
                     status = code,
                     attempt = attempt + 1,
                     delay_ms = delay_ms,
-                    "transient LLM HTTP status; retrying with backoff"
+                    "transient LLM HTTP status; released permit and retrying with backoff"
                 );
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                sleep_without_permit(Duration::from_millis(delay_ms)).await;
                 attempt += 1;
             }
             Err(err) => {
+                drop(permit);
                 let max_retries = if err.is_timeout() {
                     1
                 } else {
@@ -235,18 +272,19 @@ where
                     provider = provider_name,
                     attempt = attempt + 1,
                     delay_secs = delay,
-                    "transient LLM network error ({err}); retrying"
+                    "transient LLM network error ({err}); released permit and retrying"
                 );
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                sleep_without_permit(Duration::from_secs(delay)).await;
                 attempt += 1;
             }
         }
     }
 }
 
-/// Send a non-streaming LLM request and read its full response body with retries
-/// across both transient HTTP statuses and mid-body TCP resets / timeouts.
-pub(super) async fn send_and_read_text_with_retry<F>(
+/// Non-streaming single-attempt permitted variant (`S4.1`): acquires a permit per HTTP attempt
+/// and releases it before any backoff sleep across both HTTP status retries and body read blips.
+pub(super) async fn send_and_read_text_with_retry_permitted<F>(
+    sem: &tokio::sync::Semaphore,
     provider_name: &str,
     mut make_req: F,
 ) -> Result<(reqwest::StatusCode, String)>
@@ -255,9 +293,11 @@ where
 {
     let mut attempt = 0usize;
     loop {
-        let resp = send_with_retry(provider_name, &mut make_req).await?;
+        let (resp, permit) = send_with_retry_permitted(sem, provider_name, &mut make_req).await?;
         let status = resp.status();
-        match resp.text().await {
+        let body_res = resp.text().await;
+        drop(permit);
+        match body_res {
             Ok(text) => return Ok((status, text)),
             Err(err) => {
                 let max_retries = if err.is_timeout() {
@@ -273,9 +313,9 @@ where
                     provider = provider_name,
                     attempt = attempt + 1,
                     delay_secs = delay,
-                    "transient LLM body read error ({err}); retrying"
+                    "transient LLM body read error ({err}); released permit and retrying"
                 );
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                sleep_without_permit(Duration::from_secs(delay)).await;
                 attempt += 1;
             }
         }
@@ -535,4 +575,103 @@ pub(crate) fn should_retry_stream_error(msg: &str, stream_attempt: usize) -> boo
         || lc.contains("500")
         || lc.contains("504");
     is_transient && stream_attempt < 3
+}
+
+/// Snapshot of accumulated partial output at the end of a streaming attempt (`S3.2` / `S3.3`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AttemptOutputSnapshot {
+    pub(crate) had_any_progress: bool,
+    pub(crate) reasoning_only: bool,
+    pub(crate) degenerated: bool,
+    pub(crate) emitted_chars: usize,
+    pub(crate) est_output_tokens: u64,
+}
+
+/// Narrow 3-category transport disconnect whitelist with `16,000`-char cost fuse and tiered retry
+/// limit (`<= 2` when reasoning-only, `<= 1` once text or tool arguments started) for headless
+/// background streams (`S3.2`).
+pub(crate) fn should_retry_mid_stream_disconnect(
+    err: &AgentError,
+    snap: &AttemptOutputSnapshot,
+    mid_stream_retries: usize,
+) -> bool {
+    if snap.degenerated || snap.emitted_chars > MAX_MID_STREAM_RETRY_EMITTED_CHARS {
+        return false;
+    }
+    let max_retries = if snap.reasoning_only { 2 } else { 1 };
+    if mid_stream_retries >= max_retries {
+        return false;
+    }
+
+    let msg = err.to_string();
+    let lc = msg.to_ascii_lowercase();
+
+    // Explicit blacklist: in-stream protocol/policy/length errors and 4xx business refusals never retry.
+    if [
+        "context_length_exceeded",
+        "max_output_tokens",
+        "model_context_window_exceeded",
+        "content_filter",
+        "invalid_request",
+        "promptfeedback.blockreason",
+        "sse error event",
+        "http 400",
+        "http 401",
+        "http 403",
+        "http 404",
+        "http 413",
+        "http 422",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+    {
+        return false;
+    }
+
+    // Category 1: reqwest body / connect transport drop
+    let cat1_transport = matches!(err, AgentError::Http(e) if e.is_body() || e.is_connect())
+        || lc.contains("error decoding response body")
+        || lc.contains("connection reset")
+        || lc.contains("broken pipe")
+        || lc.contains("connection closed before message completed")
+        || lc.contains("sse stream connect error");
+
+    // Category 2: underlying TCP/TLS unexpected EOF
+    let cat2_eof = lc.contains("unexpected eof") || lc.contains("early eof");
+
+    // Category 3: premature stream termination before protocol completion frame
+    let cat3_premature = lc.contains("ended prematurely before");
+
+    cat1_transport || cat2_eof || cat3_premature
+}
+
+pub(crate) fn estimate_chat_request_input_tokens_conservative(req: &ChatRequest) -> u64 {
+    let mut total = estimate_tokens_conservative(&req.system);
+    for m in &req.messages {
+        match m {
+            LlmMessage::User { content } => {
+                total = total.saturating_add(estimate_tokens_conservative(content));
+            }
+            LlmMessage::Assistant { text, tool_calls } => {
+                total = total.saturating_add(estimate_tokens_conservative(text));
+                for tc in tool_calls {
+                    total = total
+                        .saturating_add(estimate_tokens_conservative(&tc.name))
+                        .saturating_add(estimate_tokens_conservative(&tc.arguments.to_string()));
+                }
+            }
+            LlmMessage::ToolResult { name, content, .. } => {
+                total = total
+                    .saturating_add(estimate_tokens_conservative(name))
+                    .saturating_add(estimate_tokens_conservative(content));
+            }
+        }
+    }
+    for t in &req.tools {
+        total = total
+            .saturating_add(estimate_tokens_conservative(&t.name))
+            .saturating_add(estimate_tokens_conservative(&t.description))
+            .saturating_add(estimate_tokens_conservative(&t.parameters.to_string()));
+    }
+    total
 }

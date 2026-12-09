@@ -24,16 +24,21 @@ pub use runner::{
     spotlight_untrusted_tool_output,
 };
 pub use watchdog::{
-    BLIND_JUDGE_MAX_WALL_SECS, CURATOR_FAST_FALLBACK_MAX_WALL_SECS, CURATOR_MAX_WALL_SECS,
-    GLOBAL_VIP_INFLIGHT, IDLE_CHUNK_TIMEOUT_SECS, InFlightGuard, LEAD_MAX_WALL_SECS,
-    LEAD_SETTLEMENT_MAX_WALL_SECS, STRATEGIST_MAX_WALL_SECS, VipInflightGuard,
-    WORKER_MAX_WALL_SECS, complete_streaming_with_idle_watchdog, effective_curator_max_wall,
-    effective_lead_max_wall, effective_max_wall, effective_strategist_max_wall,
-    effective_stream_idle_timeout, effective_worker_max_wall, yield_to_active_lead,
+    BACKOFF_SLEEP_TOTAL_CAP_SECS, BLIND_JUDGE_MAX_WALL_SECS, CURATOR_FAST_FALLBACK_MAX_WALL_SECS,
+    CURATOR_MAX_WALL_SECS, DEFAULT_PRE_FIRST_DELTA_TTFT_SECS, GLOBAL_VIP_INFLIGHT,
+    IDLE_CHUNK_TIMEOUT_SECS, InFlightGuard, LEAD_MAX_WALL_SECS, LEAD_SETTLEMENT_MAX_WALL_SECS,
+    LLM_QUEUE_WAIT_TIMEOUT_MARKER, QUEUE_WAIT_TOTAL_CAP_SECS, STRATEGIST_MAX_WALL_SECS,
+    VipInflightGuard, WORKER_MAX_WALL_SECS, complete_streaming_with_idle_watchdog,
+    complete_streaming_with_idle_watchdog_tracked, configured_ttft_timeout_secs,
+    effective_curator_max_wall, effective_lead_max_wall, effective_max_wall,
+    effective_strategist_max_wall, effective_stream_idle_timeout, effective_worker_max_wall,
+    is_headless_retryable_stream, is_llm_queue_wait_timeout_error, notify_aborted_stream_retry,
+    notify_llm_backoff_entered, notify_llm_permit_acquired, notify_llm_queue_wait_entered,
+    yield_to_active_lead,
 };
 
 #[cfg(test)]
 pub(crate) use watchdog::{
     current_test_stream_watchdog_overrides_ms, set_test_stream_watchdog_overrides_ms,
-    with_test_stream_watchdog_overrides_ms,
+    with_test_stream_watchdog_overrides_ms, with_test_watchdog_queue_and_backoff_caps_ms,
 };

@@ -819,6 +819,7 @@ async fn sse_error_truncation_utf8_mask_capsule_budget_and_eval_flags_regression
         fast_model: None,
         web_intel: None,
         max_output_tokens: None,
+        max_concurrency: None,
         headers: Default::default(),
     };
     assert_eq!(cfg.masked().api_key, "密钥前缀...后缀测试");
@@ -1172,6 +1173,7 @@ async fn opencode_protocol_and_stream_degeneration_guards_work() {
         fast_model: Some("glm-4.7-flash".into()),
         web_intel: None,
         max_output_tokens: None,
+        max_concurrency: None,
         headers: hdrs,
     };
     let prov = build_provider(&cfg).unwrap();

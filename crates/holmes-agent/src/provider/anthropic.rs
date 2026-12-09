@@ -9,17 +9,21 @@ use tokio::sync::Semaphore;
 
 use super::openai_compat::{has_opencode_header, is_opencode_endpoint};
 use super::streaming_retry::{
-    MAX_RETRY_DELAY_SECS, apply_custom_and_opencode_headers, compute_reasoning_exhausted,
-    degenerated_tool_arg_value, effective_max_tokens, finalize_response_with_request,
+    AttemptOutputSnapshot, MAX_RETRY_DELAY_SECS, apply_custom_and_opencode_headers,
+    compute_reasoning_exhausted, degenerated_tool_arg_value, effective_max_tokens,
+    estimate_chat_request_input_tokens_conservative, finalize_response_with_request,
     has_degenerate_tool_arg_tail, is_retryable_stream_error_message, join_url_suffix,
-    parse_tool_args_json_with_reason, read_sse_data_stream, send_and_read_text_with_retry,
-    send_with_retry, should_retry_stream_error, split_url_path_and_query, wrap_delta_tracker,
+    parse_tool_args_json_with_reason, read_sse_data_stream,
+    send_and_read_text_with_retry_permitted, send_with_retry_permitted,
+    should_retry_mid_stream_disconnect, should_retry_stream_error, sleep_without_permit,
+    split_url_path_and_query, wrap_delta_tracker,
 };
 use super::{
     ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, System1RawRequest,
     System1RawResponse, TokenUsage, ToolCall, ToolChoicePolicy, select_provider_semaphore,
-    shared_provider_semaphore, shared_vip_provider_semaphore,
+    shared_provider_semaphore, shared_provider_semaphore_with_limit, shared_vip_provider_semaphore,
 };
+use crate::trace::estimate_tokens_conservative;
 use crate::{AgentError, Result};
 
 pub(crate) fn resolve_anthropic_messages_url(base_url: &str) -> String {
@@ -54,6 +58,7 @@ pub struct AnthropicProvider {
 #[derive(Default)]
 pub struct AnthropicStreamAccumulator {
     text: String,
+    thinking_text: String,
     saw_thinking: bool,
     blocks: BTreeMap<usize, (String, String, String)>,
     degenerated_slots: BTreeSet<usize>,
@@ -145,6 +150,12 @@ impl AnthropicStreamAccumulator {
                     }
                     Some("thinking_delta" | "signature_delta") => {
                         self.saw_thinking = true;
+                        if let Some(th) = val.pointer("/delta/thinking").and_then(Value::as_str)
+                            && !th.is_empty()
+                            && self.thinking_text.len() < 131_072
+                        {
+                            self.thinking_text.push_str(th);
+                        }
                         if let Some(cb) = on_delta {
                             cb("");
                         }
@@ -204,6 +215,41 @@ impl AnthropicStreamAccumulator {
 
     pub fn has_stream_degeneration(&self) -> bool {
         !self.degenerated_slots.is_empty()
+    }
+
+    pub(crate) fn output_snapshot(&self, emitted_flag: bool) -> AttemptOutputSnapshot {
+        let reasoning_chars = self.thinking_text.chars().count();
+        let text_chars = self.text.chars().count();
+        let tool_chars: usize = self
+            .blocks
+            .values()
+            .map(|(_, n, a)| n.chars().count() + a.chars().count())
+            .sum();
+        let emitted_chars = reasoning_chars + text_chars + tool_chars;
+        let est_out = estimate_tokens_conservative(&self.thinking_text)
+            .saturating_add(estimate_tokens_conservative(&self.text))
+            .saturating_add(
+                self.blocks
+                    .values()
+                    .map(|(_, n, a)| {
+                        estimate_tokens_conservative(n)
+                            .saturating_add(estimate_tokens_conservative(a))
+                    })
+                    .sum::<u64>(),
+            )
+            .max(self.usage.output_tokens);
+        let saw_reasoning = self.saw_thinking || !self.thinking_text.is_empty();
+        let has_tools = self
+            .blocks
+            .values()
+            .any(|(_, n, a)| !n.is_empty() || !a.is_empty());
+        AttemptOutputSnapshot {
+            had_any_progress: emitted_flag || emitted_chars > 0 || saw_reasoning || has_tools,
+            reasoning_only: saw_reasoning && self.text.is_empty() && !has_tools,
+            degenerated: self.has_stream_degeneration(),
+            emitted_chars,
+            est_output_tokens: est_out,
+        }
     }
 
     pub fn push_event_checked(
@@ -295,6 +341,12 @@ impl AnthropicProvider {
 
     pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
         self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    pub fn with_max_concurrency(mut self, max_concurrency: Option<usize>) -> Self {
+        self.semaphore =
+            shared_provider_semaphore_with_limit(&self.base_url, &self.api_key, max_concurrency);
         self
     }
 
@@ -588,14 +640,11 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn complete(&self, mut request: ChatRequest) -> Result<LlmResponse> {
-        let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
-            .acquire()
-            .await
-            .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
+        let sem = select_provider_semaphore(&self.semaphore, &self.vip_semaphore);
         let url = resolve_anthropic_messages_url(&self.base_url);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
-        let (status, text) = send_and_read_text_with_retry(&self.name, || {
+        let (status, text) = send_and_read_text_with_retry_permitted(sem, &self.name, || {
             self.decorate_request(self.client.post(&url).json(&payload))
         })
         .await?;
@@ -624,10 +673,7 @@ impl LlmProvider for AnthropicProvider {
         if on_delta.is_none() {
             return self.complete(request).await;
         }
-        let _permit = select_provider_semaphore(&self.semaphore, &self.vip_semaphore)
-            .acquire()
-            .await
-            .map_err(|_| AgentError::Provider("provider concurrency semaphore closed".into()))?;
+        let sem = select_provider_semaphore(&self.semaphore, &self.vip_semaphore);
         let url = resolve_anthropic_messages_url(&self.base_url);
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let mut payload = Self::build_payload(&request);
@@ -636,15 +682,18 @@ impl LlmProvider for AnthropicProvider {
         let emitted = Arc::new(AtomicBool::new(false));
         let tracked_cb = wrap_delta_tracker(on_delta.as_ref(), &emitted);
 
-        for stream_attempt in 0..=3usize {
+        let mut pre_delta_retries = 0usize;
+        let mut mid_stream_retries = 0usize;
+        loop {
             emitted.store(false, Ordering::Relaxed);
-            let resp = send_with_retry(&self.name, || {
+            let (resp, attempt_permit) = send_with_retry_permitted(sem, &self.name, || {
                 self.decorate_request(self.client.post(&url).json(&payload))
             })
             .await?;
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                drop(attempt_permit);
                 let preview: String = text.chars().take(600).collect();
                 return Err(AgentError::Provider(format!(
                     "{} returned HTTP {status}: {preview}",
@@ -664,6 +713,7 @@ impl LlmProvider for AnthropicProvider {
                 Ok(!acc.has_stream_degeneration())
             })
             .await;
+            let snap = acc.output_snapshot(emitted.load(Ordering::Relaxed));
 
             let final_res = match stream_outcome {
                 Ok(summary) => {
@@ -673,6 +723,7 @@ impl LlmProvider for AnthropicProvider {
                             && let Ok(body) = serde_json::from_str::<Value>(trimmed)
                             && let Ok(parsed) = Self::parse_response(&body)
                         {
+                            drop(attempt_permit);
                             if let Some(cb) = &tracked_cb
                                 && !parsed.text.is_empty()
                             {
@@ -691,31 +742,55 @@ impl LlmProvider for AnthropicProvider {
                 }
                 Err(err) => Err(err),
             };
+            drop(attempt_permit);
 
             match final_res {
                 Ok(done) => return Ok(finalize_response_with_request(done, request.max_tokens)),
                 Err(err)
                     if !emitted.load(Ordering::Relaxed)
-                        && should_retry_stream_error(&err.to_string(), stream_attempt) =>
+                        && !snap.had_any_progress
+                        && should_retry_stream_error(&err.to_string(), pre_delta_retries) =>
                 {
                     let msg = err.to_string();
                     let delay_secs = if is_retryable_stream_error_message(&msg) {
-                        (2u64 << stream_attempt).min(MAX_RETRY_DELAY_SECS)
+                        (2u64 << pre_delta_retries).min(MAX_RETRY_DELAY_SECS)
                     } else {
-                        1u64 << stream_attempt
+                        1u64 << pre_delta_retries
                     };
                     tracing::warn!(
                         provider = %self.name,
-                        attempt = stream_attempt + 1,
+                        attempt = pre_delta_retries + 1,
                         delay_secs = delay_secs,
                         error = %err,
-                        "Anthropic SSE stream failed before any delta; retrying"
+                        "Anthropic SSE stream failed before any delta; released permit and retrying"
                     );
-                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    sleep_without_permit(Duration::from_secs(delay_secs)).await;
+                    pre_delta_retries += 1;
+                }
+                Err(err)
+                    if crate::loop_engine::is_headless_retryable_stream()
+                        && should_retry_mid_stream_disconnect(&err, &snap, mid_stream_retries) =>
+                {
+                    let est_in = estimate_chat_request_input_tokens_conservative(&request);
+                    crate::loop_engine::notify_aborted_stream_retry(
+                        est_in,
+                        snap.est_output_tokens.max(1),
+                    );
+                    let delay_secs = (1u64 << mid_stream_retries).min(MAX_RETRY_DELAY_SECS);
+                    tracing::warn!(
+                        provider = %self.name,
+                        mid_retry = mid_stream_retries + 1,
+                        reasoning_only = snap.reasoning_only,
+                        emitted_chars = snap.emitted_chars,
+                        delay_secs = delay_secs,
+                        error = %err,
+                        "headless Anthropic SSE stream disconnected mid-stream; released permit and retrying"
+                    );
+                    sleep_without_permit(Duration::from_secs(delay_secs)).await;
+                    mid_stream_retries += 1;
                 }
                 Err(err) => return Err(err),
             }
         }
-        unreachable!()
     }
 }

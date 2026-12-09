@@ -3054,6 +3054,7 @@ async fn issue_90_web_intel_tools_follow_policy_switch_guard_and_wrap_results() 
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
         max_output_tokens: None,
+        max_concurrency: None,
         headers: Default::default(),
     };
     let executor = executor.with_web_intel(backend_from_providers(std::slice::from_ref(&provider)));
@@ -3494,6 +3495,7 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
         fast_model: None,
         web_intel: Some(WebIntelBackendKind::XaiResponses),
         max_output_tokens: None,
+        max_concurrency: None,
         headers: Default::default(),
     };
     let executor = ToolExecutor::new(broker.clone(), McpRegistry::new())

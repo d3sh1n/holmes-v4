@@ -38,12 +38,14 @@ use crate::mcp::McpRegistry;
 use crate::provider::ToolDefinition;
 use crate::web_intel::WebIntelBackend;
 use async_trait::async_trait;
-use holmes_kernel::{ActorRole, SurfaceProfile, VersionedObjectRef};
+use holmes_kernel::{
+    ActorRole, DenialKind, ExecutionRecord, ExecutionStatus, SurfaceProfile, VersionedObjectRef,
+};
 use holmes_runtime::RuntimeBroker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
 /// Curated 13-tool offensive SPA + JS hook + HuntProxy subset exposed from embedded `chrome-hook`
@@ -140,6 +142,11 @@ pub struct ToolExecutor {
     pub(super) reactor_managed_verifiers: bool,
     /// Frozen per-mission `EvolutionSnapshot` (`#83`: tuning, playbooks, and global operators).
     pub(super) evolution_snapshot: Option<Arc<holmes_kernel::EvolutionSnapshot>>,
+    /// Per-mission frozen & deterministically sorted `McpToolInfo` snapshot (`S2.2`): enabled only
+    /// on mission-scoped `ToolExecutor` instances constructed in `GraphReactor::launch` so async MCP
+    /// arrivals never mutate `[System + Tools]` KV Cache prefixes mid-mission, while reloading MCP
+    /// takes effect on the next `MissionEngine::start`.
+    pub(super) frozen_mcp_tools: Option<Arc<OnceLock<Vec<crate::mcp::McpToolInfo>>>>,
     /// Tracks intents that already received the 1-shot active-turn symmetric anti-masking nudge.
     pub(super) anti_masking_nudged_intents: Arc<Mutex<BTreeSet<String>>>,
     /// Tracks intents that already received the 1-shot mandatory physical axis reminder on `complete_intent`.
@@ -177,6 +184,7 @@ impl ToolExecutor {
             defer_curator_reverify: false,
             reactor_managed_verifiers: false,
             evolution_snapshot: None,
+            frozen_mcp_tools: None,
             anti_masking_nudged_intents: Arc::new(Mutex::new(BTreeSet::new())),
             mandatory_axis_nudged_intents: Arc::new(Mutex::new(BTreeSet::new())),
             dry_run_nudged_findings: Arc::new(Mutex::new(BTreeSet::new())),
@@ -218,6 +226,41 @@ impl ToolExecutor {
     pub fn with_reactor_managed_verifiers(mut self, managed: bool) -> Self {
         self.reactor_managed_verifiers = managed;
         self
+    }
+
+    /// Enable per-mission deterministic MCP tool-list freezing on this local `ToolExecutor`
+    /// instance (pre-populating immediately if `self.mcp.all_tools_sync()` is already non-empty).
+    pub fn with_per_mission_mcp_freeze(mut self) -> Self {
+        let cell = OnceLock::new();
+        let mut cur = self.mcp.all_tools_sync();
+        if !cur.is_empty() {
+            cur.sort_by(|a, b| (&a.server, &a.name).cmp(&(&b.server, &b.name)));
+            let _ = cell.set(cur);
+        }
+        self.frozen_mcp_tools = Some(Arc::new(cell));
+        self
+    }
+
+    /// Return deterministically sorted `(server, name)` MCP tools, freezing the first non-empty
+    /// snapshot for the lifetime of a mission when `with_per_mission_mcp_freeze` is active.
+    pub(super) fn effective_mcp_tools(&self) -> Vec<crate::mcp::McpToolInfo> {
+        if let Some(ref cell) = self.frozen_mcp_tools {
+            if let Some(frozen) = cell.get() {
+                return frozen.clone();
+            }
+            let mut cur = self.mcp.all_tools_sync();
+            if !cur.is_empty() {
+                cur.sort_by(|a, b| (&a.server, &a.name).cmp(&(&b.server, &b.name)));
+                let _ = cell.set(cur);
+                if let Some(frozen) = cell.get() {
+                    return frozen.clone();
+                }
+            }
+            return Vec::new();
+        }
+        let mut cur = self.mcp.all_tools_sync();
+        cur.sort_by(|a, b| (&a.server, &a.name).cmp(&(&b.server, &b.name)));
+        cur
     }
 
     pub fn with_extra_tools(mut self, extra_tools: Vec<Arc<dyn ExtraToolHandler>>) -> Self {
@@ -409,6 +452,44 @@ impl ToolExecutor {
             };
         }
 
+        // Unified top-level fail-closed `web_intel_exec_gate` check BEFORE MCP, extra_tools, or
+        // native dispatch (`S2.1` / `N4`): blocks all `Zone C` exec-gated tools, all non-`browser_close`
+        // `mcp__*` tools, AND `fs_write` with `run_now_args` (before writing any script to disk!).
+        if is_exec_gated_invocation(tool_name, &args)
+            && let Ok(state) = self.broker.store().read_arc()
+            && let Some(reason) = self.broker.web_intel_exec_gate_reason_for(
+                &state,
+                ctx.actor,
+                &ctx.actor_id,
+                ctx.active_intent_id.as_deref(),
+            )
+        {
+            let started = now_ms();
+            let _ = self.broker.store().record_execution(ExecutionRecord {
+                id: format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                actor: ctx.actor,
+                actor_id: ctx.actor_id.clone(),
+                tool: tool_name.to_string(),
+                target: None,
+                args_preview: args.to_string().chars().take(400).collect(),
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms: started,
+                finished_at_ms: Some(started),
+                intent_id: ctx.active_intent_id.clone(),
+                error: Some(reason.clone()),
+                endpoint: None,
+                intel_usage: None,
+                denial_kind: Some(DenialKind::RiskGateDenied),
+            });
+            return ToolExecutionOutput {
+                content: json!({ "error": reason }).to_string(),
+                is_error: true,
+                proposed_finding_id: None,
+            };
+        }
+
         // External MCP bridge (`mcp__<server>__<tool>`).
         if let Some(rest) = tool_name.strip_prefix("mcp__")
             && let Some((server, remote_tool)) = rest.split_once("__")
@@ -544,6 +625,36 @@ impl ToolExecutor {
             other => Err(format!("unknown tool '{other}'")),
         }
     }
+}
+
+pub(crate) fn is_exec_gated_tool_name(tool_name: &str) -> bool {
+    if matches!(
+        tool_name,
+        "shell_exec"
+            | "crystallize_tool"
+            | "run_crystallized_tool"
+            | "run_global_operator"
+            | "nominate_global_operator"
+            | "browser_open_real"
+            | "browser_attach"
+    ) {
+        return true;
+    }
+    if tool_name.starts_with("mcp__") {
+        return tool_name != "mcp__chrome-hook__browser_close"
+            && !tool_name.ends_with("__browser_close");
+    }
+    false
+}
+
+fn is_exec_gated_invocation(tool_name: &str, args: &Value) -> bool {
+    if is_exec_gated_tool_name(tool_name) {
+        return true;
+    }
+    if tool_name == "fs_write" {
+        return args.get("run_now_args").is_some_and(|v| !v.is_null());
+    }
+    false
 }
 
 pub(super) fn req_str(args: &Value, key: &str) -> std::result::Result<String, String> {

@@ -544,24 +544,52 @@ async fn pause_queues_steering_and_resume_wakes_lead_immediately() {
         )
         .unwrap();
 
-    let saw_queued_directive = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let saw_clone = Arc::clone(&saw_queued_directive);
+    let saw_paused_governance = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_paused_clone = Arc::clone(&saw_paused_governance);
+    let saw_resume_wakeup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_resume_clone = Arc::clone(&saw_resume_wakeup);
     let lead_prov = ScriptedProvider::new(
         "lead-pause-resume",
-        vec![Box::new(move |req| {
-            let matched = req.messages.iter().any(|m| {
-                matches!(m, LlmMessage::User { content } if content.contains("QUEUED OPERATOR DIRECTIVES") && content.contains("Check /k/mobile3/free"))
-            });
-            if matched {
-                saw_clone.store(true, Ordering::SeqCst);
-            }
-            LlmResponse {
-                text: "Resumed and executed queued operator directive.".into(),
-                tool_calls: Vec::new(),
-                usage: TokenUsage::default(),
-                reasoning_exhausted: false,
-            }
-        })],
+        vec![
+            Box::new(move |req| {
+                let has_paused_banner = req.messages.iter().any(|m| {
+                    matches!(
+                        m,
+                        LlmMessage::User { content }
+                            if content.contains("[CASE PAUSED — LEDGER & SCOPE GOVERNANCE ONLY")
+                                && content.contains("Check /k/mobile3/free")
+                                && !content.contains("QUEUED OPERATOR DIRECTIVES")
+                    )
+                });
+                if has_paused_banner {
+                    saw_paused_clone.store(true, Ordering::SeqCst);
+                }
+                LlmResponse {
+                    text: "Noted while paused — please click Resume to begin active testing on /k/mobile3/free."
+                        .into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                }
+            }),
+            Box::new(move |req| {
+                let matched_resume = req.messages.iter().any(|m| {
+                    matches!(m, LlmMessage::User { content } if content.contains("[CASE RESUMED]"))
+                });
+                let retained_history = req.messages.iter().any(|m| {
+                    matches!(m, LlmMessage::User { content } if content.contains("Check /k/mobile3/free"))
+                });
+                if matched_resume && retained_history {
+                    saw_resume_clone.store(true, Ordering::SeqCst);
+                }
+                LlmResponse {
+                    text: "Resumed and executed queued operator directive.".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                }
+            }),
+        ],
     );
     let fast_noop = ScriptedProvider::new("fast-noop", Vec::new());
 
@@ -598,18 +626,24 @@ async fn pause_queues_steering_and_resume_wakes_lead_immediately() {
     .await
     .unwrap();
 
-    // Send steering while Paused -> queued in `paused_inbox` rather than discarded!
+    // Send steering while Paused -> runs bounded Paused-governance Lead turn immediately (`S5.H-A`).
     handle
         .steer("Check /k/mobile3/free and register finding")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(
-        !saw_queued_directive.load(Ordering::SeqCst),
-        "Lead must not execute LLM turn while Case is still Paused!"
-    );
+    let paused_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if saw_paused_governance.load(Ordering::SeqCst) && !handle.is_lead_busy() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < paused_deadline,
+            "Lead failed to run Paused-governance response turn!"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
-    // Resume Case + notify_resumed() -> Lead wakes immediately and receives the queued directive!
+    // Resume Case + notify_resumed() -> Lead wakes immediately with full conversation history!
     store
         .append_latest(
             ActorRole::Operator,
@@ -623,12 +657,12 @@ async fn pause_queues_steering_and_resume_wakes_lead_immediately() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if saw_queued_directive.load(Ordering::SeqCst) && !handle.is_lead_busy() {
+        if saw_resume_wakeup.load(Ordering::SeqCst) && !handle.is_lead_busy() {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "Lead failed to wake and execute queued directive after Resume!"
+            "Lead failed to wake and execute directive after Resume!"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

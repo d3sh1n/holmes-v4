@@ -17,8 +17,8 @@ use super::risk_gate::normalize_shell_command_and_args;
 use super::{
     MAX_SCRIPT_RECEIPT_BYTES, MAX_SCRIPT_RECEIPTS_PER_EXEC, RuntimeBroker,
     SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, ShellExecRequest, ShellExecResponse,
-    is_case_not_runnable_error, normalize_workspace_rel_path, operator_ban_error,
-    pending_chat_hold_error, reclassify_shell_action_class,
+    normalize_workspace_rel_path, operator_ban_error, pending_chat_hold_error,
+    reclassify_shell_action_class,
 };
 use crate::sandbox::{CommandSpec, DockerSandbox, LocalWorkspaceSandbox};
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
@@ -191,35 +191,23 @@ impl RuntimeBroker {
         }
 
         // Re-read fresh Case state after slot-lock and approval wait (#53.6).
-        let state = match self
-            .ensure_runnable(actor)
-            .map_err(|e| {
-                let kind = if is_case_not_runnable_error(&e) {
-                    DenialKind::CaseNotRunnable
-                } else {
-                    DenialKind::RiskGateDenied
-                };
-                (e, kind)
-            })
-            .and_then(|fresh| {
-                if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&full_command_text) {
-                    Err((operator_ban_error(rule), DenialKind::HardDenyRule))
-                } else if let Some(hold) =
-                    fresh.policy.pending_hold_mentioned_in(&full_command_text)
-                {
-                    Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold))
-                } else if let Some(reason) = self.web_intel_exec_gate_reason_for(
-                    &fresh,
-                    actor,
-                    taint_subject_id,
-                    req.intent_id.as_deref(),
-                ) {
-                    // Intel may have been ingested in this context while an approval was pending.
-                    Err((RuntimeError::Denied(reason), DenialKind::RiskGateDenied))
-                } else {
-                    Ok(fresh)
-                }
-            }) {
+        let state = match self.ensure_runnable_typed(actor).and_then(|fresh| {
+            if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&full_command_text) {
+                Err((operator_ban_error(rule), DenialKind::HardDenyRule))
+            } else if let Some(hold) = fresh.policy.pending_hold_mentioned_in(&full_command_text) {
+                Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold))
+            } else if let Some(reason) = self.web_intel_exec_gate_reason_for(
+                &fresh,
+                actor,
+                taint_subject_id,
+                req.intent_id.as_deref(),
+            ) {
+                // Intel may have been ingested in this context while an approval was pending.
+                Err((RuntimeError::Denied(reason), DenialKind::RiskGateDenied))
+            } else {
+                Ok(fresh)
+            }
+        }) {
             Ok(fresh) => fresh,
             Err((err, denial_kind)) => {
                 let _ = self.store.record_execution(ExecutionRecord {
@@ -919,32 +907,19 @@ impl RuntimeBroker {
             return Err(err);
         }
 
-        let state = match self
-            .ensure_runnable(actor)
-            .map_err(|e| {
-                let kind = if is_case_not_runnable_error(&e) {
-                    DenialKind::CaseNotRunnable
-                } else {
-                    DenialKind::RiskGateDenied
-                };
-                (e, kind)
-            })
-            .and_then(|fresh| {
-                if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&args_preview) {
-                    Err((operator_ban_error(rule), DenialKind::HardDenyRule))
-                } else if let Some(hold) = fresh.policy.pending_hold_mentioned_in(&args_preview) {
-                    Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold))
-                } else if let Some(reason) = self.web_intel_exec_gate_reason_for(
-                    &fresh,
-                    actor,
-                    actor_id,
-                    intent_id.as_deref(),
-                ) {
-                    Err((RuntimeError::Denied(reason), DenialKind::RiskGateDenied))
-                } else {
-                    Ok(fresh)
-                }
-            }) {
+        let state = match self.ensure_runnable_typed(actor).and_then(|fresh| {
+            if let Some(rule) = fresh.policy.deny_rule_mentioned_in(&args_preview) {
+                Err((operator_ban_error(rule), DenialKind::HardDenyRule))
+            } else if let Some(hold) = fresh.policy.pending_hold_mentioned_in(&args_preview) {
+                Err((pending_chat_hold_error(hold), DenialKind::PendingChatHold))
+            } else if let Some(reason) =
+                self.web_intel_exec_gate_reason_for(&fresh, actor, actor_id, intent_id.as_deref())
+            {
+                Err((RuntimeError::Denied(reason), DenialKind::RiskGateDenied))
+            } else {
+                Ok(fresh)
+            }
+        }) {
             Ok(fresh) => fresh,
             Err((err, denial_kind)) => {
                 let _ = self.store.record_execution(ExecutionRecord {

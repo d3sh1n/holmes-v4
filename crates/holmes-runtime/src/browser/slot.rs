@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use holmes_kernel::{ActorRole, CaseState, CaseStore, Primitive};
+use holmes_kernel::{ActorRole, CaseState, CaseStore, DenialKind, Primitive};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -115,7 +115,7 @@ pub struct BrowserSlot {
     origin_pinned_headers: Arc<RwLock<BTreeMap<String, BTreeMap<String, String>>>>,
     network_ring: Arc<Mutex<NetworkCaptureRing>>,
     dialog_log: Arc<Mutex<Vec<CapturedJsDialog>>>,
-    last_blocked_reason: Arc<Mutex<Option<String>>>,
+    last_blocked: Arc<Mutex<Option<(DenialKind, String)>>>,
     jev_actions: Mutex<Vec<CachedJevAction>>,
     listener_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     closed: std::sync::atomic::AtomicBool,
@@ -308,7 +308,7 @@ impl BrowserSlot {
         let origin_pinned_headers = Arc::new(RwLock::new(initial_origin_headers));
         let network_ring = Arc::new(Mutex::new(NetworkCaptureRing::default()));
         let dialog_log = Arc::new(Mutex::new(Vec::new()));
-        let last_blocked_reason = Arc::new(Mutex::new(None));
+        let last_blocked = Arc::new(Mutex::new(None));
 
         // Subscribe BEFORE enabling CDP domains so zero initial events are missed.
         let mut events_rx = cdp.subscribe_events();
@@ -319,7 +319,7 @@ impl BrowserSlot {
         let pinned_hdrs = Arc::clone(&origin_pinned_headers);
         let ring_state = Arc::clone(&network_ring);
         let dialog_state = Arc::clone(&dialog_log);
-        let blocked_state = Arc::clone(&last_blocked_reason);
+        let blocked_state = Arc::clone(&last_blocked);
 
         let listener_handle = tokio::spawn(async move {
             loop {
@@ -553,7 +553,7 @@ impl BrowserSlot {
             origin_pinned_headers,
             network_ring,
             dialog_log,
-            last_blocked_reason,
+            last_blocked,
             jev_actions: Mutex::new(Vec::new()),
             listener_task: Mutex::new(Some(listener_handle)),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -627,17 +627,23 @@ impl BrowserSlot {
     }
 
     pub fn last_blocked(&self) -> Option<String> {
-        self.last_blocked_reason
+        self.last_blocked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(|(_, reason)| reason.clone())
+    }
+
+    pub fn last_blocked_denial_kind(&self) -> Option<DenialKind> {
+        self.last_blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(kind, _)| *kind)
     }
 
     pub fn clear_last_blocked(&self) {
-        *self
-            .last_blocked_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.last_blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn build_sitemap(&self) -> Value {
@@ -1777,7 +1783,7 @@ fn handle_fetch_paused(
     store: &CaseStore,
     origin_pinned_headers: &RwLock<BTreeMap<String, BTreeMap<String, String>>>,
     network_ring: &Mutex<NetworkCaptureRing>,
-    last_blocked_reason: &Mutex<Option<String>>,
+    last_blocked: &Mutex<Option<(DenialKind, String)>>,
     params: &Value,
 ) {
     let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
@@ -1803,14 +1809,12 @@ fn handle_fetch_paused(
         return;
     }
 
-    let fail_req = |reason: String| {
+    let fail_req = |kind: DenialKind, reason: String| {
         network_ring
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record_blocked(request_id, req_method, req_url, &reason, now_ms());
-        *last_blocked_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+        *last_blocked.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind, reason));
         cdp.send_detached(
             "Fetch.failRequest",
             json!({
@@ -1822,38 +1826,56 @@ fn handle_fetch_paused(
     };
 
     let Ok(parsed) = Url::parse(req_url) else {
-        fail_req(format!("malformed URL '{req_url}'"));
+        fail_req(
+            DenialKind::RiskGateDenied,
+            format!("malformed URL '{req_url}'"),
+        );
         return;
     };
 
     let scheme = parsed.scheme();
     // Hard-block all non-HTTP(S) / non-in-scope-WS protocols (`file://`, `ftp://`, `chrome://`, `chrome-extension://`, `view-source:`, `data:`, etc.)!
     if !matches!(scheme, "http" | "https" | "ws" | "wss") {
-        fail_req(format!("protocol '{scheme}://' is hard-blocked"));
+        fail_req(
+            DenialKind::RiskGateDenied,
+            format!("protocol '{scheme}://' is hard-blocked"),
+        );
         return;
     }
 
     let Some(host) = parsed.host_str() else {
-        fail_req("missing URL host".into());
+        fail_req(DenialKind::RiskGateDenied, "missing URL host".into());
         return;
     };
     let port = parsed.port_or_known_default();
 
     let Ok(state) = store.read_arc() else {
-        fail_req("failed to read Case state".into());
+        fail_req(
+            DenialKind::RiskGateDenied,
+            "failed to read Case state".into(),
+        );
         return;
     };
 
     if let Some(rule) = state.policy.denied_by(host, parsed.path()) {
-        fail_req(format!("denied by operator ban rule '{}'", rule.id));
+        fail_req(
+            DenialKind::HardDenyRule,
+            format!("denied by operator ban rule '{}'", rule.id),
+        );
         return;
     }
     if let Some(hold) = state.policy.held_by(host, parsed.path()) {
-        fail_req(crate::broker::pending_chat_hold_error(hold).to_string());
+        fail_req(
+            DenialKind::PendingChatHold,
+            crate::broker::pending_chat_hold_error(hold).to_string(),
+        );
         return;
     }
     if !state.is_network_in_scope(host, port) {
-        fail_req(format!("host '{host}' is outside authorized Case Scope"));
+        fail_req(
+            DenialKind::OutOfScope,
+            format!("host '{host}' is outside authorized Case Scope"),
+        );
         return;
     }
 

@@ -472,19 +472,22 @@ pub(super) async fn patch_policy(
                 ..holmes_kernel::Primitive::default()
             },
         );
-        // Automatically trigger independent verification for any existing Candidate findings!
-        let pending_fids: Vec<String> = updated
-            .findings
-            .values()
-            .filter(|f| f.status == holmes_kernel::FindingStatus::Candidate)
-            .map(|f| f.id.clone())
-            .collect();
-        for fid in pending_fids {
-            let broker_bg = broker.clone();
-            tokio::spawn(async move {
-                let vid = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
-                let _ = broker_bg.run_verification(&vid, None, &fid).await;
-            });
+        // Automatically trigger independent verification for any existing Candidate findings
+        // ONLY when the Case is currently Active!
+        if updated.operational_state == holmes_kernel::CaseOperationalState::Active {
+            let pending_fids: Vec<String> = updated
+                .findings
+                .values()
+                .filter(|f| f.status == holmes_kernel::FindingStatus::Candidate)
+                .map(|f| f.id.clone())
+                .collect();
+            for fid in pending_fids {
+                let broker_bg = broker.clone();
+                tokio::spawn(async move {
+                    let vid = format!("verifier-{}", &Uuid::new_v4().simple().to_string()[..10]);
+                    let _ = broker_bg.run_verification(&vid, None, &fid).await;
+                });
+            }
         }
     }
     let auto_approved_count = if updated.policy.ignore_risk_approvals {

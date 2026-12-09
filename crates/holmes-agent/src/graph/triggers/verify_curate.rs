@@ -337,7 +337,10 @@ pub fn evaluate_e4_urgent_micro_curator(
     inflight: &TopologyInflight,
     cursors: &GraphCursors,
 ) -> Option<UrgentCuratorPlan> {
-    if !auto_curator_enabled || inflight.curator_busy {
+    if !auto_curator_enabled
+        || inflight.curator_busy
+        || state.operational_state != CaseOperationalState::Active
+    {
         return None;
     }
     let (target_ids, repair_triggers, triggered_origins) = collect_urgent_micro_curator_targets(
