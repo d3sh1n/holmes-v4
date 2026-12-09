@@ -749,6 +749,52 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
                 deferral.reason
             ),
         ),
+        Event::AnomalyLeadRecorded { lead } => {
+            artifacts.extend(lead.evidence_artifact_hashes.iter().cloned());
+            (
+                lead.id.clone(),
+                Some(lead.surface_key.clone()),
+                format!(
+                    "[{:?}{}] {}: {}",
+                    lead.kind,
+                    if lead.resolved { "/resolved" } else { "" },
+                    lead.surface_key,
+                    lead.summary
+                ),
+            )
+        }
+        Event::DomainFixturesUpdated {
+            fixtures,
+            internal_candidates,
+            anonymous_public_callsites,
+        } => (
+            String::new(),
+            fixtures.first().map(|f| f.entity_type.clone()),
+            if anonymous_public_callsites.is_empty() {
+                format!(
+                    "updated {} domain fixture(s), {} internal target candidate(s)",
+                    fixtures.len(),
+                    internal_candidates.len()
+                )
+            } else {
+                format!(
+                    "updated {} domain fixture(s), {} internal target candidate(s), {} anonymous public callsite(s)",
+                    fixtures.len(),
+                    internal_candidates.len(),
+                    anonymous_public_callsites.len()
+                )
+            },
+        ),
+        Event::BlockedEdgeUpserted { edge } => (
+            edge.surface_key.clone(),
+            Some(edge.surface_key.clone()),
+            format!(
+                "[{}need: {}] {}",
+                if edge.waived { "waived/" } else { "" },
+                edge.required_capability,
+                edge.reason
+            ),
+        ),
         Event::Unknown => (
             String::new(),
             None,
@@ -860,7 +906,7 @@ pub(crate) fn run_event_query(
     }
 }
 
-/// Deterministic zero-token Case completion & coverage gate audit (`#105`, `#106`).
+/// Deterministic zero-token Case completion & coverage gate audit (`#105`, `#106`, `v4.1`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CaseCompletionAudit {
     pub phase: CaseExecutionPhase,
@@ -884,7 +930,22 @@ pub struct CaseCompletionAudit {
     pub critic_inconclusive: bool,
     pub pending_verifications_count: usize,
     pub is_coverage_satisfied: bool,
+    #[serde(default)]
+    pub unprobed_operations_count: usize,
+    #[serde(default)]
+    pub outer_gated_operations_count: usize,
+    #[serde(default)]
+    pub schema_rejected_operations_count: usize,
+    #[serde(default)]
+    pub handler_evaluated_operations_count: usize,
+    #[serde(default)]
+    pub open_anomaly_leads_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explicit_blocked_edges: Vec<String>,
 }
+
+/// Alias matching v4.1 architectural blueprint naming (`CompletionAudit`).
+pub type CompletionAudit = CaseCompletionAudit;
 
 /// Single-call summary for multi-Case Web dashboards, tables, and live SSE pulses.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -3125,6 +3186,7 @@ impl CaseState {
     /// Deterministic zero-token Case completion & coverage gate audit (`#105`, `#106`).
     pub fn completion_audit(&self) -> CaseCompletionAudit {
         let mut settled_intents_count = 0usize;
+        let mut verdictless_exhausted_count = 0usize;
         let mut active_or_claimed_intents = 0usize;
         let mut dag_blocked_open = 0usize;
         let mut guard_parked_intents_count = 0usize;
@@ -3144,7 +3206,13 @@ impl CaseState {
             }
             match intent.status {
                 IntentStatus::Completed | IntentStatus::Exhausted | IntentStatus::Merged => {
-                    settled_intents_count += 1;
+                    if intent.status != IntentStatus::Exhausted
+                        || intent.settlement_verdict.is_some()
+                    {
+                        settled_intents_count += 1;
+                    } else {
+                        verdictless_exhausted_count += 1;
+                    }
                     match &intent.settlement_verdict {
                         Some(SettlementVerdict::Narrowed {
                             guard_evidence_hashes,
@@ -3446,16 +3514,90 @@ impl CaseState {
             .get(PARTIAL_COMPLETION_GATE_NOTE_ID)
             .is_some_and(|n| n.recorded_at_revision >= max_intent_updated_rev);
 
+        let explicit_blocked_edges: Vec<String> = self
+            .blocked_edges
+            .values()
+            .filter(|e| !e.waived)
+            .take(24)
+            .map(|e| format!("{} [need: {}]", e.surface_key, e.required_capability))
+            .collect();
+
+        let mut unprobed_operations_count = 0usize;
+        let mut outer_gated_operations_count = 0usize;
+        let mut schema_rejected_operations_count = 0usize;
+        let mut handler_evaluated_operations_count = 0usize;
+        let mut incomplete_non_wildcard_ops_count = 0usize;
+        for rec in self.penetration_ledger.values() {
+            if rec.key.credential_epoch != self.credential_epoch {
+                continue;
+            }
+            if !self.matches_focus_targets(&rec.key.origin)
+                || self
+                    .policy
+                    .denied_by(&rec.key.origin, &rec.key.path_template)
+                    .is_some()
+            {
+                continue;
+            }
+            match rec.depth {
+                crate::model::PenetrationDepth::Unprobed => {
+                    unprobed_operations_count += 1;
+                }
+                crate::model::PenetrationDepth::OuterGated => {
+                    outer_gated_operations_count += 1;
+                }
+                crate::model::PenetrationDepth::SchemaRejected => {
+                    schema_rejected_operations_count += 1;
+                }
+                crate::model::PenetrationDepth::HandlerReached
+                | crate::model::PenetrationDepth::Evaluated => {
+                    handler_evaluated_operations_count += 1;
+                }
+            }
+            if !crate::model::EndpointObservation::is_default_operation(&rec.key.operation) {
+                let surface_label = rec.key.surface_label();
+                let method_ep = format!(
+                    "{} {}{}",
+                    rec.key.method, rec.key.origin, rec.key.path_template
+                );
+                let ep_only = format!("{}{}", rec.key.origin, rec.key.path_template);
+                let covered_by_blocked_edge = self.blocked_edges.values().any(|e| {
+                    !e.waived
+                        && (e.surface_key.eq_ignore_ascii_case(&surface_label)
+                            || e.surface_key.eq_ignore_ascii_case(&method_ep)
+                            || e.surface_key.eq_ignore_ascii_case(&ep_only)
+                            || e.surface_key.eq_ignore_ascii_case(&rec.key.origin))
+                });
+                let has_unsatisfied_axes = rec.depth
+                    == crate::model::PenetrationDepth::HandlerReached
+                    && !rec.required_axes.is_empty()
+                    && !rec.required_axes.is_subset(&rec.evaluated_axes);
+                if !covered_by_blocked_edge
+                    && (rec.depth == crate::model::PenetrationDepth::Unprobed
+                        || has_unsatisfied_axes)
+                {
+                    incomplete_non_wildcard_ops_count += 1;
+                }
+            }
+        }
+        let open_anomaly_leads_count = self.anomaly_leads.values().filter(|l| !l.resolved).count();
+
         let directed_mode = self.policy.mission_mode == MissionMode::Directed;
         let is_coverage_satisfied = settled_intents_count > 0
+            && verdictless_exhausted_count == 0
             && active_or_claimed_intents == 0
             && parked_intents_count == 0
             && guard_parked_intents_count == 0
             && (directed_mode
-                || (unprobed_write_endpoints.is_empty() && single_role_auth_gaps.is_empty()))
+                || (unprobed_write_endpoints.is_empty()
+                    && single_role_auth_gaps.is_empty()
+                    && incomplete_non_wildcard_ops_count == 0))
+            && open_anomaly_leads_count == 0
             && open_risk_follow_ups.is_empty()
             && !critic_inconclusive
-            && opaque_surfaces.is_empty();
+            && opaque_surfaces.is_empty()
+            && gate_blocked_intents.is_empty()
+            && explicit_blocked_edges.is_empty();
 
         let phase = match self.operational_state {
             CaseOperationalState::Stopped => CaseExecutionPhase::Stopped,
@@ -3469,20 +3611,13 @@ impl CaseState {
                     CaseExecutionPhase::BlockedOnPrerequisites
                 } else if settled_intents_count > 0 && is_coverage_satisfied {
                     CaseExecutionPhase::Completed
-                } else if settled_intents_count > 0
+                } else if (settled_intents_count > 0
+                    || verdictless_exhausted_count > 0
+                    || !explicit_blocked_edges.is_empty()
+                    || !gate_blocked_intents.is_empty())
                     && (has_partial_gate_note || has_settled_gate_note)
                 {
-                    if (directed_mode
-                        || (unprobed_write_endpoints.is_empty()
-                            && single_role_auth_gaps.is_empty()))
-                        && open_risk_follow_ups.is_empty()
-                        && !critic_inconclusive
-                        && (!opaque_surfaces.is_empty() || !gate_blocked_intents.is_empty())
-                    {
-                        CaseExecutionPhase::BlockedOnPrerequisites
-                    } else {
-                        CaseExecutionPhase::NeedsOperatorReview
-                    }
+                    CaseExecutionPhase::NeedsOperatorReview
                 } else if settled_intents_count == 0
                     && self.gaps.values().any(|g| g.status == GapStatus::Open)
                 {
@@ -3509,6 +3644,12 @@ impl CaseState {
             critic_inconclusive,
             pending_verifications_count,
             is_coverage_satisfied,
+            unprobed_operations_count,
+            outer_gated_operations_count,
+            schema_rejected_operations_count,
+            handler_evaluated_operations_count,
+            open_anomaly_leads_count,
+            explicit_blocked_edges,
         }
     }
 

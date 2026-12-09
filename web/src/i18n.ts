@@ -136,9 +136,15 @@ const DICT = {
   goalPresetSrc: { zh: "资产测绘 + 全量安全评估", en: "OSINT + Full-Spectrum Audit" },
   goalPresetWeb: { zh: "单站全量渗透与全等级漏洞挖掘", en: "Comprehensive Web Pentest" },
   goalPresetHybrid: { zh: "白盒源码 + 黑盒全量联合审计", en: "White-Box + Black-Box Full Audit" },
-  goalInputPlaceholder: { zh: "新增阶段性 Goal（如：通过 crt.sh / DNS 收集主站及子域资产并识别登录入口）…", en: "Add mission Goal (e.g. Enumerate org root domains & exposed portals via OSINT)…" },
+  goalInputPlaceholder: {
+    zh: "可选：添加指定高优目标（留空则由 AI 在首轮测绘后围绕真实业务子系统动态创建并闭环 2-5 个战役 Goal）",
+    en: "Optional: add custom top-priority Goal (leave empty for AI to dynamically build & close 2-5 business campaign Goals after recon)",
+  },
   addGoalBtn: { zh: "添加 Goal", en: "Add Goal" },
-  noGoalsYet: { zh: "暂无结构化 Goal；你或 Agent 可随时动态创建并拆解父子目标。", en: "No structured Goals yet; operator or agents can add hierarchical Goals anytime." },
+  noGoalsYet: {
+    zh: "等待首轮测绘后由 AI 动态生成业务战役目标树，或手动添加 P0 锚点目标",
+    en: "Waiting for AI Architect to dynamically build campaign Goal tree after initial recon, or add a P0 anchor Goal manually",
+  },
   autoPromoteAssetsLabel: { zh: "允许高置信度 OSINT 发现资产自动纳入授权 Scope", en: "Auto-promote High-confidence OSINT assets into Scope" },
   osintHostsLabel: { zh: "被动 OSINT 情报源白名单（逗号分隔，用于 crt.sh / DNS / FOFA 等）", en: "Passive OSINT Sources Allowlist (comma-separated, e.g. crt.sh, dns.google, fofa.info)" },
   goalsPanelTitle: { zh: "作战目标树（Goals）", en: "Mission Goal Tree" },

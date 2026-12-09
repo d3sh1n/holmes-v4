@@ -1712,6 +1712,7 @@ async fn issue_101_slice6_e7_estate_projection_khop_context_and_cross_case_tool_
         actor: ActorRole::Worker,
         actor_id: "worker-b-1".into(),
         active_intent_id: Some("int-b-recon".into()),
+        ..Default::default()
     };
     assert!(
         exec_b
@@ -1921,4 +1922,1304 @@ async fn issue_101_slice6_e7_estate_projection_khop_context_and_cross_case_tool_
 
     srv_a.abort();
     srv_b.abort();
+}
+
+#[tokio::test]
+async fn wave4_e5_recon_fanout_non_completed_verdict_and_phase1_explore_unlocks() {
+    use holmes_kernel::{
+        EndpointCoverageNode, EndpointMethodCoverage, OpaqueBlockerKind, SettlementVerdict,
+        TacticalPhase,
+    };
+
+    let idle = TopologyInflight::default();
+
+    // 1. `int-seed-recon-1` settling via `Parked` + `GateBlocked` verdict (non-`Completed` status!)
+    //    must trigger `collect_recon_fanout_triggers` AND wake `E5:recon_fanout`.
+    let mut st_non_completed = CaseState {
+        revision: 4,
+        ..CaseState::default()
+    };
+    st_non_completed.intents.insert(
+        "int-seed-recon-1".into(),
+        Intent {
+            id: "int-seed-recon-1".into(),
+            title: "Rapid surface recon".into(),
+            description: "Phase-1 seed".into(),
+            kind: IntentKind::Explore,
+            tactical_phase: TacticalPhase::Phase1ReconAndKeyUnlock,
+            status: IntentStatus::Parked,
+            settlement_verdict: Some(SettlementVerdict::GateBlocked {
+                blocker_capability: Some("auth_session".into()),
+                reason: "401 login gate".into(),
+            }),
+            ..Intent::default()
+        },
+    );
+    let cur0 = GraphCursors::default();
+    let (settled_ids_a, should_sched_a) = collect_recon_fanout_triggers(&st_non_completed, &cur0);
+    assert_eq!(settled_ids_a, vec!["int-seed-recon-1".to_string()]);
+    assert!(should_sched_a);
+    assert_eq!(
+        detect_active_architect_milestone(&st_non_completed, &cur0, 1_000),
+        Some(ArchitectMilestone::ReconFanout)
+    );
+    assert_eq!(
+        evaluate_e5_strategist_schedule(
+            &st_non_completed,
+            true,
+            true,
+            36,
+            &idle,
+            &cur0,
+            0,
+            Duration::from_millis(50),
+            1_000,
+        ),
+        Some(StrategistDecision::FireNow)
+    );
+
+    // 2. Non-`int-seed-recon-*` Phase-1 `Explore` intent settling via `Exhausted` + `Opaque` verdict
+    //    also triggers `ReconFanout`.
+    let mut st_custom_p1 = CaseState {
+        revision: 6,
+        ..CaseState::default()
+    };
+    st_custom_p1.intents.insert(
+        "int-custom-phase1-recon".into(),
+        Intent {
+            id: "int-custom-phase1-recon".into(),
+            title: "Custom Phase-1 surface probe".into(),
+            description: "Operator Phase-1 explore".into(),
+            kind: IntentKind::Explore,
+            tactical_phase: TacticalPhase::Phase1ReconAndKeyUnlock,
+            status: IntentStatus::Exhausted,
+            settlement_verdict: Some(SettlementVerdict::Opaque {
+                blocker: OpaqueBlockerKind::EncryptedPayload,
+                raw_hashes: BTreeSet::new(),
+                pivot_plan: "Inspect bundle signer".into(),
+            }),
+            ..Intent::default()
+        },
+    );
+    let (settled_ids_b, should_sched_b) = collect_recon_fanout_triggers(&st_custom_p1, &cur0);
+    assert_eq!(settled_ids_b, vec!["int-custom-phase1-recon".to_string()]);
+    assert!(should_sched_b);
+    assert_eq!(
+        detect_active_architect_milestone(&st_custom_p1, &cur0, 1_000),
+        Some(ArchitectMilestone::ReconFanout)
+    );
+
+    // 3. Fallback: `!first_recon_fanout_done` and `endpoints.len() >= 4` with zero active/open
+    //    `int-seed-recon-*` intents remaining also schedules `ReconFanout`.
+    let mut st_fallback = CaseState {
+        revision: 8,
+        ..CaseState::default()
+    };
+    for idx in 1..=4 {
+        let key = format!("https://api.acme.test/v1/r{idx}");
+        let mut methods = BTreeMap::new();
+        methods.insert("GET".into(), EndpointMethodCoverage::default());
+        st_fallback.endpoints.insert(
+            key.clone(),
+            EndpointCoverageNode {
+                key,
+                origin: "https://api.acme.test".into(),
+                origins: Vec::new(),
+                path_template: format!("/v1/r{idx}"),
+                first_seen_revision: 1,
+                last_seen_revision: 1,
+                methods,
+                provenance: BTreeSet::from(["discovered".to_string()]),
+                intent_ids: BTreeSet::new(),
+                discovery_revisions: BTreeSet::new(),
+                denied_attempts: 0,
+            },
+        );
+    }
+    let (settled_ids_c, should_sched_c) = collect_recon_fanout_triggers(&st_fallback, &cur0);
+    assert!(settled_ids_c.is_empty());
+    assert!(should_sched_c);
+    assert_eq!(
+        detect_active_architect_milestone(&st_fallback, &cur0, 1_000),
+        Some(ArchitectMilestone::ReconFanout)
+    );
+}
+
+#[tokio::test]
+async fn wave4_e7_semantic_event_filtering_skips_noise_and_flushes_on_idle() {
+    use holmes_kernel::{
+        BlockedEdge, CognitionNote, DomainFixture, EmbeddedEstateGraph, EstateGraphStore, Event,
+        Goal, GoalStatus, NoteKind,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let estate: Arc<dyn EstateGraphStore> =
+        Arc::new(EmbeddedEstateGraph::open(temp.path().join("estate")).unwrap());
+    let case_dir = temp.path().join("case-wave4-e7");
+    let store = CaseStore::new(&case_dir);
+    let origin = "http://127.0.0.1:19999".to_string();
+    store
+        .open_case(
+            "case-wave4-e7",
+            "Verify E7 semantic event filtering and immediate idle flush",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    store
+        .link_program(
+            ActorRole::Operator,
+            "operator",
+            "prog-wave4-e7",
+            Some("Wave 4 E7 Program".into()),
+            vec![origin.clone()],
+        )
+        .unwrap();
+    // Pre-seed a Completed intent so E0 does not spawn extra background worker traffic during noise assertions.
+    store
+        .upsert_intent(
+            ActorRole::Runtime,
+            "seed",
+            Intent {
+                id: "int-seed-done".into(),
+                title: "Already completed baseline".into(),
+                description: "Baseline done".into(),
+                target: Some(origin.clone()),
+                status: IntentStatus::Completed,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // Unit-check semantic vs noise event classification directly:
+    assert!(!is_semantic_estate_event(&Event::CognitionNoteRecorded {
+        note: CognitionNote {
+            id: "n1".into(),
+            kind: NoteKind::Strategy,
+            target: None,
+            content: "note".into(),
+            artifact_hashes: BTreeSet::new(),
+            calibrated_confirmed: None,
+            recorded_at_revision: 1,
+        }
+    }));
+    assert!(!is_semantic_estate_event(&Event::IntentClaimed {
+        intent_id: "int-1".into(),
+        worker_id: "w1".into(),
+        lease_expires_at_ms: 99_999,
+    }));
+    assert!(is_semantic_estate_event(&Event::BlockedEdgeUpserted {
+        edge: BlockedEdge {
+            surface_key: format!("POST {origin}/api/login"),
+            required_capability: "auth_session".into(),
+            reason: "CAPTCHA".into(),
+            credential_epoch: 0,
+            waived: false,
+        }
+    }));
+    assert!(is_semantic_estate_event(&Event::DomainFixturesUpdated {
+        fixtures: Vec::new(),
+        internal_candidates: BTreeSet::from(["http://meta.internal".to_string()]),
+        anonymous_public_callsites: BTreeSet::new(),
+    }));
+
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    broker.set_estate_graph(Some(Arc::clone(&estate)));
+    let mut cfg = MissionConfig::with_single_provider(Arc::new(IdleMockProvider), "mock-e7");
+    cfg.enable_swarm = false;
+    cfg.enable_strategist = false;
+    cfg.ablation.auto_curator = false;
+
+    let handle = MissionEngine::start(broker.clone(), McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+
+    // Wait for initial cold sync (`last_estate_projected_rev == 0`) to finish immediately on idle.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if estate
+                .case_projected_revision("prog-wave4-e7", "case-wave4-e7")
+                .unwrap_or(0)
+                >= store.current_revision()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial E7 sync must flush immediately when idle");
+
+    let count_e7_dispatches = || -> usize {
+        read_merged_case_trace_lines(&case_dir)
+            .iter()
+            .flat_map(|l| parse_trace_json_line_lossless(l))
+            .filter(|v| {
+                v.get("kind").and_then(|k| k.as_str()) == Some("graph_dispatch")
+                    && v.get("edge").and_then(|e| e.as_str()) == Some("E7")
+            })
+            .count()
+    };
+    let e7_before_noise = count_e7_dispatches();
+    let proj_before_noise = estate
+        .case_projected_revision("prog-wave4-e7", "case-wave4-e7")
+        .unwrap();
+
+    // Emit pure non-semantic revisions (notes, goal status, open intent upsert, claim lease).
+    for idx in 1..=4 {
+        store
+            .record_note(
+                ActorRole::Worker,
+                "w1",
+                CognitionNote {
+                    id: format!("note-noise-{idx}"),
+                    kind: NoteKind::Modeling,
+                    target: None,
+                    content: format!("Intermediate scratch note #{idx}"),
+                    artifact_hashes: BTreeSet::new(),
+                    calibrated_confirmed: None,
+                    recorded_at_revision: 0,
+                },
+            )
+            .unwrap();
+    }
+    store
+        .upsert_goal(
+            ActorRole::Strategist,
+            "strategist-1",
+            Goal {
+                id: "goal-noise".into(),
+                title: "Check order invariants".into(),
+                status: GoalStatus::InProgress,
+                ..Goal::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-open-lease".into(),
+                title: "Open lease test".into(),
+                description: "Pure queue churn".into(),
+                target: Some(origin.clone()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .claim_intent(store.current_revision(), "int-open-lease", "w-ext", 60_000)
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        count_e7_dispatches(),
+        e7_before_noise,
+        "Pure note/goal/claim/lease revisions MUST NOT trigger E7 dispatches!"
+    );
+    assert_eq!(
+        estate
+            .case_projected_revision("prog-wave4-e7", "case-wave4-e7")
+            .unwrap(),
+        proj_before_noise
+    );
+
+    // Now emit a semantic estate mutation (`DomainFixturesUpdated`) while all actors are idle ->
+    // must flush IMMEDIATELY without waiting out the 3s debounce!
+    let t_sem = Instant::now();
+    store
+        .update_domain_fixtures(
+            ActorRole::Runtime,
+            "harvester",
+            vec![DomainFixture {
+                entity_type: "order".into(),
+                id_value: "1001".into(),
+                owner_role: "user_a".into(),
+                created_by_holmes: true,
+                verified: true,
+                tombstoned: false,
+                credential_epoch: 0,
+            }],
+            BTreeSet::new(),
+        )
+        .unwrap();
+    let expected_rev = store.current_revision();
+    tokio::time::timeout(Duration::from_millis(800), async {
+        loop {
+            if estate
+                .case_projected_revision("prog-wave4-e7", "case-wave4-e7")
+                .unwrap_or(0)
+                >= expected_rev
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Semantic estate event while idle must flush E7 immediately (< 800ms, not 3s)");
+    assert!(t_sem.elapsed() < Duration::from_secs(1));
+    assert_eq!(count_e7_dispatches(), e7_before_noise + 1);
+
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+}
+
+#[test]
+fn wave4_session_mutation_lease_blocks_concurrent_logout_and_defers_same_origin_claims() {
+    let origin_a = "https://portal.acme.test";
+    let origin_b = "https://cdn.acme.test";
+
+    let mk_intent = |id: &str, target: &str, title: &str, prio: i32, status: IntentStatus| Intent {
+        id: id.into(),
+        title: title.into(),
+        description: format!("Probe {target}"),
+        target: Some(target.into()),
+        kind: IntentKind::ModuleMap,
+        priority: prio,
+        status,
+        ..Intent::default()
+    };
+
+    for mutating_path in [
+        "https://portal.acme.test/api/logout",
+        "https://portal.acme.test/v1/auth/signout",
+        "https://portal.acme.test/api/user/password",
+        "https://portal.acme.test/auth/reset-password",
+        "https://portal.acme.test/oauth/token/revoke",
+        "https://portal.acme.test/api/sessions/revoke",
+        "https://portal.acme.test/api/mfa/disable",
+        "https://portal.acme.test/account/deactivate",
+    ] {
+        let probe = mk_intent("int-m", mutating_path, "Mutate", 80, IntentStatus::Open);
+        assert!(
+            is_session_mutating_intent(&probe),
+            "Expected session-mutating detection for {mutating_path}"
+        );
+    }
+    for safe_path in [
+        "https://portal.acme.test/api/orders/1001",
+        "https://portal.acme.test/api/passwords_policy",
+        "https://portal.acme.test/api/revoked_certificates",
+    ] {
+        let probe = mk_intent("int-s", safe_path, "Read", 80, IntentStatus::Open);
+        assert!(
+            !is_session_mutating_intent(&probe),
+            "Unexpected false positive on {safe_path}"
+        );
+    }
+
+    // Direction A: `int-orders` is `Claimed` on `origin_a` -> `int-logout` on `origin_a` CANNOT be claimed,
+    // while `int-other-origin` on `origin_b` CAN be claimed!
+    let mut st = CaseState {
+        revision: 10,
+        ..CaseState::default()
+    };
+    st.policy.max_concurrent_workers = 4;
+    let mut orders_claimed = mk_intent(
+        "int-orders",
+        &format!("{origin_a}/api/orders"),
+        "Map orders module",
+        90,
+        IntentStatus::Claimed,
+    );
+    orders_claimed.claimed_by = Some("worker-1".into());
+    orders_claimed.lease_expires_at_ms = Some(60_000);
+    st.intents.insert("int-orders".into(), orders_claimed);
+
+    st.intents.insert(
+        "int-logout".into(),
+        mk_intent(
+            "int-logout",
+            &format!("{origin_a}/api/logout"),
+            "Test session logout invalidation",
+            120,
+            IntentStatus::Open,
+        ),
+    );
+    assert!(
+        evaluate_e2_worker_intent_claim(&st, "worker-2", None, true, 1_000).is_none(),
+        "Session-mutating /api/logout must not be claimed while another intent is Claimed on the same origin"
+    );
+
+    st.intents.insert(
+        "int-other-origin".into(),
+        mk_intent(
+            "int-other-origin",
+            &format!("{origin_b}/api/health"),
+            "Map sibling CDN origin",
+            50,
+            IntentStatus::Open,
+        ),
+    );
+    assert_eq!(
+        evaluate_e2_worker_intent_claim(&st, "worker-2", None, true, 1_000)
+            .unwrap()
+            .0
+            .id,
+        "int-other-origin",
+        "Unrelated origin must remain claimable while SessionMutationLease defers same-origin /api/logout"
+    );
+
+    // Once `int-orders` completes (`0` inflight on `origin_a`), `int-logout` claims the exclusive lease!
+    st.intents.get_mut("int-orders").unwrap().status = IntentStatus::Completed;
+    st.intents.remove("int-other-origin");
+    assert_eq!(
+        evaluate_e2_worker_intent_claim(&st, "worker-2", None, true, 1_000)
+            .unwrap()
+            .0
+            .id,
+        "int-logout"
+    );
+
+    // Direction B: While `int-logout` is `Claimed` on `origin_a`, defer claiming other authenticated
+    // intents (`int-profile`) on `origin_a` until `int-logout` finishes!
+    {
+        let logout = st.intents.get_mut("int-logout").unwrap();
+        logout.status = IntentStatus::Claimed;
+        logout.claimed_by = Some("worker-2".into());
+        logout.lease_expires_at_ms = Some(60_000);
+    }
+    st.intents.insert(
+        "int-profile".into(),
+        mk_intent(
+            "int-profile",
+            &format!("{origin_a}/api/profile"),
+            "Map user profile endpoints",
+            110,
+            IntentStatus::Open,
+        ),
+    );
+    assert!(
+        evaluate_e2_worker_intent_claim(&st, "worker-3", None, true, 1_000).is_none(),
+        "Other intents on origin_a must defer while session-mutating /api/logout holds the origin lease"
+    );
+
+    st.intents.get_mut("int-logout").unwrap().status = IntentStatus::Completed;
+    assert_eq!(
+        evaluate_e2_worker_intent_claim(&st, "worker-3", None, true, 1_000)
+            .unwrap()
+            .0
+            .id,
+        "int-profile"
+    );
+}
+
+#[tokio::test]
+async fn wave4_deep_strike_claim_cap_mechanism_dedup_valves_and_worker_funnel() {
+    use holmes_kernel::{
+        AnomalyLead, AnomalyLeadKind, EndpointCoverageNode, EndpointMethodCoverage, SurfaceProfile,
+    };
+    use holmes_runtime::{DetectedErrorOracle, SessionWireFootprint};
+
+    let origin = "https://shop.acme.test";
+
+    // 1. Valve 4 in `E2`: Concurrent `Claimed` `DeepStrike` cap `<= ceil(max_workers / 2)`.
+    let mut st_cap = CaseState {
+        revision: 15,
+        ..CaseState::default()
+    };
+    st_cap.policy.max_concurrent_workers = 3; // ceil(3 / 2) = 2 concurrent DeepStrikes max
+    assert_eq!(max_concurrent_deep_strikes(&st_cap), 2);
+    for idx in 1..=2 {
+        st_cap.intents.insert(
+            format!("int-strike-active-{idx}"),
+            Intent {
+                id: format!("int-strike-active-{idx}"),
+                title: format!("Active DeepStrike #{idx}"),
+                description: "Inflight strike".into(),
+                kind: IntentKind::DeepStrike,
+                target: Some(format!("{origin}/api/checkout/{idx}")),
+                priority: 130,
+                status: IntentStatus::Claimed,
+                claimed_by: Some(format!("worker-{idx}")),
+                lease_expires_at_ms: Some(90_000),
+                ..Intent::default()
+            },
+        );
+    }
+    st_cap.intents.insert(
+        "int-strike-queued-3".into(),
+        Intent {
+            id: "int-strike-queued-3".into(),
+            title: "3rd DeepStrike over concurrency cap".into(),
+            description: "Should wait for a DeepStrike slot".into(),
+            kind: IntentKind::DeepStrike,
+            target: Some(format!("{origin}/api/checkout/3")),
+            priority: 150,
+            status: IntentStatus::Open,
+            ..Intent::default()
+        },
+    );
+    st_cap.intents.insert(
+        "int-map-ready".into(),
+        Intent {
+            id: "int-map-ready".into(),
+            title: "Stage-1 ModuleMap catalog".into(),
+            description: "Map catalog endpoints".into(),
+            kind: IntentKind::ModuleMap,
+            target: Some(format!("{origin}/api/catalog")),
+            priority: 70,
+            status: IntentStatus::Open,
+            ..Intent::default()
+        },
+    );
+    assert_eq!(
+        evaluate_e2_worker_intent_claim(&st_cap, "worker-3", None, true, 1_000)
+            .unwrap()
+            .0
+            .id,
+        "int-map-ready",
+        "3rd worker under max_workers=3 (cap=2) must skip 3rd DeepStrike and claim ready ModuleMap!"
+    );
+
+    // 2. 0-Token Triage: Mechanism dedup (Valve 2), Degraded 5xx coalescing (Valve 3),
+    //    Error-Oracle 1-Step Fast Verify, and Anti-CAPTCHA (Valve 6).
+    let mut st_triage = CaseState {
+        revision: 20,
+        ..CaseState::default()
+    };
+    let hash_lock = "1".repeat(64);
+    let hash_oracle = "2".repeat(64);
+    let hash_lead_a = "3".repeat(64);
+    let hash_lead_b = "4".repeat(64);
+
+    // Insert 3 unresolved leads sharing `(response_skeleton_hash, root_cause_prefix)` directly into state map
+    // (simulating multi-operation cluster before reactor synthesis) + 1 CAPTCHA solver lead + 2 degraded-origin 5xx leads.
+    for (idx, path) in [
+        (1, "/api/orders/1001/refund"),
+        (2, "/api/orders/1002/refund"),
+        (3, "/api/orders/1003/refund"),
+    ] {
+        let id = format!("lead-mech-{idx}");
+        st_triage.anomaly_leads.insert(
+            id.clone(),
+            AnomalyLead {
+                id,
+                kind: AnomalyLeadKind::StateTransitionAnomaly,
+                surface_key: format!("POST {origin}{path} [*]"),
+                summary: format!("Refund ratio accepted on {path}"),
+                setup_chain: if idx == 2 {
+                    vec![hash_lock.clone()]
+                } else {
+                    Vec::new()
+                },
+                active_role: Some("user_a".into()),
+                evidence_artifact_hashes: BTreeSet::from([if idx == 1 {
+                    hash_lead_a.clone()
+                } else {
+                    hash_lead_b.clone()
+                }]),
+                response_skeleton_hash: "skel-refund-200".into(),
+                root_cause_prefix: format!("{origin}/api/orders#over_refund"),
+                suggested_profile: if idx == 3 {
+                    SurfaceProfile::ScriptCrypto
+                } else {
+                    SurfaceProfile::HttpCore
+                },
+                resolved: false,
+                recorded_at_revision: 20,
+            },
+        );
+    }
+    st_triage.anomaly_leads.insert(
+        "lead-captcha-bad".into(),
+        AnomalyLead {
+            id: "lead-captcha-bad".into(),
+            kind: AnomalyLeadKind::CapabilityUnlock,
+            surface_key: format!("POST {origin}/api/login [*]"),
+            summary: "Write Python PIL + pytesseract OCR solver to crack login captcha".into(),
+            ..AnomalyLead::default()
+        },
+    );
+
+    // Mark `degraded.acme.test` as degraded (>= 30% & >= 2 endpoints sharing a 5xx skeleton) -> Valve 3!
+    let deg_origin = "https://degraded.acme.test";
+    for idx in 1..=3 {
+        let p = format!("/api/item{idx}");
+        let mut methods = BTreeMap::new();
+        methods.insert("GET".into(), EndpointMethodCoverage::default());
+        st_triage.endpoints.insert(
+            format!("{deg_origin}{p}"),
+            EndpointCoverageNode {
+                key: format!("{deg_origin}{p}"),
+                origin: deg_origin.into(),
+                origins: Vec::new(),
+                path_template: p.clone(),
+                first_seen_revision: 1,
+                last_seen_revision: 1,
+                methods,
+                provenance: BTreeSet::new(),
+                intent_ids: BTreeSet::new(),
+                discovery_revisions: BTreeSet::new(),
+                denied_attempts: 0,
+            },
+        );
+    }
+    st_triage.origin_5xx_skeletons.insert(
+        (deg_origin.into(), "502:bad_gateway_skel".into()),
+        BTreeSet::from(["/api/item1".to_string(), "/api/item2".to_string()]),
+    );
+    assert!(st_triage.is_origin_degraded(deg_origin));
+    for idx in 1..=2 {
+        let id = format!("lead-deg-5xx-{idx}");
+        st_triage.anomaly_leads.insert(
+            id.clone(),
+            AnomalyLead {
+                id,
+                kind: AnomalyLeadKind::Auth5xxVsAnon4xx,
+                surface_key: format!("GET {deg_origin}/api/item{idx} [*]"),
+                summary: format!("Authenticated role triggered HTTP 502 on item{idx}"),
+                response_skeleton_hash: format!("distinct-502-skel-{idx}"),
+                root_cause_prefix: format!("GET {deg_origin}/api/item{idx}#auth_5xx"),
+                ..AnomalyLead::default()
+            },
+        );
+    }
+
+    let footprint = SessionWireFootprint {
+        intent_id: "int-map-orders".into(),
+        setup_chain: vec![hash_lock.clone()],
+        error_oracles: vec![
+            DetectedErrorOracle {
+                surface_key: format!("GET {origin}/api/search [*]"),
+                artifact_hash: hash_oracle.clone(),
+                status: 500,
+                matched_signature: "PostgreSQL ERROR: unterminated quoted string".into(),
+                method: "GET".into(),
+                url: format!("{origin}/api/search?q='"),
+                role: "user_a".into(),
+            },
+            DetectedErrorOracle {
+                surface_key: format!("GET {origin}/api/catalog [*]"),
+                artifact_hash: hash_oracle.clone(),
+                status: 500,
+                matched_signature: "PostgreSQL ERROR: unterminated quoted string".into(),
+                method: "GET".into(),
+                url: format!("{origin}/api/catalog?sort='"),
+                role: "user_a".into(),
+            },
+        ],
+        ..SessionWireFootprint::default()
+    };
+
+    let plan = plan_post_worker_anomaly_triage(&st_triage, Some(&footprint));
+    // Valve 6 blocked the CAPTCHA lead -> 1 BlockedEdge(auth_session):
+    assert_eq!(plan.blocked_edges_to_upsert.len(), 1);
+    assert_eq!(
+        plan.blocked_edges_to_upsert[0].required_capability,
+        "auth_session"
+    );
+    // Error-Oracle Fast Verify deduplicated 2 same-(origin, signature) 500s into 1 lean `Verify` intent:
+    let fast_verifies: Vec<&Intent> = plan
+        .intents_to_upsert
+        .iter()
+        .filter(|i| i.kind == IntentKind::Verify)
+        .collect();
+    assert_eq!(fast_verifies.len(), 1);
+    assert!(fast_verifies[0].id.starts_with("int-oracle-verify-"));
+    assert_eq!(fast_verifies[0].risk_area.as_deref(), Some("sqli"));
+
+    // DeepStrikes: 3 refund mechanism leads -> 1 `int-strike-*` + 2 degraded 5xx leads -> 1 `int-strike-5xxdiag-*`!
+    let strikes: Vec<&Intent> = plan
+        .intents_to_upsert
+        .iter()
+        .filter(|i| i.kind == IntentKind::DeepStrike)
+        .collect();
+    assert_eq!(
+        strikes.len(),
+        2,
+        "Expected exactly 2 coalesced DeepStrike intents, got {strikes:?}"
+    );
+    let refund_strike = strikes
+        .iter()
+        .find(|i| !i.id.starts_with("int-strike-5xxdiag-"))
+        .expect("mechanism-deduped refund DeepStrike");
+    assert!(refund_strike.id.starts_with("int-strike-"));
+    assert_eq!(refund_strike.surface_profile, SurfaceProfile::ScriptCrypto);
+    assert_eq!(refund_strike.setup_chain, vec![hash_lock.clone()]);
+    assert!(
+        refund_strike
+            .evidence_artifact_hashes
+            .contains(&hash_lead_a)
+    );
+    assert!(
+        refund_strike
+            .evidence_artifact_hashes
+            .contains(&hash_lead_b)
+    );
+    assert!(
+        strikes
+            .iter()
+            .any(|i| i.id.starts_with("int-strike-5xxdiag-")),
+        "Valve 3 must coalesce degraded-origin 5xx leads into 1 int-strike-5xxdiag-* intent"
+    );
+    assert_eq!(
+        plan.resolved_leads.len(),
+        6,
+        "All 6 processed leads must mark resolved"
+    );
+
+    // 3. End-to-end `WorkerNode` Valve 5 (`DeepStrike` 4-turn no-new-skeleton early stop)
+    //    AND `setup_chain` startup prompt injection!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let live_origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"code":4003,"msg":"coupon_locked"}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    struct DeepStrikeValve5Provider {
+        live_origin: String,
+        active_probe_turns: AtomicUsize,
+        saw_setup_chain_prompt: AtomicBool,
+        saw_early_settlement: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for DeepStrikeValve5Provider {
+        fn provider_name(&self) -> &str {
+            "wave4-valve5-mock"
+        }
+        async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+            let first_user = req
+                .messages
+                .first()
+                .and_then(|m| match m {
+                    LlmMessage::User { content } => Some(content.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            if first_user.contains("[CAUSAL SETUP CHAIN")
+                && first_user.contains("chk-wave4-setup-9001")
+            {
+                self.saw_setup_chain_prompt.store(true, Ordering::SeqCst);
+            }
+            let in_settlement = req.messages.iter().any(|m| match m {
+                LlmMessage::User { content } => {
+                    content.contains("MANDATORY SETTLEMENT PHASE")
+                        && content.contains("DeepStrike Valve 5")
+                }
+                _ => false,
+            });
+            if in_settlement {
+                self.saw_early_settlement.store(true, Ordering::SeqCst);
+                let already_settled = req.messages.iter().any(|m| {
+                    matches!(
+                        m,
+                        LlmMessage::ToolResult { name, is_error: false, .. } if name == "complete_intent"
+                    )
+                });
+                if already_settled {
+                    return Ok(LlmResponse {
+                        text: "DeepStrike settled after Valve 5 early wrap-up.".into(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        reasoning_exhausted: false,
+                    });
+                }
+                return Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tc-v5-settle".into(),
+                        name: "complete_intent".into(),
+                        arguments: json!({
+                            "disposition": "blocked",
+                            "blocker": "missing_contract",
+                            "summary": "4 identical 403 coupon_locked responses"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                    reasoning_exhausted: false,
+                });
+            }
+            let t = self.active_probe_turns.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(LlmResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: format!("tc-v5-http-{t}"),
+                    name: "http_request".into(),
+                    arguments: json!({
+                        "method": "POST",
+                        "url": format!("{}/api/coupon/apply?attempt={t}", self.live_origin),
+                        "body": "{\"checkout_id\":\"chk-wave4-setup-9001\"}"
+                    }),
+                }],
+                usage: TokenUsage::default(),
+                reasoning_exhausted: false,
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-wave4-valve5");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-wave4-valve5",
+            "Verify DeepStrike setup_chain startup injection and 4-turn no-new-skeleton Valve 5 early stop",
+            vec![TargetSpec::WebOrigin {
+                origin: live_origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let setup_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w-mapper",
+            "application/json",
+            "POST /api/cart/lock",
+            br#"{"response":{"body":"{\"checkout_id\":\"chk-wave4-setup-9001\"}"}}"#,
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Runtime,
+            "triage",
+            Intent {
+                id: "int-strike-coupon".into(),
+                title: "DeepStrike coupon/apply state transition".into(),
+                description: "Replay cart/lock -> coupon/apply".into(),
+                kind: IntentKind::DeepStrike,
+                target: Some(format!("{live_origin}/api/coupon/apply")),
+                priority: 120,
+                status: IntentStatus::Open,
+                surface_profile: SurfaceProfile::HttpCore,
+                setup_chain: vec![setup_art.hash],
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let v5_prov = Arc::new(DeepStrikeValve5Provider {
+        live_origin: live_origin.clone(),
+        active_probe_turns: AtomicUsize::new(0),
+        saw_setup_chain_prompt: AtomicBool::new(false),
+        saw_early_settlement: AtomicBool::new(false),
+    });
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let mut cfg = MissionConfig::with_single_provider(
+        Arc::clone(&v5_prov) as Arc<dyn LlmProvider>,
+        "mock-v5",
+    );
+    cfg.enable_strategist = false;
+    cfg.auto_verify_findings = false;
+    cfg.max_worker_turns_per_intent = 20; // DeepStrike default budget is 12, Valve 5 must stop at 5 (1 initial skeleton + 4 stagnant turns)!
+    cfg.ablation = AblationSwitches {
+        stall_guard: false,
+        ..AblationSwitches::all_on()
+    };
+
+    let handle = MissionEngine::start(broker, McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let st = store.read_arc().unwrap();
+            if !matches!(
+                st.intents["int-strike-coupon"].status,
+                IntentStatus::Open | IntentStatus::Claimed
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("DeepStrike must wrap up early under Valve 5");
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+    srv.abort();
+
+    assert!(
+        v5_prov.saw_setup_chain_prompt.load(Ordering::SeqCst),
+        "DeepStrike startup prompt must inject setup_chain artifact hash & response snippet"
+    );
+    assert!(
+        v5_prov.saw_early_settlement.load(Ordering::SeqCst),
+        "DeepStrike must enter Mandatory Settlement with DeepStrike Valve 5 early-stop notice"
+    );
+    let active_turns = v5_prov.active_probe_turns.load(Ordering::SeqCst);
+    assert_eq!(
+        active_turns, 5,
+        "Turn 1 records initial skeleton; Turns 2..=5 (4 consecutive no-new-skeleton turns) must trigger Valve 5 early stop well before 12-turn budget (got {active_turns})"
+    );
+}
+
+#[tokio::test]
+async fn wave4_milestone_architect_wakeups_and_e8_two_set_honest_blocked_edge_convergence() {
+    use holmes_kernel::{
+        AnomalyLead, AnomalyLeadKind, BlockedEdge, COMPLETION_GATE_SETTLED_NOTE_ID,
+        CaseExecutionPhase, EndpointCoverageNode, EndpointMethodCoverage, EvolutionTuning,
+        PARTIAL_COMPLETION_GATE_NOTE_ID, SettlementVerdict,
+    };
+
+    let idle = TopologyInflight::default();
+    let origin = "https://enterprise.acme.test";
+
+    // 1. Milestone 2 (`credential_epoch` OR `internal_target_candidates` growth) wakes `E5` immediately
+    //    even when 4 open ready intents would normally trigger queue backpressure!
+    let mut st_m2 = CaseState {
+        revision: 18,
+        ..CaseState::default()
+    };
+    st_m2.policy.max_concurrent_workers = 2;
+    for idx in 1..=4 {
+        st_m2.intents.insert(
+            format!("int-open-{idx}"),
+            Intent {
+                id: format!("int-open-{idx}"),
+                title: "Ready intent".into(),
+                description: "Explore".into(),
+                kind: IntentKind::ModuleMap,
+                status: IntentStatus::Open,
+                priority: 60,
+                ..Intent::default()
+            },
+        );
+    }
+    let mut cur_m2 = GraphCursors {
+        first_recon_fanout_done: true,
+        strategist_last_rev: 18,
+        strategist_cog_sig: strategist_cognitive_signature(&st_m2),
+        ..GraphCursors::default()
+    };
+    assert!(
+        evaluate_e5_strategist_schedule(
+            &st_m2,
+            true,
+            true,
+            36,
+            &idle,
+            &cur_m2,
+            0,
+            Duration::from_secs(1),
+            2_000,
+        )
+        .is_none()
+    );
+
+    // (a) `credential_epoch` 0 -> 1 wakes Milestone 2 immediately!
+    st_m2.credential_epoch = 1;
+    assert!(is_architect_capability_unlock_ready(&st_m2, &cur_m2));
+    assert_eq!(
+        detect_active_architect_milestone(&st_m2, &cur_m2, 2_000),
+        Some(ArchitectMilestone::CapabilityOrInternalAssetUnlock)
+    );
+    assert_eq!(
+        evaluate_e5_strategist_schedule(
+            &st_m2,
+            true,
+            true,
+            36,
+            &idle,
+            &cur_m2,
+            0,
+            Duration::from_millis(200),
+            2_000,
+        ),
+        Some(StrategistDecision::FireNow)
+    );
+    cur_m2.last_architect_credential_epoch = 1;
+
+    // (b) `internal_target_candidates` growth (e.g. G2 leaked internal metadata host) wakes Milestone 2 immediately!
+    st_m2
+        .fixture_bag
+        .internal_target_candidates
+        .insert("http://internal-metadata.corp.local/v1/keys".into());
+    assert!(is_architect_capability_unlock_ready(&st_m2, &cur_m2));
+    assert_eq!(
+        detect_active_architect_milestone(&st_m2, &cur_m2, 2_500),
+        Some(ArchitectMilestone::CapabilityOrInternalAssetUnlock)
+    );
+    assert_eq!(
+        evaluate_e5_strategist_schedule(
+            &st_m2,
+            true,
+            true,
+            36,
+            &idle,
+            &cur_m2,
+            0,
+            Duration::from_millis(200),
+            2_500,
+        ),
+        Some(StrategistDecision::FireNow)
+    );
+    cur_m2.last_architect_internal_candidates_count = 1;
+
+    // 2. Milestone 3 (`ModuleBatchDrained`): stays false while `ModuleMap` intents remain `Open`,
+    //    fires once when all `ModuleMap` intents finish, and does not re-loop once cursor updates!
+    assert!(!is_architect_module_batch_drained(&st_m2, &cur_m2));
+    for intent in st_m2.intents.values_mut() {
+        intent.status = IntentStatus::Completed;
+    }
+    assert!(is_architect_module_batch_drained(&st_m2, &cur_m2));
+    assert_eq!(
+        detect_active_architect_milestone(&st_m2, &cur_m2, 3_000),
+        Some(ArchitectMilestone::ModuleBatchDrained)
+    );
+    assert_eq!(
+        evaluate_e5_strategist_schedule(
+            &st_m2,
+            true,
+            true,
+            36,
+            &idle,
+            &cur_m2,
+            0,
+            Duration::from_millis(100),
+            3_000,
+        ),
+        Some(StrategistDecision::FireNow)
+    );
+    cur_m2.last_module_batch_drained_count = settled_module_map_count(&st_m2);
+    assert!(!is_architect_module_batch_drained(&st_m2, &cur_m2));
+
+    // 3. `E8` Two-Set Honest Completion Gate:
+    //    - Materializes open `AnomalyLead`s before closing;
+    //    - Allows 1 bounded sweep per `credential_epoch` via `last_completion_sweep_epoch`;
+    //    - Converges honestly to `CaseExecutionPhase::NeedsOperatorReview` (NEVER `Completed`) when `explicit_blocked_edges` exist!
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-wave4-e8");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-wave4-e8",
+            "Verify E8 epoch-bounded sweep, lead materialization, and Two-Set Honest BlockedEdge NeedsOperatorReview",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let art = store
+        .store_artifact(ActorRole::Worker, "w1", "application/json", "wire", b"{}")
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-seed-recon-1".into(),
+                title: "Initial surface map".into(),
+                description: "Mapped reachable API".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(origin.into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::ReconMapped {
+                    surface_artifact_hashes: BTreeSet::from([art.hash]),
+                    summary: "Mapped public & gated routes".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // (a) With an unresolved `AnomalyLead`, E8 returns `MaterializeAnomalyLeads` before closing!
+    store
+        .record_anomaly_lead(
+            ActorRole::Worker,
+            "w1",
+            AnomalyLead {
+                id: "lead-e8-open".into(),
+                kind: AnomalyLeadKind::HypothesisDriven,
+                surface_key: format!("POST {origin}/api/wallets/transfer [*]"),
+                summary: "Test negative fee_override boundary".into(),
+                ..AnomalyLead::default()
+            },
+        )
+        .unwrap();
+    let mut cur_e8 = GraphCursors::default();
+    assert_eq!(
+        evaluate_e8_completion_gate_with_options(
+            &store.read_arc().unwrap(),
+            true,
+            false,
+            true,
+            true,
+            false,
+            &EvolutionTuning::default(),
+            &idle,
+            &cur_e8,
+            false,
+        ),
+        Some(CompletionGateDecision::MaterializeAnomalyLeads)
+    );
+    // Mark lead resolved so we proceed to sweep & Two-Set closure check:
+    store
+        .record_anomaly_lead(
+            ActorRole::Runtime,
+            "anomaly-triage",
+            AnomalyLead {
+                id: "lead-e8-open".into(),
+                kind: AnomalyLeadKind::HypothesisDriven,
+                surface_key: format!("POST {origin}/api/wallets/transfer [*]"),
+                summary: "Resolved".into(),
+                resolved: true,
+                ..AnomalyLead::default()
+            },
+        )
+        .unwrap();
+
+    // (b) `last_completion_sweep_epoch` allows 1 sweep at `epoch = 0`, blocks 2nd sweep at `epoch = 0`,
+    //     and unlocks 1 bounded sweep when `credential_epoch` advances to `1`!
+    let mut st_sweep = (*store.read_arc().unwrap()).clone();
+    let mut post_methods = BTreeMap::new();
+    post_methods.insert("POST".into(), EndpointMethodCoverage::default());
+    st_sweep.endpoints.insert(
+        format!("{origin}/api/v1/orders"),
+        EndpointCoverageNode {
+            key: format!("{origin}/api/v1/orders"),
+            origin: origin.into(),
+            origins: Vec::new(),
+            path_template: "/api/v1/orders".into(),
+            first_seen_revision: 1,
+            last_seen_revision: 1,
+            methods: post_methods,
+            provenance: BTreeSet::from(["discovered".to_string()]),
+            intent_ids: BTreeSet::new(),
+            discovery_revisions: BTreeSet::new(),
+            denied_attempts: 0,
+        },
+    );
+    assert!(matches!(
+        evaluate_e8_completion_gate_with_options(
+            &st_sweep,
+            true,
+            false,
+            true,
+            true,
+            false,
+            &EvolutionTuning::default(),
+            &idle,
+            &cur_e8,
+            false,
+        ),
+        Some(CompletionGateDecision::SeedCoverageSweep { .. })
+    ));
+    cur_e8.completion_sweep_runs = 1;
+    cur_e8.last_completion_sweep_epoch = Some(0);
+    assert!(
+        !matches!(
+            evaluate_e8_completion_gate_with_options(
+                &st_sweep,
+                true,
+                false,
+                true,
+                true,
+                false,
+                &EvolutionTuning::default(),
+                &idle,
+                &cur_e8,
+                false,
+            ),
+            Some(CompletionGateDecision::SeedCoverageSweep { .. })
+        ),
+        "2nd sweep in the same credential_epoch=0 must be blocked"
+    );
+    st_sweep.credential_epoch = 1;
+    assert!(
+        matches!(
+            evaluate_e8_completion_gate_with_options(
+                &st_sweep,
+                true,
+                false,
+                true,
+                true,
+                false,
+                &EvolutionTuning::default(),
+                &idle,
+                &cur_e8,
+                false,
+            ),
+            Some(CompletionGateDecision::SeedCoverageSweep { .. })
+        ),
+        "Advancing credential_epoch=1 must unlock 1 bounded sweep for newly unlocked surfaces"
+    );
+
+    // (c) End-to-end `MissionEngine` with reachable surface settled + explicit `BlockedEdge`:
+    //     E8 MUST emit `MarkPartialConvergence` citing the BlockedEdge capability summary and
+    //     converge `completion_audit().phase` to `CaseExecutionPhase::NeedsOperatorReview`!
+    store
+        .upsert_blocked_edge(
+            ActorRole::Runtime,
+            "captcha-gate",
+            BlockedEdge {
+                surface_key: format!("POST {origin}/api/sso/login"),
+                required_capability: "auth_session".into(),
+                reason: "CAPTCHA wall without operator credentials".into(),
+                credential_epoch: 0,
+                waived: false,
+            },
+        )
+        .unwrap();
+
+    let (ev_tx, _) = broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let mut cfg = MissionConfig::with_single_provider(Arc::new(IdleMockProvider), "mock-e8-honest");
+    cfg.enable_swarm = true;
+    cfg.enable_strategist = true;
+    cfg.auto_verify_findings = false;
+    cfg.ablation = AblationSwitches {
+        falsification_critic: false,
+        ..AblationSwitches::all_on()
+    };
+
+    let handle = MissionEngine::start(broker, McpRegistry::new(), cfg)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let st = store.read_arc().unwrap();
+            if st.notes.contains_key(PARTIAL_COMPLETION_GATE_NOTE_ID)
+                && st.completion_audit().phase == CaseExecutionPhase::NeedsOperatorReview
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("E8 with explicit_blocked_edges must converge to NeedsOperatorReview");
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+
+    let final_st = store.read_arc().unwrap();
+    assert!(!final_st.notes.contains_key(COMPLETION_GATE_SETTLED_NOTE_ID));
+    assert_eq!(
+        final_st.completion_audit().phase,
+        CaseExecutionPhase::NeedsOperatorReview
+    );
+    assert!(
+        final_st.chat_messages.iter().any(|m| {
+            m.content.contains("显式受阻边")
+                && m.content.contains(
+                    "POST https://enterprise.acme.test/api/sso/login [need: auth_session]",
+                )
+        }),
+        "Review banner must include explicit BlockedEdge capability summary, got: {:?}",
+        final_st
+            .chat_messages
+            .iter()
+            .map(|m| &m.content)
+            .collect::<Vec<_>>()
+    );
 }

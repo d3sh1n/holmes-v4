@@ -145,7 +145,7 @@ export function ProgramWorkbench({
   const [newSandbox, setNewSandbox] = useState<"local_workspace" | "docker">("local_workspace");
   const [dockerImg, setDockerImg] = useState("kalilinux/kali-rolling");
   const [newWorkers, setNewWorkers] = useState(2);
-  const [goalPreset, setGoalPreset] = useState<"none" | "src" | "web" | "hybrid">("web");
+  const [customInitialGoal, setCustomInitialGoal] = useState("");
   const [spawningCase, setSpawningCase] = useState(false);
   // `#90`: web-intel policy of the Case about to be spawned; starts from the program default.
   const [webIntel, setWebIntel] = useState<WebIntelPolicy | null>(null);
@@ -252,101 +252,10 @@ export function ProgramWorkbench({
     (a, b) => b.discovered_at_revision - a.discovered_at_revision
   );
 
-  function buildPresetGoals(preset: "none" | "src" | "web" | "hybrid") {
-    if (preset === "none") return [];
-    if (preset === "src") {
-      return lang === "zh"
-        ? [
-            {
-              title:
-                "OSINT 资产测绘：收集企业主域名、子域名、关联云存储及对外暴露系统并纳入 Scope",
-              priority: 90,
-            },
-            {
-              title:
-                "全量基础与认证面审计：排查敏感配置/信息泄露、前端硬编码密钥与弱加密、登录枚举/会话缺陷、CORS/重定向及组件安全",
-              priority: 80,
-            },
-            {
-              title:
-                "全量深度漏洞挖掘：覆盖注入/XSS/SSRF/文件上传、未授权接口、多角色越权与业务逻辑缺陷，高/中/低危随发现随取证入库",
-              priority: 70,
-            },
-          ]
-        : [
-            {
-              title:
-                "OSINT discovery: enumerate domains, subdomains, and linked cloud assets into Scope",
-              priority: 90,
-            },
-            {
-              title:
-                "Pre-auth & config audit: info leaks, hardcoded JS keys/crypto, auth enumeration, session/CORS/redirect flaws",
-              priority: 80,
-            },
-            {
-              title:
-                "Full-spectrum vuln testing: injection/XSS/SSRF, unauthenticated APIs, IDOR, and business logic (log all severities)",
-              priority: 70,
-            },
-          ];
-    }
-    if (preset === "web") {
-      return lang === "zh"
-        ? [
-            {
-              title: "全量攻击面测绘：梳理接口路由、前端 JS 包密钥/加密逻辑、配置暴露面与认证会话机制",
-              priority: 90,
-            },
-            {
-              title:
-                "全量漏洞验证：覆盖信息泄露、配置缺陷、认证枚举、CORS/重定向、注入/XSS/SSRF、越权与业务逻辑",
-              priority: 80,
-            },
-            {
-              title:
-                "全等级实时取证入库：将所有已验证的高/中/低危安全问题即时通过 Truth Gate #2 提交可复现报告",
-              priority: 70,
-            },
-          ]
-        : [
-            {
-              title:
-                "Full surface mapping: API routes, JS bundle secrets/crypto, config exposure, and session mechanics",
-              priority: 90,
-            },
-            {
-              title:
-                "Comprehensive vuln testing: info leaks, misconfigs, auth/enumeration, CORS/redirect, injection/XSS/SSRF, IDOR & logic",
-              priority: 80,
-            },
-            {
-              title:
-                "Immediate multi-severity reporting: submit deterministic PoCs for all confirmed High/Medium/Low findings",
-              priority: 70,
-            },
-          ];
-    }
-    return lang === "zh"
-      ? [
-          {
-            title: "白盒全量审计：梳理鉴权中间件、硬编码凭证/密钥、安全配置缺陷与危险 Sink",
-            priority: 90,
-          },
-          { title: "黑白盒联动验证：逐一复现高/中/低危全等级漏洞并提交确定性证据包", priority: 75 },
-        ]
-      : [
-          {
-            title:
-              "Comprehensive white-box audit: auth middleware, hardcoded secrets, misconfigs, and dangerous sinks",
-            priority: 90,
-          },
-          {
-            title:
-              "Live verification: validate and report confirmed vulnerabilities across all severity tiers",
-            priority: 75,
-          },
-        ];
+  function defaultGoalsForPreset(
+    _preset: "none" | "src" | "web" | "hybrid" = "none"
+  ): Array<{ title: string; priority: number }> {
+    return [];
   }
 
   async function handleSpawnCase(e: React.FormEvent) {
@@ -385,6 +294,10 @@ export function ProgramWorkbench({
     const effectiveIgnoreRisk = spawnIgnoreRisk ?? Boolean(program.ignore_risk_approvals);
     setSpawningCase(true);
     try {
+      const trimmedCustomGoal = customInitialGoal.trim();
+      const initialGoals = trimmedCustomGoal
+        ? [{ title: trimmedCustomGoal, priority: 95 }]
+        : defaultGoalsForPreset();
       const created = await api.createCase({
         case_id: newCaseId.trim() || undefined,
         program_id: program.id,
@@ -393,10 +306,11 @@ export function ProgramWorkbench({
         targets: extraTargets,
         sandbox,
         max_concurrent_workers: Math.max(1, Math.min(8, newWorkers || 2)),
-        initial_goals: buildPresetGoals(goalPreset),
+        initial_goals: initialGoals,
         web_intel: webIntel ?? undefined,
         ignore_risk_approvals: effectiveIgnoreRisk,
       });
+      setCustomInitialGoal("");
       if (webIntelAsDefault && webIntel) {
         await api.patchProgram(program.id, {
           name: program.name,
@@ -895,22 +809,17 @@ export function ProgramWorkbench({
                   </div>
                 </div>
 
+                <div className="form-field" style={{ marginBottom: 10 }}>
+                  <label>{t(lang, "initialGoalsTitle")}</label>
+                  <input
+                    className="input"
+                    value={customInitialGoal}
+                    onChange={(e) => setCustomInitialGoal(e.target.value)}
+                    placeholder={t(lang, "goalInputPlaceholder")}
+                  />
+                </div>
+
                 <div className="grid-auto">
-                  <div className="form-field">
-                    <label>{t(lang, "goalPresetsLabel")}</label>
-                    <select
-                      className="select"
-                      value={goalPreset}
-                      onChange={(e) =>
-                        setGoalPreset(e.target.value as "none" | "src" | "web" | "hybrid")
-                      }
-                    >
-                      <option value="web">{t(lang, "goalPresetWeb")}</option>
-                      <option value="src">{t(lang, "goalPresetSrc")}</option>
-                      <option value="hybrid">{t(lang, "goalPresetHybrid")}</option>
-                      <option value="none">{lang === "zh" ? "不预设 Goal" : "None"}</option>
-                    </select>
-                  </div>
                   <div className="form-field">
                     <label>{t(lang, "sandboxBackend")}</label>
                     <select

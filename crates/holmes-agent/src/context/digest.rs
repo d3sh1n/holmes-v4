@@ -238,7 +238,7 @@ pub fn build_worker_switch_tools_note(switches: AblationSwitches) -> String {
     }
     if switches.risk_coverage_ledger {
         parts.push(
-            "- `record_risk_coverage`: after empirically testing an endpoint for `idor_bac`, `sqli`, `xss`, `ssrf`, `mass_assignment`, or `business_logic`, record the outcome (`reported`, `ruled_out`, `no_issue_observed`, or `needs_follow_up`) with `artifact_hashes`.",
+            "- `record_anomaly_lead` & `complete_intent(verified_risk_areas=[...])`: wire-exercised risk coverages fold automatically in 0 tokens; declare high-signal Stage-2 escalation leads via `record_anomaly_lead` and pass any extra payload-verified risk areas via `verified_risk_areas` on `complete_intent`.",
         );
     }
     if parts.is_empty() {

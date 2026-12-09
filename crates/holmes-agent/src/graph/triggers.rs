@@ -22,6 +22,31 @@ pub const MAX_AUTO_CURATOR_RUNS_PER_MISSION: usize = 6;
 pub const MAX_AUTO_REPAIRS_PER_FINDING: u8 = 2;
 pub const MAX_CONCURRENT_VERIFIERS: usize = 4;
 pub const LEAD_AUTO_WAKEUP_COOLDOWN: Duration = Duration::from_millis(1600);
+pub const ESTATE_PROJECTION_DEBOUNCE: Duration = Duration::from_secs(3);
+pub const MAX_AUTO_DEEP_STRIKES_PER_CASE: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchitectMilestone {
+    /// Milestone 1 (`E5:recon_fanout`): Initial Phase-1 recon settled -> group discovered routes by
+    /// cohesive business module into `IntentKind::ModuleMap` (`6-10` ops, `HttpCore`) and seed
+    /// `2..=5` falsifiable Business Campaign `Goals`.
+    ReconFanout,
+    /// Milestone 2 (`E5:capability_or_internal_asset_unlock`): `credential_epoch` advanced or
+    /// `fixture_bag.internal_target_candidates` grew -> synthesize `Read -> Fetch/Auth Sink` (`G7`)
+    /// chains and newly unlocked authenticated `ModuleMap` intents.
+    CapabilityOrInternalAssetUnlock,
+    /// Milestone 3 (`E5:module_batch_drained`): All Stage-1 `ModuleMap` intents drained -> synthesize
+    /// bidirectional `Write -> Render` & `Read -> Fetch` second-order `DeepStrike` chains +
+    /// multi-step transaction state-machine `DeepStrike`s (`setup_chain`, `G9`) and close `Goals`.
+    ModuleBatchDrained,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TriageSynthesisPlan {
+    pub intents_to_upsert: Vec<Intent>,
+    pub blocked_edges_to_upsert: Vec<holmes_kernel::BlockedEdge>,
+    pub resolved_leads: Vec<holmes_kernel::AnomalyLead>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TopologyInflight {
@@ -77,6 +102,9 @@ pub enum StrategistDecision {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompletionGateDecision {
+    /// Materialize open `AnomalyLead`s (under the `DeepStrike` quota cap & anti-storm valves)
+    /// before evaluating final Case closure.
+    MaterializeAnomalyLeads,
     /// Coverage audit found concrete unprobed write planes, multi-role auth diff gaps, or
     /// `needs_follow_up` 2D risk cells before allowing the Case to settle.
     SeedCoverageSweep {
@@ -88,7 +116,7 @@ pub enum CompletionGateDecision {
     RunFalsificationCritic { intent_ids: Vec<String> },
     /// All active work, verifications, critic checks, and coverage sweeps have settled; mark Case completed.
     MarkCompleted { summary_banner: String },
-    /// Queue drained with residual coverage debt, `Opaque` surfaces, `GateBlocked` prerequisites, or `critic_inconclusive`.
+    /// Queue drained with residual coverage debt, `ExplicitBlockedEdges`, `Opaque` surfaces, `GateBlocked` prerequisites, or `critic_inconclusive`.
     MarkPartialConvergence { summary_banner: String },
 }
 
@@ -568,7 +596,124 @@ pub fn evaluate_e1_lead_checkpoint_wakeup(
     })
 }
 
-/// `E2 (WorkerIntentClaim)`: selects best claimable `(Intent, revision)` for an idle worker.
+fn contains_session_mutating_path(raw: &str) -> bool {
+    let lc = raw.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "/logout",
+        "/signout",
+        "/sign-out",
+        "/log-out",
+        "/reset-password",
+        "/change-password",
+        "/password",
+        "/token/revoke",
+        "/revoke",
+        "/mfa",
+        "/deactivate",
+    ];
+    for pat in PATTERNS {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lc[search_from..].find(pat) {
+            let idx = search_from + rel_idx;
+            let after_idx = idx + pat.len();
+            let boundary_ok = lc[after_idx..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
+            if boundary_ok {
+                return true;
+            }
+            search_from = idx + 1;
+        }
+    }
+    false
+}
+
+/// True when `intent` targets or describes a session-invalidating / credential-mutating endpoint
+/// (`/logout`, `/signout`, `/password`, `/reset-password`, `/token/revoke`, `/revoke`, `/mfa`, `/deactivate`)
+/// requiring an exclusive origin `SessionMutationLease` (`v4.1` Wave 4).
+pub fn is_session_mutating_intent(intent: &Intent) -> bool {
+    intent
+        .target
+        .as_deref()
+        .is_some_and(contains_session_mutating_path)
+        || contains_session_mutating_path(&intent.title)
+        || contains_session_mutating_path(&intent.description)
+}
+
+/// Resolve canonical web origin(s) touched by `intent` for `SessionMutationLease` mutual exclusion.
+pub fn extract_intent_lease_origins(state: &CaseState, intent: &Intent) -> BTreeSet<String> {
+    let mut origins = BTreeSet::new();
+    if let Some(raw_t) = intent.target.as_deref().map(str::trim)
+        && !raw_t.is_empty()
+        && raw_t != "*"
+    {
+        origins.extend(holmes_kernel::extract_target_web_origins(raw_t));
+        if let Some(norm) = holmes_kernel::normalize_web_origin_url(raw_t) {
+            origins.insert(norm);
+        }
+        if let Some(spec) = state.targets.get(raw_t)
+            && let Some(orig) = holmes_kernel::canonical_origin_dedup_key(spec)
+        {
+            origins.insert(orig);
+        }
+    }
+    if origins.is_empty() {
+        origins.extend(holmes_kernel::extract_target_web_origins(&intent.title));
+        origins.extend(holmes_kernel::extract_target_web_origins(
+            &intent.description,
+        ));
+    }
+    if origins.is_empty() && state.targets.len() == 1 {
+        for spec in state.targets.values() {
+            if let Some(orig) = holmes_kernel::canonical_origin_dedup_key(spec) {
+                origins.insert(orig);
+            }
+        }
+    }
+    origins
+}
+
+/// Valve 4: Maximum concurrent `Claimed` `IntentKind::DeepStrike` intents (`ceil(max_workers / 2)`).
+pub fn max_concurrent_deep_strikes(state: &CaseState) -> usize {
+    (state.policy.max_concurrent_workers.clamp(1, 16) as usize).div_ceil(2)
+}
+
+fn is_claimable_under_valves_and_session_lease(
+    state: &CaseState,
+    candidate: &Intent,
+    active_inflight: &[&Intent],
+) -> bool {
+    if candidate.kind == IntentKind::DeepStrike {
+        let inflight_strikes = active_inflight
+            .iter()
+            .filter(|i| i.kind == IntentKind::DeepStrike)
+            .count();
+        if inflight_strikes >= max_concurrent_deep_strikes(state) {
+            return false;
+        }
+    }
+    if active_inflight.is_empty() {
+        return true;
+    }
+    let cand_origins = extract_intent_lease_origins(state, candidate);
+    let cand_mutates_session = is_session_mutating_intent(candidate);
+    for other in active_inflight {
+        let other_origins = extract_intent_lease_origins(state, other);
+        let shares_origin = if cand_origins.is_empty() || other_origins.is_empty() {
+            state.targets.len() <= 1
+        } else {
+            !cand_origins.is_disjoint(&other_origins)
+        };
+        if shares_origin && (cand_mutates_session || is_session_mutating_intent(other)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `E2 (WorkerIntentClaim)`: selects best claimable `(Intent, revision)` for an idle worker,
+/// enforcing Valve 4 (`DeepStrike <= ceil(max_workers / 2)`) and `SessionMutationLease`.
 pub fn evaluate_e2_worker_intent_claim(
     state: &CaseState,
     worker_id: &str,
@@ -579,7 +724,23 @@ pub fn evaluate_e2_worker_intent_claim(
     if state.operational_state != CaseOperationalState::Active {
         return None;
     }
-    let candidates = state.next_claimable_intents(worker_id, now_ms, 8);
+    let active_inflight: Vec<&Intent> = state
+        .intents
+        .values()
+        .filter(|i| {
+            i.status == IntentStatus::Claimed
+                && i.claimed_by.as_deref() != Some(worker_id)
+                && i.lease_expires_at_ms.is_none_or(|exp| exp > now_ms)
+        })
+        .collect();
+    let candidates: Vec<&Intent> = state
+        .next_claimable_intents(worker_id, now_ms, 32)
+        .into_iter()
+        .filter(|c| is_claimable_under_valves_and_session_lease(state, c, &active_inflight))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
     let has_primary_focus_candidate = !state.focus_targets.is_empty()
         && candidates
             .iter()
@@ -609,7 +770,10 @@ pub fn evaluate_e2_worker_intent_claim(
                         && (!has_primary_focus_candidate || state.is_intent_in_primary_focus(c))
                         && matches!(
                             c.kind,
-                            IntentKind::DeepDive | IntentKind::Chain | IntentKind::ProbeSynthesis
+                            IntentKind::DeepDive
+                                | IntentKind::DeepStrike
+                                | IntentKind::Chain
+                                | IntentKind::ProbeSynthesis
                         )
                         && state.intent_search_score(c) + 50 >= top_score
                 })
@@ -620,6 +784,8 @@ pub fn evaluate_e2_worker_intent_claim(
     };
     chosen.map(|i| (i.clone(), state.revision))
 }
+
+pub use evaluate_e2_worker_intent_claim as evaluate_e2_worker_claims;
 
 /// `E3 (PendingVerification)`: detects findings and child instances needing clean-context replay,
 /// bounded by `MAX_CONCURRENT_VERIFIERS` concurrent active verifier slots (`#104`).
@@ -743,7 +909,121 @@ pub fn is_information_scarcity_pivot_ready(state: &CaseState, cursors: &GraphCur
     active_or_claimed == 0 && any_settled
 }
 
-/// `E5 (StrategistSchedule)`: pure cognitive-signature + backpressure + exact cooldown scheduler.
+/// True when `intent` is an initial Phase-1 reconnaissance intent (`int-seed-recon-*` or
+/// `IntentKind::Explore` in `TacticalPhase::Phase1ReconAndKeyUnlock`).
+pub fn is_initial_phase1_recon_intent(intent: &Intent) -> bool {
+    intent.id.starts_with("int-seed-recon-")
+        || (intent.kind == IntentKind::Explore
+            && intent.tactical_phase == holmes_kernel::TacticalPhase::Phase1ReconAndKeyUnlock)
+}
+
+/// True when a Phase-1 reconnaissance intent has transitioned out of `Open | Claimed` into
+/// `Completed` OR settled with a structured `settlement_verdict`.
+pub fn is_recon_intent_settled(intent: &Intent) -> bool {
+    !matches!(intent.status, IntentStatus::Open | IntentStatus::Claimed)
+        && (intent.status == IntentStatus::Completed || intent.settlement_verdict.is_some())
+}
+
+/// Deadlock-free `E5:recon_fanout` detector (`v4.1` Wave 4):
+/// Returns `(newly_settled_recon_ids, should_schedule_fanout)` whenever ANY initial Phase-1 recon
+/// intent transitions to `Completed` OR settles with `settlement_verdict.is_some()`, OR when
+/// `!cursors.first_recon_fanout_done` and `state.endpoints.len() >= 4` with zero active/open
+/// `int-seed-recon-*` intents remaining.
+pub fn collect_recon_fanout_triggers(
+    state: &CaseState,
+    cursors: &GraphCursors,
+) -> (Vec<String>, bool) {
+    let mut newly_settled = Vec::new();
+    for i in state.intents.values() {
+        if is_initial_phase1_recon_intent(i)
+            && is_recon_intent_settled(i)
+            && !cursors.recon_seen_completed_ids.contains(&i.id)
+        {
+            newly_settled.push(i.id.clone());
+        }
+    }
+    let has_open_or_claimed_seed_recon = state.intents.values().any(|i| {
+        i.id.starts_with("int-seed-recon-")
+            && matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+    });
+    let fallback_surface_ready = !cursors.first_recon_fanout_done
+        && cursors.pending_recon_fanout_due_ms.is_none()
+        && state.endpoints.len() >= 4
+        && !has_open_or_claimed_seed_recon;
+    let should_schedule = !newly_settled.is_empty() || fallback_surface_ready;
+    (newly_settled, should_schedule)
+}
+
+/// Count settled (non-`Open`, non-`Claimed`) `IntentKind::ModuleMap` intents in `state`.
+pub fn settled_module_map_count(state: &CaseState) -> usize {
+    state
+        .intents
+        .values()
+        .filter(|i| {
+            i.kind == IntentKind::ModuleMap
+                && !matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+        })
+        .count()
+}
+
+/// Milestone 2 (`E5:capability_or_internal_asset_unlock`): true when `state.credential_epoch`
+/// advanced past `cursors.last_architect_credential_epoch` OR `fixture_bag.internal_target_candidates`
+/// grew past `cursors.last_architect_internal_candidates_count`.
+pub fn is_architect_capability_unlock_ready(state: &CaseState, cursors: &GraphCursors) -> bool {
+    if state.operational_state != CaseOperationalState::Active {
+        return false;
+    }
+    state.credential_epoch > cursors.last_architect_credential_epoch
+        || state.fixture_bag.internal_target_candidates.len()
+            > cursors.last_architect_internal_candidates_count
+}
+
+/// Milestone 3 (`E5:module_batch_drained`): true when all Stage-1 `IntentKind::ModuleMap`
+/// intents have finished (`0` `Open`/`Claimed` `ModuleMap` remaining) and at least one new
+/// `ModuleMap` batch settled since `cursors.last_module_batch_drained_count`.
+pub fn is_architect_module_batch_drained(state: &CaseState, cursors: &GraphCursors) -> bool {
+    if state.operational_state != CaseOperationalState::Active {
+        return false;
+    }
+    let any_open_or_claimed_module_map = state.intents.values().any(|i| {
+        i.kind == IntentKind::ModuleMap
+            && matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+    });
+    if any_open_or_claimed_module_map {
+        return false;
+    }
+    settled_module_map_count(state) > cursors.last_module_batch_drained_count
+}
+
+/// Determine which of the 3 `Semantic Architect` milestones (if any) is currently ready to fire.
+pub fn detect_active_architect_milestone(
+    state: &CaseState,
+    cursors: &GraphCursors,
+    now_ms: u64,
+) -> Option<ArchitectMilestone> {
+    if cursors
+        .pending_recon_fanout_due_ms
+        .is_some_and(|due| now_ms >= due)
+    {
+        return Some(ArchitectMilestone::ReconFanout);
+    }
+    if !cursors.first_recon_fanout_done
+        && cursors.pending_recon_fanout_due_ms.is_none()
+        && collect_recon_fanout_triggers(state, cursors).1
+    {
+        return Some(ArchitectMilestone::ReconFanout);
+    }
+    if is_architect_capability_unlock_ready(state, cursors) {
+        return Some(ArchitectMilestone::CapabilityOrInternalAssetUnlock);
+    }
+    if is_architect_module_batch_drained(state, cursors) {
+        return Some(ArchitectMilestone::ModuleBatchDrained);
+    }
+    None
+}
+
+/// `E5 (StrategistSchedule)`: pure 3-milestone Semantic Architect + cognitive-signature +
+/// backpressure + exact cooldown scheduler.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_e5_strategist_schedule(
     state: &CaseState,
@@ -771,7 +1051,11 @@ pub fn evaluate_e5_strategist_schedule(
             (due_ms - now_ms).max(10),
         )));
     }
-    if is_information_scarcity_pivot_ready(state, cursors) {
+    if (!cursors.first_recon_fanout_done && collect_recon_fanout_triggers(state, cursors).1)
+        || is_architect_capability_unlock_ready(state, cursors)
+        || is_architect_module_batch_drained(state, cursors)
+        || is_information_scarcity_pivot_ready(state, cursors)
+    {
         return Some(StrategistDecision::FireNow);
     }
     let cur_cog_sig = strategist_cognitive_signature(state);
@@ -892,6 +1176,44 @@ pub fn evaluate_e6_drain_auto_curator(
     should_trigger_auto_curator(state, cursors.last_curated_finding_rev)
 }
 
+/// True when `event` represents a semantic estate-graph mutation worthy of triggering an `E7`
+/// projection pass (skipping pure notes, lease claims/heartbeats, raw artifact blobs, and chat).
+pub fn is_semantic_estate_event(event: &holmes_kernel::Event) -> bool {
+    use holmes_kernel::Event;
+    match event {
+        Event::CaseOpened { .. }
+        | Event::ProgramLinked { .. }
+        | Event::TargetsUpdated { .. }
+        | Event::AssetDiscovered { .. }
+        | Event::AssetDecisionRecorded { approve: true, .. }
+        | Event::EndpointsObserved { .. }
+        | Event::PrimitiveRecorded { .. }
+        | Event::PrimitiveInvalidated { .. }
+        | Event::FindingProposed { .. }
+        | Event::FindingVerified { .. }
+        | Event::FindingCurated { .. }
+        | Event::FindingSigned { .. }
+        | Event::FindingInstanceAppended { .. }
+        | Event::FindingInstanceVerified { .. }
+        | Event::FindingSeverityEscalated { .. }
+        | Event::FindingInstanceDetached { .. }
+        | Event::BlockedEdgeUpserted { .. }
+        | Event::DomainFixturesUpdated { .. }
+        | Event::DeadEndRecorded { .. }
+        | Event::ProductModelUpserted { .. }
+        | Event::InvariantUpserted { .. } => true,
+        Event::ExecutionRecorded { record } => record.endpoint.is_some(),
+        Event::IntentUpserted { intent } => is_recon_intent_settled(intent),
+        _ => false,
+    }
+}
+
+/// True when `entries` since `cursors.last_estate_projected_rev` contain at least one semantic
+/// estate mutation (`is_semantic_estate_event`).
+pub fn has_semantic_estate_delta(entries: &[holmes_kernel::LedgerEntry]) -> bool {
+    entries.iter().any(|e| is_semantic_estate_event(&e.event))
+}
+
 /// `E7 (EstateDeltaProject)`: pure sidecar projection trigger when an `EstateGraphStore`
 /// is attached, the Case has a non-empty `program_id`, and `state.revision > cursors.last_estate_projected_rev`.
 pub fn evaluate_e7_estate_delta_project(
@@ -905,6 +1227,503 @@ pub fn evaluate_e7_estate_delta_project(
     }
     let prog_id = state.program_id.as_ref().filter(|s| !s.trim().is_empty())?;
     (state.revision > cursors.last_estate_projected_rev).then(|| (prog_id.clone(), state.revision))
+}
+
+fn is_valid_64_hex_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn stable_hex_hash(input: &str, hex_len: usize) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in input.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2
+            .wrapping_add(u64::from(b))
+            .wrapping_mul(0x9e3779b97f4a7c15);
+        h2 ^= h2 >> 30;
+    }
+    let full = format!("{h1:016x}{h2:016x}");
+    full[..hex_len.min(full.len())].to_string()
+}
+
+fn infer_oracle_risk_area(sig_lc: &str) -> &'static str {
+    if [
+        "sql",
+        "syntax",
+        "mysql",
+        "postgres",
+        "sqlite",
+        "ora-",
+        "odbc",
+        "jdbc",
+        "prisma",
+        "sequelize",
+        "hibernate",
+    ]
+    .iter()
+    .any(|kw| sig_lc.contains(kw))
+    {
+        "sqli"
+    } else {
+        "info_leak"
+    }
+}
+
+fn extract_lead_origin_and_module(surface_key: &str) -> (Option<String>, String) {
+    let origin = holmes_kernel::extract_target_web_origins(surface_key)
+        .into_iter()
+        .next()
+        .or_else(|| extract_first_audit_origin(surface_key));
+    let mut module_prefix = String::new();
+    if let Some(ref orig) = origin {
+        for tok in surface_key.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix(orig.as_str()) {
+                let path = rest.split(['?', '#', '[']).next().unwrap_or(rest).trim();
+                let segs: Vec<&str> = path
+                    .split('/')
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.starts_with('{')
+                            && !s.starts_with(':')
+                            && !s.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .collect();
+                module_prefix = match segs.as_slice() {
+                    [a, b, c, ..]
+                        if a.eq_ignore_ascii_case("api")
+                            && (b.starts_with('v')
+                                && b[1..].bytes().all(|ch| ch.is_ascii_digit())) =>
+                    {
+                        format!("/{a}/{b}/{c}")
+                    }
+                    [a, b, ..] if a.eq_ignore_ascii_case("api") => format!("/{a}/{b}"),
+                    [a, ..] => format!("/{a}"),
+                    [] => String::new(),
+                };
+                break;
+            }
+        }
+    }
+    (origin, module_prefix)
+}
+
+fn extract_concrete_target_from_surface_key(
+    state: &CaseState,
+    surface_key: &str,
+) -> Option<String> {
+    for tok in surface_key.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | ';'));
+        if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            return Some(cleaned.to_string());
+        }
+    }
+    extract_first_audit_origin(surface_key)
+        .or_else(|| state.focus_targets.first().cloned())
+        .or_else(|| state.targets.keys().next().cloned())
+}
+
+fn infer_lead_risk_area(lead: &holmes_kernel::AnomalyLead) -> &'static str {
+    use holmes_kernel::AnomalyLeadKind;
+    let rcp = lead.root_cause_prefix.to_ascii_lowercase();
+    for canonical in [
+        "idor_bac",
+        "authn_session",
+        "sqli",
+        "xss",
+        "ssrf",
+        "cmdi",
+        "path_traversal",
+        "mass_assignment",
+        "business_logic",
+        "file_upload",
+        "cors_misconfig",
+        "info_leak",
+        "crypto_protocol",
+    ] {
+        if rcp.contains(canonical) {
+            return canonical;
+        }
+    }
+    match lead.kind {
+        AnomalyLeadKind::CrossRoleBusinessLeak => "idor_bac",
+        AnomalyLeadKind::CapabilityUnlock => "authn_session",
+        AnomalyLeadKind::CrossModuleDataflow => {
+            let s = lead.summary.to_ascii_lowercase();
+            if s.contains("xss") || s.contains("render") {
+                "xss"
+            } else {
+                "ssrf"
+            }
+        }
+        AnomalyLeadKind::Auth5xxVsAnon4xx => "business_logic",
+        AnomalyLeadKind::StateTransitionAnomaly | AnomalyLeadKind::HypothesisDriven => {
+            "business_logic"
+        }
+        AnomalyLeadKind::ErrorOracleFastVerify => "sqli",
+    }
+}
+
+/// Deterministic 0-Token post-intent anomaly triage & anti-storm synthesis (`v4.1` Wave 4):
+/// 1. Converts unfiled `footprint.error_oracles` into at most 1 lean `IntentKind::Verify` (`4`-turn)
+///    intent per `(origin, matched_signature)`;
+/// 2. Promotes unresolved `state.anomaly_leads` into `IntentKind::DeepStrike` (or `Verify`) while
+///    enforcing Valve 1 (`SchemaRejected` `delta` gate), Valve 2 (`(response_skeleton_hash, root_cause_prefix)`
+///    mechanism dedup), Valve 3 (`origin_degraded` / `module_degraded` `5xx` coalescing),
+///    Valve 4 (`<= 16` total auto `DeepStrike`s per Case), and Valve 6 (Anti-CAPTCHA -> `BlockedEdge`).
+pub fn plan_post_worker_anomaly_triage(
+    state: &CaseState,
+    footprint: Option<&holmes_runtime::SessionWireFootprint>,
+) -> TriageSynthesisPlan {
+    let mut plan = TriageSynthesisPlan::default();
+    let mut planned_intent_ids: BTreeSet<String> = state.intents.keys().cloned().collect();
+
+    let fallback_setup_chain: Vec<String> = footprint
+        .map(|fp| {
+            fp.setup_chain
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .take(16)
+                .map(|s| clip_utf8_bytes(s, 120))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Error-Oracle 1-Step Fast Verify (`IntentKind::Verify`).
+    if let Some(fp) = footprint {
+        for eo in &fp.error_oracles {
+            let sig_lc = eo.matched_signature.trim().to_ascii_lowercase();
+            if sig_lc.is_empty() {
+                continue;
+            }
+            let origin = holmes_kernel::normalize_web_origin_url(&eo.url)
+                .or_else(|| {
+                    holmes_kernel::extract_target_web_origins(&eo.surface_key)
+                        .into_iter()
+                        .next()
+                })
+                .unwrap_or_else(|| eo.surface_key.trim().to_string());
+            let already_filed = state.findings.values().any(|f| {
+                f.status != FindingStatus::Rejected
+                    && (f.artifact_hashes.contains(&eo.artifact_hash)
+                        || ((holmes_kernel::extract_finding_origins(f).contains(&origin)
+                            || f.target.contains(&origin))
+                            && (f.title.to_ascii_lowercase().contains(&sig_lc)
+                                || f.summary.to_ascii_lowercase().contains(&sig_lc))))
+            });
+            if already_filed {
+                continue;
+            }
+            let active_verify_exists = state.intents.values().any(|i| {
+                i.kind == IntentKind::Verify
+                    && matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                    && i.target.as_deref().is_some_and(|t| t.contains(&origin))
+                    && (i.title.to_ascii_lowercase().contains(&sig_lc)
+                        || i.description.to_ascii_lowercase().contains(&sig_lc))
+            });
+            if active_verify_exists {
+                continue;
+            }
+            let hash12 = stable_hex_hash(&format!("oracle:{origin}:{sig_lc}"), 12);
+            let verify_id = format!("int-oracle-verify-{hash12}");
+            if !planned_intent_ids.insert(verify_id.clone()) {
+                continue;
+            }
+            let mut ev_hashes = BTreeSet::new();
+            if is_valid_64_hex_hash(&eo.artifact_hash)
+                && (state.artifacts.is_empty() || state.artifacts.contains_key(&eo.artifact_hash))
+            {
+                ev_hashes.insert(eo.artifact_hash.clone());
+            }
+            let title = clip_utf8_bytes(
+                &format!(
+                    "Fast-verify error oracle ({}) on {} {}",
+                    eo.matched_signature, eo.method, eo.url
+                ),
+                180,
+            );
+            let description = clip_utf8_bytes(
+                &format!(
+                    "0-Token WireFootprintExtractor detected backend error oracle `{}` (HTTP {}, role=`{}`, artifact `{}`) on `{} {}`. Confirm deterministic 1-step reproduction (vs baseline control), file via `propose_finding`, and settle via `complete_intent`.",
+                    eo.matched_signature, eo.status, eo.role, eo.artifact_hash, eo.method, eo.url
+                ),
+                480,
+            );
+            plan.intents_to_upsert.push(Intent {
+                id: verify_id,
+                title,
+                description,
+                kind: IntentKind::Verify,
+                target: Some(clip_utf8_bytes(&eo.url, 250)),
+                priority: 118,
+                status: IntentStatus::Open,
+                escalation_tier: 2,
+                risk_area: Some(infer_oracle_risk_area(&sig_lc).into()),
+                tactical_phase: holmes_kernel::TacticalPhase::Phase2CoreImpact,
+                surface_profile: holmes_kernel::SurfaceProfile::HttpCore,
+                evidence_artifact_hashes: ev_hashes,
+                setup_chain: fallback_setup_chain.clone(),
+                ..Intent::default()
+            });
+        }
+    }
+
+    // 2. Promote unresolved `state.anomaly_leads` under the 6 Anti-Storm Valves.
+    let mut total_auto_strikes = state
+        .intents
+        .values()
+        .filter(|i| i.kind == IntentKind::DeepStrike && i.id.starts_with("int-strike-"))
+        .count();
+    let mut clusters: BTreeMap<String, Vec<holmes_kernel::AnomalyLead>> = BTreeMap::new();
+
+    for lead in state.anomaly_leads.values().filter(|l| !l.resolved) {
+        // Valve 6: Platform Anti-CAPTCHA Hard Gate.
+        if crate::tools::is_prohibited_captcha_solver_text(&lead.summary)
+            || crate::tools::is_prohibited_captcha_solver_text(&lead.surface_key)
+            || crate::tools::is_prohibited_captcha_solver_text(&lead.root_cause_prefix)
+        {
+            plan.blocked_edges_to_upsert
+                .push(holmes_kernel::BlockedEdge {
+                    surface_key: clip_utf8_bytes(&lead.surface_key, 512),
+                    required_capability: "auth_session".into(),
+                    reason:
+                        "CAPTCHA/bot-challenge anomaly lead blocked by Valve 6 Anti-CAPTCHA gate."
+                            .into(),
+                    credential_epoch: state.credential_epoch,
+                    waived: false,
+                });
+            let mut resolved = lead.clone();
+            resolved.resolved = true;
+            plan.resolved_leads.push(resolved);
+            continue;
+        }
+
+        // Valve 1: `SchemaRejected` / blocked-surface `delta` gate.
+        if state.is_surface_blocked_without_delta(
+            &lead.surface_key,
+            false,
+            false,
+            state.credential_epoch,
+        ) {
+            let mut resolved = lead.clone();
+            resolved.resolved = true;
+            plan.resolved_leads.push(resolved);
+            continue;
+        }
+
+        // Skip duplicate escalation if a non-rejected Finding already cites this lead's wire proof.
+        if !lead.evidence_artifact_hashes.is_empty()
+            && state.findings.values().any(|f| {
+                f.status != FindingStatus::Rejected
+                    && !f
+                        .artifact_hashes
+                        .is_disjoint(&lead.evidence_artifact_hashes)
+            })
+        {
+            let mut resolved = lead.clone();
+            resolved.resolved = true;
+            plan.resolved_leads.push(resolved);
+            continue;
+        }
+
+        if lead.kind == holmes_kernel::AnomalyLeadKind::ErrorOracleFastVerify {
+            let hash12 = stable_hex_hash(lead.surface_key.trim(), 12);
+            let verify_id = format!("int-oracle-verify-{hash12}");
+            if planned_intent_ids.insert(verify_id.clone()) {
+                let mut ev_hashes = BTreeSet::new();
+                for h in &lead.evidence_artifact_hashes {
+                    if is_valid_64_hex_hash(h)
+                        && (state.artifacts.is_empty() || state.artifacts.contains_key(h))
+                    {
+                        ev_hashes.insert(h.clone());
+                    }
+                }
+                let setup_chain = if !lead.setup_chain.is_empty() {
+                    lead.setup_chain
+                        .iter()
+                        .take(16)
+                        .map(|s| clip_utf8_bytes(s, 120))
+                        .collect()
+                } else {
+                    fallback_setup_chain.clone()
+                };
+                plan.intents_to_upsert.push(Intent {
+                    id: verify_id,
+                    title: clip_utf8_bytes(
+                        &format!("Fast-verify error oracle on {}", lead.surface_key),
+                        180,
+                    ),
+                    description: clip_utf8_bytes(
+                        &format!(
+                            "Error-oracle fast verification on `{}`: {}. Confirm 1-step reproduction, file via `propose_finding`, and close via `complete_intent`.",
+                            lead.surface_key,
+                            if lead.summary.trim().is_empty() {
+                                "backend error signature observed"
+                            } else {
+                                lead.summary.trim()
+                            }
+                        ),
+                        480,
+                    ),
+                    kind: IntentKind::Verify,
+                    target: extract_concrete_target_from_surface_key(state, &lead.surface_key),
+                    priority: 118,
+                    status: IntentStatus::Open,
+                    escalation_tier: 2,
+                    risk_area: Some("sqli".into()),
+                    tactical_phase: holmes_kernel::TacticalPhase::Phase2CoreImpact,
+                    surface_profile: lead.suggested_profile,
+                    evidence_artifact_hashes: ev_hashes,
+                    setup_chain,
+                    ..Intent::default()
+                });
+            }
+            let mut resolved = lead.clone();
+            resolved.resolved = true;
+            plan.resolved_leads.push(resolved);
+            continue;
+        }
+
+        // Valve 3 (`5xx` `origin_degraded` / `module_degraded` coalescing) + Valve 2 (Mechanism dedup).
+        let (origin_opt, module_prefix) = extract_lead_origin_and_module(&lead.surface_key);
+        let is_5xx_lead = lead.kind == holmes_kernel::AnomalyLeadKind::Auth5xxVsAnon4xx
+            || lead.root_cause_prefix.to_ascii_lowercase().contains("5xx")
+            || lead.summary.contains("HTTP 5");
+        let strike_id = if is_5xx_lead
+            && let Some(ref orig) = origin_opt
+            && state.is_origin_degraded(orig)
+        {
+            format!("int-strike-5xxdiag-{}", stable_hex_hash(orig, 10))
+        } else if is_5xx_lead
+            && let Some(ref orig) = origin_opt
+            && !module_prefix.is_empty()
+            && state.is_module_degraded(orig, &module_prefix)
+        {
+            format!(
+                "int-strike-5xxdiag-{}",
+                stable_hex_hash(&format!("{orig}{module_prefix}"), 10)
+            )
+        } else {
+            let cluster_sig = match lead.dedup_key() {
+                Some((skel, rcp)) => format!("mech:{skel}:{rcp}"),
+                None => format!(
+                    "surf:{}:{:?}",
+                    lead.surface_key.trim().to_ascii_lowercase(),
+                    lead.kind
+                ),
+            };
+            format!("int-strike-{}", stable_hex_hash(&cluster_sig, 12))
+        };
+        clusters.entry(strike_id).or_default().push(lead.clone());
+    }
+
+    for (strike_id, grouped) in clusters {
+        if state.intents.contains_key(&strike_id) || planned_intent_ids.contains(&strike_id) {
+            for mut l in grouped {
+                l.resolved = true;
+                plan.resolved_leads.push(l);
+            }
+            continue;
+        }
+        // Valve 4: Total auto-synthesized `DeepStrike` quota cap (`<= 16` per Case).
+        if total_auto_strikes >= MAX_AUTO_DEEP_STRIKES_PER_CASE {
+            break;
+        }
+        planned_intent_ids.insert(strike_id.clone());
+        total_auto_strikes += 1;
+
+        let primary = &grouped[0];
+        let profile = grouped
+            .iter()
+            .map(|l| l.suggested_profile)
+            .max()
+            .unwrap_or(primary.suggested_profile);
+        let mut setup_chain: Vec<String> = Vec::new();
+        for l in &grouped {
+            for step in &l.setup_chain {
+                let cleaned = clip_utf8_bytes(step, 120);
+                if !cleaned.is_empty() && !setup_chain.contains(&cleaned) && setup_chain.len() < 16
+                {
+                    setup_chain.push(cleaned);
+                }
+            }
+        }
+        if setup_chain.is_empty() {
+            setup_chain = fallback_setup_chain.clone();
+        }
+        let mut ev_hashes = BTreeSet::new();
+        for l in &grouped {
+            for h in &l.evidence_artifact_hashes {
+                if ev_hashes.len() < 16
+                    && is_valid_64_hex_hash(h)
+                    && (state.artifacts.is_empty() || state.artifacts.contains_key(h))
+                {
+                    ev_hashes.insert(h.clone());
+                }
+            }
+        }
+        let surfaces: Vec<String> = grouped
+            .iter()
+            .map(|l| clip_utf8_bytes(&l.surface_key, 96))
+            .take(3)
+            .collect();
+        let role_note = primary
+            .active_role
+            .as_deref()
+            .map(|r| format!(" (active_role=`{r}`)"))
+            .unwrap_or_default();
+        let summary_text = if primary.summary.trim().is_empty() {
+            format!("{:?} anomaly escalated from Stage-1 mapping", primary.kind)
+        } else {
+            clip_utf8_bytes(&primary.summary, 220)
+        };
+        let is_cap_unlock = primary.kind == holmes_kernel::AnomalyLeadKind::CapabilityUnlock;
+        let title = clip_utf8_bytes(
+            &format!(
+                "DeepStrike {:?} on {} ({} lead{})",
+                primary.kind,
+                clip_utf8_bytes(&primary.surface_key, 84),
+                grouped.len(),
+                if grouped.len() == 1 { "" } else { "s" }
+            ),
+            180,
+        );
+        let description = clip_utf8_bytes(
+            &format!(
+                "Focused Stage-2 DeepStrike{role_note} across [{}]: {}. Replay prerequisite `setup_chain` if present, verify exploitability or symmetric guard enforcement, file confirmed flaw via `propose_finding`, and settle via `complete_intent`.",
+                surfaces.join(", "),
+                summary_text
+            ),
+            480,
+        );
+        plan.intents_to_upsert.push(Intent {
+            id: strike_id,
+            title,
+            description,
+            kind: IntentKind::DeepStrike,
+            target: extract_concrete_target_from_surface_key(state, &primary.surface_key),
+            priority: if is_cap_unlock { 140 } else { 112 },
+            status: IntentStatus::Open,
+            escalation_tier: 2,
+            risk_area: Some(infer_lead_risk_area(primary).into()),
+            tactical_phase: if is_cap_unlock {
+                holmes_kernel::TacticalPhase::Phase1ReconAndKeyUnlock
+            } else {
+                holmes_kernel::TacticalPhase::Phase2CoreImpact
+            },
+            surface_profile: profile,
+            evidence_artifact_hashes: ev_hashes,
+            setup_chain,
+            ..Intent::default()
+        });
+        for mut l in grouped {
+            l.resolved = true;
+            plan.resolved_leads.push(l);
+        }
+    }
+
+    plan
 }
 
 fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -1042,35 +1861,93 @@ pub fn evaluate_e8_completion_gate_with_options(
     {
         return None;
     }
+    let has_exhausted_intent = state
+        .intents
+        .values()
+        .any(|i| i.status == IntentStatus::Exhausted);
+    let verdictless_exhausted_count = state
+        .intents
+        .values()
+        .filter(|i| {
+            !state.is_intent_out_of_focus(i)
+                && i.status == IntentStatus::Exhausted
+                && i.settlement_verdict.is_none()
+        })
+        .count();
+
+    // Materialize open `AnomalyLead`s before closing if under the Case `DeepStrike` quota cap
+    // (or when unresolved leads require Valve 1 / Valve 6 / dedup resolution).
+    let auto_strikes_count = state
+        .intents
+        .values()
+        .filter(|i| i.kind == IntentKind::DeepStrike && i.id.starts_with("int-strike-"))
+        .count();
+    if audit.open_anomaly_leads_count > 0 {
+        let preview_plan = plan_post_worker_anomaly_triage(state, None);
+        if (!preview_plan.intents_to_upsert.is_empty()
+            && auto_strikes_count < MAX_AUTO_DEEP_STRIKES_PER_CASE)
+            || !preview_plan.blocked_edges_to_upsert.is_empty()
+            || !preview_plan.resolved_leads.is_empty()
+        {
+            return Some(CompletionGateDecision::MaterializeAnomalyLeads);
+        }
+    }
+
     if !v45_honest_gate {
-        if audit.settled_intents_count == 0 || audit.parked_intents_count != 0 {
+        if (audit.settled_intents_count == 0
+            && !has_exhausted_intent
+            && audit.explicit_blocked_edges.is_empty())
+            || audit.parked_intents_count != 0
+        {
             return None;
         }
     } else if audit.settled_intents_count == 0
+        && !has_exhausted_intent
         && audit.gate_blocked_intents.is_empty()
+        && audit.explicit_blocked_edges.is_empty()
         && audit.parked_intents_count == 0
     {
         return None;
     }
 
+    let unblocked_unprobed_writes: Vec<&String> = audit
+        .unprobed_write_endpoints
+        .iter()
+        .filter(|s| {
+            !state.is_surface_blocked_without_delta(s, false, false, state.credential_epoch)
+        })
+        .collect();
+    let unblocked_auth_gaps: Vec<&String> = audit
+        .single_role_auth_gaps
+        .iter()
+        .filter(|s| {
+            !state.is_surface_blocked_without_delta(s, false, false, state.credential_epoch)
+        })
+        .collect();
     let has_sweepable_gaps = if directed_mode {
         !audit.open_risk_follow_ups.is_empty()
     } else {
         !v45_honest_gate
-            || !audit.unprobed_write_endpoints.is_empty()
-            || !audit.single_role_auth_gaps.is_empty()
+            || !unblocked_unprobed_writes.is_empty()
+            || !unblocked_auth_gaps.is_empty()
             || !audit.open_risk_follow_ups.is_empty()
             || audit.unprobed_read_endpoints_count > 0
+            || audit.unprobed_operations_count > 0
             || (state.endpoints.is_empty()
-                && audit.settled_intents_count > 0
+                && (audit.settled_intents_count > 0 || has_exhausted_intent)
                 && audit.opaque_surfaces.is_empty()
-                && audit.gate_blocked_intents.is_empty())
+                && audit.gate_blocked_intents.is_empty()
+                && audit.explicit_blocked_edges.is_empty())
     };
+    let sweep_allowed_for_epoch = cursors.completion_sweep_runs == 0
+        || cursors
+            .last_completion_sweep_epoch
+            .is_none_or(|prev_epoch| state.credential_epoch > prev_epoch);
 
     if !audit.is_coverage_satisfied
         && endpoint_or_risk_ledger_enabled
-        && cursors.completion_sweep_runs == 0
-        && audit.settled_intents_count > 0
+        && sweep_allowed_for_epoch
+        && (audit.settled_intents_count > 0 || has_exhausted_intent)
         && has_sweepable_gaps
     {
         let target = if directed_mode {
@@ -1082,10 +1959,10 @@ pub fn evaluate_e8_completion_gate_with_options(
                 .or_else(|| state.focus_targets.first().cloned())
                 .or_else(|| state.targets.keys().next().cloned())
         } else {
-            audit
-                .unprobed_write_endpoints
+            unblocked_unprobed_writes
                 .iter()
-                .chain(audit.single_role_auth_gaps.iter())
+                .copied()
+                .chain(unblocked_auth_gaps.iter().copied())
                 .chain(audit.open_risk_follow_ups.iter())
                 .find_map(|s| extract_first_audit_origin(s))
                 .filter(|orig| state.focus_targets.is_empty() || state.matches_focus_targets(orig))
@@ -1094,29 +1971,27 @@ pub fn evaluate_e8_completion_gate_with_options(
         };
 
         let mut facts_parts = Vec::new();
-        if !directed_mode && !audit.unprobed_write_endpoints.is_empty() {
-            let items: Vec<String> = audit
-                .unprobed_write_endpoints
+        if !directed_mode && !unblocked_unprobed_writes.is_empty() {
+            let items: Vec<String> = unblocked_unprobed_writes
                 .iter()
                 .take(6)
                 .map(|s| clip_utf8_bytes(s, 96))
                 .collect();
             facts_parts.push(format!(
                 "unprobed_write({}): [{}]",
-                audit.unprobed_write_endpoints.len(),
+                unblocked_unprobed_writes.len(),
                 items.join(", ")
             ));
         }
-        if !directed_mode && !audit.single_role_auth_gaps.is_empty() {
-            let items: Vec<String> = audit
-                .single_role_auth_gaps
+        if !directed_mode && !unblocked_auth_gaps.is_empty() {
+            let items: Vec<String> = unblocked_auth_gaps
                 .iter()
                 .take(4)
                 .map(|s| clip_utf8_bytes(s, 96))
                 .collect();
             facts_parts.push(format!(
                 "single_role_auth_gaps({}): [{}]",
-                audit.single_role_auth_gaps.len(),
+                unblocked_auth_gaps.len(),
                 items.join(", ")
             ));
         }
@@ -1135,10 +2010,11 @@ pub fn evaluate_e8_completion_gate_with_options(
         }
         let raw_facts = if facts_parts.is_empty() {
             format!(
-                "Coverage gate gaps remain (endpoints={}, unprobed_read={}, risk_cells={}); inspect RECON_STATE.md & auth_profiles.json",
+                "Coverage gate gaps remain (endpoints={}, unprobed_read={}, unprobed_ops={}, epoch={}); inspect RECON_STATE.md & auth_profiles.json",
                 state.endpoints.len(),
                 audit.unprobed_read_endpoints_count,
-                state.risk_coverage.len(),
+                audit.unprobed_operations_count,
+                state.credential_epoch,
             )
         } else {
             format!(
@@ -1152,14 +2028,14 @@ pub fn evaluate_e8_completion_gate_with_options(
             .map(|t| clip_utf8_bytes(t, 64))
             .unwrap_or_else(|| "in-scope targets".into());
         let deliverable = if falsification_gate {
-            "Propose reproducible flaws via `propose_finding`, close risk cells via `record_risk_coverage`, update `RECON_STATE.md`, and settle via `complete_intent` with a structured `verdict` (`narrowed | broken | opaque | gate_blocked`) grounded in on-wire `artifact_hashes`."
+            "Propose reproducible flaws via `propose_finding`, update `RECON_STATE.md`, and settle via `complete_intent(disposition=..., evidence_hashes=[...])`."
         } else {
-            "Propose reproducible flaws via `propose_finding`, close risk cells via `record_risk_coverage`, and update `RECON_STATE.md`."
+            "Propose reproducible flaws via `propose_finding` and update `RECON_STATE.md`."
         };
         let single_mandate = if directed_mode {
-            "Resolve remaining `needs_follow_up` risk cells (`record_risk_coverage`) on the directed target scope without site-wide blind crawling."
+            "Resolve remaining `needs_follow_up` risk cells on the directed target scope without site-wide blind crawling."
         } else {
-            "Exercise remaining discovered write endpoints (within non-destructive read/validation bounds), run cross-role `auth_diff_probe` on single-role authenticated routes, and resolve `needs_follow_up` risk cells (`record_risk_coverage`)."
+            "Exercise remaining discovered write endpoints (within non-destructive read/validation bounds), run cross-role `auth_diff_probe` on single-role authenticated routes, and resolve `needs_follow_up` risk cells."
         };
         let raw_desc = format!(
             "[Known Facts & Tool/Session] {facts_clipped}. | \
@@ -1184,23 +2060,26 @@ pub fn evaluate_e8_completion_gate_with_options(
         }
     }
 
-    if v45_honest_gate {
+    let has_explicit_blocked_set = !audit.explicit_blocked_edges.is_empty()
+        || !audit.gate_blocked_intents.is_empty()
+        || !audit.opaque_surfaces.is_empty()
+        || (v45_honest_gate && verdictless_exhausted_count > 0);
+
+    if v45_honest_gate || has_explicit_blocked_set {
         let directed_satisfied = audit.settled_intents_count > 0
             && audit.active_or_claimed_intents == 0
             && audit.parked_intents_count == 0
             && audit.guard_parked_intents_count == 0
             && audit.open_risk_follow_ups.is_empty()
             && !audit.critic_inconclusive
-            && audit.opaque_surfaces.is_empty()
-            && audit.gate_blocked_intents.is_empty();
+            && !has_explicit_blocked_set;
         let gate_satisfied = if directed_mode {
             directed_satisfied
         } else {
             audit.is_coverage_satisfied
                 && !audit.critic_inconclusive
-                && audit.opaque_surfaces.is_empty()
-                && audit.gate_blocked_intents.is_empty()
                 && audit.parked_intents_count == 0
+                && !has_explicit_blocked_set
         };
         if gate_satisfied {
             if !cursors.completion_announced_in_cycle {
@@ -1215,8 +2094,9 @@ pub fn evaluate_e8_completion_gate_with_options(
                     .filter(|f| matches!(f.status, FindingStatus::Verified | FindingStatus::Signed))
                     .count();
                 let summary_banner = format!(
-                    "✅ **[案件自动完测结案审计]** 所有活跃任务与独立复现已收敛结案：已收敛意图 `{}` 项 | 已追踪端点 `{}` 处 | 风险覆盖矩阵 `{}` 格 | 有效漏洞 `{}` 个（已验证/签发 `{}` 个）| 未闭环目标 `{}` 项。",
+                    "✅ **[案件自动完测结案审计]** 所有可达攻击面与独立复现已收敛结案（显式受阻边 `0` 项）：已收敛意图 `{}` 项 | 已评估操作 `{}` 处 | 已追踪端点 `{}` 处 | 风险覆盖矩阵 `{}` 格 | 有效漏洞 `{}` 个（已验证/签发 `{}` 个）| 未闭环目标 `{}` 项。",
                     audit.settled_intents_count,
+                    audit.handler_evaluated_operations_count,
                     state.endpoints.len(),
                     state.risk_coverage.len(),
                     active_findings_count,
@@ -1244,15 +2124,30 @@ pub fn evaluate_e8_completion_gate_with_options(
                     if audit.phase == holmes_kernel::CaseExecutionPhase::BlockedOnPrerequisites {
                         "⏸️ **[案件阶段性收敛 · 外部前置受阻]**"
                     } else {
-                        "⚠️ **[案件阶段性收敛 · 待人工复核]**"
+                        "⚠️ **[案件阶段性收敛 · 待人工复核 (NeedsOperatorReview)]**"
                     };
+                let blocked_edges_summary = if audit.explicit_blocked_edges.is_empty() {
+                    "无".to_string()
+                } else {
+                    let preview: Vec<String> = audit
+                        .explicit_blocked_edges
+                        .iter()
+                        .take(6)
+                        .map(|e| clip_utf8_bytes(e, 96))
+                        .collect();
+                    preview.join("; ")
+                };
                 let summary_banner = format!(
-                    "{header} 活跃队列已排空，但仍存在未闭环盲区或外部受阻项，未标记为完测结案：未测写端点(`unprobed_write_endpoints`) `{}` 处 | 单角色鉴权缺口(`single_role_auth_gaps`) `{}` 处 | 待跟进风险格(`open_risk_follow_ups`) `{}` 格 | 不透明受阻面(`opaque_surfaces`) `{}` 处 | 前置受阻意图(`gate_blocked_intents`) `{}` 项 | 审计存疑(`critic_inconclusive`) `{}`。",
+                    "{header} 活跃队列已排空，按「可达完测集 vs 显式受阻集」二分审计转入人工复核（未标记完测结案）：可达已评估操作 `{}` 处 | 显式受阻边(`explicit_blocked_edges`) `{}` 处 [`{}`] | 未测写端点(`unprobed_write_endpoints`) `{}` 处 | 单角色鉴权缺口(`single_role_auth_gaps`) `{}` 处 | 待跟进风险格(`open_risk_follow_ups`) `{}` 格 | 不透明受阻面(`opaque_surfaces`) `{}` 处 | 前置受阻意图(`gate_blocked_intents`) `{}` 项 | 无裁决耗尽意图 `{}` 项 | 审计存疑(`critic_inconclusive`) `{}`。",
+                    audit.handler_evaluated_operations_count,
+                    audit.explicit_blocked_edges.len(),
+                    blocked_edges_summary,
                     audit.unprobed_write_endpoints.len(),
                     audit.single_role_auth_gaps.len(),
                     audit.open_risk_follow_ups.len(),
                     audit.opaque_surfaces.len(),
                     audit.gate_blocked_intents.len(),
+                    verdictless_exhausted_count,
                     audit.critic_inconclusive,
                 );
                 return Some(CompletionGateDecision::MarkPartialConvergence { summary_banner });

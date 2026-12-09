@@ -311,30 +311,103 @@ fn check_proxy_auth_header(expected_token: &str, raw_header: Option<&str>) -> bo
     creds == expected
 }
 
+/// Default maximum outbound request rate (requests/sec per remote origin) enforced on non-loopback
+/// sandbox traffic traversing `EgressProxy` (`HOLMES_PROXY_MAX_RPS`, `0` = unlimited).
+pub const DEFAULT_PROXY_MAX_RPS: u64 = 25;
+
+/// True when `host` refers to a loopback address or `localhost` (`127.0.0.0/8`, `localhost`, `*.localhost`, `[::1]`).
+/// Loopback targets are exempt from default outbound flood sleep pacing so local tests and synthetic
+/// benchmarks execute at 0ms latency.
+pub fn is_loopback_proxy_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean == "127.0.0.1"
+        || clean == "::1"
+        || clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn configured_proxy_max_rps() -> Option<u64> {
+    match std::env::var("HOLMES_PROXY_MAX_RPS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Some(DEFAULT_PROXY_MAX_RPS);
+            }
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "off" | "none" | "false" | "unlimited"
+            ) {
+                return None;
+            }
+            match trimmed.parse::<u64>() {
+                Ok(0) => None,
+                Ok(v) => Some(v.clamp(1, 10_000)),
+                Err(_) => Some(DEFAULT_PROXY_MAX_RPS),
+            }
+        }
+        Err(_) => Some(DEFAULT_PROXY_MAX_RPS),
+    }
+}
+
+/// Compute the effective minimum inter-request pacing duration for a remote origin in `EgressProxy`.
+/// Loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) skip default `max_rps` flood pacing, while
+/// still honoring an explicit operator-configured `BoundaryPolicy.rate_limit_ms` (e.g. SSH tunnels).
+pub fn compute_proxy_pacing_interval(
+    host: &str,
+    policy_rate_limit_ms: Option<u64>,
+    max_rps: Option<u64>,
+) -> Option<Duration> {
+    let policy_dur = policy_rate_limit_ms
+        .filter(|&m| m > 0)
+        .map(Duration::from_millis);
+    if is_loopback_proxy_host(host) {
+        return policy_dur;
+    }
+    let flood_dur = max_rps
+        .filter(|&r| r > 0)
+        .map(|rps| Duration::from_micros((1_000_000 / rps.clamp(1, 10_000)).max(1)));
+    match (policy_dur, flood_dur) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 async fn enforce_proxy_rate_limit(
     host_last_req: &Mutex<HashMap<String, Instant>>,
+    origin_key: &str,
     host: &str,
     min_interval_ms: Option<u64>,
 ) {
-    let Some(min_ms) = min_interval_ms.filter(|m| *m > 0) else {
+    let Some(min_dur) =
+        compute_proxy_pacing_interval(host, min_interval_ms, configured_proxy_max_rps())
+    else {
         return;
     };
-    let min_dur = Duration::from_millis(min_ms);
     let sleep_for = {
         let mut map = host_last_req.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if let Some(last) = map.get(host) {
+        if let Some(last) = map.get(origin_key) {
             let elapsed = now.saturating_duration_since(*last);
             if elapsed < min_dur {
                 let wait = min_dur - elapsed;
-                map.insert(host.to_string(), now + wait);
+                map.insert(origin_key.to_string(), now + wait);
                 Some(wait)
             } else {
-                map.insert(host.to_string(), now);
+                map.insert(origin_key.to_string(), now);
                 None
             }
         } else {
-            map.insert(host.to_string(), now);
+            map.insert(origin_key.to_string(), now);
             None
         }
     };
@@ -674,7 +747,14 @@ async fn handle_client(
             }
         };
 
-        enforce_proxy_rate_limit(&state.host_last_req, host, case.policy.rate_limit_ms).await;
+        let connect_origin_key = format!("https://{}:{port}", host.trim().to_ascii_lowercase());
+        enforce_proxy_rate_limit(
+            &state.host_last_req,
+            &connect_origin_key,
+            host,
+            case.policy.rate_limit_ms,
+        )
+        .await;
 
         if let Some(ref up_cfg) = upstream_cfg_opt {
             if let Err(err_msg) = connect_via_upstream_proxy(
@@ -1197,7 +1277,14 @@ async fn handle_client(
         return Ok(());
     }
 
-    enforce_proxy_rate_limit(&state.host_last_req, &host, case.policy.rate_limit_ms).await;
+    let http_origin_key = parsed.origin().ascii_serialization();
+    enforce_proxy_rate_limit(
+        &state.host_last_req,
+        &http_origin_key,
+        &host,
+        case.policy.rate_limit_ms,
+    )
+    .await;
 
     let mut outbound = forward_client.request(method, canonical_url.clone());
     for (k, v) in &req_headers {
@@ -2152,6 +2239,7 @@ fn proxy_observation(
         origin: parsed.origin().ascii_serialization(),
         path: parsed.path().to_string(),
         path_template: endpoint_path_template(parsed.path()),
+        operation: EndpointObservation::extract_operation(method_upper, parsed.as_str(), None),
         role: "proxy".into(),
         vector: endpoint_vector(parsed.path(), parsed.query().unwrap_or(""), None),
         status,

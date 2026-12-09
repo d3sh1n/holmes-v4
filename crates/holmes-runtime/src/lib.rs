@@ -18,6 +18,7 @@ pub mod broker;
 pub mod browser;
 pub mod browser_bundle;
 pub mod dns;
+pub mod footprint;
 pub mod proxy;
 pub mod redaction;
 pub mod sandbox;
@@ -38,8 +39,9 @@ pub use broker::{
     HttpBatchResponse, HttpProbeRequest, HttpProbeResponse, MAX_HTTP_BATCH_ITEMS, RuntimeBroker,
     SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge, SharedGlobalProxy,
     ShellExecRequest, ShellExecResponse, classify_http_action, classify_non_operator_command,
-    endpoint_role, is_forbidden_non_public_ip, max_risk_action_class, normalize_workspace_rel_path,
-    reclassify_shell_action_class, try_split_readonly_offline_argv,
+    endpoint_role, is_account_destruction_endpoint, is_forbidden_non_public_ip,
+    max_risk_action_class, normalize_workspace_rel_path, reclassify_shell_action_class,
+    try_split_readonly_offline_argv,
 };
 pub use browser::{
     BrowserActionRequest, BrowserDoctorCheck, BrowserDoctorReport, BrowserInstallOptions,
@@ -60,10 +62,17 @@ pub use dns::{
     DnsNameResolution, DnsRecord, MAX_DNS_LOOKUP_NAMES, OSINT_CIRCUIT_FAILURE_THRESHOLD,
     SUPPORTED_DNS_RECORD_TYPES,
 };
-pub use proxy::EgressProxy;
+pub use footprint::{
+    DetectedErrorOracle, ExercisedWireAxis, SessionWireFootprint, VerifiedCoverageCandidate,
+    detect_error_oracle_signature,
+};
+pub use proxy::{
+    DEFAULT_PROXY_MAX_RPS, EgressProxy, compute_proxy_pacing_interval, configured_proxy_max_rps,
+    is_loopback_proxy_host,
+};
 pub use sandbox::{
     CommandOutput, CommandSpec, DockerSandbox, HOLMES_HTTP_PY, LocalWorkspaceSandbox,
-    resolve_jailed_path,
+    resolve_jailed_path, rewrite_tmp_paths_for_workspace,
 };
 pub use telemetry::{
     HttpTelemetryOutcome, detect_spa_soft_404, detect_waf_or_ratelimit, harvest_http_telemetry,
@@ -76,12 +85,13 @@ pub use traffic::{
     TrafficSearchHit, TrafficSearchQuery, TrafficSearchResult,
 };
 pub use vault::{
-    build_redacted_projection_array, delete_case_vault_role, ensure_case_vault_synced,
+    build_redacted_projection_array, collect_known_vault_roles,
+    compute_vault_entry_secret_fingerprint, delete_case_vault_role, ensure_case_vault_synced,
     extract_profile_headers, extract_vault_secret_literals, find_vault_profile_by_name,
     infer_role_tier, is_masked_secret_placeholder, json_contains_unmasked_auth_secrets,
     merge_vault_profiles, normalize_origin_entry, normalize_vault_profiles_json,
     persist_case_vault_and_projection, profile_allows_target_origin, read_vault_file_raw,
-    write_vault_file_atomic,
+    vault_contains_session_secret, write_vault_file_atomic,
 };
 pub use web_fetch::{
     CrossHostRedirect, WebFetchRequest, WebFetchResponse, html_to_markdown, normalize_intel_url,

@@ -620,6 +620,15 @@ pub(crate) fn operator_ban_reason_for_intent(
     state: &holmes_kernel::CaseState,
     intent: &Intent,
 ) -> Option<String> {
+    if super::cognition::is_prohibited_captcha_solver_text(&format!(
+        "{} {}",
+        intent.title, intent.description
+    )) {
+        return Some(
+            "Platform Anti-CAPTCHA Hard Gate: CAPTCHA/Turnstile OCR or solver intents are prohibited; pivot to captcha-free APIs or Operator credential injection."
+                .into(),
+        );
+    }
     if let Some(reason) =
         violates_operator_ban_directives(state, &intent.id, &intent.title, &intent.description)
     {
@@ -1226,6 +1235,7 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
                 g.status,
                 holmes_kernel::GoalStatus::Open | holmes_kernel::GoalStatus::InProgress
             ) && !matches!(g.id.as_str(), "goal-1" | "goal-2" | "goal-3")
+                && state.is_operator_or_lead_goal(&g.id)
         })
         .map(|g| g.id.clone())
         .collect();
@@ -1238,10 +1248,32 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
         .collect();
 
     for mut it in open_intents {
+        let is_captcha_solver = super::cognition::is_prohibited_captcha_solver_text(&format!(
+            "{} {}",
+            it.title, it.description
+        ));
         if let Some(reason) =
             detect_census_or_retest_churn_intent(&it.id, &it.title, &it.description)
                 .or_else(|| operator_ban_reason_for_intent(&state, &it))
         {
+            if is_captcha_solver {
+                let surf = it
+                    .target
+                    .clone()
+                    .or_else(|| state.targets.keys().next().cloned())
+                    .unwrap_or_else(|| "auth_captcha_gate".into());
+                let _ = broker.store().upsert_blocked_edge(
+                    ActorRole::Runtime,
+                    "queue-hygiene",
+                    holmes_kernel::BlockedEdge {
+                        surface_key: clip_utf8_bytes(&surf, 512),
+                        required_capability: "auth_session".into(),
+                        reason: clip_utf8_bytes(&reason, 500),
+                        credential_epoch: state.credential_epoch,
+                        waived: false,
+                    },
+                );
+            }
             it.status = IntentStatus::Pruned;
             it.prune_reason = Some(clip_utf8_bytes(&reason, 240));
             let _ = broker
@@ -1250,9 +1282,11 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
             continue;
         }
         if it.priority < 450
-            && active_custom_goal_ids
-                .iter()
-                .any(|gid| it.description.contains(gid) || it.title.contains(gid))
+            && active_custom_goal_ids.iter().any(|gid| {
+                it.goal_id.as_deref() == Some(gid.as_str())
+                    || it.description.contains(gid)
+                    || it.title.contains(gid)
+            })
         {
             it.priority = 450;
             let _ = broker

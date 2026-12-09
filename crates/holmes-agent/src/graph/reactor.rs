@@ -22,18 +22,20 @@ use super::nodes::{
     StrategistRunOutcome, WorkerAttemptOutcome, abort_claimed_curator_job,
     clear_stale_sticky_affinities, ensure_directed_origin_baseline_intents,
     ensure_origin_baseline_intents, execute_lead_invocation,
-    execute_strategist_invocation_with_options, execute_verifier_node, execute_worker_attempt,
-    now_ms, record_system_reply, reopen_claimed_intents_for_workers, run_curator_pass_scoped,
+    execute_strategist_milestone_invocation, execute_verifier_node, execute_worker_attempt, now_ms,
+    record_system_reply, reopen_claimed_intents_for_workers, run_curator_pass_scoped,
     run_tier0_seed_with_options, try_claim_curator_job,
 };
 use super::triggers::{
-    CompletionGateDecision, LeadWakeupDecision, StrategistDecision, TopologyInflight,
-    evaluate_e0_origin_baseline_seed_with_options, evaluate_e1_lead_checkpoint_wakeup,
-    evaluate_e2_worker_intent_claim, evaluate_e3_pending_verification,
-    evaluate_e4_urgent_micro_curator, evaluate_e5_strategist_schedule,
-    evaluate_e6_drain_auto_curator, evaluate_e7_estate_delta_project,
-    evaluate_e8_completion_gate_with_options, is_information_scarcity_pivot_ready,
-    max_case_finding_or_instance_rev,
+    ArchitectMilestone, CompletionGateDecision, ESTATE_PROJECTION_DEBOUNCE, LeadWakeupDecision,
+    StrategistDecision, TopologyInflight, TriageSynthesisPlan, collect_recon_fanout_triggers,
+    detect_active_architect_milestone, evaluate_e0_origin_baseline_seed_with_options,
+    evaluate_e1_lead_checkpoint_wakeup, evaluate_e2_worker_intent_claim,
+    evaluate_e3_pending_verification, evaluate_e4_urgent_micro_curator,
+    evaluate_e5_strategist_schedule, evaluate_e6_drain_auto_curator,
+    evaluate_e7_estate_delta_project, evaluate_e8_completion_gate_with_options,
+    has_semantic_estate_delta, is_information_scarcity_pivot_ready,
+    max_case_finding_or_instance_rev, plan_post_worker_anomaly_triage,
 };
 use crate::Result;
 use crate::context::{StickyBranchState, operator_chat_cursor, strategist_cognitive_signature};
@@ -151,7 +153,11 @@ pub struct GraphReactor {
     pivot_pre_open_intents: Option<BTreeSet<String>>,
     last_completion_gate_op_cursor: usize,
     last_completion_gate_target_count: usize,
+    last_completion_gate_credential_epoch: u64,
     last_estate_dispatched_rev: u64,
+    estate_checked_rev: u64,
+    estate_pending_from_rev: Option<u64>,
+    estate_debounce_deadline: Option<tokio::time::Instant>,
     cached_recon_len: Option<(u64, usize)>,
     cursors_dirty: bool,
     curator_watermark_dirty: bool,
@@ -349,8 +355,10 @@ impl GraphReactor {
         let recon_len = Self::stat_recon_len(&init.broker);
         let init_rev = init_state.revision;
         let init_target_count = init_state.targets.len();
+        let init_cred_epoch = init_state.credential_epoch;
         let cursors = load_or_init_graph_cursors(&logs_dir, &init_state, recon_len);
         let init_completion_op_cursor = cursors.strategist_seen_op_msgs;
+        let init_estate_checked_rev = cursors.last_estate_projected_rev;
         if let Ok(mut g) = init.auto_repair_counts.lock() {
             *g = cursors.auto_repair_counts.clone();
         }
@@ -404,7 +412,11 @@ impl GraphReactor {
             pivot_pre_open_intents: None,
             last_completion_gate_op_cursor: init_completion_op_cursor,
             last_completion_gate_target_count: init_target_count,
+            last_completion_gate_credential_epoch: init_cred_epoch,
             last_estate_dispatched_rev: 0,
+            estate_checked_rev: init_estate_checked_rev,
+            estate_pending_from_rev: None,
+            estate_debounce_deadline: None,
             cached_recon_len: Some((init_rev, recon_len)),
             cursors_dirty: false,
             curator_watermark_dirty: false,
@@ -581,31 +593,45 @@ impl GraphReactor {
             }
         }
         self.inflight.estate_busy = false;
+        self.estate_debounce_deadline = None;
         if let Some(estate) = self.broker.estate_graph()
             && let Ok(st) = self.broker.store().read_arc()
             && let Some((prog_id, target_rev)) =
                 evaluate_e7_estate_delta_project(&st, &self.cursors, true, false)
         {
-            if target_rev > self.last_estate_dispatched_rev {
-                self.last_estate_dispatched_rev = target_rev;
-                self.emit_dispatch_trace("E7", "estate_projector", target_rev);
-            }
-            let prev_rev = self.cursors.last_estate_projected_rev;
-            let store = self.broker.store().clone();
-            if let Ok(Some(rev)) = tokio::task::spawn_blocking(move || -> Option<u64> {
-                let latest = store.read_arc().ok()?;
-                let entries = store.read_events_since(prev_rev).unwrap_or_default();
-                let res = if prev_rev == 0 || entries.is_empty() {
-                    estate.sync_case_state(&prog_id, &latest)
-                } else {
-                    estate.apply_case_delta(&prog_id, &latest, &entries)
-                };
-                res.ok().map(|_| latest.revision)
-            })
-            .await
-            {
+            let prev_rev = self
+                .estate_pending_from_rev
+                .take()
+                .unwrap_or(self.cursors.last_estate_projected_rev);
+            let entries = self
+                .broker
+                .store()
+                .read_events_since(prev_rev)
+                .unwrap_or_default();
+            if prev_rev == 0 || has_semantic_estate_delta(&entries) {
+                if target_rev > self.last_estate_dispatched_rev {
+                    self.last_estate_dispatched_rev = target_rev;
+                    self.emit_dispatch_trace("E7", "estate_projector", target_rev);
+                }
+                let store = self.broker.store().clone();
+                if let Ok(Some(rev)) = tokio::task::spawn_blocking(move || -> Option<u64> {
+                    let latest = store.read_arc().ok()?;
+                    let latest_entries = store.read_events_since(prev_rev).unwrap_or_default();
+                    let res = if prev_rev == 0 || latest_entries.is_empty() {
+                        estate.sync_case_state(&prog_id, &latest)
+                    } else {
+                        estate.apply_case_delta(&prog_id, &latest, &latest_entries)
+                    };
+                    res.ok().map(|_| latest.revision)
+                })
+                .await
+                {
+                    self.cursors.last_estate_projected_rev =
+                        self.cursors.last_estate_projected_rev.max(rev);
+                }
+            } else {
                 self.cursors.last_estate_projected_rev =
-                    self.cursors.last_estate_projected_rev.max(rev);
+                    self.cursors.last_estate_projected_rev.max(target_rev);
             }
         }
         let mut had_queued_claimed_curator = false;
@@ -792,13 +818,89 @@ impl GraphReactor {
 
     fn reset_completion_gate_cycle(&mut self) {
         if self.cursors.completion_sweep_runs != 0
+            || self.cursors.last_completion_sweep_epoch.is_some()
             || self.cursors.completion_announced_in_cycle
             || self.cursors.e8_critic_rounds_in_cycle != 0
         {
             self.cursors.completion_sweep_runs = 0;
+            self.cursors.last_completion_sweep_epoch = None;
             self.cursors.completion_announced_in_cycle = false;
             self.cursors.e8_critic_rounds_in_cycle = 0;
             self.mark_cursors_dirty();
+        }
+    }
+
+    fn apply_triage_plan(&self, plan: TriageSynthesisPlan) {
+        let mut last_updated_state: Option<Arc<holmes_kernel::CaseState>> = None;
+        for edge in plan.blocked_edges_to_upsert {
+            if let Ok(st) = self.broker.store().upsert_blocked_edge(
+                holmes_kernel::ActorRole::Runtime,
+                "anomaly-triage",
+                edge,
+            ) {
+                last_updated_state = Some(st);
+            }
+        }
+        for lead in plan.resolved_leads {
+            if let Ok(st) = self.broker.store().record_anomaly_lead(
+                holmes_kernel::ActorRole::Runtime,
+                "anomaly-triage",
+                lead,
+            ) {
+                last_updated_state = Some(st);
+            }
+        }
+        for intent in plan.intents_to_upsert {
+            if let Ok(st) = self.broker.store().upsert_intent(
+                holmes_kernel::ActorRole::Runtime,
+                "anomaly-triage",
+                intent,
+            ) {
+                last_updated_state = Some(st);
+            }
+        }
+        if let Some(st) = last_updated_state {
+            let _ = self
+                .broker
+                .events()
+                .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                    case_id: st.case_id.clone(),
+                    revision: st.revision,
+                });
+        }
+    }
+
+    fn run_post_worker_zero_token_triage(
+        &self,
+        intent_id: &str,
+        intent_kind: holmes_kernel::IntentKind,
+    ) {
+        if matches!(
+            intent_kind,
+            holmes_kernel::IntentKind::ModuleMap | holmes_kernel::IntentKind::DeepStrike
+        ) {
+            let _ = self.broker.apply_session_wire_footprint(
+                holmes_kernel::ActorRole::Runtime,
+                "wire-footprint",
+                intent_id,
+            );
+        }
+        if !matches!(
+            intent_kind,
+            holmes_kernel::IntentKind::ModuleMap | holmes_kernel::IntentKind::Explore
+        ) {
+            return;
+        }
+        let footprint = self.broker.extract_session_wire_footprint(intent_id).ok();
+        let Ok(cur_state) = self.broker.store().read_arc() else {
+            return;
+        };
+        let plan = plan_post_worker_anomaly_triage(&cur_state, footprint.as_ref());
+        if !plan.intents_to_upsert.is_empty()
+            || !plan.blocked_edges_to_upsert.is_empty()
+            || !plan.resolved_leads.is_empty()
+        {
+            self.apply_triage_plan(plan);
         }
     }
 
@@ -808,15 +910,15 @@ impl GraphReactor {
         edge: &str,
         pivot_streak: Option<usize>,
     ) {
-        self.spawn_strategist_node_with_options(state, edge, pivot_streak, false);
+        self.spawn_strategist_milestone_node(state, edge, pivot_streak, None);
     }
 
-    fn spawn_strategist_node_with_options(
+    fn spawn_strategist_milestone_node(
         &mut self,
         state: &holmes_kernel::CaseState,
         edge: &str,
         pivot_streak: Option<usize>,
-        post_recon_fanout: bool,
+        milestone: Option<ArchitectMilestone>,
     ) {
         self.strategist_cooldown_timer = None;
         self.inflight.strategist_busy = true;
@@ -845,7 +947,7 @@ impl GraphReactor {
         let strat_inf = Arc::clone(&self.strategist_inflight);
         self.spawn_node("strategist-1", async move {
             GraphTaskOutcome::Strategist(
-                execute_strategist_invocation_with_options(
+                execute_strategist_milestone_invocation(
                     exec,
                     cfg,
                     cancel,
@@ -854,7 +956,7 @@ impl GraphReactor {
                     strat_inf,
                     true,
                     pivot_streak,
-                    post_recon_fanout,
+                    milestone,
                 )
                 .await,
             )
@@ -991,6 +1093,11 @@ impl GraphReactor {
                 } else {
                     self.worker_backoff_until.remove(&out.worker_id);
                 }
+                if !*self.cancel_rx.borrow()
+                    && self.config.mission_mode != Some(holmes_kernel::MissionMode::Solo)
+                {
+                    self.run_post_worker_zero_token_triage(&out.intent_id, out.intent_kind);
+                }
             }
             GraphTaskOutcome::Strategist(out) => {
                 self.inflight.strategist_busy = false;
@@ -1030,6 +1137,18 @@ impl GraphReactor {
                         self.last_completion_gate_op_cursor.max(out.post_op_msgs);
                     self.cursors.strategist_cog_sig = out.post_cog_sig;
                     self.cursors.strategist_recon_len = out.post_recon_len;
+                    self.cursors.last_architect_credential_epoch = self
+                        .cursors
+                        .last_architect_credential_epoch
+                        .max(out.post_credential_epoch);
+                    self.cursors.last_architect_internal_candidates_count = self
+                        .cursors
+                        .last_architect_internal_candidates_count
+                        .max(out.post_internal_candidates_count);
+                    self.cursors.last_module_batch_drained_count = self
+                        .cursors
+                        .last_module_batch_drained_count
+                        .max(out.post_settled_module_maps);
                     self.last_strategist_run_at = Instant::now();
                     flush_needed = true;
                 } else if !*self.cancel_rx.borrow() {
@@ -1086,6 +1205,7 @@ impl GraphReactor {
                 if let Some(rev) = projected_rev {
                     self.cursors.last_estate_projected_rev =
                         self.cursors.last_estate_projected_rev.max(rev);
+                    self.estate_checked_rev = self.estate_checked_rev.max(rev);
                     self.flush_cursors_async();
                 }
             }
@@ -1140,6 +1260,12 @@ impl GraphReactor {
         if state.targets.len() > self.last_completion_gate_target_count {
             self.last_completion_gate_target_count = state.targets.len();
             self.reset_completion_gate_cycle();
+        }
+        if state.credential_epoch > self.last_completion_gate_credential_epoch {
+            self.last_completion_gate_credential_epoch = state.credential_epoch;
+            self.cursors.completion_announced_in_cycle = false;
+            self.cursors.e8_critic_rounds_in_cycle = 0;
+            self.mark_cursors_dirty();
         }
         if cur_op_msgs > self.cursors.strategist_seen_op_msgs {
             self.reset_metacognitive_pivot_cycle();
@@ -1456,18 +1582,11 @@ impl GraphReactor {
             }
         }
 
-        // Coalesced 500ms E5 Strategist wakeup on newly Completed `int-seed-recon-*` intents
-        if self.config.ablation.tactical_priority && self.config.enable_strategist {
-            let mut newly_completed_recon = Vec::new();
-            for i in state.intents.values() {
-                if i.id.starts_with("int-seed-recon-")
-                    && i.status == IntentStatus::Completed
-                    && !self.cursors.recon_seen_completed_ids.contains(&i.id)
-                {
-                    newly_completed_recon.push(i.id.clone());
-                }
-            }
-            if !newly_completed_recon.is_empty() {
+        // Coalesced 500ms E5 Semantic Architect wakeup on initial Phase-1 recon settlement
+        if self.config.enable_strategist {
+            let (newly_completed_recon, should_schedule_fanout) =
+                collect_recon_fanout_triggers(&state, &self.cursors);
+            if !newly_completed_recon.is_empty() || should_schedule_fanout {
                 for id in newly_completed_recon {
                     self.cursors.recon_seen_completed_ids.insert(id);
                 }
@@ -1478,7 +1597,7 @@ impl GraphReactor {
             }
         }
 
-        // E5: Slow-frequency Async Strategist schedule (defers while Lead is busy)
+        // E5: Low-frequency 3-Milestone Semantic Architect & Async Strategist schedule (defers while Lead is busy)
         if self.config.enable_strategist && !self.inflight.strategist_busy {
             if self.inflight.lead_busy {
                 self.strategist_cooldown_timer = None;
@@ -1490,6 +1609,7 @@ impl GraphReactor {
                 {
                     self.strategist_error_backoff_until = None;
                     let cur_recon_len = self.current_recon_len(state.revision);
+                    let cur_now_ms = now_ms();
                     match evaluate_e5_strategist_schedule(
                         &state,
                         self.config.enable_strategist,
@@ -1499,7 +1619,7 @@ impl GraphReactor {
                         &self.cursors,
                         cur_recon_len,
                         self.last_strategist_run_at.elapsed(),
-                        now_ms(),
+                        cur_now_ms,
                     ) {
                         Some(StrategistDecision::IdleAdvanceRev(rev)) => {
                             self.strategist_cooldown_timer = None;
@@ -1514,29 +1634,54 @@ impl GraphReactor {
                                 Some(tokio::time::Instant::now() + rem);
                         }
                         Some(StrategistDecision::FireNow) => {
-                            let recon_due = self
-                                .cursors
-                                .pending_recon_fanout_due_ms
-                                .is_some_and(|due| now_ms() >= due);
-                            if recon_due {
-                                self.cursors.pending_recon_fanout_due_ms = None;
-                                let post_recon_fanout = !self.cursors.first_recon_fanout_done;
-                                self.cursors.first_recon_fanout_done = true;
-                                self.mark_cursors_dirty();
-                                self.spawn_strategist_node_with_options(
+                            match detect_active_architect_milestone(
+                                &state,
+                                &self.cursors,
+                                cur_now_ms,
+                            ) {
+                                Some(ArchitectMilestone::ReconFanout) => {
+                                    self.cursors.pending_recon_fanout_due_ms = None;
+                                    let post_recon_fanout = !self.cursors.first_recon_fanout_done;
+                                    self.cursors.first_recon_fanout_done = true;
+                                    self.mark_cursors_dirty();
+                                    self.spawn_strategist_milestone_node(
+                                        &state,
+                                        "E5:recon_fanout",
+                                        None,
+                                        post_recon_fanout
+                                            .then_some(ArchitectMilestone::ReconFanout),
+                                    );
+                                }
+                                Some(ArchitectMilestone::CapabilityOrInternalAssetUnlock) => {
+                                    self.spawn_strategist_milestone_node(
+                                        &state,
+                                        "E5:capability_or_internal_asset_unlock",
+                                        None,
+                                        Some(ArchitectMilestone::CapabilityOrInternalAssetUnlock),
+                                    );
+                                }
+                                Some(ArchitectMilestone::ModuleBatchDrained) => {
+                                    self.spawn_strategist_milestone_node(
+                                        &state,
+                                        "E5:module_batch_drained",
+                                        None,
+                                        Some(ArchitectMilestone::ModuleBatchDrained),
+                                    );
+                                }
+                                None if is_information_scarcity_pivot_ready(
                                     &state,
-                                    "E5:recon_fanout",
-                                    None,
-                                    post_recon_fanout,
-                                );
-                            } else if is_information_scarcity_pivot_ready(&state, &self.cursors) {
-                                self.spawn_strategist_node(
-                                    &state,
-                                    "E5:metacognitive_pivot",
-                                    Some(0),
-                                );
-                            } else {
-                                self.spawn_strategist_node(&state, "E5", None);
+                                    &self.cursors,
+                                ) =>
+                                {
+                                    self.spawn_strategist_node(
+                                        &state,
+                                        "E5:metacognitive_pivot",
+                                        Some(0),
+                                    );
+                                }
+                                None => {
+                                    self.spawn_strategist_node(&state, "E5", None);
+                                }
                             }
                         }
                         None => {
@@ -1547,7 +1692,9 @@ impl GraphReactor {
             }
         }
 
-        // E7: Background Cross-Case Estate Graph delta projector (<5ms sidecar; does not block E6)
+        // E7: Background Cross-Case Estate Graph semantic delta projector with 3s coalescing debounce
+        // (advancing `last_estate_projected_rev` at 0 cost on pure note/claim/heartbeat revisions,
+        // and flushing immediately without waiting 3s whenever `inflight.all_idle()` is true so E8 is never delayed)
         if let Some(estate) = self.broker.estate_graph()
             && let Some((prog_id, target_rev)) = evaluate_e7_estate_delta_project(
                 &state,
@@ -1556,27 +1703,60 @@ impl GraphReactor {
                 self.inflight.estate_busy,
             )
         {
-            self.inflight.estate_busy = true;
-            self.last_estate_dispatched_rev = target_rev;
-            self.emit_dispatch_trace("E7", "estate_projector", target_rev);
-            let prev_rev = self.cursors.last_estate_projected_rev;
-            let store = self.broker.store().clone();
-            self.spawn_node("estate_projector", async move {
-                let projected_rev = tokio::task::spawn_blocking(move || -> Option<u64> {
-                    let st = store.read_arc().ok()?;
-                    let entries = store.read_events_since(prev_rev).unwrap_or_default();
-                    let res = if prev_rev == 0 || entries.is_empty() {
-                        estate.sync_case_state(&prog_id, &st)
-                    } else {
-                        estate.apply_case_delta(&prog_id, &st, &entries)
-                    };
-                    res.ok().map(|_| st.revision)
-                })
-                .await
-                .ok()
-                .flatten();
-                NodeCompletion::EstateProjected { projected_rev }
-            });
+            if self.estate_pending_from_rev.is_none() && target_rev > self.estate_checked_rev {
+                let check_from = self
+                    .estate_checked_rev
+                    .max(self.cursors.last_estate_projected_rev);
+                let entries = self
+                    .broker
+                    .store()
+                    .read_events_since(check_from)
+                    .unwrap_or_default();
+                self.estate_checked_rev = target_rev;
+                if self.cursors.last_estate_projected_rev == 0
+                    || has_semantic_estate_delta(&entries)
+                {
+                    self.estate_pending_from_rev = Some(self.cursors.last_estate_projected_rev);
+                    self.estate_debounce_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + ESTATE_PROJECTION_DEBOUNCE
+                    });
+                } else {
+                    self.cursors.last_estate_projected_rev = target_rev;
+                    self.mark_cursors_dirty();
+                }
+            }
+            let flush_due = self.estate_pending_from_rev.is_some()
+                && (self.inflight.all_idle()
+                    || self
+                        .estate_debounce_deadline
+                        .is_some_and(|dl| tokio::time::Instant::now() >= dl));
+            if flush_due {
+                let prev_rev = self
+                    .estate_pending_from_rev
+                    .take()
+                    .unwrap_or(self.cursors.last_estate_projected_rev);
+                self.estate_debounce_deadline = None;
+                self.inflight.estate_busy = true;
+                self.last_estate_dispatched_rev = target_rev;
+                self.emit_dispatch_trace("E7", "estate_projector", target_rev);
+                let store = self.broker.store().clone();
+                self.spawn_node("estate_projector", async move {
+                    let projected_rev = tokio::task::spawn_blocking(move || -> Option<u64> {
+                        let st = store.read_arc().ok()?;
+                        let entries = store.read_events_since(prev_rev).unwrap_or_default();
+                        let res = if prev_rev == 0 || entries.is_empty() {
+                            estate.sync_case_state(&prog_id, &st)
+                        } else {
+                            estate.apply_case_delta(&prog_id, &st, &entries)
+                        };
+                        res.ok().map(|_| st.revision)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    NodeCompletion::EstateProjected { projected_rev }
+                });
+            }
         }
 
         // E6: Queue-drain Auto-Curator (requires ALL actors idle)
@@ -1641,6 +1821,15 @@ impl GraphReactor {
                 has_pending_wakeup_timer,
             ) {
                 match decision {
+                    CompletionGateDecision::MaterializeAnomalyLeads => {
+                        self.emit_dispatch_trace(
+                            "E8:materialize_leads",
+                            "completion_gate",
+                            state.revision,
+                        );
+                        let plan = plan_post_worker_anomaly_triage(&state, None);
+                        self.apply_triage_plan(plan);
+                    }
                     CompletionGateDecision::SeedCoverageSweep {
                         target,
                         title,
@@ -1648,6 +1837,7 @@ impl GraphReactor {
                     } => {
                         self.cursors.completion_sweep_runs =
                             self.cursors.completion_sweep_runs.saturating_add(1);
+                        self.cursors.last_completion_sweep_epoch = Some(state.credential_epoch);
                         let mut sweep_idx = usize::from(self.cursors.completion_sweep_runs);
                         while state
                             .intents
@@ -1807,6 +1997,11 @@ impl GraphReactor {
             consider(t);
         }
         if let Some(t) = self.strategist_error_backoff_until {
+            consider(t);
+        }
+        if let Some(t) = self.estate_debounce_deadline
+            && !self.inflight.estate_busy
+        {
             consider(t);
         }
         if let Some(due_ms) = self.cursors.pending_recon_fanout_due_ms

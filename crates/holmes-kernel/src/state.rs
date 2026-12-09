@@ -15,26 +15,30 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::cognition::{
-    CognitionNote, DeadEnd, Gap, GapStatus, Goal, GoalStatus, Hypothesis, HypothesisStatus,
-    ImplementationAssumption, Intent, IntentAffinity, IntentKind, IntentStatus, Invariant,
-    NoteKind, Primitive, ProductModel, RequirementSource, SettlementVerdict, StaleReference,
-    TacticalPhase, VersionedObject, capability_matches,
+    AnomalyLead, AnomalyLeadKind, BlockedEdge, CognitionNote, DeadEnd, Gap, GapStatus, Goal,
+    GoalStatus, Hypothesis, HypothesisStatus, ImplementationAssumption, Intent, IntentAffinity,
+    IntentKind, IntentStatus, Invariant, NoteKind, OpaqueBlockerKind, Primitive, ProductModel,
+    RequirementSource, SettlementVerdict, StaleReference, SurfaceProfile, TacticalPhase,
+    VersionedObject, capability_matches,
 };
 use crate::events::{Event, LedgerEntry};
 use crate::mind_palace::EpisodicCard;
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, AssetConfidence,
     AssetPromotionStatus, BoundaryPolicy, CaseOperationalState, ChatMessage, CrystallizedTool,
-    DiscoveredAsset, EndpointCoverageNode, EndpointObservation, EndpointSignal, ExecutionRecord,
-    ExecutionStatus, Finding, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
-    InstanceVerificationStatus, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
-    MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS,
-    MAX_RISK_COVERAGE_ENTRIES, OriginFaultSignature, RiskActionClass, RiskCoverageEntry,
-    RiskCoverageOutcome, RiskTier, SandboxMode, SeverityCandidate, TargetSpec, VerificationOutcome,
-    VerificationSpec, canonical_origin_dedup_key, endpoint_path_template,
-    extract_single_finding_origin, host_matches_domain_rule, is_non_concrete_origin_target,
-    is_static_asset_path, is_valid_http_approval_pattern, normalize_web_origin_url,
-    upsert_target_deduping_origin, validate_root_cause_key,
+    DiscoveredAsset, DomainFixtureBag, EndpointCoverageNode, EndpointObservation, EndpointSignal,
+    ExecutionRecord, ExecutionStatus, Finding, FindingGranularity, FindingInstance, FindingSignoff,
+    FindingStatus, FiveDimOperationKey, InstanceVerificationStatus, MAX_ENDPOINT_NODES,
+    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES,
+    MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES, OperationPenetrationRecord,
+    OriginFaultSignature, OuterGateEquivalenceClass, PenetrationDepth, RequiredAxis,
+    RiskActionClass, RiskCoverageEntry, RiskCoverageOutcome, RiskTier, SandboxMode,
+    SeverityCandidate, TargetSpec, VerificationOutcome, VerificationSpec,
+    canonical_origin_dedup_key, compute_request_shape_hash, derive_required_axes,
+    endpoint_path_template, extract_single_finding_origin, host_matches_domain_rule,
+    is_non_concrete_origin_target, is_static_asset_path, is_synthetic_role,
+    is_valid_http_approval_pattern, normalize_web_origin_url, upsert_target_deduping_origin,
+    validate_root_cause_key,
 };
 use crate::{
     Error, MAX_CASE_FINDINGS, MAX_CASE_TARGETS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure,
@@ -195,6 +199,24 @@ pub struct CaseState {
     pub intent_activity_ms: BTreeMap<String, (u64, u64)>,
     #[serde(default, skip_serializing)]
     pub finding_proposed_at_ms: BTreeMap<String, u64>,
+
+    // --- Holmes v4.1: 5-D Penetration Hypergraph, Outer-Gate Classes, Fixtures & Leads ---
+    #[serde(default, skip_serializing)]
+    pub penetration_ledger: BTreeMap<FiveDimOperationKey, OperationPenetrationRecord>,
+    #[serde(default, skip_serializing)]
+    pub outer_gate_classes: BTreeMap<String, OuterGateEquivalenceClass>,
+    #[serde(default, skip_serializing_if = "DomainFixtureBag::is_empty")]
+    pub fixture_bag: DomainFixtureBag,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anomaly_leads: BTreeMap<String, AnomalyLead>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocked_edges: BTreeMap<String, BlockedEdge>,
+    #[serde(default)]
+    pub credential_epoch: u64,
+    #[serde(default, skip_serializing)]
+    pub unauth_gate_candidates: BTreeMap<(String, u16, String), BTreeSet<FiveDimOperationKey>>,
+    #[serde(default, skip_serializing)]
+    pub origin_5xx_skeletons: BTreeMap<(String, String), BTreeSet<String>>,
 }
 
 impl Default for CaseState {
@@ -252,6 +274,14 @@ impl Default for CaseState {
             deferred_directions: BTreeMap::new(),
             intent_activity_ms: BTreeMap::new(),
             finding_proposed_at_ms: BTreeMap::new(),
+            penetration_ledger: BTreeMap::new(),
+            outer_gate_classes: BTreeMap::new(),
+            fixture_bag: DomainFixtureBag::default(),
+            anomaly_leads: BTreeMap::new(),
+            blocked_edges: BTreeMap::new(),
+            credential_epoch: 0,
+            unauth_gate_candidates: BTreeMap::new(),
+            origin_5xx_skeletons: BTreeMap::new(),
         }
     }
 }
@@ -329,6 +359,9 @@ impl CaseState {
                         | Event::TrafficImported { .. }
                         | Event::OriginBaselineCalibrated { .. }
                         | Event::DirectionDeferred { .. }
+                        | Event::AnomalyLeadRecorded { .. }
+                        | Event::DomainFixturesUpdated { .. }
+                        | Event::BlockedEdgeUpserted { .. }
                 );
             // A program rename reaches stopped Cases as well: its name is leak-guard data.
             let program_relink_on_stopped =
@@ -1073,6 +1106,10 @@ impl CaseState {
                 if stored.status != IntentStatus::Parked {
                     stored.parked_by_guard = false;
                 }
+                let was_already_settled_verdict = self.intents.get(&stored.id).is_some_and(|p| {
+                    matches!(p.status, IntentStatus::Completed | IntentStatus::Exhausted)
+                        && p.settlement_verdict.is_some()
+                });
                 if let Some(prev) = self.intents.get(&stored.id) {
                     if stored.outcome_summary.is_none() {
                         stored.outcome_summary = prev.outcome_summary.clone();
@@ -1108,6 +1145,15 @@ impl CaseState {
                     }
                     if stored.seam_depth == 0 {
                         stored.seam_depth = prev.seam_depth;
+                    }
+                    if stored.setup_chain.is_empty() && !prev.setup_chain.is_empty() {
+                        stored.setup_chain = prev.setup_chain.clone();
+                    }
+                    if stored.surface_profile == SurfaceProfile::HttpCore
+                        && prev.surface_profile != SurfaceProfile::HttpCore
+                        && raw_line.is_some_and(|l| !l.contains("\"surface_profile\""))
+                    {
+                        stored.surface_profile = prev.surface_profile;
                     }
                     if stored.created_at_ms == 0 {
                         stored.created_at_ms = prev.created_at_ms;
@@ -1206,6 +1252,14 @@ impl CaseState {
                             }
                         }
                     }
+                }
+                if !was_already_settled_verdict
+                    && matches!(
+                        stored.status,
+                        IntentStatus::Completed | IntentStatus::Exhausted
+                    )
+                {
+                    self.fold_completed_intent_outer_gate_defended(&stored);
                 }
                 self.intents.insert(stored.id.clone(), stored);
             }
@@ -1312,11 +1366,21 @@ impl CaseState {
                 if stored.invalidated {
                     stored.verified = false;
                 }
+                let was_already_verified = self
+                    .primitives
+                    .get(&prim_id)
+                    .is_some_and(|prev| !prev.invalidated && prev.verified);
                 let is_invalidated = stored.invalidated;
                 let is_verified = stored.verified;
                 self.primitives.insert(prim_id.clone(), stored);
                 if is_invalidated {
                     return Ok(());
+                }
+                if is_verified && !was_already_verified {
+                    self.unlock_blocked_edges_for_capability(&prim_kind);
+                    if capability_matches(&prim_kind, "auth_session") {
+                        self.bump_credential_epoch(entry.revision);
+                    }
                 }
 
                 // --- REACTIVE GRAPH PROPAGATION (Gated Forward Message Passing) ---
@@ -2523,11 +2587,18 @@ impl CaseState {
                         ));
                     }
                 };
+                let raw_fp = body_contains.as_deref().map(str::trim).unwrap_or("");
                 if !is_replay {
                     ensure(
-                        (400..=599).contains(status),
-                        "origin_baseline_calibrated status must be in 400..=599",
+                        (200..=599).contains(status),
+                        "origin_baseline_calibrated status must be in 200..=599",
                     )?;
+                    if (200..300).contains(status) {
+                        ensure(
+                            !raw_fp.is_empty(),
+                            "origin_baseline_calibrated 2xx soft-error baseline requires a non-empty fault fingerprint",
+                        )?;
+                    }
                     if let Some(bc) = body_contains {
                         ensure(
                             bc.len() <= MAX_SUMMARY_BYTES,
@@ -2541,12 +2612,11 @@ impl CaseState {
                         )?;
                     }
                 }
-                let fp = body_contains
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("calibrated:{status}:{body_len}"));
+                let fp = if !raw_fp.is_empty() {
+                    raw_fp.to_owned()
+                } else {
+                    format!("calibrated:{status}:{body_len}")
+                };
                 let sigs = self
                     .origin_fault_baselines
                     .entry(norm_origin.clone())
@@ -2620,6 +2690,7 @@ impl CaseState {
                     stored.recorded_by = entry.actor_id.clone();
                 }
                 stored.updated_at_revision = entry.revision;
+                self.fold_risk_coverage_into_penetration_axes(&stored);
                 self.risk_coverage.insert(key, stored);
             }
 
@@ -2684,6 +2755,77 @@ impl CaseState {
                 self.deferred_directions.insert(next.id.clone(), next);
             }
 
+            Event::AnomalyLeadRecorded { lead } => {
+                if !is_replay {
+                    lead.validate()?;
+                    for h in &lead.evidence_artifact_hashes {
+                        ensure(
+                            self.artifacts.contains_key(h)
+                                || self.resolve_observation_by_artifact(h).is_some(),
+                            format!("anomaly_lead cites unregistered artifact '{h}'"),
+                        )?;
+                    }
+                } else {
+                    ensure(valid_id(&lead.id), "anomaly lead id is invalid")?;
+                }
+                self.upsert_anomaly_lead(lead.clone(), entry.revision);
+            }
+
+            Event::DomainFixturesUpdated {
+                fixtures,
+                internal_candidates,
+                anonymous_public_callsites,
+            } => {
+                if !is_replay {
+                    ensure(
+                        fixtures.len() <= 256
+                            && internal_candidates.len() <= 64
+                            && anonymous_public_callsites.len() <= 256,
+                        "domain_fixtures_updated exceeds per-event bounds",
+                    )?;
+                    for f in fixtures {
+                        f.validate()?;
+                    }
+                }
+                for f in fixtures {
+                    self.fixture_bag.upsert_fixture(f.clone());
+                }
+                for cand in internal_candidates {
+                    let trimmed = cand.trim();
+                    if !trimmed.is_empty()
+                        && trimmed.len() <= 512
+                        && self.fixture_bag.internal_target_candidates.len() < 64
+                    {
+                        self.fixture_bag
+                            .internal_target_candidates
+                            .insert(trimmed.to_string());
+                    }
+                }
+                for path in anonymous_public_callsites {
+                    let trimmed = path.trim();
+                    if trimmed.len() <= 512 {
+                        self.fixture_bag.record_js_callsite(trimmed, false);
+                    }
+                }
+            }
+
+            Event::BlockedEdgeUpserted { edge } => {
+                if !is_replay {
+                    edge.validate()?;
+                } else {
+                    ensure(
+                        !edge.surface_key.trim().is_empty(),
+                        "blocked_edge surface_key is required",
+                    )?;
+                }
+                let key = edge.surface_key.trim().to_string();
+                if self.blocked_edges.contains_key(&key) || self.blocked_edges.len() < 1024 {
+                    let mut stored = edge.clone();
+                    stored.surface_key = key.clone();
+                    self.blocked_edges.insert(key, stored);
+                }
+            }
+
             Event::Unknown => {
                 if !is_replay {
                     return Err(Error::Denied(
@@ -2711,6 +2853,7 @@ impl CaseState {
         if is_static_asset_path(&obs.path) {
             return;
         }
+        self.fold_penetration_observation(obs, None, false, None, revision);
         let key = format!("{}{}", obs.origin, obs.path_template);
         if !self.endpoints.contains_key(&key) {
             if !obs.on_wire {
@@ -3309,15 +3452,54 @@ impl CaseState {
     }
 
     /// True when `(origin, status, body_len)` hits a calibrated or auto-clustered uniform fault
-    /// signature (`OriginResponseBaseline` / `Soft500`, `#94` Item 9).
+    /// signature (`OriginResponseBaseline` / `Soft500`, `#94` Item 9, widened for v4.1 soft-`200`).
     pub fn matches_origin_fault_baseline(&self, origin: &str, status: u16, body_len: u64) -> bool {
         let norm_origin =
             normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
         self.origin_fault_baselines
             .get(&norm_origin)
             .is_some_and(|sigs| {
-                sigs.iter()
-                    .any(|s| s.status == status && (s.body_len == 0 || s.body_len == body_len))
+                sigs.iter().any(|s| {
+                    if s.status != status {
+                        return false;
+                    }
+                    if (200..300).contains(&status) {
+                        // Soft-200 baselines require an exact body_len match (when > 0) when
+                        // evaluated without body content, so arbitrary healthy 200 responses
+                        // are never poisoned by a `body_len == 0` fingerprint-only baseline.
+                        s.body_len > 0 && s.body_len == body_len
+                    } else {
+                        s.body_len == 0 || s.body_len == body_len
+                    }
+                })
+            })
+    }
+
+    pub fn matches_origin_fault_baseline_with_body(
+        &self,
+        origin: &str,
+        status: u16,
+        body_len: u64,
+        body_preview: Option<&str>,
+    ) -> bool {
+        if self.matches_origin_fault_baseline(origin, status, body_len) {
+            return true;
+        }
+        let Some(body) = body_preview.filter(|b| !b.is_empty()) else {
+            return false;
+        };
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        self.origin_fault_baselines
+            .get(&norm_origin)
+            .is_some_and(|sigs| {
+                sigs.iter().any(|s| {
+                    s.status == status
+                        && !s.body_fingerprint.is_empty()
+                        && !s.body_fingerprint.starts_with("calibrated:")
+                        && !s.body_fingerprint.starts_with("auto:")
+                        && body.contains(&s.body_fingerprint)
+                })
             })
     }
 
@@ -3901,7 +4083,10 @@ impl CaseState {
         }
 
         // 3. Kind & Escalation bonus.
-        if matches!(intent.kind, IntentKind::Chain | IntentKind::ProbeSynthesis) {
+        if matches!(
+            intent.kind,
+            IntentKind::Chain | IntentKind::ProbeSynthesis | IntentKind::DeepStrike
+        ) {
             score += 15;
         }
         if intent.escalation_tier >= 2 {
@@ -4016,6 +4201,11 @@ impl CaseState {
                 score += (((age_revs - 24) / 16 + 1) as i64 * 6).min(96);
             }
         }
+
+        // 9. Bounded JIT Frontier Information-Directed Sampling (`ids_frontier_score`, `-35..=+65`):
+        //    decays high-`evaluated_defended_count` outer-gate siblings, boosts `breakthrough_observed`
+        //    siblings and high-`omega_unlock` capability-unlock intents.
+        score += self.intent_ids_frontier_delta(intent);
 
         score
     }
@@ -4206,12 +4396,13 @@ impl CaseState {
             let bucket = self.method_wire_index.entry(key).or_default();
             if let Some(existing) = bucket.iter_mut().find(|o| {
                 o.role == obs.role
+                    && o.effective_operation() == obs.effective_operation()
                     && o.status == obs.status
                     && o.signal == obs.signal
                     && o.response_envelope_deny_hint == obs.response_envelope_deny_hint
             }) {
                 *existing = obs.clone();
-            } else if bucket.len() < 16 {
+            } else if bucket.len() < 32 {
                 bucket.push(obs.clone());
             }
         }
@@ -4237,10 +4428,24 @@ impl CaseState {
     }
 
     pub fn is_obs_origin_fault(&self, obs: &EndpointObservation) -> bool {
-        obs.signal == EndpointSignal::Soft500
-            || obs
-                .status
-                .is_some_and(|st| self.matches_origin_fault_baseline(&obs.origin, st, obs.body_len))
+        if obs.signal == EndpointSignal::Soft500 {
+            return true;
+        }
+        let Some(st) = obs.status else {
+            return false;
+        };
+        if self.matches_origin_fault_baseline(&obs.origin, st, obs.body_len) {
+            return true;
+        }
+        if (200..300).contains(&st) && obs.response_envelope_deny_hint {
+            let norm_origin = normalize_web_origin_url(&obs.origin)
+                .unwrap_or_else(|| obs.origin.trim().to_string());
+            return self
+                .origin_fault_baselines
+                .get(&norm_origin)
+                .is_some_and(|sigs| sigs.iter().any(|s| s.status == st && s.body_len == 0));
+        }
+        false
     }
 
     pub fn is_obs_default_business_success(&self, obs: &EndpointObservation) -> bool {
@@ -4478,8 +4683,8 @@ impl CaseState {
                 ..
             } => {
                 ensure(
-                    intent.kind == IntentKind::Explore,
-                    "ReconMapped verdict is restricted to Explore reconnaissance intents",
+                    matches!(intent.kind, IntentKind::Explore | IntentKind::ModuleMap),
+                    "ReconMapped verdict is restricted to Explore or ModuleMap reconnaissance intents",
                 )?;
                 for h in surface_artifact_hashes {
                     ensure(
@@ -5059,6 +5264,67 @@ impl CaseState {
         })
     }
 
+    pub fn is_active_campaign_goal(&self, goal_id: &str) -> bool {
+        self.goals.get(goal_id).is_some_and(|g| {
+            matches!(g.status, GoalStatus::Open | GoalStatus::InProgress)
+                && matches!(
+                    g.created_by_role,
+                    Some(ActorRole::Operator | ActorRole::Lead | ActorRole::Strategist) | None
+                )
+        })
+    }
+
+    /// Active campaign `Goal`s across `Operator`, `Lead`, and `Strategist` (`Milestone Semantic Architect`),
+    /// ordered deterministically (`Operator`/`Lead` goals first, then priority desc, then id asc).
+    pub fn active_campaign_goals(&self) -> Vec<&Goal> {
+        let mut active: Vec<&Goal> = self
+            .goals
+            .values()
+            .filter(|g| {
+                matches!(g.status, GoalStatus::Open | GoalStatus::InProgress)
+                    && matches!(
+                        g.created_by_role,
+                        Some(ActorRole::Operator | ActorRole::Lead | ActorRole::Strategist) | None
+                    )
+            })
+            .collect();
+        active.sort_by(|a, b| {
+            let op_a = matches!(
+                a.created_by_role,
+                Some(ActorRole::Operator | ActorRole::Lead)
+            );
+            let op_b = matches!(
+                b.created_by_role,
+                Some(ActorRole::Operator | ActorRole::Lead)
+            );
+            op_b.cmp(&op_a)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        active
+    }
+
+    /// Clamp non-Operator/non-Lead intent priority so `Phase3PerimeterHygiene` stays `<= 110` even
+    /// when linked to a `Strategist`-authored campaign `Goal`.
+    pub fn clamp_campaign_intent_priority(&self, actor: ActorRole, intent: &Intent) -> i32 {
+        if matches!(actor, ActorRole::Operator | ActorRole::Lead)
+            || self.is_p0_command_or_verified_goal(intent)
+        {
+            return intent.priority;
+        }
+        if self.derive_tactical_phase(intent) == TacticalPhase::Phase3PerimeterHygiene {
+            return intent.priority.clamp(40, 110);
+        }
+        if intent
+            .goal_id
+            .as_deref()
+            .is_some_and(|gid| self.is_active_campaign_goal(gid))
+        {
+            return intent.priority.clamp(40, 180);
+        }
+        intent.priority.clamp(40, 110)
+    }
+
     pub fn derive_tactical_phase(&self, intent: &Intent) -> TacticalPhase {
         if intent.id.starts_with("int-seed-recon-") || intent.id.starts_with("int-origin-baseline-")
         {
@@ -5098,7 +5364,7 @@ impl CaseState {
         {
             return TacticalPhase::Phase1ReconAndKeyUnlock;
         }
-        if intent.kind == IntentKind::Explore
+        if matches!(intent.kind, IntentKind::Explore | IntentKind::ModuleMap)
             && ["web_surface_probe", "recon", "discover_asset", "subdomain"]
                 .iter()
                 .any(|kw| title_lc.contains(kw) || desc_lc.contains(kw))
@@ -5174,6 +5440,7 @@ impl CaseState {
                         | "mass_assignment"
                         | "business_logic"
                         | "file_upload"
+                        | "crypto_protocol"
                 )
             })
         {
@@ -5182,6 +5449,1330 @@ impl CaseState {
 
         TacticalPhase::Phase2CoreImpact
     }
+
+    // -----------------------------------------------------------------------
+    // Holmes v4.1: Causal Hypergraph State Folding, 0-Token Anomaly & Valves,
+    // and JIT Frontier Information-Directed Sampling (`ids_frontier_score`)
+    // -----------------------------------------------------------------------
+
+    /// Advance `credential_epoch` when a newly verified `auth_session` primitive or credential
+    /// profile enters the Case, carrying forward non-`Evaluated` operations as `Unprobed` under
+    /// the new epoch so previously `OuterGated` surfaces become immediately eligible for re-probing.
+    pub fn bump_credential_epoch(&mut self, revision: u64) -> u64 {
+        let prev_epoch = self.credential_epoch;
+        let next_epoch = prev_epoch.saturating_add(1);
+        self.credential_epoch = next_epoch;
+
+        let auth_roles_count = self.known_auth_roles_count();
+        let carry: Vec<OperationPenetrationRecord> = self
+            .penetration_ledger
+            .values()
+            .filter(|rec| {
+                rec.key.credential_epoch == prev_epoch && rec.depth != PenetrationDepth::Evaluated
+            })
+            .cloned()
+            .collect();
+        for old_rec in carry {
+            let mut next_key = old_rec.key.clone();
+            next_key.credential_epoch = next_epoch;
+            self.penetration_ledger
+                .entry(next_key.clone())
+                .or_insert_with(|| OperationPenetrationRecord {
+                    required_axes: derive_required_axes(
+                        &next_key.method,
+                        &next_key.path_template,
+                        &old_rec.param_names,
+                        &old_rec.body_keys,
+                        auth_roles_count,
+                    ),
+                    key: next_key,
+                    depth: PenetrationDepth::Unprobed,
+                    outer_gate_class_id: None,
+                    param_names: old_rec.param_names,
+                    body_keys: old_rec.body_keys,
+                    req_shape_hashes: BTreeSet::new(),
+                    evaluated_axes: BTreeSet::new(),
+                    roles_probed: BTreeSet::new(),
+                    roles_2xx: BTreeSet::new(),
+                    saw_soft_404: false,
+                    wire_attempts: 0,
+                    last_updated_revision: revision,
+                });
+        }
+        next_epoch
+    }
+
+    pub fn unlock_blocked_edges_for_capability(&mut self, capability: &str) -> usize {
+        let mut unlocked = 0usize;
+        for edge in self.blocked_edges.values_mut() {
+            if !edge.waived && capability_matches(capability, &edge.required_capability) {
+                edge.waived = true;
+                unlocked += 1;
+            }
+        }
+        unlocked
+    }
+
+    pub fn known_auth_roles_count(&self) -> usize {
+        let mut roles = self.live_2xx_auth_roles();
+        for f in self.fixture_bag.active_fixtures() {
+            if !is_synthetic_role(&f.owner_role) {
+                roles.insert(f.owner_role.trim().to_ascii_lowercase());
+            }
+        }
+        let verified_auth_prims = self
+            .primitives
+            .values()
+            .filter(|p| !p.invalidated && p.verified && capability_matches(&p.kind, "auth_session"))
+            .count();
+        roles.len().max(verified_auth_prims)
+    }
+
+    fn default_obs_skeleton_hash(obs: &EndpointObservation) -> String {
+        let ct = obs
+            .content_type
+            .as_deref()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        format!(
+            "st:{}:sig:{:?}:len:{}:ct:{}:deny:{}",
+            obs.status.unwrap_or(0),
+            obs.signal,
+            obs.body_len,
+            ct,
+            obs.response_envelope_deny_hint
+        )
+    }
+
+    fn is_obs_canary_match(&self, obs: &EndpointObservation) -> bool {
+        if !obs.on_wire {
+            return false;
+        }
+        let Some(status) = obs.status else {
+            return false;
+        };
+        // Authenticated 403 is NEVER treated as an outer pre-routing Canary wall!
+        if status == 403 && !is_synthetic_role(&obs.role) {
+            return false;
+        }
+        self.is_obs_origin_fault(obs)
+    }
+
+    /// Record a wire or discovered endpoint observation into the 5-D penetration ledger and
+    /// `OuterGateEquivalenceClass` table with optional explicit response skeleton / header hints.
+    pub fn record_wire_observation_hypergraph(
+        &mut self,
+        obs: &EndpointObservation,
+        response_skeleton_hash: Option<&str>,
+        has_www_authenticate: bool,
+        matches_canary: Option<bool>,
+        revision: u64,
+    ) {
+        if is_static_asset_path(&obs.path) {
+            return;
+        }
+        self.fold_penetration_observation(
+            obs,
+            response_skeleton_hash,
+            has_www_authenticate,
+            matches_canary,
+            revision,
+        );
+    }
+
+    fn fold_penetration_observation(
+        &mut self,
+        obs: &EndpointObservation,
+        response_skeleton_hash: Option<&str>,
+        has_www_authenticate: bool,
+        matches_canary_override: Option<bool>,
+        revision: u64,
+    ) {
+        let norm_origin =
+            normalize_web_origin_url(&obs.origin).unwrap_or_else(|| obs.origin.trim().to_string());
+        let epoch = self.credential_epoch;
+        if obs.method != EndpointCoverageNode::DISCOVERED_METHOD {
+            let placeholder_key = FiveDimOperationKey::new(
+                &norm_origin,
+                &obs.path_template,
+                EndpointCoverageNode::DISCOVERED_METHOD,
+                EndpointObservation::DEFAULT_OPERATION,
+                epoch,
+            );
+            self.penetration_ledger.remove(&placeholder_key);
+        }
+
+        let op_key = FiveDimOperationKey::from_observation(obs, epoch);
+        if self.penetration_ledger.len() >= MAX_ENDPOINT_NODES * 2
+            && !self.penetration_ledger.contains_key(&op_key)
+        {
+            return;
+        }
+
+        let mut obs_params = BTreeSet::new();
+        if let Some(p) = obs.vector.trim().strip_prefix("param:")
+            && !p.trim().is_empty()
+        {
+            obs_params.insert(p.trim().to_string());
+        }
+        if let Some((_, query)) = obs.path.split_once('?') {
+            for pair in query.split('&') {
+                if let Some((k, _)) = pair.split_once('=')
+                    && !k.trim().is_empty()
+                    && k.len() <= 64
+                {
+                    obs_params.insert(k.trim().to_string());
+                }
+            }
+        }
+
+        let skel_hash = response_skeleton_hash
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| Self::default_obs_skeleton_hash(obs));
+
+        let is_authenticated = !is_synthetic_role(&obs.role);
+        let mut distinct_unauth_routes = 0usize;
+        if obs.on_wire
+            && obs.signal != EndpointSignal::Soft404
+            && !is_authenticated
+            && let Some(st) = obs.status
+            && (st == 401 || ((200..300).contains(&st) && obs.response_envelope_deny_hint))
+        {
+            let cand_key = (norm_origin.clone(), st, skel_hash.clone());
+            if self.unauth_gate_candidates.contains_key(&cand_key)
+                || self.unauth_gate_candidates.len() < 512
+            {
+                let set = self.unauth_gate_candidates.entry(cand_key).or_default();
+                if set.len() < 256 {
+                    set.insert(op_key.clone());
+                }
+                let routes: BTreeSet<&str> = set.iter().map(|k| k.path_template.as_str()).collect();
+                distinct_unauth_routes = routes.len();
+            }
+        }
+
+        let matches_canary =
+            matches_canary_override.unwrap_or_else(|| self.is_obs_canary_match(obs));
+        let is_origin_fault = self.is_obs_origin_fault(obs);
+        let obs_depth = obs.classify_penetration_depth(
+            is_origin_fault,
+            matches_canary,
+            has_www_authenticate,
+            distinct_unauth_routes >= 3,
+        );
+
+        let is_biz_2xx = self.is_obs_default_business_success(obs);
+        let auth_roles_count = self.known_auth_roles_count();
+        let surface_label = op_key.surface_label();
+
+        let (final_depth, shape_count) = {
+            let rec = self
+                .penetration_ledger
+                .entry(op_key.clone())
+                .or_insert_with(|| OperationPenetrationRecord {
+                    key: op_key.clone(),
+                    ..OperationPenetrationRecord::default()
+                });
+            rec.param_names.extend(obs_params.iter().cloned());
+            rec.body_keys.extend(obs.req_body_keys.iter().cloned());
+            rec.required_axes = derive_required_axes(
+                &op_key.method,
+                &op_key.path_template,
+                &rec.param_names,
+                &rec.body_keys,
+                auth_roles_count,
+            );
+            if obs.on_wire
+                && !matches!(
+                    obs.signal,
+                    EndpointSignal::Discovered
+                        | EndpointSignal::Denied
+                        | EndpointSignal::NeedsApproval
+                        | EndpointSignal::TransportError
+                )
+            {
+                rec.wire_attempts = rec.wire_attempts.saturating_add(1);
+                rec.roles_probed.insert(obs.role.clone());
+                if obs.signal == EndpointSignal::Soft404 {
+                    rec.saw_soft_404 = true;
+                }
+            }
+            if obs_depth == PenetrationDepth::SchemaRejected {
+                let shape_hash = compute_request_shape_hash(&obs_params, &obs.req_body_keys);
+                rec.req_shape_hashes.insert(shape_hash);
+            }
+            if is_biz_2xx && is_authenticated {
+                rec.roles_2xx.insert(obs.role.clone());
+            }
+            rec.depth = rec.depth.max(obs_depth);
+            rec.last_updated_revision = revision;
+            rec.refresh_evaluated_promotion();
+            (rec.depth, rec.req_shape_hashes.len())
+        };
+
+        // Track 5xx skeleton clusters per origin for Valve 3 (`origin_degraded` >= 30% endpoints).
+        if obs.on_wire && obs.status.is_some_and(|s| (500..600).contains(&s)) {
+            let sk_key = (norm_origin.clone(), skel_hash.clone());
+            if self.origin_5xx_skeletons.contains_key(&sk_key)
+                || self.origin_5xx_skeletons.len() < 512
+            {
+                let eps = self.origin_5xx_skeletons.entry(sk_key).or_default();
+                if eps.len() < 256 {
+                    eps.insert(obs.path_template.clone());
+                }
+            }
+        }
+
+        // Safe Outer-Gate Equivalence Class (`OuterGateEquivalenceClass`) enrollment.
+        // Strictly excludes authenticated `403` responses!
+        if obs_depth == PenetrationDepth::OuterGated
+            && OuterGateEquivalenceClass::can_cluster_observation(
+                obs,
+                matches_canary,
+                has_www_authenticate,
+                distinct_unauth_routes,
+            )
+            && let Some(st) = obs.status
+        {
+            let cred_class = if is_authenticated {
+                format!("role:{}", obs.role.trim().to_ascii_lowercase())
+            } else {
+                "anon".to_string()
+            };
+            let class_id = format!("og:{norm_origin}:{cred_class}:{st}:{skel_hash}");
+            let siblings_to_enroll: Vec<FiveDimOperationKey> = if distinct_unauth_routes >= 3 {
+                self.unauth_gate_candidates
+                    .get(&(norm_origin.clone(), st, skel_hash.clone()))
+                    .map(|set| set.iter().cloned().collect())
+                    .unwrap_or_else(|| vec![op_key.clone()])
+            } else {
+                vec![op_key.clone()]
+            };
+
+            if self.outer_gate_classes.contains_key(&class_id)
+                || self.outer_gate_classes.len() < 256
+            {
+                let cls = self
+                    .outer_gate_classes
+                    .entry(class_id.clone())
+                    .or_insert_with(|| OuterGateEquivalenceClass {
+                        class_id: class_id.clone(),
+                        origin: norm_origin.clone(),
+                        credential_class: cred_class,
+                        status: st,
+                        response_skeleton_hash: skel_hash.clone(),
+                        member_operations: BTreeSet::new(),
+                        evaluated_defended_count: 0,
+                        breakthrough_observed: false,
+                    });
+                for sib in &siblings_to_enroll {
+                    cls.member_operations.insert(sib.clone());
+                }
+            }
+            for sib in siblings_to_enroll {
+                if let Some(sib_rec) = self.penetration_ledger.get_mut(&sib) {
+                    sib_rec.outer_gate_class_id = Some(class_id.clone());
+                    // Retroactively demote earlier `<3`-route unauth `200+deny_hint` siblings that
+                    // had no real authenticated or 2xx handler penetration back to `OuterGated`.
+                    if sib_rec.roles_2xx.is_empty()
+                        && sib_rec.roles_probed.iter().all(|r| is_synthetic_role(r))
+                        && sib_rec.depth == PenetrationDepth::HandlerReached
+                    {
+                        sib_rec.depth = PenetrationDepth::OuterGated;
+                    }
+                }
+            }
+        }
+
+        // Breakthrough propagation & contract-blocker clearance once HandlerReached!
+        if final_depth >= PenetrationDepth::HandlerReached {
+            for cls in self.outer_gate_classes.values_mut() {
+                if cls.origin == op_key.origin
+                    && cls.member_operations.iter().any(|m| {
+                        m.path_template == op_key.path_template
+                            && m.method == op_key.method
+                            && m.operation == op_key.operation
+                    })
+                {
+                    cls.breakthrough_observed = true;
+                }
+            }
+            if let Some(edge) = self.blocked_edges.get(&surface_label)
+                && edge.required_capability == "missing_contract"
+            {
+                self.blocked_edges.remove(&surface_label);
+            }
+        } else if final_depth == PenetrationDepth::SchemaRejected && shape_count >= 3 {
+            // Valve 1: SchemaRejected across >= 3 distinct request shapes transitions to BlockedEdge.
+            self.blocked_edges.insert(
+                surface_label.clone(),
+                BlockedEdge {
+                    surface_key: surface_label,
+                    required_capability: "missing_contract".to_string(),
+                    reason: format!(
+                        "SchemaRejected (400/422) persisted across {shape_count} distinct request shapes"
+                    ),
+                    credential_epoch: epoch,
+                    waived: false,
+                },
+            );
+        }
+    }
+
+    pub fn mark_operation_axis_evaluated(&mut self, key: &FiveDimOperationKey, axis: RequiredAxis) {
+        if let Some(rec) = self.penetration_ledger.get_mut(key) {
+            rec.mark_axis_evaluated(axis);
+        }
+    }
+
+    fn fold_risk_coverage_into_penetration_axes(&mut self, cov: &RiskCoverageEntry) {
+        if !matches!(
+            cov.outcome,
+            RiskCoverageOutcome::NoIssueObserved
+                | RiskCoverageOutcome::RuledOut
+                | RiskCoverageOutcome::Reported
+        ) {
+            return;
+        }
+        let mut axes = BTreeSet::new();
+        match crate::model::normalize_risk_area(&cov.risk_area) {
+            Some("idor_bac") => {
+                axes.insert(RequiredAxis::AuthzCrossRole);
+            }
+            Some("mass_assignment") => {
+                axes.insert(RequiredAxis::MassAssignmentEcho);
+            }
+            Some("ssrf") => {
+                axes.insert(RequiredAxis::OutboundUrlFetch);
+            }
+            Some("sqli" | "xss" | "cmdi" | "path_traversal" | "file_upload") => {
+                axes.insert(RequiredAxis::InputInjectionOrTraversal);
+            }
+            Some("authn_session" | "crypto_protocol") => {
+                axes.insert(RequiredAxis::TokenOrCryptoIntegrity);
+            }
+            Some("info_leak") => {
+                axes.insert(RequiredAxis::ParamErrorOracle);
+            }
+            Some("business_logic") => {
+                axes.insert(RequiredAxis::NumericSignBoundary);
+            }
+            _ => {}
+        }
+        if let Some(after) = cov.reason.split_once("axes:").map(|(_, r)| r) {
+            let list_part = after.split([']', ' ']).next().unwrap_or("");
+            for slug in list_part.split(',') {
+                let axis_opt = match slug.trim() {
+                    "authz_cross_role" => Some(RequiredAxis::AuthzCrossRole),
+                    "param_error_oracle" => Some(RequiredAxis::ParamErrorOracle),
+                    "input_injection_or_traversal" => Some(RequiredAxis::InputInjectionOrTraversal),
+                    "outbound_url_fetch" => Some(RequiredAxis::OutboundUrlFetch),
+                    "mass_assignment_echo" => Some(RequiredAxis::MassAssignmentEcho),
+                    "numeric_sign_boundary" => Some(RequiredAxis::NumericSignBoundary),
+                    "token_or_crypto_integrity" => Some(RequiredAxis::TokenOrCryptoIntegrity),
+                    _ => None,
+                };
+                if let Some(ax) = axis_opt {
+                    axes.insert(ax);
+                }
+            }
+        }
+        if axes.is_empty() {
+            return;
+        }
+        let epoch = self.credential_epoch;
+        let mut op_keys = BTreeSet::new();
+        for h in &cov.artifact_hashes {
+            if let Some(obs) = self.resolve_observation_by_artifact(h)
+                && obs.on_wire
+                && !self.is_obs_default_outer_gate_block(&obs)
+            {
+                op_keys.insert(FiveDimOperationKey::from_observation(&obs, epoch));
+            }
+        }
+        let target_label = cov.surface_key.trim();
+        if op_keys.is_empty() && !target_label.is_empty() {
+            for k in self.penetration_ledger.keys() {
+                if k.credential_epoch == epoch && k.surface_label() == target_label {
+                    op_keys.insert(k.clone());
+                }
+            }
+        }
+        for op_key in op_keys {
+            for &ax in &axes {
+                self.mark_operation_axis_evaluated(&op_key, ax);
+            }
+        }
+    }
+
+    pub fn record_outer_gate_defended(&mut self, class_id: &str) {
+        if let Some(cls) = self.outer_gate_classes.get_mut(class_id) {
+            cls.evaluated_defended_count = cls.evaluated_defended_count.saturating_add(1);
+        }
+    }
+
+    /// Parse `(normalized_origin, optional_path_template, optional_method, optional_operation)` from an `Intent`.
+    fn parse_intent_surface_components(&self, intent: &Intent) -> Option<ParsedIntentSurface> {
+        let raw_target = intent.target.as_deref()?.trim();
+        if raw_target.is_empty() {
+            return None;
+        }
+        let (without_op, explicit_op) = if let Some(rest) = raw_target.strip_suffix(']')
+            && let Some((head, op_part)) = rest.rsplit_once(" [")
+        {
+            let op_trimmed = op_part.trim();
+            (
+                head.trim(),
+                (!op_trimmed.is_empty()).then(|| op_trimmed.to_string()),
+            )
+        } else {
+            (raw_target, None)
+        };
+
+        let (explicit_method, url_candidate) = if let Some((m, rest)) = without_op.split_once(' ')
+            && matches!(
+                m.trim().to_ascii_uppercase().as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            ) {
+            (Some(m.trim().to_ascii_uppercase()), rest.trim())
+        } else {
+            (None, without_op)
+        };
+
+        let first_atom = crate::projection::split_target_spec_atoms(url_candidate)
+            .into_iter()
+            .next()
+            .unwrap_or(url_candidate);
+        let parsed = if first_atom.starts_with("http://") || first_atom.starts_with("https://") {
+            Url::parse(first_atom).ok()?
+        } else {
+            return None;
+        };
+        let norm_orig = normalize_web_origin_url(parsed.as_str())?;
+        let raw_path = parsed.path();
+        let extracted_url_op = EndpointObservation::extract_operation(
+            explicit_method.as_deref().unwrap_or("GET"),
+            first_atom,
+            None,
+        );
+        let op_opt = explicit_op.or_else(|| {
+            (!EndpointObservation::is_default_operation(&extracted_url_op))
+                .then_some(extracted_url_op)
+        });
+
+        let mut path_opt = if raw_path.is_empty() || raw_path == "/" {
+            None
+        } else {
+            Some(endpoint_path_template(raw_path))
+        };
+
+        if path_opt.is_none() {
+            for text in [
+                intent.domain_cell.as_deref().unwrap_or(""),
+                intent.title.as_str(),
+                intent.description.as_str(),
+            ] {
+                for tok in text.split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';')
+                }) {
+                    let clean = tok.trim_end_matches(['.', ':', '?', '!']);
+                    if clean.starts_with('/') && clean.len() > 1 && !clean.starts_with("//") {
+                        let path_only = clean.split('?').next().unwrap_or(clean);
+                        let cand_pt = endpoint_path_template(path_only);
+                        let lo = FiveDimOperationKey {
+                            origin: norm_orig.clone(),
+                            path_template: cand_pt.clone(),
+                            method: String::new(),
+                            operation: String::new(),
+                            credential_epoch: 0,
+                        };
+                        let exists = self
+                            .penetration_ledger
+                            .range(lo..)
+                            .take_while(|(k, _)| {
+                                k.origin == norm_orig && k.path_template == cand_pt
+                            })
+                            .any(|(k, _)| k.credential_epoch == self.credential_epoch)
+                            || self.outer_gate_classes.values().any(|cls| {
+                                cls.origin == norm_orig
+                                    && cls
+                                        .member_operations
+                                        .iter()
+                                        .any(|m| m.path_template == cand_pt)
+                            });
+                        if exists {
+                            path_opt = Some(cand_pt);
+                            break;
+                        }
+                    }
+                }
+                if path_opt.is_some() {
+                    break;
+                }
+            }
+        }
+
+        Some(ParsedIntentSurface {
+            origin: norm_orig,
+            path_template: path_opt,
+            method: explicit_method,
+            operation: op_opt,
+        })
+    }
+
+    fn resolve_intent_penetration_keys(&self, intent: &Intent) -> Vec<FiveDimOperationKey> {
+        let Some(ParsedIntentSurface {
+            origin: norm_orig,
+            path_template: Some(pt),
+            method: method_opt,
+            operation: op_opt,
+        }) = self.parse_intent_surface_components(intent)
+        else {
+            return Vec::new();
+        };
+        let epoch = self.credential_epoch;
+        let lo = FiveDimOperationKey {
+            origin: norm_orig.clone(),
+            path_template: pt.clone(),
+            method: String::new(),
+            operation: String::new(),
+            credential_epoch: 0,
+        };
+        let mut out: Vec<FiveDimOperationKey> = self
+            .penetration_ledger
+            .range(lo..)
+            .take_while(|(k, _)| k.origin == norm_orig && k.path_template == pt)
+            .filter(|(k, _)| {
+                k.credential_epoch == epoch
+                    && method_opt.as_deref().is_none_or(|m| k.method == m)
+                    && op_opt.as_deref().is_none_or(|op| k.operation == op)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if out.is_empty() {
+            for cls in self.outer_gate_classes.values() {
+                if cls.origin == norm_orig {
+                    for m in &cls.member_operations {
+                        if m.credential_epoch == epoch
+                            && m.path_template == pt
+                            && method_opt.as_deref().is_none_or(|meth| m.method == meth)
+                            && op_opt.as_deref().is_none_or(|op| m.operation == op)
+                            && !out.contains(m)
+                        {
+                            out.push(m.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn fold_completed_intent_outer_gate_defended(&mut self, intent: &Intent) {
+        let mut verdict_hashes: BTreeSet<String> = intent.evidence_artifact_hashes.clone();
+        match &intent.settlement_verdict {
+            Some(SettlementVerdict::Narrowed {
+                guard_evidence_hashes,
+                owner_control_artifact_hash,
+                canary_artifact_hash,
+                readback_artifact_hash,
+                ..
+            }) => {
+                verdict_hashes.extend(guard_evidence_hashes.iter().cloned());
+                if let Some(h) = owner_control_artifact_hash {
+                    verdict_hashes.insert(h.clone());
+                }
+                if let Some(h) = canary_artifact_hash {
+                    verdict_hashes.insert(h.clone());
+                }
+                if let Some(h) = readback_artifact_hash {
+                    verdict_hashes.insert(h.clone());
+                }
+            }
+            Some(SettlementVerdict::Opaque {
+                blocker:
+                    OpaqueBlockerKind::Auth401Expired
+                    | OpaqueBlockerKind::Redirect3xxLogin
+                    | OpaqueBlockerKind::WafOrRateLimit,
+                raw_hashes,
+                ..
+            }) => {
+                verdict_hashes.extend(raw_hashes.iter().cloned());
+            }
+            _ => return,
+        }
+
+        if !verdict_hashes.is_empty() {
+            let has_finding_breakthrough = self.findings.values().any(|f| {
+                f.status != FindingStatus::Rejected
+                    && (f.artifact_hashes.iter().any(|h| verdict_hashes.contains(h))
+                        || f.instances.iter().any(|inst| {
+                            inst.artifact_hashes
+                                .iter()
+                                .any(|h| verdict_hashes.contains(h))
+                        }))
+            });
+            let has_primitive_breakthrough = self.primitives.values().any(|p| {
+                !p.invalidated && p.artifact_hashes.iter().any(|h| verdict_hashes.contains(h))
+            });
+            if has_finding_breakthrough || has_primitive_breakthrough {
+                return;
+            }
+        }
+
+        let epoch = self.credential_epoch;
+        let mut class_ids: BTreeSet<String> = BTreeSet::new();
+        for h in &verdict_hashes {
+            if let Some(obs) = self.resolve_observation_by_artifact(h) {
+                let op_key = FiveDimOperationKey::from_observation(&obs, epoch);
+                if let Some(cid) = self
+                    .penetration_ledger
+                    .get(&op_key)
+                    .and_then(|r| r.outer_gate_class_id.as_ref())
+                {
+                    class_ids.insert(cid.clone());
+                }
+                for cls in self.outer_gate_classes.values() {
+                    if cls.member_operations.contains(&op_key) {
+                        class_ids.insert(cls.class_id.clone());
+                    }
+                }
+            }
+        }
+
+        for op_key in self.resolve_intent_penetration_keys(intent) {
+            if let Some(cid) = self
+                .penetration_ledger
+                .get(&op_key)
+                .and_then(|r| r.outer_gate_class_id.as_ref())
+            {
+                class_ids.insert(cid.clone());
+            }
+            for cls in self.outer_gate_classes.values() {
+                if cls.member_operations.contains(&op_key) {
+                    class_ids.insert(cls.class_id.clone());
+                }
+            }
+        }
+
+        let eligible: Vec<String> = class_ids
+            .into_iter()
+            .filter(|cid| {
+                self.outer_gate_classes
+                    .get(cid)
+                    .is_some_and(|cls| !cls.breakthrough_observed)
+            })
+            .collect();
+        for cid in eligible {
+            self.record_outer_gate_defended(&cid);
+        }
+    }
+
+    fn intent_ids_frontier_delta(&self, intent: &Intent) -> i64 {
+        if self.penetration_ledger.is_empty()
+            && self.outer_gate_classes.is_empty()
+            && self.blocked_edges.is_empty()
+            && self.gaps.is_empty()
+        {
+            return 0;
+        }
+        let unlocks_cap: Option<&str> = intent
+            .fills_gap_ids
+            .iter()
+            .find_map(|gid| {
+                self.gaps
+                    .get(gid)
+                    .filter(|g| g.status != GapStatus::Closed)
+                    .map(|g| g.required_capability.as_str())
+            })
+            .or_else(|| {
+                (intent.risk_area.as_deref() == Some("authn_session")).then_some("auth_session")
+            });
+
+        let has_active_unlock_demand = (!self.blocked_edges.is_empty() || !self.gaps.is_empty())
+            && unlocks_cap
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|cap| {
+                    self.blocked_edges
+                        .values()
+                        .any(|e| !e.waived && capability_matches(cap, &e.required_capability))
+                        || self.gaps.values().any(|g| {
+                            g.status == GapStatus::Open
+                                && capability_matches(cap, &g.required_capability)
+                        })
+                });
+        if self.penetration_ledger.is_empty()
+            && self.outer_gate_classes.is_empty()
+            && !has_active_unlock_demand
+        {
+            return 0;
+        }
+
+        let mut candidate_keys = self.resolve_intent_penetration_keys(intent);
+        if candidate_keys.is_empty()
+            && has_active_unlock_demand
+            && let Some(surf) = self.parse_intent_surface_components(intent)
+        {
+            candidate_keys.push(FiveDimOperationKey::new(
+                surf.origin,
+                surf.path_template
+                    .unwrap_or_else(|| "/__unlock__".to_string()),
+                surf.method.unwrap_or_else(|| "POST".to_string()),
+                "*",
+                self.credential_epoch,
+            ));
+        }
+        if candidate_keys.is_empty() {
+            return 0;
+        }
+
+        let total_steps = (self.executions.len() as f64).max(1.0);
+        let neutral_ucb = 1.414 * (1.0 + total_steps).ln().sqrt();
+
+        let mut best_delta: Option<i64> = None;
+        for op_key in &candidate_keys {
+            let has_lead = !intent.setup_chain.is_empty()
+                || self.anomaly_leads.values().any(|l| {
+                    !l.resolved
+                        && l.surface_key.contains(&op_key.origin)
+                        && l.surface_key.contains(&op_key.path_template)
+                });
+            let raw_ids = self.ids_frontier_score(
+                op_key,
+                intent.goal_id.as_deref(),
+                unlocks_cap,
+                has_lead,
+                1.0,
+            );
+
+            let path_lc = op_key.path_template.to_ascii_lowercase();
+            let op_lc = op_key.operation.to_ascii_lowercase();
+            let is_tier_s = [
+                "admin", "role", "wallet", "transfer", "withdraw", "refund", "pay", "order",
+                "account", "token", "key", "sso", "oauth", "webhook", "upload", "import", "export",
+                "graphql", "internal", "coupon", "checkout",
+            ]
+            .iter()
+            .any(|kw| path_lc.contains(kw) || op_lc.contains(kw));
+            let is_write = matches!(op_key.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+            let base_mu = if is_tier_s {
+                1.5
+            } else if is_write {
+                1.2
+            } else {
+                1.0
+            };
+            let neutral_ids = base_mu + neutral_ucb;
+            if neutral_ids <= f64::EPSILON {
+                continue;
+            }
+            let ratio = raw_ids / neutral_ids;
+            let delta = if ratio < 1.0 {
+                ((ratio - 1.0) * 60.0).round() as i64
+            } else {
+                ((ratio - 1.0) * 36.0).round() as i64
+            }
+            .clamp(-35, 65);
+            best_delta = Some(best_delta.map_or(delta, |prev| prev.max(delta)));
+        }
+
+        best_delta.unwrap_or(0)
+    }
+
+    /// Valve 2: Deduplicate `AnomalyLead` entries by `(response_skeleton_hash, root_cause_prefix)`.
+    /// Returns `true` when inserted as a distinct lead, or `false` when coalesced into an existing lead.
+    pub fn upsert_anomaly_lead(&mut self, mut incoming: AnomalyLead, revision: u64) -> bool {
+        if incoming.recorded_at_revision == 0 {
+            incoming.recorded_at_revision = revision;
+        }
+        if let Some(existing) = self.anomaly_leads.get_mut(&incoming.id) {
+            for h in incoming.evidence_artifact_hashes {
+                if existing.evidence_artifact_hashes.len() < crate::MAX_ARTIFACT_REFS {
+                    existing.evidence_artifact_hashes.insert(h);
+                }
+            }
+            if existing.setup_chain.is_empty() && !incoming.setup_chain.is_empty() {
+                existing.setup_chain = incoming.setup_chain;
+            }
+            existing.resolved = incoming.resolved;
+            if !incoming.summary.trim().is_empty() {
+                existing.summary = incoming.summary;
+            }
+            existing.recorded_at_revision = revision;
+            return false;
+        }
+
+        if let Some(dedup_k) = incoming.dedup_key()
+            && let Some(existing_id) = self
+                .anomaly_leads
+                .iter()
+                .find(|(_, l)| !l.resolved && l.dedup_key() == Some(dedup_k.clone()))
+                .map(|(id, _)| id.clone())
+            && let Some(existing) = self.anomaly_leads.get_mut(&existing_id)
+        {
+            for h in incoming.evidence_artifact_hashes {
+                if existing.evidence_artifact_hashes.len() < crate::MAX_ARTIFACT_REFS {
+                    existing.evidence_artifact_hashes.insert(h);
+                }
+            }
+            if existing.setup_chain.is_empty() && !incoming.setup_chain.is_empty() {
+                existing.setup_chain = incoming.setup_chain;
+            }
+            return false;
+        }
+
+        if self.anomaly_leads.len() < 512 {
+            self.anomaly_leads.insert(incoming.id.clone(), incoming);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Valve 3: True when `>= 30%` (and at least 2) of an origin's known endpoints share the same `5xx` skeleton.
+    pub fn is_origin_degraded(&self, origin: &str) -> bool {
+        self.is_module_degraded(origin, "")
+    }
+
+    /// Valve 3 (module-scoped): True when `>= 30%` (and at least 2) of an origin/module's known
+    /// endpoints share the exact same `5xx` response skeleton.
+    pub fn is_module_degraded(&self, origin: &str, module_prefix: &str) -> bool {
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        let prefix = module_prefix.trim();
+        let mut known_paths: BTreeSet<&str> = self
+            .endpoints
+            .values()
+            .filter(|n| n.origin == norm_origin && n.path_template.starts_with(prefix))
+            .map(|n| n.path_template.as_str())
+            .collect();
+        for key in self.penetration_ledger.keys() {
+            if key.origin == norm_origin && key.path_template.starts_with(prefix) {
+                known_paths.insert(key.path_template.as_str());
+            }
+        }
+        let total = known_paths.len();
+        if total < 2 {
+            return false;
+        }
+        let max_shared = self
+            .origin_5xx_skeletons
+            .iter()
+            .filter(|((orig, _), _)| orig == &norm_origin)
+            .map(|(_, paths)| paths.iter().filter(|p| p.starts_with(prefix)).count())
+            .max()
+            .unwrap_or(0);
+        max_shared >= 2 && max_shared * 100 >= total * 30
+    }
+
+    /// Valve 1: Residual re-dispatch gate for surfaces blocked by `SchemaRejected` 3-shape cap (`missing_contract`).
+    /// Blocks re-dispatch unless a genuine state `delta` (new fixture, new contract keys, or higher `credential_epoch`) occurred.
+    pub fn is_surface_blocked_without_delta(
+        &self,
+        surface_key: &str,
+        has_new_fixture: bool,
+        has_new_contract_keys: bool,
+        last_try_epoch: u64,
+    ) -> bool {
+        let Some(edge) = self.blocked_edges.get(surface_key.trim()) else {
+            return false;
+        };
+        if edge.waived {
+            return false;
+        }
+        let epoch_advanced = self.credential_epoch > last_try_epoch.max(edge.credential_epoch);
+        if edge.required_capability == "missing_contract" {
+            !(has_new_fixture || has_new_contract_keys || epoch_advanced)
+        } else {
+            !epoch_advanced
+        }
+    }
+
+    /// 0-Token Cross-Role & Auth-Differential Wire Anomaly Detector (`v4.1`).
+    ///
+    /// - Flags cross-role `2xx` non-deny data/mutation leaks (`CrossRoleBusinessLeak`) and
+    ///   `auth 5xx vs anon 4xx` differentials (`Auth5xxVsAnon4xx`).
+    /// - Explicitly DOES NOT flag "owner `200` + attacker clean `403` or `404`" (normal resource-hiding defense!).
+    pub fn detect_wire_anomaly_lead(
+        &self,
+        obs: &EndpointObservation,
+        response_skeleton_hash: Option<&str>,
+    ) -> Option<AnomalyLead> {
+        if !obs.on_wire || is_static_asset_path(&obs.path) {
+            return None;
+        }
+        let status = obs.status?;
+        // Hard negative guard: clean 401/403/404/410, Soft404, or 2xx denial envelopes NEVER spawn an anomaly!
+        if matches!(status, 401 | 403 | 404 | 410)
+            || obs.signal == EndpointSignal::Soft404
+            || obs.response_envelope_deny_hint
+        {
+            return None;
+        }
+
+        let norm_origin =
+            normalize_web_origin_url(&obs.origin).unwrap_or_else(|| obs.origin.trim().to_string());
+        let m_up = obs.method.trim().to_ascii_uppercase();
+        let op = obs.effective_operation();
+        let skel = response_skeleton_hash
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| Self::default_obs_skeleton_hash(obs));
+        let op_key = FiveDimOperationKey::new(
+            &norm_origin,
+            &obs.path_template,
+            &m_up,
+            &op,
+            self.credential_epoch,
+        );
+        let surface_key = op_key.surface_label();
+        let is_authenticated = !is_synthetic_role(&obs.role);
+
+        // 1. Cross-role `2xx` non-deny data/mutation leak (`CrossRoleBusinessLeak`).
+        if self.is_obs_default_business_success(obs) && is_authenticated {
+            if self
+                .fixture_bag
+                .anonymous_public_callsites
+                .contains(&obs.path_template)
+            {
+                return None;
+            }
+            let wire_bucket = self.method_wire_index.get(&(
+                norm_origin.clone(),
+                obs.path_template.clone(),
+                m_up.clone(),
+            ));
+            let anon_gets_same_public_2xx = wire_bucket.is_some_and(|b| {
+                b.iter().any(|prior| {
+                    is_synthetic_role(&prior.role)
+                        && prior.path == obs.path
+                        && prior.effective_operation() == op
+                        && self.is_obs_default_business_success(prior)
+                        && prior.body_len.abs_diff(obs.body_len) <= 4
+                })
+            });
+
+            // Check (a): request path/query references an active fixture owned by a DIFFERENT role!
+            let path_toks: Vec<&str> = obs
+                .path
+                .split(['/', '?', '&', '='])
+                .filter(|s| !s.is_empty())
+                .collect();
+            let foreign_owner_fixture = self.fixture_bag.active_fixtures().find(|f| {
+                !is_synthetic_role(&f.owner_role)
+                    && !f.owner_role.eq_ignore_ascii_case(&obs.role)
+                    && path_toks.iter().any(|tok| *tok == f.id_value)
+            });
+
+            // Check (b): another authenticated role already succeeded (`2xx`) on the exact same
+            // object-bearing path, write mutation, or privileged sub-operation.
+            let op_lc = op.to_ascii_lowercase();
+            let is_self_scoped_op = op_lc == "gql:me"
+                || op_lc.starts_with("gql:my")
+                || op_lc == "act:me"
+                || op_lc.starts_with("act:my");
+            let is_sensitive_shared_surface = obs.path != obs.path_template
+                || matches!(m_up.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+                || (op != EndpointObservation::DEFAULT_OPERATION && !is_self_scoped_op);
+            let prior_other_role_2xx = is_sensitive_shared_surface
+                && !anon_gets_same_public_2xx
+                && wire_bucket.is_some_and(|b| {
+                    b.iter().any(|prior| {
+                        !is_synthetic_role(&prior.role)
+                            && !prior.role.eq_ignore_ascii_case(&obs.role)
+                            && prior.path == obs.path
+                            && prior.effective_operation() == op
+                            && self.is_obs_default_business_success(prior)
+                    })
+                });
+
+            if let Some(fx) = foreign_owner_fixture {
+                let mut evidence = BTreeSet::new();
+                if let Some(ref h) = obs.artifact_hash {
+                    evidence.insert(h.clone());
+                }
+                let lead_id = format!(
+                    "lead-bola-{}-r{}",
+                    &blake3::hash(format!("{surface_key}:{}:{}", obs.role, fx.id_value).as_bytes())
+                        .to_hex()
+                        .as_str()[..10],
+                    self.revision
+                );
+                return Some(AnomalyLead {
+                    id: lead_id,
+                    kind: AnomalyLeadKind::CrossRoleBusinessLeak,
+                    surface_key: surface_key.clone(),
+                    summary: format!(
+                        "Role '{}' received 2xx ({}B) accessing {} fixture '{}' owned by '{}'",
+                        obs.role, obs.body_len, fx.entity_type, fx.id_value, fx.owner_role
+                    ),
+                    setup_chain: Vec::new(),
+                    active_role: Some(obs.role.clone()),
+                    evidence_artifact_hashes: evidence,
+                    response_skeleton_hash: skel,
+                    root_cause_prefix: format!("{surface_key}#idor_bac"),
+                    suggested_profile: SurfaceProfile::HttpCore,
+                    resolved: false,
+                    recorded_at_revision: self.revision,
+                });
+            } else if prior_other_role_2xx {
+                let mut evidence = BTreeSet::new();
+                if let Some(ref h) = obs.artifact_hash {
+                    evidence.insert(h.clone());
+                }
+                let lead_id = format!(
+                    "lead-xrole-{}-r{}",
+                    &blake3::hash(format!("{surface_key}:{}:{}", obs.role, obs.path).as_bytes())
+                        .to_hex()
+                        .as_str()[..10],
+                    self.revision
+                );
+                return Some(AnomalyLead {
+                    id: lead_id,
+                    kind: AnomalyLeadKind::CrossRoleBusinessLeak,
+                    surface_key: surface_key.clone(),
+                    summary: format!(
+                        "Cross-role 2xx ({}B) on '{}' under role '{}'",
+                        obs.body_len, obs.path, obs.role
+                    ),
+                    setup_chain: Vec::new(),
+                    active_role: Some(obs.role.clone()),
+                    evidence_artifact_hashes: evidence,
+                    response_skeleton_hash: skel,
+                    root_cause_prefix: format!("{surface_key}#idor_bac"),
+                    suggested_profile: SurfaceProfile::HttpCore,
+                    resolved: false,
+                    recorded_at_revision: self.revision,
+                });
+            }
+        }
+
+        // 2. Authenticated 5xx vs Anonymous 4xx differential (`Auth5xxVsAnon4xx`).
+        if !self.is_origin_degraded(&norm_origin) {
+            let wire_bucket = self.method_wire_index.get(&(
+                norm_origin.clone(),
+                obs.path_template.clone(),
+                m_up.clone(),
+            ));
+            if is_authenticated
+                && (500..600).contains(&status)
+                && obs.signal != EndpointSignal::Soft500
+                && !self.is_obs_origin_fault(obs)
+                && wire_bucket.is_some_and(|b| {
+                    b.iter().any(|prior| {
+                        is_synthetic_role(&prior.role)
+                            && prior.effective_operation() == op
+                            && prior.status.is_some_and(|st| (400..500).contains(&st))
+                    })
+                })
+            {
+                let mut evidence = BTreeSet::new();
+                if let Some(ref h) = obs.artifact_hash {
+                    evidence.insert(h.clone());
+                }
+                let lead_id = format!(
+                    "lead-auth5xx-{}-r{}",
+                    &blake3::hash(surface_key.as_bytes()).to_hex().as_str()[..10],
+                    self.revision
+                );
+                return Some(AnomalyLead {
+                    id: lead_id,
+                    kind: AnomalyLeadKind::Auth5xxVsAnon4xx,
+                    surface_key: surface_key.clone(),
+                    summary: format!(
+                        "Authenticated role '{}' triggered HTTP {status} while anonymous requests returned 4xx on {surface_key}",
+                        obs.role
+                    ),
+                    setup_chain: Vec::new(),
+                    active_role: Some(obs.role.clone()),
+                    evidence_artifact_hashes: evidence,
+                    response_skeleton_hash: skel,
+                    root_cause_prefix: format!("{surface_key}#auth_5xx"),
+                    suggested_profile: SurfaceProfile::HttpCore,
+                    resolved: false,
+                    recorded_at_revision: self.revision,
+                });
+            } else if !is_authenticated
+                && (400..500).contains(&status)
+                && let Some(auth_5xx_obs) = wire_bucket.and_then(|b| {
+                    b.iter().find(|prior| {
+                        !is_synthetic_role(&prior.role)
+                            && prior.effective_operation() == op
+                            && prior.status.is_some_and(|st| (500..600).contains(&st))
+                            && prior.signal != EndpointSignal::Soft500
+                            && !self.is_obs_origin_fault(prior)
+                    })
+                })
+            {
+                let mut evidence = BTreeSet::new();
+                if let Some(ref h) = auth_5xx_obs.artifact_hash {
+                    evidence.insert(h.clone());
+                }
+                if let Some(ref h) = obs.artifact_hash {
+                    evidence.insert(h.clone());
+                }
+                let auth_skel = Self::default_obs_skeleton_hash(auth_5xx_obs);
+                let lead_id = format!(
+                    "lead-auth5xx-{}-r{}",
+                    &blake3::hash(surface_key.as_bytes()).to_hex().as_str()[..10],
+                    self.revision
+                );
+                return Some(AnomalyLead {
+                    id: lead_id,
+                    kind: AnomalyLeadKind::Auth5xxVsAnon4xx,
+                    surface_key: surface_key.clone(),
+                    summary: format!(
+                        "Authenticated role '{}' triggered HTTP {} while anonymous request returned HTTP {status} on {surface_key}",
+                        auth_5xx_obs.role,
+                        auth_5xx_obs.status.unwrap_or(500)
+                    ),
+                    setup_chain: Vec::new(),
+                    active_role: Some(auth_5xx_obs.role.clone()),
+                    evidence_artifact_hashes: evidence,
+                    response_skeleton_hash: auth_skel,
+                    root_cause_prefix: format!("{surface_key}#auth_5xx"),
+                    suggested_profile: SurfaceProfile::HttpCore,
+                    resolved: false,
+                    recorded_at_revision: self.revision,
+                });
+            }
+        }
+
+        None
+    }
+
+    /// Detect and insert (deduplicated by `(response_skeleton_hash, root_cause_prefix)`) a wire anomaly lead.
+    pub fn evaluate_and_record_wire_anomaly(
+        &mut self,
+        obs: &EndpointObservation,
+        response_skeleton_hash: Option<&str>,
+    ) -> Option<AnomalyLead> {
+        let lead = self.detect_wire_anomaly_lead(obs, response_skeleton_hash)?;
+        if self.upsert_anomaly_lead(lead.clone(), self.revision) {
+            Some(lead)
+        } else {
+            None
+        }
+    }
+
+    /// JIT Frontier Information-Directed Sampling (`IDS_Score`, Blueprint §3.1.4):
+    ///
+    /// Incorporates:
+    /// - `\omega_{goal}`: active Operator/Lead (`2.5x`) or Strategist campaign (`1.5x`) goal boost;
+    /// - `\omega_{unlock} = 1.0 + ln(1 + blocked_count)`: capability unlock multiplier;
+    /// - `\rho_{real}`: real-handler reliability factor (**NEVER penalizing `401/403` outer walls!**,
+    ///   boosting `breakthrough_observed` outer-gate siblings by `2.5x`, and discounting `Soft404` / `origin_degraded`);
+    /// - `n_{eff}(C_k, \alpha)`: effective evaluation count across `OuterGateEquivalenceClass` `C_k`.
+    pub fn ids_frontier_score(
+        &self,
+        key: &FiveDimOperationKey,
+        goal_id: Option<&str>,
+        unlocks_capability: Option<&str>,
+        has_lead_or_dataflow: bool,
+        expected_cost: f64,
+    ) -> f64 {
+        let omega_goal = match goal_id {
+            Some(gid) if self.is_operator_or_lead_goal(gid) => 2.5,
+            Some(gid) if self.is_active_campaign_goal(gid) => 1.5,
+            _ => 1.0,
+        };
+
+        let blocked_count = match unlocks_capability.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cap) => {
+                let blocked_edges_n = self
+                    .blocked_edges
+                    .values()
+                    .filter(|e| !e.waived && capability_matches(cap, &e.required_capability))
+                    .count();
+                let open_gaps_n = self
+                    .gaps
+                    .values()
+                    .filter(|g| {
+                        g.status == GapStatus::Open
+                            && capability_matches(cap, &g.required_capability)
+                    })
+                    .count();
+                blocked_edges_n + open_gaps_n
+            }
+            None => 0,
+        };
+        let omega_unlock = 1.0 + ((1 + blocked_count) as f64).ln();
+
+        let rec_opt = self.penetration_ledger.get(key);
+        let cls_opt = rec_opt
+            .and_then(|r| r.outer_gate_class_id.as_deref())
+            .and_then(|cid| self.outer_gate_classes.get(cid));
+
+        // \rho_{real}: NEVER penalize 401/403 outer walls! Only discount SPA Soft404 shells and
+        // uniform 5xx degraded origins, while multiplying siblings of a broken outer gate.
+        let mut rho_real = if is_static_asset_path(&key.path_template) {
+            0.05
+        } else if rec_opt.is_some_and(|r| {
+            r.saw_soft_404 && r.depth <= PenetrationDepth::OuterGated && cls_opt.is_none()
+        }) {
+            0.15
+        } else {
+            1.0
+        };
+        if self.is_origin_degraded(&key.origin) {
+            rho_real *= 0.35;
+        }
+        if cls_opt.is_some_and(|cls| cls.breakthrough_observed) {
+            rho_real *= 2.5;
+        }
+
+        // n_eff(C_k, \alpha): accumulate defended outer-gate evaluations across equivalence class C_k.
+        let own_attempts = rec_opt.map(|r| r.wire_attempts).unwrap_or(0);
+        let class_defended = cls_opt
+            .filter(|cls| !cls.breakthrough_observed)
+            .map(|cls| cls.evaluated_defended_count)
+            .unwrap_or(0);
+        let n_eff = own_attempts.saturating_add(class_defended);
+
+        let path_lc = key.path_template.to_ascii_lowercase();
+        let op_lc = key.operation.to_ascii_lowercase();
+        let is_tier_s = [
+            "admin", "role", "wallet", "transfer", "withdraw", "refund", "pay", "order", "account",
+            "token", "key", "sso", "oauth", "webhook", "upload", "import", "export", "graphql",
+            "internal", "coupon", "checkout",
+        ]
+        .iter()
+        .any(|kw| path_lc.contains(kw) || op_lc.contains(kw));
+        let is_write = matches!(key.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+
+        let mu_impact = if rec_opt.is_some_and(|r| r.depth == PenetrationDepth::Evaluated) {
+            0.05
+        } else if is_tier_s {
+            1.5
+        } else if is_write {
+            1.2
+        } else {
+            1.0
+        };
+
+        let total_steps = (self.executions.len() as f64).max(1.0);
+        let ucb_explore = 1.414 * ((1.0 + total_steps).ln() / (1.0 + n_eff as f64)).sqrt();
+        let phi_lead = if has_lead_or_dataflow { 1.25 } else { 0.0 };
+        let denom = expected_cost.max(0.25);
+
+        (omega_goal * omega_unlock * rho_real * (mu_impact + ucb_explore + phi_lead)) / denom
+    }
+}
+
+struct ParsedIntentSurface {
+    origin: String,
+    path_template: Option<String>,
+    method: Option<String>,
+    operation: Option<String>,
 }
 
 fn parse_focus_network_endpoint(raw: &str) -> Option<(String, Option<u16>, Option<u16>)> {

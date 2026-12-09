@@ -1,5 +1,6 @@
 //! Sandbox filesystem, shell execution, crystallized tools, global operators, and taint tracking.
 
+use super::cognition::is_prohibited_captcha_solver_text;
 use super::{
     ToolContext, ToolExecutor, clip_utf8_bytes, opt_str, opt_str_vec, req_str,
     resolve_artifact_hashes, sanitize_slug_id,
@@ -8,7 +9,59 @@ use holmes_kernel::{ActorRole, CaseState, RiskActionClass, TargetSpec};
 use holmes_runtime::ShellExecRequest;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 use uuid::Uuid;
+
+/// Lexically fold internal `.` and `..` segments in a workspace-relative path BEFORE passing to
+/// `RuntimeBroker` (which strictly rejects any remaining `Component::ParentDir`), rejecting any
+/// path that attempts to traverse above the workspace root (`../outside` or `../../escape`).
+pub(super) fn fold_workspace_rel_path(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let is_workspace_abs =
+        trimmed == "/workspace" || trimmed == "/workspace/" || trimmed.starts_with("/workspace/");
+    if (trimmed.starts_with('/') || trimmed.starts_with('\\')) && !is_workspace_abs {
+        return Err(format!("path traversal '{raw}' escapes workspace boundary"));
+    }
+    let stripped = holmes_runtime::normalize_workspace_rel_path(trimmed);
+    if stripped.is_empty() {
+        return Ok(String::new());
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os) => {
+                let seg = os
+                    .to_str()
+                    .ok_or_else(|| format!("invalid UTF-8 in workspace path '{raw}'"))?;
+                if !seg.is_empty() {
+                    stack.push(seg);
+                }
+            }
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(format!("path traversal '{raw}' escapes workspace boundary"));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path traversal '{raw}' escapes workspace boundary"));
+            }
+        }
+    }
+    let folded = stack.join("/");
+    // If a Worker inside `intents/<id>` wrote `intents/<id>/../RECON_STATE.md` (1 `..` instead of 2)
+    // aiming for shared root `RECON_STATE.md` / `auth_profiles.json`, map cleanly to workspace root.
+    if folded.eq_ignore_ascii_case("intents/RECON_STATE.md") {
+        return Ok("RECON_STATE.md".to_string());
+    }
+    if folded.eq_ignore_ascii_case("intents/auth_profiles.json") {
+        return Ok("auth_profiles.json".to_string());
+    }
+    Ok(folded)
+}
 
 impl ToolExecutor {
     pub(super) async fn execute_workspace_tool(
@@ -20,8 +73,59 @@ impl ToolExecutor {
         let store = self.broker.store();
         match tool_name {
             "shell_exec" => {
-                let raw_command = req_str(&args, "command")?;
-                let raw_args = opt_str_vec(&args, "args");
+                let mut raw_args = opt_str_vec(&args, "args");
+                let (raw_command, defaulted_to_sh) = match opt_str(&args, "command")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(cmd) => (cmd, false),
+                    None if !raw_args.is_empty() => ("sh".to_string(), true),
+                    None => return Err("missing string argument 'command'".into()),
+                };
+                if defaulted_to_sh
+                    && raw_args.len() == 1
+                    && !raw_args[0].starts_with('-')
+                    && raw_args[0].chars().any(|c| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '|' | '&' | ';' | '>' | '<' | '$' | '`' | '(' | ')' | '\'' | '"'
+                            )
+                    })
+                {
+                    raw_args = vec!["-c".to_string(), raw_args.remove(0)];
+                }
+                let mut captcha_haystack = format!("{raw_command} {}", raw_args.join(" "));
+                for arg in &raw_args {
+                    let lc_arg = arg.trim().to_ascii_lowercase();
+                    if (lc_arg.ends_with(".py")
+                        || lc_arg.ends_with(".sh")
+                        || lc_arg.ends_with(".js"))
+                        && let Ok(folded_arg) = fold_workspace_rel_path(arg)
+                        && !folded_arg.is_empty()
+                    {
+                        if let Ok(src) = self.broker.fs_read(&folded_arg, Some(1), Some(200)) {
+                            captcha_haystack.push('\n');
+                            captcha_haystack.push_str(&src);
+                        } else if let Some(iid) = ctx.active_intent_id.as_deref()
+                            && let Ok(src) = self.broker.fs_read(
+                                &format!("intents/{iid}/{folded_arg}"),
+                                Some(1),
+                                Some(200),
+                            )
+                        {
+                            captcha_haystack.push('\n');
+                            captcha_haystack.push_str(&src);
+                        }
+                    }
+                }
+                if is_prohibited_captcha_solver_text(&captcha_haystack) {
+                    return Err(self.reject_prohibited_captcha_solver(
+                        ctx,
+                        opt_str(&args, "target").as_deref(),
+                        "shell_exec",
+                    ));
+                }
                 let combined_heredoc_src = if raw_args.is_empty() {
                     Some(raw_command.as_str())
                 } else if matches!(
@@ -160,7 +264,7 @@ impl ToolExecutor {
                 }
                 let mut accessed_sibling_intent: Option<String> = None;
                 let effective_path = if ctx.actor == ActorRole::Worker && !is_special_scheme {
-                    let norm_rel = holmes_runtime::normalize_workspace_rel_path(&path).to_string();
+                    let norm_rel = fold_workspace_rel_path(&path)?;
                     let owner_key = ctx
                         .active_intent_id
                         .as_deref()
@@ -193,7 +297,7 @@ impl ToolExecutor {
                         format!("{intent_dir}/{norm_rel}")
                     }
                 } else if !is_special_scheme {
-                    let norm_rel = holmes_runtime::normalize_workspace_rel_path(&path).to_string();
+                    let norm_rel = fold_workspace_rel_path(&path)?;
                     if let Some(after_intents) = norm_rel.strip_prefix("intents/") {
                         let sibling_id = after_intents.split('/').next().unwrap_or("");
                         if !sibling_id.is_empty()
@@ -202,7 +306,7 @@ impl ToolExecutor {
                             accessed_sibling_intent = Some(sibling_id.to_string());
                         }
                     }
-                    path.clone()
+                    norm_rel
                 } else if let Some(bin_id) = path.strip_prefix("binary:").map(str::trim) {
                     // #100 Item 7.3: If `binary:<id>` is NOT a registered `BinaryFile` target ID,
                     // transparently resolve `<id>` against `cur_state.artifacts` via `resolve_artifact_hashes`
@@ -310,11 +414,19 @@ impl ToolExecutor {
             "fs_write" => {
                 let path = req_str(&args, "path")?;
                 let content = req_str(&args, "content")?;
+                if args.get("run_now_args").is_some() && is_prohibited_captcha_solver_text(&content)
+                {
+                    return Err(self.reject_prohibited_captcha_solver(
+                        ctx,
+                        opt_str(&args, "target").as_deref(),
+                        "fs_write(run_now_args)",
+                    ));
+                }
                 let append = args
                     .get("mode")
                     .and_then(Value::as_str)
                     .is_some_and(|m| m.eq_ignore_ascii_case("append"));
-                let norm_path = holmes_runtime::normalize_workspace_rel_path(&path).to_string();
+                let norm_path = fold_workspace_rel_path(&path)?;
                 if norm_path.eq_ignore_ascii_case("auth_profiles.json") {
                     if append {
                         return Err("cannot `append` raw text to `auth_profiles.json` — call `save_auth_profile` instead so the JSON array schema stays valid!".into());
@@ -388,8 +500,10 @@ impl ToolExecutor {
                     } else {
                         format!("{intent_dir}/{norm_path}")
                     }
+                } else if norm_path.is_empty() {
+                    return Err("`path` cannot be empty".into());
                 } else {
-                    path.clone()
+                    norm_path
                 };
                 let meta = if append {
                     self.broker
@@ -499,7 +613,7 @@ impl ToolExecutor {
                         None => Some(intent_dir),
                         Some(p) if p.starts_with("repo:") => Some(p),
                         Some(p) => {
-                            let norm = holmes_runtime::normalize_workspace_rel_path(&p).to_string();
+                            let norm = fold_workspace_rel_path(&p)?;
                             if norm.is_empty() {
                                 Some(intent_dir)
                             } else if norm == "tools"
@@ -529,7 +643,14 @@ impl ToolExecutor {
                         }
                     }
                 } else {
-                    raw_path
+                    match raw_path {
+                        None => None,
+                        Some(p) if p.starts_with("repo:") => Some(p),
+                        Some(p) => {
+                            let norm = fold_workspace_rel_path(&p)?;
+                            (!norm.is_empty()).then_some(norm)
+                        }
+                    }
                 };
                 let files = self
                     .broker
@@ -553,7 +674,7 @@ impl ToolExecutor {
                         None => Some(intent_dir),
                         Some(s) if s.starts_with("repo:") => Some(s),
                         Some(s) => {
-                            let norm = holmes_runtime::normalize_workspace_rel_path(&s).to_string();
+                            let norm = fold_workspace_rel_path(&s)?;
                             if norm.is_empty() {
                                 Some(intent_dir)
                             } else if norm == "tools"
@@ -584,18 +705,22 @@ impl ToolExecutor {
                         }
                     }
                 } else {
-                    if let Some(ref s) = raw_scope {
-                        let norm = holmes_runtime::normalize_workspace_rel_path(s);
-                        if let Some(after_intents) = norm.strip_prefix("intents/") {
-                            let sibling_id = after_intents.split('/').next().unwrap_or("");
-                            if !sibling_id.is_empty()
-                                && ctx.active_intent_id.as_deref() != Some(sibling_id)
-                            {
-                                searched_sibling_intent = Some(sibling_id.to_string());
+                    match raw_scope {
+                        None => None,
+                        Some(s) if s.starts_with("repo:") => Some(s),
+                        Some(s) => {
+                            let norm = fold_workspace_rel_path(&s)?;
+                            if let Some(after_intents) = norm.strip_prefix("intents/") {
+                                let sibling_id = after_intents.split('/').next().unwrap_or("");
+                                if !sibling_id.is_empty()
+                                    && ctx.active_intent_id.as_deref() != Some(sibling_id)
+                                {
+                                    searched_sibling_intent = Some(sibling_id.to_string());
+                                }
                             }
+                            (!norm.is_empty()).then_some(norm)
                         }
                     }
-                    raw_scope
                 };
                 let max_hits = args.get("max_hits").and_then(Value::as_u64).unwrap_or(50) as usize;
                 let hits = self
@@ -670,7 +795,7 @@ impl ToolExecutor {
                 } else if let Some(src_raw) =
                     opt_str(&args, "source_path").filter(|s| !s.trim().is_empty())
                 {
-                    let norm_src = holmes_runtime::normalize_workspace_rel_path(&src_raw);
+                    let norm_src = fold_workspace_rel_path(&src_raw)?;
                     if norm_src.is_empty() {
                         return Err("`source_path` cannot be empty".into());
                     }
@@ -685,7 +810,7 @@ impl ToolExecutor {
                             || norm_src.starts_with(&intent_prefix)
                             || norm_src.starts_with("tools/")
                         {
-                            norm_src.to_string()
+                            norm_src.clone()
                         } else if norm_src.starts_with("intents/") {
                             return Err(format!(
                                 "Worker `crystallize_tool(source_path=...)` cannot read another Intent's private directory ('{src_raw}')."
@@ -695,11 +820,11 @@ impl ToolExecutor {
                         };
                         self.broker
                             .fs_read_bytes(&candidate)
-                            .or_else(|_| self.broker.fs_read_bytes(norm_src))
+                            .or_else(|_| self.broker.fs_read_bytes(&norm_src))
                             .map_err(|e| e.to_string())?
                     } else {
                         self.broker
-                            .fs_read_bytes(norm_src)
+                            .fs_read_bytes(&norm_src)
                             .map_err(|e| e.to_string())?
                     }
                 } else {
@@ -708,6 +833,16 @@ impl ToolExecutor {
                             .into(),
                     );
                 };
+                if is_prohibited_captcha_solver_text(&format!(
+                    "{id} {name} {description}\n{}",
+                    String::from_utf8_lossy(&script_bytes)
+                )) {
+                    return Err(self.reject_prohibited_captcha_solver(
+                        ctx,
+                        opt_str(&args, "target").as_deref(),
+                        "crystallize_tool",
+                    ));
+                }
                 let tool = self
                     .broker
                     .crystallize_tool_with_intent(
@@ -761,7 +896,20 @@ impl ToolExecutor {
             }
 
             "run_crystallized_tool" => {
-                let id = req_str(&args, "id")?;
+                let id = opt_str(&args, "id")
+                    .or_else(|| opt_str(&args, "name"))
+                    .ok_or_else(|| "missing string argument 'id'".to_string())?;
+                if matches!(id.trim().to_ascii_lowercase().as_str(), "noop" | "none") {
+                    return Ok((
+                        json!({
+                            "noop": true,
+                            "id": id.trim(),
+                            "executed": false,
+                            "hint": "No-op placeholder ignored cleanly; invoke a concrete tool or settle via `complete_intent`."
+                        }),
+                        None,
+                    ));
+                }
                 let run_args = opt_str_vec(&args, "args");
                 let stdin = opt_str(&args, "stdin");
                 let timeout_secs = args

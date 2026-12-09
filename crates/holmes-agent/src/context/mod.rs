@@ -7,11 +7,12 @@ pub mod digest;
 pub use compaction::{
     COMPACTION_KEEP_TAIL, COMPACTION_TARGET_CHARS, COMPACTION_THRESHOLD_CHARS,
     COMPACTION_THRESHOLD_MESSAGES, MAX_COMPACT_BLACKBOARD_CHARS, MAX_SHARED_RECON_CHARS,
-    build_lead_incremental_delta_snapshot, clip_head_tail, compact_history_sliding,
-    compile_estate_neighborhood_prior, compile_scoped_recon_excerpt, estimate_history_chars,
+    STALE_TOOL_OUTPUT_MIN_CHARS, STALE_TOOL_OUTPUT_TURN_AGE, build_lead_incremental_delta_snapshot,
+    clip_head_tail, compact_history_sliding, compile_estate_neighborhood_prior,
+    compile_scoped_recon_excerpt, estimate_history_chars, fold_stale_tool_outputs_in_history,
     fold_tool_output, load_shared_workspace_snapshot, load_worker_workspace_snapshot,
-    load_worker_workspace_snapshot_scoped, sync_and_load_program_context,
-    sync_and_load_program_context_for_test,
+    load_worker_workspace_snapshot_scoped, summarize_tool_output_one_line,
+    sync_and_load_program_context, sync_and_load_program_context_for_test,
 };
 pub use compiler::{
     CompiledStrategistContext, CompiledWorkerContext, ContextCompiler,

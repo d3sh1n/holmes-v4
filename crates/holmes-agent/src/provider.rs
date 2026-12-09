@@ -18,7 +18,7 @@ use crate::{AgentError, Result};
 
 const MAX_TRANSIENT_RETRIES: usize = 5;
 const MAX_RETRY_DELAY_SECS: u64 = 25;
-const DEFAULT_LLM_CONCURRENCY: usize = 2;
+const DEFAULT_LLM_CONCURRENCY: usize = 4;
 /// Maximum consecutive whitespace characters allowed inside a single streaming tool-call
 /// argument before aborting runaway repetition degeneration (`#94` Item 7).
 const MAX_CONSECUTIVE_TOOL_ARG_WHITESPACE: usize = 1024;

@@ -14,6 +14,7 @@ import {
   type CaseExecutionPhase,
   type CaseOverview,
   type CaseSnapshot,
+  type CaseTelemetrySummary,
   type CaseTraceReport,
   type Finding,
   type Goal,
@@ -264,6 +265,28 @@ function parseCaseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
   return [];
 }
 
+function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+function formatGoalRoleBadge(role?: string): { label: string; cls: string } | null {
+  if (!role) return null;
+  const lc = role.trim().toLowerCase();
+  if (!lc) return null;
+  if (lc === "operator") return { label: "Operator", cls: "b-amber" };
+  if (lc === "lead") return { label: "Lead", cls: "b-cyan" };
+  if (lc === "strategist" || lc === "architect") {
+    return { label: "Architect", cls: "b-violet" };
+  }
+  return {
+    label: lc.charAt(0).toUpperCase() + lc.slice(1),
+    cls: "b-muted",
+  };
+}
+
 export function CaseWorkbench({
   caseId,
   providers,
@@ -464,6 +487,7 @@ export function CaseWorkbench({
   const [goalTitle, setGoalTitle] = useState("");
   const [goalParentId, setGoalParentId] = useState("");
   const [goalPriority, setGoalPriority] = useState(70);
+  const [telemetryCollapsed, setTelemetryCollapsed] = useState(false);
   const [policyDraft, setPolicyDraft] = useState<BoundaryPolicy | null>(null);
   const [policyDirty, setPolicyDirty] = useState(false);
   const policyDirtyRef = useRef(false);
@@ -962,6 +986,48 @@ export function CaseWorkbench({
       return ex.args_preview.toLowerCase().includes(q) || ex.actor_id.toLowerCase().includes(q);
     });
   }, [trafficExecs, trafficQuery, trafficCodeFilter, trafficSignalOnly, isSignalTraffic]);
+
+  const telemetrySummary: CaseTelemetrySummary = useMemo(() => {
+    if (snap?.telemetry_summary) {
+      return snap.telemetry_summary;
+    }
+    const inp = tokenUsage.input_tokens || 0;
+    const out = tokenUsage.output_tokens || 0;
+    const cached = Math.min(tokenUsage.cached_input_tokens || 0, inp);
+    const uncached = Math.max(0, inp - cached);
+    const audit = snap?.overview.completion_audit;
+    const gList = Object.values(snap?.state.goals || {});
+    const gComp = gList.filter((g) => g.status === "completed").length;
+    const gClosed = gList.filter(
+      (g) => g.status === "completed" || g.status === "abandoned"
+    ).length;
+    return {
+      total_tokens: inp + out,
+      input_tokens: inp,
+      cached_input_tokens: cached,
+      uncached_input_tokens: uncached,
+      output_tokens: out,
+      cache_hit_pct: inp > 0 ? Math.round((cached / inp) * 1000) / 10 : 0,
+      llm_calls: tokenUsage.llm_calls || 0,
+      read_only_turn_pct: traceData?.read_only_turn_pct ?? 0,
+      budget_target_tokens: 3_700_000,
+      unprobed_ops: audit?.unprobed_operations_count ?? 0,
+      outer_gated_ops: audit?.outer_gated_operations_count ?? 0,
+      schema_rejected_ops: audit?.schema_rejected_operations_count ?? 0,
+      handler_evaluated_ops: audit?.handler_evaluated_operations_count ?? 0,
+      blocked_edges_count: audit?.explicit_blocked_edges?.length ?? 0,
+      wire_requests_total: 0,
+      wire_requests_duplicate: 0,
+      wire_duplicate_pct: 0,
+      anomaly_leads_total: audit?.open_anomaly_leads_count ?? 0,
+      anomaly_leads_resolved: 0,
+      verified_findings_count: snap?.overview.findings_verified ?? 0,
+      total_findings_count: snap?.overview.findings_total ?? 0,
+      goals_total: gList.length,
+      goals_closed: gClosed,
+      goals_completed: gComp,
+    };
+  }, [snap, tokenUsage, traceData]);
 
   if (!snap) {
     return (
@@ -2281,6 +2347,248 @@ export function CaseWorkbench({
             )}
           </div>
         </div>
+      </div>
+
+      {/* Holmes v4.1: Live 5-D Efficiency & Penetration Telemetry Strip */}
+      <div className={`wb-v41-strip ${telemetryCollapsed ? "collapsed" : ""}`}>
+        <button
+          type="button"
+          className="wb-v41-toggle"
+          onClick={() => setTelemetryCollapsed((prev) => !prev)}
+          title={
+            lang === "zh"
+              ? telemetryCollapsed
+                ? "展开 v4.1 五维效率与穿透遥测条"
+                : "折叠 v4.1 五维效率与穿透遥测条"
+              : telemetryCollapsed
+                ? "Expand v4.1 5-D Efficiency & Penetration Strip"
+                : "Collapse v4.1 5-D Efficiency & Penetration Strip"
+          }
+          aria-expanded={!telemetryCollapsed}
+        >
+          <IconChevronRight
+            size={12}
+            style={{
+              transform: telemetryCollapsed ? "rotate(0deg)" : "rotate(90deg)",
+              transition: "transform 0.14s ease",
+            }}
+          />
+          <span className="mono">5-D</span>
+        </button>
+
+        {telemetryCollapsed ? (
+          <div className="wb-v41-mini mono" onClick={() => setTelemetryCollapsed(false)}>
+            <span>
+              {formatCompactTokens(telemetrySummary.total_tokens)} tok (
+              {telemetrySummary.cache_hit_pct.toFixed(1)}% cache)
+            </span>
+            <span className="wb-sep">·</span>
+            <span>
+              Eval {telemetrySummary.handler_evaluated_ops} / Unprobed{" "}
+              {telemetrySummary.unprobed_ops}
+            </span>
+            <span className="wb-sep">·</span>
+            <span>
+              Wire {telemetrySummary.wire_requests_total} (
+              {telemetrySummary.wire_duplicate_pct.toFixed(1)}% dup)
+            </span>
+            <span className="wb-sep">·</span>
+            <span>
+              {telemetrySummary.anomaly_leads_total} Leads →{" "}
+              {telemetrySummary.verified_findings_count} Verified
+            </span>
+            <span className="wb-sep">·</span>
+            <span>
+              Goals {telemetrySummary.goals_completed}/{telemetrySummary.goals_total}
+            </span>
+          </div>
+        ) : (
+          <div className="wb-v41-segments">
+            {/* 1. Token & Cache Economy */}
+            <button
+              type="button"
+              className="wb-v41-seg"
+              onClick={() => selectTab("trace")}
+              title={
+                lang === "zh"
+                  ? `总计: ${telemetrySummary.total_tokens.toLocaleString()} / 预算目标 ${telemetrySummary.budget_target_tokens.toLocaleString()} Tokens · 未缓存输入: ${telemetrySummary.uncached_input_tokens.toLocaleString()} · 缓存命中: ${telemetrySummary.cached_input_tokens.toLocaleString()} (${telemetrySummary.cache_hit_pct.toFixed(1)}%) · 输出: ${telemetrySummary.output_tokens.toLocaleString()} · LLM 调用: ${telemetrySummary.llm_calls} 次 · 纯只读轮次占比: ${telemetrySummary.read_only_turn_pct.toFixed(1)}%`
+                  : `Total: ${telemetrySummary.total_tokens.toLocaleString()} / Target ${telemetrySummary.budget_target_tokens.toLocaleString()} Tokens · Uncached in: ${telemetrySummary.uncached_input_tokens.toLocaleString()} · Cached in: ${telemetrySummary.cached_input_tokens.toLocaleString()} (${telemetrySummary.cache_hit_pct.toFixed(1)}%) · Out: ${telemetrySummary.output_tokens.toLocaleString()} · LLM calls: ${telemetrySummary.llm_calls} · Read-only turns: ${telemetrySummary.read_only_turn_pct.toFixed(1)}%`
+              }
+            >
+              <span className="wb-v41-label">
+                <IconActivity size={11} />
+                {lang === "zh" ? "Tokens" : "Tokens"}
+              </span>
+              <span
+                className={`badge mono ${
+                  telemetrySummary.total_tokens > telemetrySummary.budget_target_tokens
+                    ? "b-amber"
+                    : "b-cyan"
+                }`}
+              >
+                {formatCompactTokens(telemetrySummary.total_tokens)} /{" "}
+                {formatCompactTokens(telemetrySummary.uncached_input_tokens)}{" "}
+                {lang === "zh" ? "未缓存" : "uncached"}
+              </span>
+              <span
+                className={`badge mono ${
+                  telemetrySummary.llm_calls > 0 && telemetrySummary.cache_hit_pct >= 75
+                    ? "b-green"
+                    : "b-muted"
+                }`}
+              >
+                {lang === "zh" ? "缓存" : "Cache"} {telemetrySummary.cache_hit_pct.toFixed(1)}%
+              </span>
+              <span
+                className={`badge mono ${
+                  telemetrySummary.read_only_turn_pct > 35 ? "b-amber" : "b-muted"
+                }`}
+              >
+                {lang === "zh" ? "只读" : "RO"} {telemetrySummary.read_only_turn_pct.toFixed(1)}%
+              </span>
+            </button>
+
+            <span className="wb-divider-v" />
+
+            {/* 2. 5-D Penetration Depth */}
+            <button
+              type="button"
+              className="wb-v41-seg"
+              onClick={() => selectTab("endpoints")}
+              title={
+                lang === "zh"
+                  ? `五维操作台账穿透深度 · 进入业务/已完测: ${telemetrySummary.handler_evaluated_ops} · 参数校验 4xx: ${telemetrySummary.schema_rejected_ops} · 统一前置鉴权墙: ${telemetrySummary.outer_gated_ops} · 未探测: ${telemetrySummary.unprobed_ops} · 显式阻塞边: ${telemetrySummary.blocked_edges_count}`
+                  : `5-D Operation Penetration · Evaluated/Reached: ${telemetrySummary.handler_evaluated_ops} · Schema 4xx: ${telemetrySummary.schema_rejected_ops} · Outer Gate: ${telemetrySummary.outer_gated_ops} · Unprobed: ${telemetrySummary.unprobed_ops} · Blocked Edges: ${telemetrySummary.blocked_edges_count}`
+              }
+            >
+              <span className="wb-v41-label">
+                <IconLayers size={11} />
+                {lang === "zh" ? "五维穿透" : "5-D Depth"}
+              </span>
+              <span
+                className={`badge mono ${
+                  telemetrySummary.handler_evaluated_ops > 0 ? "b-green" : "b-muted"
+                }`}
+              >
+                {lang === "zh" ? "穿透" : "Eval"} {telemetrySummary.handler_evaluated_ops}
+              </span>
+              <span className="badge b-muted mono">
+                4xx {telemetrySummary.schema_rejected_ops}
+              </span>
+              <span className="badge b-muted mono">
+                {lang === "zh" ? "外墙" : "Gate"} {telemetrySummary.outer_gated_ops}
+              </span>
+              <span
+                className={`badge mono ${
+                  telemetrySummary.unprobed_ops > 0 ? "b-amber" : "b-muted"
+                }`}
+              >
+                {lang === "zh" ? "未探" : "Unprobed"} {telemetrySummary.unprobed_ops}
+              </span>
+              {telemetrySummary.blocked_edges_count > 0 && (
+                <span className="badge b-red mono">
+                  {lang === "zh" ? "阻塞" : "Blocked"} {telemetrySummary.blocked_edges_count}
+                </span>
+              )}
+            </button>
+
+            <span className="wb-divider-v" />
+
+            {/* 3. Wire Hygiene */}
+            <button
+              type="button"
+              className="wb-v41-seg"
+              onClick={() => selectTab("traffic")}
+              title={
+                lang === "zh"
+                  ? `真实线缆报文: ${telemetrySummary.wire_requests_total.toLocaleString()} 包 · 重复请求: ${telemetrySummary.wire_requests_duplicate.toLocaleString()} 包 (${telemetrySummary.wire_duplicate_pct.toFixed(1)}%)`
+                  : `On-Wire Packets: ${telemetrySummary.wire_requests_total.toLocaleString()} · Duplicates: ${telemetrySummary.wire_requests_duplicate.toLocaleString()} (${telemetrySummary.wire_duplicate_pct.toFixed(1)}%)`
+              }
+            >
+              <span className="wb-v41-label">
+                <IconGlobe size={11} />
+                {lang === "zh" ? "线缆" : "Wire"}
+              </span>
+              <span className="badge b-cyan mono">
+                {telemetrySummary.wire_requests_total.toLocaleString()}{" "}
+                {lang === "zh" ? "包" : "pkt"}
+              </span>
+              <span
+                className={`badge mono ${
+                  telemetrySummary.wire_duplicate_pct > 35
+                    ? "b-red"
+                    : telemetrySummary.wire_duplicate_pct > 15
+                      ? "b-amber"
+                      : "b-green"
+                }`}
+              >
+                {lang === "zh" ? "重复" : "Dup"} {telemetrySummary.wire_duplicate_pct.toFixed(1)}%
+              </span>
+            </button>
+
+            <span className="wb-divider-v" />
+
+            {/* 4. Two-Stage Funnel Conversion */}
+            <button
+              type="button"
+              className="wb-v41-seg"
+              onClick={() => selectTab("findings")}
+              title={
+                lang === "zh"
+                  ? `两级攻坚漏斗 · 异常/假设线索: ${telemetrySummary.anomaly_leads_total} (已收口 ${telemetrySummary.anomaly_leads_resolved}) → 已验证漏洞: ${telemetrySummary.verified_findings_count} / 候选总计 ${telemetrySummary.total_findings_count}`
+                  : `Two-Stage Funnel · Anomaly Leads: ${telemetrySummary.anomaly_leads_total} (${telemetrySummary.anomaly_leads_resolved} resolved) → Verified Findings: ${telemetrySummary.verified_findings_count} / ${telemetrySummary.total_findings_count} total`
+              }
+            >
+              <span className="wb-v41-label">
+                <IconSparkles size={11} />
+                {lang === "zh" ? "漏斗" : "Funnel"}
+              </span>
+              <span className="badge b-muted mono">
+                {telemetrySummary.anomaly_leads_total} {lang === "zh" ? "线索" : "Leads"}
+              </span>
+              <span className="wb-sep">→</span>
+              <span
+                className={`badge mono ${
+                  telemetrySummary.verified_findings_count > 0 ? "b-green" : "b-muted"
+                }`}
+              >
+                {telemetrySummary.verified_findings_count}{" "}
+                {lang === "zh" ? "已验证" : "Verified"}
+              </span>
+            </button>
+
+            <span className="wb-divider-v" />
+
+            {/* 5. Campaign Goal Closure */}
+            <button
+              type="button"
+              className="wb-v41-seg"
+              onClick={() => selectTab("cognition")}
+              title={
+                lang === "zh"
+                  ? `战役目标闭环 · 已完成: ${telemetrySummary.goals_completed} · 已收口(含放弃): ${telemetrySummary.goals_closed} · 总计: ${telemetrySummary.goals_total}`
+                  : `Campaign Goal Closure · Completed: ${telemetrySummary.goals_completed} · Closed (incl. Abandoned): ${telemetrySummary.goals_closed} · Total: ${telemetrySummary.goals_total}`
+              }
+            >
+              <span className="wb-v41-label">
+                <IconBrainCircuit size={11} />
+                {lang === "zh" ? "战役" : "Goals"}
+              </span>
+              <span
+                className={`badge mono ${
+                  telemetrySummary.goals_total > 0 &&
+                  telemetrySummary.goals_closed === telemetrySummary.goals_total
+                    ? "b-green"
+                    : telemetrySummary.goals_total > 0
+                      ? "b-cyan"
+                      : "b-muted"
+                }`}
+              >
+                {telemetrySummary.goals_completed}/{telemetrySummary.goals_total}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
 
       {error && (
@@ -3759,9 +4067,25 @@ export function CaseWorkbench({
                     <span>
                       {t(lang, "goalsPanelTitle")} ({goals.length})
                     </span>
-                    <span className="badge b-green mono">
-                      {goals.filter((g) => g.status === "completed").length}/{goals.length}{" "}
-                      {t(lang, "goalStatusCompleted")}
+                    <span className="row" style={{ gap: 6 }}>
+                      {goals.length === 0 ? (
+                        <span className="badge b-cyan mono">
+                          {lang === "zh" ? "AI 动态战役树" : "AI Dynamic Campaign"}
+                        </span>
+                      ) : (
+                        <>
+                          <span className="badge b-green mono">
+                            {goals.filter((g) => g.status === "completed").length}/{goals.length}{" "}
+                            {lang === "zh" ? "Completed" : "Completed"}
+                          </span>
+                          {goals.some((g) => g.status === "abandoned") && (
+                            <span className="badge b-red mono">
+                              {goals.filter((g) => g.status === "abandoned").length}{" "}
+                              {lang === "zh" ? "Abandoned" : "Abandoned"}
+                            </span>
+                          )}
+                        </>
+                      )}
                     </span>
                   </h3>
                   <div className="target-add-row" style={{ marginBottom: 10 }}>
@@ -3821,7 +4145,21 @@ export function CaseWorkbench({
                   </div>
 
                   {goalTreeRows.length === 0 ? (
-                    <div className="empty">{t(lang, "noGoalsYet")}</div>
+                    <div
+                      className="empty"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span className="badge b-cyan mono">
+                        {lang === "zh" ? "AI 动态战役树 · 待首轮测绘" : "AI Dynamic Tree · Post-Recon"}
+                      </span>
+                      <span>{t(lang, "noGoalsYet")}</span>
+                    </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       {goalTreeRows.map(({ goal: g, depth }) => {
@@ -3835,12 +4173,17 @@ export function CaseWorkbench({
                                 : "b-muted";
                         const statusText =
                           g.status === "completed"
-                            ? t(lang, "goalStatusCompleted")
+                            ? lang === "zh"
+                              ? "Completed · 已完成"
+                              : "Completed"
                             : g.status === "in_progress"
                               ? t(lang, "goalStatusInProgress")
                               : g.status === "abandoned"
-                                ? t(lang, "goalStatusAbandoned")
+                                ? lang === "zh"
+                                  ? "Abandoned · 已放弃"
+                                  : "Abandoned"
                                 : t(lang, "goalStatusOpen");
+                        const roleBadge = formatGoalRoleBadge(g.created_by_role);
                         return (
                           <div
                             key={g.id}
@@ -3848,31 +4191,54 @@ export function CaseWorkbench({
                             style={{
                               marginLeft: Math.min(depth, 5) * 18,
                               flexWrap: "wrap",
+                              opacity: g.status === "abandoned" ? 0.76 : 1,
                             }}
                           >
                             <div style={{ flex: "1 1 220px", minWidth: 0 }}>
-                              <div className="row" style={{ gap: 6 }}>
+                              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                                 {depth > 0 && <IconCornerDownRight size={12} className="muted" />}
-                                <span className={`badge ${statusCls}`}>{statusText}</span>
+                                <span className={`badge ${statusCls}`}>
+                                  {g.status === "completed" && <IconCheck size={11} />}
+                                  {statusText}
+                                </span>
+                                {roleBadge && (
+                                  <span
+                                    className={`badge ${roleBadge.cls} mono`}
+                                    title={`created_by_role: ${g.created_by_role}`}
+                                  >
+                                    {roleBadge.label}
+                                  </span>
+                                )}
                                 <span className="badge mono">P{g.priority}</span>
                                 <span className="mono muted" style={{ fontSize: 11 }}>
                                   {g.id}
                                 </span>
                                 {g.target && <span className="badge mono">{g.target}</span>}
                               </div>
-                              <div style={{ marginTop: 4, fontSize: 13 }}>{g.title}</div>
+                              <div
+                                style={{
+                                  marginTop: 4,
+                                  fontSize: 13,
+                                  textDecoration:
+                                    g.status === "abandoned" ? "line-through" : undefined,
+                                }}
+                              >
+                                {g.title}
+                              </div>
                             </div>
                             <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
-                              {g.status !== "in_progress" && g.status !== "completed" && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-icon"
-                                  title={t(lang, "goalStatusInProgress")}
-                                  onClick={() => void handleSetGoalStatus(g, "in_progress")}
-                                >
-                                  <IconPlay size={12} />
-                                </button>
-                              )}
+                              {g.status !== "in_progress" &&
+                                g.status !== "completed" &&
+                                g.status !== "abandoned" && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-icon"
+                                    title={t(lang, "goalStatusInProgress")}
+                                    onClick={() => void handleSetGoalStatus(g, "in_progress")}
+                                  >
+                                    <IconPlay size={12} />
+                                  </button>
+                                )}
                               {g.status !== "completed" ? (
                                 <button
                                   type="button"
@@ -3892,7 +4258,16 @@ export function CaseWorkbench({
                                   <IconRefresh size={12} />
                                 </button>
                               )}
-                              {g.status !== "abandoned" && (
+                              {g.status === "abandoned" ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-icon"
+                                  title={t(lang, "goalStatusOpen")}
+                                  onClick={() => void handleSetGoalStatus(g, "open")}
+                                >
+                                  <IconRefresh size={12} />
+                                </button>
+                              ) : (
                                 <button
                                   type="button"
                                   className="btn btn-sm btn-danger btn-icon"

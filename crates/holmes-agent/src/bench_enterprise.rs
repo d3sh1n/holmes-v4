@@ -4500,6 +4500,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-fn1-cancel".into()),
+        ..Default::default()
     };
 
     let csrf_b_out = fn1_exec

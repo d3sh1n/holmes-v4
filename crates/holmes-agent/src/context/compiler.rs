@@ -1,7 +1,11 @@
 //! Single-snapshot `ContextCompiler` assembling Worker and Strategist turns without
 //! redundant `CaseStore::read_arc()` lock cycles (`#101`).
 
-use holmes_kernel::{ActorRole, CaseState, EvolutionSnapshot, Intent, IntentKind};
+use std::collections::BTreeMap;
+
+use holmes_kernel::{
+    ActorRole, CaseState, EvolutionSnapshot, Intent, IntentKind, PenetrationDepth, RequiredAxis,
+};
 use holmes_runtime::RuntimeBroker;
 
 use crate::context::compaction::{
@@ -58,17 +62,6 @@ impl ContextCompiler {
     ) -> CompiledWorkerContext {
         let lens_target = params.intent.target.as_deref().unwrap_or("*");
         let scoped_lens = state_r.scoped_lens(lens_target);
-        let verified_guards_block = if scoped_lens.verified_guard_mechanisms.is_empty() {
-            String::new()
-        } else {
-            let items: Vec<String> = scoped_lens
-                .verified_guard_mechanisms
-                .iter()
-                .take(12)
-                .map(|g| format!("- {g}"))
-                .collect();
-            format!("\n\n[VERIFIED CELL GUARD MECHANISMS]\n{}", items.join("\n"))
-        };
         let lens_json = serde_json::to_string(&scoped_lens).unwrap_or_else(|_| "{}".into());
 
         let worker_seeds: Vec<String> = params
@@ -79,6 +72,9 @@ impl ContextCompiler {
             .filter(|t| !t.is_empty() && *t != "*")
             .map(|t| vec![t.to_string()])
             .unwrap_or_else(|| state_r.focus_targets.clone());
+        let startup_capsule = build_worker_inline_startup_capsule(state_r, broker);
+        let objective_delta_block =
+            build_five_dim_objective_coverage_delta(state_r, lens_target, &worker_seeds);
         let estate_prior = compile_estate_neighborhood_prior(state_r, broker, &worker_seeds, 2_400);
 
         let mut playbook_and_handoff = build_worker_tactical_playbook_and_context_with_evolution(
@@ -179,11 +175,14 @@ impl ContextCompiler {
                              endpoint_s: &str|
          -> String {
             let mut out = header_block.clone();
+            out.push_str("\n\n[INLINE STARTUP CAPSULE]\n");
+            out.push_str(&startup_capsule);
+            if !objective_delta_block.is_empty() {
+                out.push_str("\n\n[5-D OBJECTIVE COVERAGE DELTA]\n");
+                out.push_str(&objective_delta_block);
+            }
             out.push_str("\n\nFocused ScopedContextLens:\n");
             out.push_str(lens_s);
-            if !verified_guards_block.is_empty() {
-                out.push_str(&verified_guards_block);
-            }
             if !lineage_s.is_empty() {
                 out.push_str(
                     "\n\n[LINEAGE CAPSULE — what earlier attempts on this line already did; do not repeat it]\n",
@@ -394,4 +393,227 @@ impl ContextCompiler {
             initial_messages,
         }
     }
+}
+
+/// Build the 3-Line Inline Startup Capsule (`Active Vault Roles` + `Workspace Top Files` +
+/// `DomainFixtureBag` verified entity IDs & internal target candidates) inside the dynamic user
+/// message so Workers never waste Turn 0 reading `auth_profiles.json` or running `fs_list`.
+fn build_worker_inline_startup_capsule(state_r: &CaseState, broker: &RuntimeBroker) -> String {
+    // Line 1: Active Vault Roles with header names & redacted secret fingerprints.
+    let roles_line = if let Ok(entries) = broker.ensure_vault_synced()
+        && !entries.is_empty()
+    {
+        let mut items = Vec::new();
+        for val in entries.iter().take(8) {
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            let role = obj
+                .get("role")
+                .or_else(|| obj.get("id"))
+                .or_else(|| obj.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let mut hdr_names: Vec<String> = obj
+                .get("headers")
+                .and_then(serde_json::Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            if hdr_names.is_empty()
+                && let Some(hn) = obj
+                    .get("header_name")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                hdr_names.push(hn.to_string());
+            }
+            hdr_names.sort();
+            hdr_names.dedup();
+            let fp_raw = holmes_runtime::compute_vault_entry_secret_fingerprint(obj);
+            let fp = if fp_raw.is_empty() {
+                "no-secret".to_string()
+            } else {
+                fp_raw.chars().take(12).collect::<String>()
+            };
+            items.push(format!(
+                "{role}(headers=[{}], fp={fp})",
+                hdr_names.join(",")
+            ));
+        }
+        if items.is_empty() {
+            "none".to_string()
+        } else {
+            items.join("; ")
+        }
+    } else {
+        "none (unauthenticated only)".to_string()
+    };
+
+    // Line 2: Workspace Top Files (top-level entries + tools, skipping per-intent scratch clutter).
+    let top_files_line = match broker.fs_list(None) {
+        Ok(files) if !files.is_empty() => {
+            let mut top: Vec<String> = Vec::new();
+            for f in files {
+                let norm = f.trim_start_matches("./");
+                if norm.starts_with("intents/")
+                    || norm.starts_with("logs/")
+                    || norm.starts_with("tmp/")
+                {
+                    continue;
+                }
+                let entry = match norm.split_once('/') {
+                    Some((dir, rest)) if dir == "tools" => {
+                        if rest.contains('/') {
+                            format!("{dir}/{}/", rest.split('/').next().unwrap_or(""))
+                        } else {
+                            norm.to_string()
+                        }
+                    }
+                    Some((dir, _)) => format!("{dir}/"),
+                    None => norm.to_string(),
+                };
+                if !top.contains(&entry) {
+                    top.push(entry);
+                    if top.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+            if top.is_empty() {
+                "RECON_STATE.md".to_string()
+            } else {
+                top.join(", ")
+            }
+        }
+        _ => "empty".to_string(),
+    };
+
+    // Line 3: DomainFixtureBag verified entity IDs & internal target candidates.
+    let mut by_entity_role: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for fx in state_r.fixture_bag.verified_fixtures() {
+        let bucket = by_entity_role
+            .entry((fx.entity_type.clone(), fx.owner_role.clone()))
+            .or_default();
+        if bucket.len() < 4 && !bucket.contains(&fx.id_value) {
+            bucket.push(fx.id_value.clone());
+        }
+    }
+    let mut fx_parts: Vec<String> = by_entity_role
+        .into_iter()
+        .take(10)
+        .map(|((ent, owner), ids)| format!("{ent}@{owner}=[{}]", ids.join(",")))
+        .collect();
+    if !state_r.fixture_bag.internal_target_candidates.is_empty() {
+        let cands: Vec<&str> = state_r
+            .fixture_bag
+            .internal_target_candidates
+            .iter()
+            .take(6)
+            .map(String::as_str)
+            .collect();
+        fx_parts.push(format!("internal_candidates=[{}]", cands.join(",")));
+    }
+    let fixtures_line = if fx_parts.is_empty() {
+        "none harvested yet".to_string()
+    } else {
+        fx_parts.join("; ")
+    };
+
+    format!(
+        "1. Active Vault Roles: {roles_line}\n\
+         2. Workspace Top Files: {top_files_line}\n\
+         3. Domain Fixtures: {fixtures_line}"
+    )
+}
+
+/// Project the 5-D Objective Coverage Delta (`PenetrationDepth`, `evaluated_axes`, and remaining
+/// `RequiredAxes`) for operations matching `lens_target` / `worker_seeds`, replacing free-text
+/// `[VERIFIED CELL GUARD MECHANISMS]` broadcasts.
+fn build_five_dim_objective_coverage_delta(
+    state_r: &CaseState,
+    lens_target: &str,
+    worker_seeds: &[String],
+) -> String {
+    if state_r.penetration_ledger.is_empty() {
+        return String::new();
+    }
+    let target_origins = if lens_target != "*" && !lens_target.trim().is_empty() {
+        holmes_kernel::extract_target_web_origins(lens_target)
+    } else {
+        let mut s = std::collections::BTreeSet::new();
+        for seed in worker_seeds {
+            s.extend(holmes_kernel::extract_target_web_origins(seed));
+        }
+        s
+    };
+
+    let mut unprobed = 0usize;
+    let mut outer_gated = 0usize;
+    let mut schema_rejected = 0usize;
+    let mut handler_reached = 0usize;
+    let mut evaluated = 0usize;
+    let mut delta_rows: Vec<(u8, String)> = Vec::new();
+
+    for (op_key, rec) in &state_r.penetration_ledger {
+        if !target_origins.is_empty()
+            && !target_origins
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(&op_key.origin))
+        {
+            continue;
+        }
+        match rec.depth {
+            PenetrationDepth::Unprobed => unprobed += 1,
+            PenetrationDepth::OuterGated => outer_gated += 1,
+            PenetrationDepth::SchemaRejected => schema_rejected += 1,
+            PenetrationDepth::HandlerReached => handler_reached += 1,
+            PenetrationDepth::Evaluated => evaluated += 1,
+        }
+        let remaining: Vec<String> = rec
+            .required_axes
+            .difference(&rec.evaluated_axes)
+            .map(format_required_axis_short)
+            .collect();
+        if rec.depth == PenetrationDepth::Evaluated && remaining.is_empty() {
+            continue;
+        }
+        let evaluated_list: Vec<String> = rec
+            .evaluated_axes
+            .iter()
+            .map(format_required_axis_short)
+            .collect();
+        let rank = match rec.depth {
+            PenetrationDepth::HandlerReached => 0,
+            PenetrationDepth::SchemaRejected => 1,
+            PenetrationDepth::Unprobed => 2,
+            PenetrationDepth::OuterGated => 3,
+            PenetrationDepth::Evaluated => 4,
+        };
+        delta_rows.push((
+            rank,
+            format!(
+                "- {} | depth={:?} | evaluated=[{}] | remaining=[{}]",
+                op_key.surface_label(),
+                rec.depth,
+                evaluated_list.join(","),
+                remaining.join(",")
+            ),
+        ));
+    }
+
+    if unprobed + outer_gated + schema_rejected + handler_reached + evaluated == 0 {
+        return String::new();
+    }
+    delta_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut lines = vec![format!(
+        "Summary (5-D operations): HandlerReached={handler_reached}, SchemaRejected={schema_rejected}, Unprobed={unprobed}, OuterGated={outer_gated}, Evaluated={evaluated}"
+    )];
+    for (_, row) in delta_rows.into_iter().take(16) {
+        lines.push(row);
+    }
+    lines.join("\n")
+}
+
+fn format_required_axis_short(axis: &RequiredAxis) -> String {
+    format!("{axis:?}")
 }

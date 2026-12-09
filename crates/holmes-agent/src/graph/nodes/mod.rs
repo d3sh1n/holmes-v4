@@ -19,7 +19,8 @@ pub use lead::{
     record_lead_reply_with_sitrep, record_system_reply,
 };
 pub use strategist::{
-    StrategistRunOutcome, execute_strategist_invocation, execute_strategist_invocation_with_options,
+    StrategistRunOutcome, execute_strategist_invocation,
+    execute_strategist_invocation_with_options, execute_strategist_milestone_invocation,
 };
 pub use tier0::ensure_origin_baseline_intents;
 #[allow(unused_imports)]

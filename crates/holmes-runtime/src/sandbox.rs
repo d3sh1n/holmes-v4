@@ -735,6 +735,134 @@ pub(crate) fn write_nofollow_file(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Rewrite explicit host `/tmp` and `/private/tmp` workspace-escape paths in sandbox command
+/// strings and arguments into `<workspace>/tmp`, while strictly exempting internal Holmes runtime
+/// paths (`/tmp/holmes-*`, `/private/tmp/holmes-*`) and paths already rooted inside `workspace_dir`.
+pub fn rewrite_tmp_paths_for_workspace(raw: &str, workspace_dir: &Path) -> String {
+    if !raw.contains("/tmp") {
+        return raw.to_string();
+    }
+    let ws_tmp = workspace_dir.join("tmp");
+    let ws_tmp_str = ws_tmp.to_string_lossy();
+    let ws_norm = workspace_dir
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_string();
+    let ws_canon = fs::canonicalize(workspace_dir)
+        .ok()
+        .map(|p| p.to_string_lossy().trim_end_matches('/').to_string());
+
+    let is_token_delim = |c: char| -> bool {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | ';' | '|' | '&' | ')' | ']' | '}' | ',' | ':' | '>' | '<'
+            )
+    };
+
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut i = 0usize;
+    while i < raw.len() {
+        let rem = &raw[i..];
+        let prefix_len = if rem.starts_with("/private/tmp") {
+            Some(12usize)
+        } else if rem.starts_with("/tmp") {
+            Some(4usize)
+        } else {
+            None
+        };
+
+        if let Some(plen) = prefix_len {
+            let before = &raw[..i];
+            let prev_ok = if i == 0 || before.ends_with("file://") {
+                true
+            } else if let Some(prev_ch) = before.chars().next_back() {
+                matches!(
+                    prev_ch,
+                    ' ' | '\t'
+                        | '\n'
+                        | '\r'
+                        | '\''
+                        | '"'
+                        | '`'
+                        | '='
+                        | ';'
+                        | ','
+                        | '('
+                        | '['
+                        | '{'
+                        | '<'
+                        | '>'
+                        | '|'
+                        | '&'
+                        | '!'
+                ) || (prev_ch == ':'
+                    && !before.ends_with("http:")
+                    && !before.ends_with("https:")
+                    && !before.ends_with("ws:")
+                    && !before.ends_with("wss:"))
+            } else {
+                false
+            };
+
+            let after = i + plen;
+            let next_ok = if after == raw.len() {
+                true
+            } else {
+                raw[after..]
+                    .chars()
+                    .next()
+                    .is_some_and(|nc| nc == '/' || is_token_delim(nc))
+            };
+
+            if prev_ok && next_ok {
+                let mut tok_end = after;
+                while tok_end < raw.len() {
+                    let Some(ch) = raw[tok_end..].chars().next() else {
+                        break;
+                    };
+                    if is_token_delim(ch) {
+                        break;
+                    }
+                    tok_end += ch.len_utf8();
+                }
+                let full_token = &raw[i..tok_end];
+                let rest_token = &raw[after..tok_end];
+                let is_internal_holmes =
+                    rest_token.starts_with("/holmes-") || rest_token.starts_with("/holmes_");
+                let already_in_ws = (!ws_norm.is_empty()
+                    && (full_token == ws_norm
+                        || full_token
+                            .strip_prefix(&ws_norm)
+                            .is_some_and(|s| s.starts_with('/'))))
+                    || ws_canon.as_ref().is_some_and(|wc| {
+                        !wc.is_empty()
+                            && (full_token == wc
+                                || full_token
+                                    .strip_prefix(wc)
+                                    .is_some_and(|s| s.starts_with('/')))
+                    });
+
+                if is_internal_holmes || already_in_ws {
+                    out.push_str(full_token);
+                } else {
+                    out.push_str(&ws_tmp_str);
+                    out.push_str(rest_token);
+                }
+                i = tok_end;
+                continue;
+            }
+        }
+
+        let Some(ch) = rem.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalWorkspaceSandbox {
     workspace_dir: PathBuf,
@@ -905,13 +1033,24 @@ impl LocalWorkspaceSandbox {
             None => base_path,
         };
 
-        let mut cmd = Command::new(&spec.command);
-        cmd.args(&spec.args)
+        let ws_tmp_dir = self.workspace_dir.join("tmp");
+        fs::create_dir_all(&ws_tmp_dir)?;
+        let rewritten_command = rewrite_tmp_paths_for_workspace(&spec.command, &self.workspace_dir);
+        let rewritten_args: Vec<String> = spec
+            .args
+            .iter()
+            .map(|a| rewrite_tmp_paths_for_workspace(a, &self.workspace_dir))
+            .collect();
+
+        let mut cmd = Command::new(&rewritten_command);
+        cmd.args(&rewritten_args)
             .current_dir(&cwd)
             .env_clear()
             .env("PATH", effective_path)
             .env("HOME", &self.workspace_dir)
-            .env("TMPDIR", self.workspace_dir.join("tmp"))
+            .env("TMPDIR", &ws_tmp_dir)
+            .env("TMP", &ws_tmp_dir)
+            .env("TEMP", &ws_tmp_dir)
             .env("HOLMES_WORKSPACE", &self.workspace_dir)
             // `import holmes_http` works from any script directory.
             .env("PYTHONPATH", self.workspace_dir.join("tools"))
@@ -993,11 +1132,16 @@ impl LocalWorkspaceSandbox {
         for (k, v) in &spec.env {
             if matches!(
                 k.to_ascii_uppercase().as_str(),
-                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "TMPDIR" | "TMP" | "TEMP"
             ) {
                 continue;
             }
-            cmd.env(k, v);
+            let safe_v = if k.starts_with("HOLMES_") || k == "PLAYWRIGHT_BROWSERS_PATH" {
+                v.clone()
+            } else {
+                rewrite_tmp_paths_for_workspace(v, &self.workspace_dir)
+            };
+            cmd.env(k, safe_v);
         }
 
         #[cfg(unix)]

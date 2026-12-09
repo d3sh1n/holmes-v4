@@ -20,7 +20,8 @@ use tokio::sync::watch;
 
 use crate::context::{
     COMPACTION_KEEP_TAIL, COMPACTION_THRESHOLD_CHARS, COMPACTION_THRESHOLD_MESSAGES,
-    compact_history_sliding, estimate_history_chars, fold_tool_output,
+    STALE_TOOL_OUTPUT_TURN_AGE, compact_history_sliding, estimate_history_chars,
+    fold_stale_tool_outputs_in_history, fold_tool_output,
 };
 use crate::loop_engine::policy::{
     LoopOutcome, LoopPhase, ModelRoute, OperationalGate, PhaseSpec, PhaseStopReason, PriorityLane,
@@ -595,7 +596,10 @@ impl TurnRunner {
             }
             turn_budget = bt_ctx.turn_budget;
 
-            // 3. Sliding-window history compaction:
+            // 3. Stale 4-turn tool-output capsule folding & sliding-window history compaction:
+            if params.enable_sliding_compaction {
+                let _ = fold_stale_tool_outputs_in_history(messages, STALE_TOOL_OUTPUT_TURN_AGE);
+            }
             let mut compacted_this_turn = false;
             if params.enable_sliding_compaction
                 && (messages.len() >= COMPACTION_THRESHOLD_MESSAGES

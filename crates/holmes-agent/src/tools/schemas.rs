@@ -1,18 +1,18 @@
 //! Tool ABI contracts and JSON Schema definitions per actor role and mission context.
 
 use super::browser_auth::is_native_browser_tool;
-use super::{CURATED_CHROME_HOOK_TOOLS, ToolContext, ToolExecutor};
+use super::{CANONICAL_RISK_AREAS, CURATED_CHROME_HOOK_TOOLS, ToolContext, ToolExecutor};
 use crate::provider::ToolDefinition;
 use crate::web_intel::{web_fetch_definition, web_search_definition};
-use holmes_kernel::{ActorRole, CaseState};
+use holmes_kernel::{ActorRole, CaseState, SurfaceProfile};
 use holmes_runtime::MAX_HTTP_BATCH_ITEMS;
 use serde_json::{Value, json};
 
 impl ToolExecutor {
     /// ARTEX-style Mandatory Settlement Phase toolset: physically strips ALL execution & network
     /// probing tools (`shell_exec`, `http_request`, `web_surface_probe`, etc.) when a Worker hits
-    /// its turn budget, leaving ONLY write-back tools so identified findings/facts/assets are
-    /// guaranteed to be persisted rather than lost to truncation!
+    /// its turn budget, leaving ONLY write-back and read-only lookup tools so identified
+    /// findings/facts/leads/assets are persisted without deadlocking!
     pub async fn settlement_definitions_for_worker(&self) -> Vec<ToolDefinition> {
         self.definitions_for(ActorRole::Worker)
             .await
@@ -26,23 +26,24 @@ impl ToolExecutor {
                         | "discover_asset"
                         | "record_dead_end"
                         | "calibrate_origin_baseline"
-                        | "record_risk_coverage"
+                        | "record_anomaly_lead"
                         | "upsert_hypothesis"
                         | "record_cognition_note"
+                        | "search_traffic"
                         | "fs_write"
                         | "fs_read"
+                        | "fs_list"
+                        | "fs_search"
                         | "complete_intent"
                 )
             })
             .collect()
     }
 
-    /// CyberStrikeAI `Supervisor` / ARTEX `Planner` hard-isolated toolset for `Lead` when
-    /// `enable_swarm == true`: physically strips all direct network/shell/browser execution tools
-    /// (`shell_exec`, `http_request`, `web_surface_probe`, `auth_diff_probe`, `mcp__chrome-hook__*`,
-    /// `fs_write`, `fs_list`, `fs_search`, `crystallize_tool`) so `Lead` NEVER burns 40 turns doing
-    /// local file archaeology or single-threaded scanning, and instead dispatches high-priority
-    /// `upsert_intent` tasks + replies to the Operator in 1–3 turns!
+    /// Swarm `Supervisor` toolset for `Lead` when `enable_swarm == true`: exposes bounded
+    /// read-only direct recon (`web_surface_probe`, `dns_lookup`, `search_traffic`, `fs_read`,
+    /// and read-only `http_request` capped at `<= 4` probes per wakeup), while stripping bulk/mutating
+    /// execution tools (`shell_exec`, `http_batch`, `browser_*`, `fs_write`, `crystallize_tool`).
     pub async fn definitions_for_swarm_supervisor(&self) -> Vec<ToolDefinition> {
         let _ = self.mcp.all_tools().await;
         let state = self.broker.store().read_arc().unwrap_or_default();
@@ -50,6 +51,7 @@ impl ToolExecutor {
             actor: ActorRole::Lead,
             actor_id: "lead-1".into(),
             active_intent_id: None,
+            ..ToolContext::default()
         };
         self.definitions_for_swarm_supervisor_context(&ctx, &state, self.ablation)
     }
@@ -66,13 +68,10 @@ impl ToolExecutor {
             .filter(|d| {
                 !matches!(
                     d.name.as_str(),
-                    "web_surface_probe"
-                        | "http_request"
-                        | "http_batch"
+                    "http_batch"
                         | "auth_diff_probe"
                         | "browser_render"
                         | "oob_probe"
-                        | "dns_lookup"
                         | "shell_exec"
                         | "fs_write"
                         | "fs_list"
@@ -88,6 +87,8 @@ impl ToolExecutor {
         for d in &mut defs {
             if d.name == "fs_read" {
                 d.description = "Read `RECON_STATE.md`, `auth_profiles.json`, or `artifact:<blake3_hash>` for concise supervisor status framing; delegate bundle or JSON dump analysis to Workers via `upsert_intent`.".into();
+            } else if d.name == "http_request" {
+                d.description = "Bounded Swarm Lead read-only HTTP probe (`<= 4` network probes per wakeup; `GET`/`HEAD`/`OPTIONS`, or empty-body canary `POST` to a nonexistent/404 path for `405` falsification). Delegate mutating or multi-route testing via `upsert_intent`.".into();
             }
         }
         defs
@@ -95,38 +96,60 @@ impl ToolExecutor {
 
     /// Return role-appropriate, de-academicized veteran tool definitions:
     /// - `Worker`: slimmed high-signal execution + veteran Web/IDOR recon (`web_surface_probe`,
-    ///   `auth_diff_probe`, `http_request` w/ `auth_profile`, `save_auth_profile`) + 4 core write-back
-    ///   actions (`complete_intent`, `record_primitive`, `discover_asset`, `record_dead_end` — NO `upsert_intent`!).
-    /// - `Lead`: execution (Solo mode) or pure Supervisor orchestration (`definitions_for_swarm_supervisor`).
+    ///   `auth_diff_probe`, `http_request` w/ `auth_profile`, `save_auth_profile`) + core write-back
+    ///   actions (`complete_intent`, `record_anomaly_lead`, `record_primitive` — NO `upsert_intent`!).
+    /// - `Lead`: execution (Solo mode) or Supervisor orchestration with bounded direct recon (`definitions_for_swarm_supervisor`).
     /// - `Strategist`: read-only `fs_read` + Attack Graph planning/pruning/chaining.
     pub async fn definitions_for(&self, role: ActorRole) -> Vec<ToolDefinition> {
         let _ = self.mcp.all_tools().await;
+        let state = self.broker.store().read_arc().unwrap_or_default();
+        let enable_web_intel = self.ablation.web_intel && state.policy.web_intel.enabled;
+        self.definitions_for_with_profile(role, enable_web_intel, None)
+    }
+
+    /// 3-Tier Frozen Tool Mounting (`SurfaceProfile`): deterministically builds byte-frozen
+    /// tool definitions for `role` under `profile` (`HttpCore`, `BrowserDom`, `ScriptCrypto`, or `None` full).
+    pub fn definitions_for_with_profile(
+        &self,
+        role: ActorRole,
+        enable_web_intel: bool,
+        profile: Option<SurfaceProfile>,
+    ) -> Vec<ToolDefinition> {
         let state = self.broker.store().read_arc().unwrap_or_default();
         let ctx = ToolContext {
             actor: role,
             actor_id: String::new(),
             active_intent_id: None,
+            surface_profile: profile,
+            ..ToolContext::default()
         };
-        self.definitions_for_context(&ctx, &state, self.ablation)
+        self.definitions_for_context_inner(&ctx, &state, self.ablation, Some(enable_web_intel))
     }
 
     /// Per-turn dynamic tool capability projection (`#94` Item 1): filters out ghost execution
     /// tools (`shell_exec`, `crystallize_tool`, `run_crystallized_tool`, and external `mcp__*`
     /// except `browser_close`) whenever `(actor_id, active_intent_id)` is gated by external intel,
-    /// while respecting `AblationSwitches` (`risk_coverage_ledger`, `traffic_search`, etc.).
+    /// while respecting `AblationSwitches` and `ctx.surface_profile`.
     pub fn definitions_for_context(
         &self,
         ctx: &ToolContext,
         state: &CaseState,
         switches: crate::engine::AblationSwitches,
     ) -> Vec<ToolDefinition> {
+        self.definitions_for_context_inner(ctx, state, switches, None)
+    }
+
+    fn definitions_for_context_inner(
+        &self,
+        ctx: &ToolContext,
+        state: &CaseState,
+        switches: crate::engine::AblationSwitches,
+        web_intel_override: Option<bool>,
+    ) -> Vec<ToolDefinition> {
         let role = ctx.actor;
         if role == ActorRole::Curator {
             let mut cdefs = curator_tool_definitions();
             cdefs.push(calibrate_origin_baseline_tool_def());
-            if switches.risk_coverage_ledger {
-                cdefs.push(record_risk_coverage_tool_def());
-            }
             return cdefs;
         }
         let mut defs = Vec::new();
@@ -221,19 +244,18 @@ impl ToolExecutor {
                 },
                 ToolDefinition {
                     name: "shell_exec".into(),
-                    description: "Execute a command or script inside the Case sandbox with automatic EgressProxy env wiring and immutable artifact capture.".into(),
+                    description: "Execute a command or script inside the Case sandbox with automatic EgressProxy env wiring and immutable artifact capture (`command` defaults to `\"sh\"` if omitted when `args` is provided).".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
-                            "command": { "type": "string" },
+                            "command": { "type": "string", "description": "Binary or shell command (defaults to 'sh' when `args` is non-empty)" },
                             "args": { "type": "array", "items": { "type": "string" } },
                             "cwd": { "type": "string", "description": "Optional relative subdir inside workspace/" },
                             "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 },
                             "action_class": { "type": "string", "enum": ["local_analysis", "network_read", "network_write", "exploit_delivery", "credential_use"] },
                             "target": { "type": "string" },
                             "session_slot": { "type": "string" }
-                        },
-                        "required": ["command"]
+                        }
                     }),
                 },
                 ToolDefinition {
@@ -379,13 +401,15 @@ impl ToolExecutor {
         if allow_exec && switches.http_batch {
             defs.push(http_batch_tool_def());
         }
-        // `#90` / `#102`: web intel needs the mission switch AND the Operator's Case-level opt-in.
-        if switches.web_intel
+        // `#90` / `#102`: web intel needs the mission switch AND the Operator's Case-level opt-in
+        // (or explicit `enable_web_intel` passed via `definitions_for_with_profile`).
+        let web_intel_on =
+            web_intel_override.unwrap_or(switches.web_intel && state.policy.web_intel.enabled);
+        if web_intel_on
             && matches!(
                 role,
                 ActorRole::Lead | ActorRole::Strategist | ActorRole::Worker
             )
-            && state.policy.web_intel.enabled
         {
             defs.push(web_search_definition());
             defs.push(web_fetch_definition());
@@ -404,9 +428,7 @@ impl ToolExecutor {
         ) {
             defs.push(dns_lookup_tool_def());
             defs.push(calibrate_origin_baseline_tool_def());
-            if switches.risk_coverage_ledger {
-                defs.push(record_risk_coverage_tool_def());
-            }
+            defs.push(record_anomaly_lead_tool_def());
             if switches.traffic_search {
                 defs.push(search_traffic_tool_def());
             }
@@ -437,67 +459,51 @@ impl ToolExecutor {
                 }),
             });
             if matches!(role, ActorRole::Lead | ActorRole::Worker) {
-                let complete_required = if switches.falsification_gate {
-                    json!(["verdict"])
-                } else {
-                    json!(["outcome", "summary"])
-                };
                 defs.push(ToolDefinition {
                     name: "complete_intent".into(),
-                    description: "Finish, park, or escalate an Intent with structured settlement evidence (`verdict` with `kind` in `recon_mapped | broken | narrowed | opaque | gate_blocked`, or legacy `outcome` + `summary` when falsification_gate is disabled).".into(),
+                    description: "Settle your active Intent cleanly with a flat `disposition` (`recon_mapped | finding_logged | defended | business_rule_verified | lead_escalated | blocked`) and concise `summary`; wire-exercised axes and risk coverages fold automatically.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
-                            "intent_id": { "type": "string", "description": "Defaults to your active Intent ID if omitted" },
-                            "outcome": { "type": "string", "enum": ["completed", "parked", "dead_end", "escalate"] },
-                            "summary": { "type": "string", "description": "1-sentence takeaway of discovered routes, behavior, blocker, or Tier-2 handoff checkpoint" },
-                            "blocker_capability": { "type": "string", "description": "Missing capability tag when parked/gate_blocked (e.g. 'auth_session', 'ssrf_pivot', 'request_signer')" },
-                            "artifact_hashes": { "type": "array", "items": { "type": "string" } },
-                            "domain_cell": { "type": "string", "description": "Optional business domain cell identifier" },
-                            "risk_area": {
+                            "disposition": {
                                 "type": "string",
                                 "enum": [
-                                    "idor_bac", "authn_session", "sqli", "xss", "ssrf", "cmdi",
-                                    "path_traversal", "mass_assignment", "business_logic", "cors_misconfig", "info_leak"
-                                ]
+                                    "recon_mapped",
+                                    "finding_logged",
+                                    "defended",
+                                    "business_rule_verified",
+                                    "lead_escalated",
+                                    "blocked"
+                                ],
+                                "description": "Flat settlement outcome: `recon_mapped` (Stage-1/Explore surface mapped), `finding_logged` (confirmed vulnerability filed via propose_finding), `defended` (cross-role/guard defense verified with symmetric headers/body keys), `business_rule_verified` (business invariant verified on-wire), `lead_escalated` (escalated anomaly lead via record_anomaly_lead), or `blocked` (external auth/WAF/contract prerequisite)"
                             },
-                            "verdict": {
-                                "type": "object",
-                                "description": "Structured 5-state falsification verdict (`recon_mapped | broken | narrowed | opaque | gate_blocked`)",
-                                "properties": {
-                                    "kind": {
-                                        "type": "string",
-                                        "enum": ["recon_mapped", "broken", "narrowed", "opaque", "gate_blocked"]
-                                    },
-                                    "summary": { "type": "string" },
-                                    "surface_artifact_hashes": { "type": "array", "items": { "type": "string" } },
-                                    "finding_ids": { "type": "array", "items": { "type": "string" } },
-                                    "evidence_hashes": { "type": "array", "items": { "type": "string" } },
-                                    "inferred_guard_mechanism": { "type": "string" },
-                                    "open_seams": { "type": "array", "items": { "type": "string" } },
-                                    "guard_evidence_hashes": { "type": "array", "items": { "type": "string" } },
-                                    "owner_control_artifact_hash": { "type": "string" },
-                                    "canary_artifact_hash": { "type": "string" },
-                                    "readback_artifact_hash": { "type": "string" },
-                                    "blocker": {
-                                        "type": "string",
-                                        "enum": [
-                                            "auth_401_expired", "redirect_3xx_login", "csrf_or_signature",
-                                            "waf_or_rate_limit", "soft_404_or_fault", "transport_timeout",
-                                            "encrypted_payload", "blind_async", "missing_owner_control", "unknown_dialect"
-                                        ]
-                                    },
-                                    "pivot_plan": { "type": "string" },
-                                    "raw_hashes": { "type": "array", "items": { "type": "string" } },
-                                    "blocker_capability": { "type": "string" },
-                                    "reason": { "type": "string" },
-                                    "domain_cell": { "type": "string" },
-                                    "risk_area": { "type": "string" }
+                            "summary": {
+                                "type": "string",
+                                "description": "Concise 1-2 sentence summary of verified behavior, findings, leads, or blocker"
+                            },
+                            "evidence_hashes": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional BLAKE3 on-wire artifact hashes backing the disposition"
+                            },
+                            "verified_risk_areas": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "enum": CANONICAL_RISK_AREAS
                                 },
-                                "required": ["kind"]
+                                "description": "Optional additional risk areas empirically verified on-wire during this Intent"
+                            },
+                            "blocker": {
+                                "type": "string",
+                                "description": "Optional missing capability tag (e.g. 'auth_session', 'request_signer') or barrier kind when `disposition == 'blocked'`"
+                            },
+                            "intent_id": {
+                                "type": "string",
+                                "description": "Defaults to your active Intent ID if omitted"
                             }
                         },
-                        "required": complete_required
+                        "required": ["disposition", "summary"]
                     }),
                 });
             }
@@ -625,14 +631,15 @@ impl ToolExecutor {
             defs.extend([
                 ToolDefinition {
                     name: "upsert_intent".into(),
-                    description: "Create, reprioritize, park, merge, prune, or chain an Intent on the Attack Graph (`title`/`description` optional on updates; Lead Open intents auto-boost to `priority >= 400`). Format `description` as `[Known Facts & Tool/Session] | [Single Mandate] | [Scope] | [Deliverable]`.".into(),
+                    description: "Create, reprioritize, park, merge, prune, or chain an Intent on the Attack Graph (`title`/`description` optional on updates; Lead Open intents auto-boost to `priority >= 400`).".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "id": { "type": "string" },
                             "title": { "type": "string" },
                             "description": { "type": "string" },
-                            "kind": { "type": "string", "enum": ["explore", "deep_dive", "chain", "probe_synthesis", "verify"] },
+                            "kind": { "type": "string", "enum": ["explore", "module_map", "deep_strike", "deep_dive", "chain", "probe_synthesis", "verify"] },
+                            "surface_profile": { "type": "string", "enum": ["http_core", "browser_dom", "script_crypto"] },
                             "target": { "type": "string" },
                             "goal_id": { "type": "string", "description": "Optional Goal ID that this Intent advances (e.g. 'goal-1')" },
                             "priority": { "type": "integer" },
@@ -827,10 +834,7 @@ impl ToolExecutor {
                 "risk_area".into(),
                 json!({
                     "type": "string",
-                    "enum": [
-                        "idor_bac", "authn_session", "sqli", "xss", "ssrf", "cmdi",
-                        "path_traversal", "mass_assignment", "business_logic", "cors_misconfig", "info_leak"
-                    ]
+                    "enum": CANONICAL_RISK_AREAS
                 }),
             );
         }
@@ -1035,6 +1039,62 @@ impl ToolExecutor {
             }
         }
 
+        if role == ActorRole::Worker
+            && let Some(profile) = ctx.surface_profile
+        {
+            let extra_names: std::collections::BTreeSet<String> = self
+                .extra_tools
+                .iter()
+                .map(|e| e.definition().name)
+                .collect();
+            defs.retain(|d| {
+                let n = d.name.as_str();
+                if extra_names.contains(n) {
+                    return true;
+                }
+                let is_http_core = matches!(
+                    n,
+                    "web_surface_probe"
+                        | "http_request"
+                        | "http_batch"
+                        | "auth_diff_probe"
+                        | "search_traffic"
+                        | "read_endpoint_coverage"
+                        | "calibrate_origin_baseline"
+                        | "fs_read"
+                        | "fs_write"
+                        | "propose_finding"
+                        | "record_primitive"
+                        | "save_auth_profile"
+                        | "record_anomaly_lead"
+                        | "complete_intent"
+                ) || (web_intel_on && matches!(n, "web_search" | "web_fetch"));
+                match profile {
+                    SurfaceProfile::HttpCore => is_http_core,
+                    SurfaceProfile::BrowserDom => {
+                        is_http_core
+                            || n == "browser_render"
+                            || is_native_browser_tool(n)
+                            || n.starts_with("mcp__chrome-hook__")
+                    }
+                    SurfaceProfile::ScriptCrypto => {
+                        is_http_core
+                            || matches!(
+                                n,
+                                "shell_exec"
+                                    | "fs_list"
+                                    | "fs_search"
+                                    | "crystallize_tool"
+                                    | "run_crystallized_tool"
+                                    | "run_global_operator"
+                            )
+                    }
+                }
+            });
+            defs.sort_by(|a, b| a.name.cmp(&b.name));
+            defs.dedup_by(|a, b| a.name == b.name);
+        }
+
         defs
     }
 }
@@ -1145,33 +1205,49 @@ pub(super) fn calibrate_origin_baseline_tool_def() -> ToolDefinition {
     }
 }
 
-pub(super) fn record_risk_coverage_tool_def() -> ToolDefinition {
+pub(super) fn record_anomaly_lead_tool_def() -> ToolDefinition {
     ToolDefinition {
-        name: "record_risk_coverage".into(),
-        description: "Record empirical 2D risk-area coverage (`surface_key` x `risk_area`) citing on-wire `artifact_hashes` and optional differential control hashes.".into(),
+        name: "record_anomaly_lead".into(),
+        description: "Register a high-signal Stage-1 anomaly or hypothesis lead for targeted Stage-2 `DeepStrike` escalation (`<= 3` manual leads per `ModuleMap` intent; wire `setup_chain` and `active_role` attach automatically).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "surface_key": { "type": "string", "description": "Endpoint or surface identifier without '#' (e.g. 'POST https://api.example.com/v1/orders')" },
-                "risk_area": {
+                "surface_key": {
+                    "type": "string",
+                    "description": "5-D operation surface key or endpoint URL (e.g. 'POST https://host/api/orders/{id}/cancel [*]')"
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Concise anomaly signal, differential observation, or falsifiable attack hypothesis"
+                },
+                "kind": {
                     "type": "string",
                     "enum": [
-                        "idor_bac", "authn_session", "sqli", "xss", "ssrf", "cmdi",
-                        "path_traversal", "mass_assignment", "business_logic", "cors_misconfig", "info_leak"
+                        "error_oracle_fast_verify",
+                        "cross_role_business_leak",
+                        "auth_5xx_vs_anon_4xx",
+                        "state_transition_anomaly",
+                        "capability_unlock",
+                        "hypothesis_driven",
+                        "cross_module_dataflow"
                     ]
                 },
-                "outcome": {
-                    "type": "string",
-                    "enum": ["no_issue_observed", "ruled_out", "not_applicable", "needs_follow_up", "reported"]
+                "evidence_hashes": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional BLAKE3 on-wire artifact hashes demonstrating the anomaly"
                 },
-                "reason": { "type": "string", "description": "Concise empirical observation or follow-up blocker" },
-                "artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "Supporting artifact hashes (64-hex or >=12-hex prefix)" },
-                "finding_id": { "type": "string", "description": "Optional Finding ID when outcome='reported'" },
-                "owner_control_artifact_hash": { "type": "string", "description": "Optional owner/positive baseline artifact hash proving business-layer control parity" },
-                "readback_artifact_hash": { "type": "string", "description": "Optional post-mutation readback artifact hash confirming state was not altered" },
-                "inferred_guard_mechanism": { "type": "string", "description": "Optional concise description of the observed server-side guard mechanism" }
+                "suggested_profile": {
+                    "type": "string",
+                    "enum": ["http_core", "browser_dom", "script_crypto"],
+                    "description": "Suggested Stage-2 tool surface profile (`http_core` default)"
+                },
+                "root_cause_prefix": {
+                    "type": "string",
+                    "description": "Optional deduplication prefix (e.g. 'ns://https://host/api/orders#cancel-authz')"
+                }
             },
-            "required": ["surface_key", "risk_area", "outcome", "reason"]
+            "required": ["surface_key", "summary"]
         }),
     }
 }
@@ -1217,13 +1293,15 @@ pub(super) fn list_findings_detail_tool_def() -> ToolDefinition {
 pub(super) fn curate_findings_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: "curate_findings".into(),
-        description: "Batch-curate Case findings (`<= 10` patches): merge duplicates via `merged_into`, archive false-positive Candidates via `archive_reason`, polish `title`/`summary`/`impact`/`remediation`/`granularity`/`root_cause_key`, and repair `verification` specs (re-queuing Verifier when Active).".into(),
+        description: "Batch-curate Case findings (`<= 4` patches per call to prevent output truncation): merge duplicates via `merged_into`, archive false-positive Candidates via `archive_reason`, polish `title`/`summary`/`impact`/`remediation`/`granularity`/`root_cause_key`, and repair `verification` specs (re-queuing Verifier when Active).".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "patches": {
                     "type": "array",
-                    "description": "Finding curation patches (field updates apply prior to `merged_into`)",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "description": "Finding curation patches (max 4 per call; field updates apply prior to `merged_into`)",
                     "items": {
                         "type": "object",
                         "properties": {

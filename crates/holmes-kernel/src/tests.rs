@@ -1998,12 +1998,14 @@ fn ledger_obs(
     on_wire: bool,
 ) -> EndpointObservation {
     // `path` may carry a query for convenience; a real observation never does.
+    let raw_target = path;
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     EndpointObservation {
         method: method.into(),
         origin: "http://127.0.0.1:8080".into(),
         path: path.into(),
         path_template: endpoint_path_template(path),
+        operation: EndpointObservation::extract_operation(method, raw_target, None),
         role: role.into(),
         vector: endpoint_vector(path, query, None),
         status,
@@ -3069,6 +3071,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         method: "GET".into(),
                         path: "/api/v1/account".into(),
                         path_template: "/api/v1/account".into(),
+                        operation: EndpointObservation::default_operation(),
                         vector: String::new(),
                         role: "user_a".into(),
                         status: Some(200),
@@ -3090,6 +3093,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         method: "GET".into(),
                         path: "/api/v1/account".into(),
                         path_template: "/api/v1/account".into(),
+                        operation: EndpointObservation::default_operation(),
                         vector: String::new(),
                         role: "user_a".into(),
                         status: None,
@@ -3111,6 +3115,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         method: "GET".into(),
                         path: "/api/v1/account".into(),
                         path_template: "/api/v1/account".into(),
+                        operation: EndpointObservation::default_operation(),
                         vector: String::new(),
                         role: "user_b".into(),
                         status: None,
@@ -3901,6 +3906,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         origin: "http://127.0.0.1:3333".into(),
         path: path.into(),
         path_template: endpoint_path_template(path),
+        operation: EndpointObservation::default_operation(),
         role: "none".into(),
         vector: String::new(),
         status: None,
@@ -3945,6 +3951,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         origin: "http://127.0.0.1:3333".into(),
         path: "/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2".into(),
         path_template: endpoint_path_template("/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2"),
+        operation: EndpointObservation::default_operation(),
         role: "user_a".into(),
         vector: String::new(),
         status: Some(404),
@@ -3999,6 +4006,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         origin: "http://127.0.0.1:3333".into(),
         path: "/v1/projects/3e1d5bb2-8e4f-427d-83e6-56f8c1a9f4e2".into(),
         path_template: "/v1/projects/{id}".into(),
+        operation: EndpointObservation::default_operation(),
         role: "user_b".into(),
         vector: String::new(),
         status: Some(200),
@@ -4611,6 +4619,7 @@ fn issue_87_object_id_slot_shape_and_cross_origin_coverage_aggregation() {
             origin: orig.into(),
             path: path.into(),
             path_template: endpoint_path_template(path),
+            operation: EndpointObservation::default_operation(),
             role: if on_wire {
                 "user_a".into()
             } else {
@@ -4999,6 +5008,7 @@ fn issue_89_multi_host_discovery_isolation_soft404_guard_and_raw_query_rewrite()
             origin: orig.into(),
             path: path.into(),
             path_template: endpoint_path_template(path),
+            operation: EndpointObservation::default_operation(),
             role: if on_wire {
                 "user_a".into()
             } else {
@@ -7264,6 +7274,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                         origin: "https://10.0.0.8".into(),
                         path: path.into(),
                         path_template: path.into(),
+                        operation: EndpointObservation::default_operation(),
                         role: "anon".into(),
                         vector: String::new(),
                         status: Some(500),
@@ -8497,6 +8508,7 @@ fn record_wire_http_exchange(
         origin: origin.into(),
         path: path.into(),
         path_template: endpoint_path_template(path),
+        operation: EndpointObservation::extract_operation(method, path, req_body),
         role: role.into(),
         vector: endpoint_vector(path, "", req_body),
         status,
@@ -9015,6 +9027,7 @@ fn issue_106_completion_audit_write_debt_and_needs_operator_review() {
         origin: origin.into(),
         path: path.into(),
         path_template: endpoint_path_template(path),
+        operation: EndpointObservation::default_operation(),
         role: "none".into(),
         vector: String::new(),
         status: None,
@@ -9978,6 +9991,7 @@ fn convergence_target_algebra_companion_prefix_wire_and_dag_exhausted_semantics(
         origin: origin.into(),
         path: path.into(),
         path_template: endpoint_path_template(path),
+        operation: EndpointObservation::default_operation(),
         role: "user_a".into(),
         vector: String::new(),
         status,
@@ -10140,4 +10154,1640 @@ fn convergence_target_algebra_companion_prefix_wire_and_dag_exhausted_semantics(
     let cov_view = st_final.endpoint_coverage_view(&EndpointCoverageFilter::default());
     assert_eq!(cov_view.unprobed, 0);
     assert_eq!(cov_view.unprobed_methods, 0);
+}
+
+#[test]
+fn wave1_extract_operation_and_5d_penetration_ledger() {
+    use crate::{
+        DomainFixture, FiveDimOperationKey, PenetrationDepth, RequiredAxis, derive_required_axes,
+    };
+
+    // 1. Sub-route operation extraction: GraphQL, query action/op/cmd/method, JSON-RPC, and plain REST.
+    assert_eq!(
+        EndpointObservation::extract_operation(
+            "POST",
+            "https://api.acme.test/graphql",
+            Some(r#"{"query":"query { me { id email } }"}"#),
+        ),
+        "gql:me"
+    );
+    assert_eq!(
+        EndpointObservation::extract_operation(
+            "POST",
+            "/graphql",
+            Some(r#"{"query":"query { allOrders { id total } }"}"#),
+        ),
+        "gql:allOrders"
+    );
+    assert_eq!(
+        EndpointObservation::extract_operation(
+            "POST",
+            "/api/graphql",
+            Some(
+                r#"{"operationName":"BatchExport","query":"mutation BatchExport { batchExport { url } }"}"#
+            ),
+        ),
+        "gql:BatchExport"
+    );
+    assert_eq!(
+        EndpointObservation::extract_operation(
+            "POST",
+            "/graphql",
+            Some(r#"{"query":"{ __schema { types { name } } }"}"#),
+        ),
+        "gql:__schema"
+    );
+    assert_eq!(
+        EndpointObservation::extract_operation("POST", "/rpc?action=a", None),
+        "act:a"
+    );
+    assert_eq!(
+        EndpointObservation::extract_operation("POST", "/rpc?action=b", None),
+        "act:b"
+    );
+    assert_eq!(
+        EndpointObservation::extract_operation(
+            "POST",
+            "/gateway",
+            Some(r#"{"method":"order.cancel","params":{"id":1001}}"#),
+        ),
+        "rpc:order.cancel"
+    );
+    assert_eq!(
+        EndpointObservation::extract_operation(
+            "POST",
+            "/api/v1/entry",
+            Some(r#"{"jsonrpc":"2.0","method":"user.getSecret","id":1}"#),
+        ),
+        "rpc:user.getSecret"
+    );
+    // Plain REST search JSON with `"query"` string must NOT false-positive as GraphQL.
+    assert_eq!(
+        EndpointObservation::extract_operation(
+            "POST",
+            "/api/v1/products/search",
+            Some(r#"{"query":"running shoes"}"#),
+        ),
+        "*"
+    );
+
+    // 2. Closed RequiredAxis derivation (`G7` OutboundUrlFetch deterministic inclusion).
+    let axes_avatar = derive_required_axes(
+        "POST",
+        "/api/v1/profile/avatar",
+        &BTreeSet::new(),
+        &["source".to_string()].into(),
+        2,
+    );
+    assert!(axes_avatar.contains(&RequiredAxis::OutboundUrlFetch));
+    assert!(axes_avatar.contains(&RequiredAxis::AuthzCrossRole));
+    assert!(axes_avatar.contains(&RequiredAxis::MassAssignmentEcho));
+
+    let axes_webhook = derive_required_axes(
+        "PUT",
+        "/api/v1/integrations/settings",
+        &BTreeSet::new(),
+        &["callback_url".to_string(), "amount".to_string()].into(),
+        2,
+    );
+    assert!(axes_webhook.contains(&RequiredAxis::OutboundUrlFetch));
+    assert!(axes_webhook.contains(&RequiredAxis::NumericSignBoundary));
+
+    // 3. 5-D ledger distinguishes `POST /graphql` `me` vs `allOrders` and `?action=a` vs `?action=b`,
+    //    and evaluates Soft404 BEFORE 2xx business success.
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-wave1-5d"));
+    let origin = "https://app.acme.test";
+    store
+        .open_case(
+            "case-wave1-5d",
+            "Wave 1 5-D ledger test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let mk_gql_obs = |path: &str,
+                      body: Option<&str>,
+                      status: Option<u16>,
+                      sig: EndpointSignal,
+                      on_wire: bool| {
+        let no_q = path.split_once('?').map(|(p, _)| p).unwrap_or(path);
+        EndpointObservation {
+            method: "POST".into(),
+            origin: origin.into(),
+            path: no_q.into(),
+            path_template: endpoint_path_template(no_q),
+            operation: EndpointObservation::extract_operation("POST", path, body),
+            role: "user_a".into(),
+            vector: String::new(),
+            status,
+            signal: sig,
+            content_type: Some("application/json".into()),
+            body_len: 128,
+            actor: ActorRole::Worker,
+            execution_id: None,
+            artifact_hash: None,
+            intent_id: None,
+            on_wire,
+            observed_at_ms: 1000,
+            req_header_names: BTreeSet::new(),
+            req_body_keys: EndpointObservation::extract_json_body_keys(body),
+            response_envelope_deny_hint: false,
+        }
+    };
+
+    // Discover `allOrders` and `?action=b`, while probing `me` (200) and `?action=a` (200) + Soft404 route (200 Soft404).
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![
+                    mk_gql_obs(
+                        "/graphql",
+                        Some(r#"{"query":"query { me { id } }"}"#),
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                    ),
+                    mk_gql_obs(
+                        "/graphql",
+                        Some(r#"{"query":"query { allOrders { id } }"}"#),
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                    mk_gql_obs(
+                        "/rpc?action=a",
+                        None,
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                    ),
+                    mk_gql_obs(
+                        "/rpc?action=b",
+                        None,
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                    ),
+                    mk_gql_obs(
+                        "/spa-fallback",
+                        None,
+                        Some(200),
+                        EndpointSignal::Soft404,
+                        true,
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+
+    // Also test `DomainFixturesUpdated` ledger event roundtrip.
+    store
+        .update_domain_fixtures(
+            ActorRole::Runtime,
+            "harvester",
+            vec![DomainFixture {
+                entity_type: "order".into(),
+                id_value: "1001".into(),
+                owner_role: "user_a".into(),
+                created_by_holmes: false,
+                verified: true,
+                tombstoned: false,
+                credential_epoch: 0,
+            }],
+            ["http://127.0.0.1:18081/latest/meta".to_string()].into(),
+        )
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+    let key_me = FiveDimOperationKey::new(origin, "/graphql", "POST", "gql:me", 0);
+    let key_orders = FiveDimOperationKey::new(origin, "/graphql", "POST", "gql:allOrders", 0);
+    let key_act_a = FiveDimOperationKey::new(origin, "/rpc", "POST", "act:a", 0);
+    let key_act_b = FiveDimOperationKey::new(origin, "/rpc", "POST", "act:b", 0);
+    let key_soft404 = FiveDimOperationKey::new(origin, "/spa-fallback", "POST", "*", 0);
+
+    assert_eq!(
+        st.penetration_ledger[&key_me].depth,
+        PenetrationDepth::HandlerReached
+    );
+    assert_eq!(
+        st.penetration_ledger[&key_orders].depth,
+        PenetrationDepth::Unprobed,
+        "Probing gql:me must NEVER mark gql:allOrders as HandlerReached!"
+    );
+    assert_eq!(
+        st.penetration_ledger[&key_act_a].depth,
+        PenetrationDepth::HandlerReached
+    );
+    assert_eq!(
+        st.penetration_ledger[&key_act_b].depth,
+        PenetrationDepth::Unprobed,
+        "Probing ?action=a must NEVER mark ?action=b as HandlerReached!"
+    );
+    assert_eq!(
+        st.penetration_ledger[&key_soft404].depth,
+        PenetrationDepth::OuterGated,
+        "HTTP 200 Soft404 must be evaluated before 2xx business success and never advance to HandlerReached!"
+    );
+}
+
+#[test]
+fn wave1_domain_fixture_bag_eight_rules_and_write_preauthorization() {
+    use crate::{DomainFixtureBag, MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE};
+
+    let mut bag = DomainFixtureBag::default();
+    let origin = "https://shop.acme.test";
+
+    // 1. Passive list harvest: accepts short positive integer IDs ("1001", "1002", "7"),
+    //    rejects scalar metadata ("code": 100403, "total": 2000, "timestamp": 1700000000) and invalid IDs ("0", "-1", "", "null", "true", "false").
+    let list_json = r#"{
+        "code": 100403,
+        "total": 2000,
+        "page": 1,
+        "size": 20,
+        "timestamp": 1712345678,
+        "internal_metadata": "http://127.0.0.1:18081/latest/meta",
+        "data": {
+            "items": [
+                {"id": "1001", "created_at": "2026-01-01"},
+                {"id": 1002},
+                {"id": "7"},
+                {"id": "0"},
+                {"id": "-1"},
+                {"id": ""},
+                {"id": "null"},
+                {"id": "true"},
+                {"id": "false"}
+            ]
+        }
+    }"#;
+    bag.harvest_from_json_response(
+        origin,
+        "/api/v1/orders",
+        "GET",
+        "user_a",
+        false,
+        list_json,
+        0,
+    );
+
+    let active_ids: Vec<&str> = bag.active_fixtures().map(|f| f.id_value.as_str()).collect();
+    assert_eq!(active_ids, vec!["1001", "1002", "7"]);
+    assert!(
+        bag.active_fixtures()
+            .all(|f| !f.verified && !f.created_by_holmes && f.entity_type == "order"),
+        "Passive list harvest must start unverified with created_by_holmes=false"
+    );
+    assert!(
+        bag.internal_target_candidates
+            .contains("http://127.0.0.1:18081/latest/meta"),
+        "Config/response internal URLs must be harvested for G7 OutboundUrlFetch"
+    );
+
+    // 2. Subsequent 200 GET `/api/v1/orders/1001` promotes candidate `"1001"` to `verified = true`.
+    bag.harvest_from_json_response(
+        origin,
+        "/api/v1/orders/1001",
+        "GET",
+        "user_a",
+        false,
+        r#"{"data":{"id":1001,"status":"paid"}}"#,
+        0,
+    );
+    let fx_1001 = bag
+        .active_fixtures()
+        .find(|f| f.id_value == "1001")
+        .unwrap();
+    assert!(fx_1001.verified);
+    assert!(!fx_1001.created_by_holmes);
+
+    // 3. Write creation (`POST /api/v1/cart/lock` returning `checkout_id`) sets `created_by_holmes = true` AND born `verified = true` immediately!
+    bag.harvest_from_json_response(
+        origin,
+        "/api/v1/cart/lock",
+        "POST",
+        "user_b",
+        true,
+        r#"{"checkout_id":"chk-9001","status":200}"#,
+        0,
+    );
+    let fx_chk = bag
+        .active_fixtures()
+        .find(|f| f.id_value == "chk-9001")
+        .expect("checkout_id must be harvested");
+    assert_eq!(fx_chk.entity_type, "checkout");
+    assert!(fx_chk.created_by_holmes);
+    assert!(
+        fx_chk.verified,
+        "Write-created streaming handle checkout_id must be born verified without a GET detail route!"
+    );
+
+    // 4. Rule 6: `is_write_target_preauthorized` allows `created_by_holmes` OR `vault_test_roles`,
+    //    rejects unknown third-party IDs, and never false-matches short digit IDs against `/v1/`.
+    let vault_roles: BTreeSet<String> = ["user_a".to_string(), "user_b".to_string()].into();
+    let empty_vault: BTreeSet<String> = BTreeSet::new();
+    assert!(
+        bag.is_write_target_preauthorized("/api/v1/orders/1002/cancel", &vault_roles),
+        "Fixture owned by vault test role user_a must be pre-authorized for cross-role write testing"
+    );
+    assert!(
+        !bag.is_write_target_preauthorized("/api/v1/orders/1002/cancel", &empty_vault),
+        "Passive fixture not in vault_test_roles must NOT be pre-authorized"
+    );
+    assert!(
+        bag.is_write_target_preauthorized("/api/v1/checkout/chk-9001/apply", &empty_vault),
+        "created_by_holmes fixture must be pre-authorized even with empty vault_test_roles"
+    );
+    assert!(
+        !bag.is_write_target_preauthorized("/api/v1/orders/9999/cancel", &vault_roles),
+        "Unknown third-party order 9999 must NOT be pre-authorized"
+    );
+
+    // 5. Rule 7 & 8: Cap 8 active fixtures per `(entity_type, owner_role)` and tombstone on DELETE.
+    for i in 2001..=2012 {
+        bag.harvest_from_json_response(
+            origin,
+            "/api/v1/orders",
+            "POST",
+            "user_a",
+            true,
+            &format!(r#"{{"id":"{i}"}}"#),
+            0,
+        );
+    }
+    let user_a_orders_count = bag
+        .active_fixtures()
+        .filter(|f| f.entity_type == "order" && f.owner_role == "user_a")
+        .count();
+    assert_eq!(user_a_orders_count, MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE);
+
+    bag.harvest_from_json_response(
+        origin,
+        "/api/v1/orders/2012",
+        "DELETE",
+        "user_a",
+        false,
+        "",
+        0,
+    );
+    assert!(
+        bag.fixtures
+            .iter()
+            .find(|f| f.id_value == "2012")
+            .unwrap()
+            .tombstoned
+    );
+}
+
+#[test]
+fn wave1_soft_200_origin_baseline_calibrated() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-wave1-soft200"));
+    let origin = "https://api.acme.test";
+    store
+        .open_case(
+            "case-wave1-soft200",
+            "Soft-200 baseline calibration test",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // Empty / missing fault fingerprint on HTTP 200 MUST be rejected.
+    let err_none = store.calibrate_origin_baseline(
+        ActorRole::Worker,
+        "w1",
+        origin,
+        200,
+        37,
+        None,
+        Some("missing fp".into()),
+    );
+    assert!(
+        err_none.is_err(),
+        "2xx baseline without fault fingerprint must fail"
+    );
+    let err_blank = store.calibrate_origin_baseline(
+        ActorRole::Worker,
+        "w1",
+        origin,
+        200,
+        37,
+        Some("   ".into()),
+        None,
+    );
+    assert!(
+        err_blank.is_err(),
+        "2xx baseline with whitespace fault fingerprint must fail"
+    );
+
+    // Non-empty fault fingerprint on HTTP 200 (`{"code":500,"msg":"系统异常"}`) MUST succeed!
+    let soft_err_body = r#"{"code":500,"msg":"系统异常"}"#;
+    let st = store
+        .calibrate_origin_baseline(
+            ActorRole::Worker,
+            "w1",
+            origin,
+            200,
+            soft_err_body.len() as u64,
+            Some(r#""code":500"#.into()),
+            Some("Soft-200 error envelope".into()),
+        )
+        .expect("Soft-200 baseline with fault fingerprint must calibrate cleanly");
+
+    assert!(st.matches_origin_fault_baseline(origin, 200, soft_err_body.len() as u64));
+    assert!(
+        !st.matches_origin_fault_baseline(origin, 200, 512),
+        "Healthy 200 business payload of different size must NOT match soft-200 fault baseline"
+    );
+    assert!(st.matches_origin_fault_baseline_with_body(
+        origin,
+        200,
+        120,
+        Some(r#"{"code":500,"msg":"系统异常","trace":"abc"}"#)
+    ));
+}
+
+#[test]
+fn wave1_module_map_recon_mapped_and_narrowed_csrf_strictness() {
+    use crate::SettlementVerdict;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-wave1-verdict"));
+    let origin = "https://app.acme.test";
+    store
+        .open_case(
+            "case-wave1-verdict",
+            "ModuleMap ReconMapped & FN1 Narrowed CSRF strictness",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let surf_art = store
+        .store_artifact(ActorRole::Worker, "w1", "application/json", "probe", b"{}")
+        .unwrap();
+
+    // 1. `IntentKind::ModuleMap` MUST be accepted for `SettlementVerdict::ReconMapped`.
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-modmap-1".into(),
+                title: "Stage 1 module penetration map".into(),
+                description: "Map /api/v1/orders module".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(origin.into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::ReconMapped {
+                    surface_artifact_hashes: [surf_art.hash.clone()].into(),
+                    summary: "Mapped 6 endpoints in orders module".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .expect("IntentKind::ModuleMap must be allowed to settle with ReconMapped");
+
+    // `DeepStrike` must still be rejected for `ReconMapped`.
+    let bad_recon = store.upsert_intent(
+        ActorRole::Worker,
+        "w1",
+        Intent {
+            id: "int-strike-recon".into(),
+            title: "DeepStrike misusing ReconMapped".into(),
+            description: "Should fail".into(),
+            kind: IntentKind::DeepStrike,
+            target: Some(origin.into()),
+            status: IntentStatus::Completed,
+            settlement_verdict: Some(SettlementVerdict::ReconMapped {
+                surface_artifact_hashes: [surf_art.hash].into(),
+                summary: "Invalid".into(),
+            }),
+            ..Intent::default()
+        },
+    );
+    assert!(bad_recon.is_err());
+
+    // 2. `SettlementVerdict::Narrowed` missing `X-CSRF-Token` present on owner control MUST still return `Err`!
+    let owner_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "owner-200",
+            br#"{"cancelled":true}"#,
+        )
+        .unwrap();
+    let guard_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "attacker-403-no-csrf",
+            br#"{"error":"missing X-CSRF-Token"}"#,
+        )
+        .unwrap();
+
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-owner-csrf".into(),
+            actor: ActorRole::Worker,
+            actor_id: "w1".into(),
+            tool: "http_request".into(),
+            target: Some(origin.into()),
+            args_preview: "POST /api/v1/orders/1002/cancel".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [owner_art.hash.clone()].into(),
+            started_at_ms: 100,
+            finished_at_ms: Some(110),
+            intent_id: Some("int-fn1".into()),
+            error: None,
+            endpoint: Some(EndpointObservation {
+                method: "POST".into(),
+                origin: origin.into(),
+                path: "/api/v1/orders/1002/cancel".into(),
+                path_template: "/api/v1/orders/{id}/cancel".into(),
+                operation: "*".into(),
+                role: "user_b".into(),
+                vector: String::new(),
+                status: Some(200),
+                signal: EndpointSignal::Allowed,
+                content_type: Some("application/json".into()),
+                body_len: 18,
+                actor: ActorRole::Worker,
+                execution_id: Some("exec-owner-csrf".into()),
+                artifact_hash: Some(owner_art.hash.clone()),
+                intent_id: Some("int-fn1".into()),
+                on_wire: true,
+                observed_at_ms: 110,
+                req_header_names: ["Content-Type".to_string(), "X-CSRF-Token".to_string()].into(),
+                req_body_keys: ["reason".to_string()].into(),
+                response_envelope_deny_hint: false,
+            }),
+            intel_usage: None,
+        })
+        .unwrap();
+
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-guard-nocsrf".into(),
+            actor: ActorRole::Worker,
+            actor_id: "w1".into(),
+            tool: "http_request".into(),
+            target: Some(origin.into()),
+            args_preview: "POST /api/v1/orders/1002/cancel".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(0),
+            artifact_hashes: [guard_art.hash.clone()].into(),
+            started_at_ms: 120,
+            finished_at_ms: Some(130),
+            intent_id: Some("int-fn1".into()),
+            error: None,
+            endpoint: Some(EndpointObservation {
+                method: "POST".into(),
+                origin: origin.into(),
+                path: "/api/v1/orders/1002/cancel".into(),
+                path_template: "/api/v1/orders/{id}/cancel".into(),
+                operation: "*".into(),
+                role: "user_a".into(),
+                vector: String::new(),
+                status: Some(403),
+                signal: EndpointSignal::AuthWall,
+                content_type: Some("application/json".into()),
+                body_len: 32,
+                actor: ActorRole::Worker,
+                execution_id: Some("exec-guard-nocsrf".into()),
+                artifact_hash: Some(guard_art.hash.clone()),
+                intent_id: Some("int-fn1".into()),
+                on_wire: true,
+                observed_at_ms: 130,
+                req_header_names: ["Content-Type".to_string()].into(),
+                req_body_keys: ["reason".to_string()].into(),
+                response_envelope_deny_hint: false,
+            }),
+            intel_usage: None,
+        })
+        .unwrap();
+
+    let narrowed_missing_csrf = store.upsert_intent(
+        ActorRole::Worker,
+        "w1",
+        Intent {
+            id: "int-fn1".into(),
+            title: "Cross-role cancel order".into(),
+            description: "Test FN1".into(),
+            kind: IntentKind::DeepStrike,
+            target: Some(format!("{origin}/api/v1/orders/1002/cancel")),
+            risk_area: Some("idor_bac".into()),
+            status: IntentStatus::Completed,
+            settlement_verdict: Some(SettlementVerdict::Narrowed {
+                guard_evidence_hashes: [guard_art.hash].into(),
+                owner_control_artifact_hash: Some(owner_art.hash),
+                canary_artifact_hash: None,
+                readback_artifact_hash: None,
+                charter_ref: None,
+                inferred_guard_mechanism: "403 Forbidden".into(),
+                open_seams: Vec::new(),
+            }),
+            ..Intent::default()
+        },
+    );
+    let err_msg = narrowed_missing_csrf
+        .expect_err("Narrowed missing X-CSRF-Token MUST remain a strict kernel error")
+        .to_string();
+    assert!(
+        err_msg.contains("x-csrf-token"),
+        "Expected missing x-csrf-token rejection, got: {err_msg}"
+    );
+}
+
+#[test]
+fn wave1_outer_gate_safety_anomaly_filter_valves_ids_and_completion_audit() {
+    use crate::{
+        AnomalyLeadKind, BlockedEdge, DomainFixture, FiveDimOperationKey, Goal, GoalStatus,
+        LedgerEntry, OpaqueBlockerKind, PenetrationDepth, SettlementVerdict, SurfaceProfile,
+        normalize_risk_area,
+    };
+
+    // 1. All 13 canonical risk areas normalize cleanly, including `crypto_protocol`.
+    for canonical in [
+        "idor_bac",
+        "authn_session",
+        "sqli",
+        "xss",
+        "ssrf",
+        "cmdi",
+        "path_traversal",
+        "mass_assignment",
+        "business_logic",
+        "file_upload",
+        "cors_misconfig",
+        "info_leak",
+        "crypto_protocol",
+    ] {
+        assert_eq!(normalize_risk_area(canonical), Some(canonical));
+    }
+    assert_eq!(normalize_risk_area("jwt_alg"), Some("crypto_protocol"));
+    assert_eq!(normalize_risk_area("tls"), Some("crypto_protocol"));
+    assert_eq!(normalize_risk_area("cryptography"), Some("crypto_protocol"));
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-wave1-hypergraph");
+    let store = CaseStore::new(&case_dir);
+    let origin = "https://enterprise.acme.test";
+    store
+        .open_case(
+            "case-wave1-hypergraph",
+            "OuterGate safety, 0-token anomaly detector, valves, IDS & completion audit",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let mk_wire_obs = |method: &str,
+                       path: &str,
+                       role: &str,
+                       status: u16,
+                       signal: EndpointSignal,
+                       body_len: u64,
+                       body_keys: &[&str]| EndpointObservation {
+        method: method.into(),
+        origin: origin.into(),
+        path: path.into(),
+        path_template: endpoint_path_template(path),
+        operation: EndpointObservation::extract_operation(method, path, None),
+        role: role.into(),
+        vector: String::new(),
+        status: Some(status),
+        signal,
+        content_type: Some("application/json".into()),
+        body_len,
+        actor: ActorRole::Worker,
+        execution_id: None,
+        artifact_hash: None,
+        intent_id: None,
+        on_wire: true,
+        observed_at_ms: 1000,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: body_keys.iter().map(|s| (*s).to_string()).collect(),
+        response_envelope_deny_hint: false,
+    };
+
+    // 2. Authenticated `403` across 4 distinct routes MUST reach `HandlerReached` and NEVER cluster in `OuterGateEquivalenceClass`!
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![
+                    mk_wire_obs(
+                        "POST",
+                        "/api/v1/orders/1002/cancel",
+                        "user_a",
+                        403,
+                        EndpointSignal::AuthWall,
+                        42,
+                        &[],
+                    ),
+                    mk_wire_obs(
+                        "GET",
+                        "/api/v1/admin/users",
+                        "user_a",
+                        403,
+                        EndpointSignal::AuthWall,
+                        42,
+                        &[],
+                    ),
+                    mk_wire_obs(
+                        "POST",
+                        "/api/v1/coupons/redeem",
+                        "user_a",
+                        403,
+                        EndpointSignal::AuthWall,
+                        42,
+                        &[],
+                    ),
+                    mk_wire_obs(
+                        "DELETE",
+                        "/api/v1/tenants/9",
+                        "user_a",
+                        403,
+                        EndpointSignal::AuthWall,
+                        42,
+                        &[],
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        assert!(
+            st.outer_gate_classes.is_empty(),
+            "Authenticated 403 responses MUST NEVER cluster into OuterGateEquivalenceClass: {:?}",
+            st.outer_gate_classes
+        );
+        let cancel_key =
+            FiveDimOperationKey::new(origin, "/api/v1/orders/{id}/cancel", "POST", "*", 0);
+        assert_eq!(
+            st.penetration_ledger[&cancel_key].depth,
+            PenetrationDepth::HandlerReached
+        );
+    }
+
+    // Conversely, >= 3 distinct routes returning identical unauthenticated `401` DO cluster into `OuterGateEquivalenceClass`.
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![
+                    mk_wire_obs(
+                        "GET",
+                        "/api/v1/vault/a",
+                        "none",
+                        401,
+                        EndpointSignal::AuthWall,
+                        35,
+                        &[],
+                    ),
+                    mk_wire_obs(
+                        "GET",
+                        "/api/v1/vault/b",
+                        "none",
+                        401,
+                        EndpointSignal::AuthWall,
+                        35,
+                        &[],
+                    ),
+                    mk_wire_obs(
+                        "GET",
+                        "/api/v1/vault/c",
+                        "none",
+                        401,
+                        EndpointSignal::AuthWall,
+                        35,
+                        &[],
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.outer_gate_classes.len(), 1);
+        let cls = st.outer_gate_classes.values().next().unwrap();
+        assert_eq!(cls.member_operations.len(), 3);
+        assert!(!cls.breakthrough_observed);
+    }
+
+    // When one member breaks through (`200`), `breakthrough_observed` becomes `true` and boosts sibling IDS score!
+    let vault_b_key = FiveDimOperationKey::new(origin, "/api/v1/vault/b", "GET", "*", 0);
+    let score_before_breakthrough =
+        store
+            .read_arc()
+            .unwrap()
+            .ids_frontier_score(&vault_b_key, None, None, false, 1.0);
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![mk_wire_obs(
+                    "GET",
+                    "/api/v1/vault/a",
+                    "user_a",
+                    200,
+                    EndpointSignal::Allowed,
+                    256,
+                    &[],
+                )],
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let cls = st.outer_gate_classes.values().next().unwrap();
+        assert!(cls.breakthrough_observed);
+        let score_after_breakthrough = st.ids_frontier_score(&vault_b_key, None, None, false, 1.0);
+        assert!(
+            score_after_breakthrough > score_before_breakthrough * 2.0,
+            "Sibling outer-gate breakthrough must boost sibling IDS score: before={score_before_breakthrough}, after={score_after_breakthrough}"
+        );
+    }
+
+    // 3. Clean `404` or `403` from attacker vs owner `200` MUST NOT spawn a false `AnomalyLead`;
+    //    cross-role `200` on foreign fixture DOES spawn `CrossRoleBusinessLeak` and deduplicates!
+    store
+        .update_domain_fixtures(
+            ActorRole::Runtime,
+            "harvester",
+            vec![DomainFixture {
+                entity_type: "order".into(),
+                id_value: "1001".into(),
+                owner_role: "user_a".into(),
+                created_by_holmes: false,
+                verified: true,
+                tombstoned: false,
+                credential_epoch: 0,
+            }],
+            BTreeSet::new(),
+        )
+        .unwrap();
+    let owner_200 = mk_wire_obs(
+        "GET",
+        "/api/v1/orders/1001",
+        "user_a",
+        200,
+        EndpointSignal::Allowed,
+        320,
+        &[],
+    );
+    let attacker_404 = mk_wire_obs(
+        "GET",
+        "/api/v1/orders/1001",
+        "user_b",
+        404,
+        EndpointSignal::NotFound,
+        24,
+        &[],
+    );
+    let attacker_403 = mk_wire_obs(
+        "GET",
+        "/api/v1/orders/1001",
+        "user_b",
+        403,
+        EndpointSignal::AuthWall,
+        24,
+        &[],
+    );
+    let attacker_200_leak = mk_wire_obs(
+        "GET",
+        "/api/v1/orders/1001",
+        "user_b",
+        200,
+        EndpointSignal::Allowed,
+        320,
+        &[],
+    );
+
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![owner_200],
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        assert!(
+            st.detect_wire_anomaly_lead(&attacker_404, Some("skel-404"))
+                .is_none(),
+            "Owner 200 + attacker clean 404 is normal defense and MUST NOT spawn AnomalyLead!"
+        );
+        assert!(
+            st.detect_wire_anomaly_lead(&attacker_403, Some("skel-403"))
+                .is_none(),
+            "Owner 200 + attacker clean 403 is normal defense and MUST NOT spawn AnomalyLead!"
+        );
+        let leak_lead = st
+            .detect_wire_anomaly_lead(&attacker_200_leak, Some("skel-order-leak"))
+            .expect("Cross-role 200 on user_a fixture 1001 must spawn CrossRoleBusinessLeak");
+        assert_eq!(leak_lead.kind, AnomalyLeadKind::CrossRoleBusinessLeak);
+        drop(st);
+
+        // Record twice with distinct IDs but identical `(response_skeleton_hash, root_cause_prefix)` -> deduplicates to 1!
+        store
+            .record_anomaly_lead(ActorRole::Runtime, "detector", leak_lead.clone())
+            .unwrap();
+        let mut dup_lead = leak_lead;
+        dup_lead.id = "lead-bola-dup-2".into();
+        store
+            .record_anomaly_lead(ActorRole::Runtime, "detector", dup_lead)
+            .unwrap();
+        assert_eq!(
+            store.read_arc().unwrap().anomaly_leads.len(),
+            1,
+            "Duplicate (response_skeleton_hash, root_cause_prefix) leads must coalesce"
+        );
+    }
+
+    // 4. `SchemaRejected` (400/422) across 3 distinct request shapes transitions to `BlockedEdge(..., "missing_contract")`
+    //    and blocks residual re-dispatch unless a state `delta` occurs.
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![
+                    mk_wire_obs(
+                        "POST",
+                        "/api/v1/pay/settle",
+                        "user_a",
+                        400,
+                        EndpointSignal::ClientError,
+                        48,
+                        &["a"],
+                    ),
+                    mk_wire_obs(
+                        "POST",
+                        "/api/v1/pay/settle",
+                        "user_a",
+                        422,
+                        EndpointSignal::ClientError,
+                        48,
+                        &["a", "b"],
+                    ),
+                    mk_wire_obs(
+                        "POST",
+                        "/api/v1/pay/settle",
+                        "user_a",
+                        422,
+                        EndpointSignal::ClientError,
+                        48,
+                        &["x", "y", "z"],
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+    let settle_surface = format!("POST {origin}/api/v1/pay/settle");
+    {
+        let st = store.read_arc().unwrap();
+        let edge = st
+            .blocked_edges
+            .get(&settle_surface)
+            .expect("3 distinct SchemaRejected shapes must create BlockedEdge");
+        assert_eq!(edge.required_capability, "missing_contract");
+        assert!(st.is_surface_blocked_without_delta(&settle_surface, false, false, 0));
+        assert!(!st.is_surface_blocked_without_delta(&settle_surface, true, false, 0));
+        assert!(!st.is_surface_blocked_without_delta(&settle_surface, false, true, 0));
+    }
+
+    // Also test explicit `BlockedEdgeUpserted` event, IDS `\omega_{unlock}`, and `Strategist` campaign goals!
+    store
+        .upsert_blocked_edge(
+            ActorRole::Runtime,
+            "gate",
+            BlockedEdge {
+                surface_key: format!("POST {origin}/api/v1/encrypted/transfer"),
+                required_capability: "request_signer".into(),
+                reason: "Requires dynamic payload signature".into(),
+                credential_epoch: 0,
+                waived: false,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_goal(
+            ActorRole::Strategist,
+            "strategist-1",
+            Goal {
+                id: "goal-campaign-1".into(),
+                title: "Verify encrypted transfer & order settlement invariants".into(),
+                status: GoalStatus::InProgress,
+                priority: 160,
+                ..Goal::default()
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(st.active_campaign_goals().len(), 1);
+        assert!(!st.is_operator_or_lead_goal("goal-campaign-1"));
+        let hygiene_intent = Intent {
+            id: "int-hygiene".into(),
+            title: "Check CORS headers".into(),
+            description: "CORS check".into(),
+            kind: IntentKind::ModuleMap,
+            risk_area: Some("cors_misconfig".into()),
+            goal_id: Some("goal-campaign-1".into()),
+            priority: 250,
+            surface_profile: SurfaceProfile::HttpCore,
+            ..Intent::default()
+        };
+        assert!(
+            st.clamp_campaign_intent_priority(ActorRole::Strategist, &hygiene_intent) <= 110,
+            "Phase3PerimeterHygiene priority must still clamp <= 110 even under Strategist campaign Goal"
+        );
+
+        let login_key = FiveDimOperationKey::new(origin, "/api/v1/auth/sign", "POST", "*", 0);
+        let base_ids = st.ids_frontier_score(&login_key, None, None, false, 1.0);
+        let unlock_goal_ids = st.ids_frontier_score(
+            &login_key,
+            Some("goal-campaign-1"),
+            Some("request_signer"),
+            true,
+            1.0,
+        );
+        assert!(unlock_goal_ids > base_ids * 2.0);
+    }
+
+    // 5. Verdict-less `IntentStatus::Exhausted` MUST BE EXCLUDED from `completion_audit().settled_intents_count`!
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-verdictless-exhausted".into(),
+                title: "Deadlocked worker without verdict".into(),
+                description: "Ran out of turns".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(origin.into()),
+                status: IntentStatus::Exhausted,
+                settlement_verdict: None,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    {
+        let audit0 = store.read_arc().unwrap().completion_audit();
+        assert_eq!(
+            audit0.settled_intents_count, 0,
+            "Verdict-less Exhausted intent MUST NOT count in settled_intents_count!"
+        );
+        assert_eq!(audit0.open_anomaly_leads_count, 1);
+        assert_eq!(audit0.explicit_blocked_edges.len(), 2);
+        assert!(audit0.schema_rejected_operations_count >= 1);
+        assert!(audit0.outer_gated_operations_count >= 2);
+        assert!(audit0.handler_evaluated_operations_count >= 4);
+    }
+
+    // Exhausted WITH a valid `SettlementVerdict` DOES count as settled!
+    let opaque_art = store
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "enc", b"ciphertext")
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-verdict-exhausted".into(),
+                title: "Forced-settlement worker with Opaque verdict".into(),
+                description: "Settled cleanly at turn limit".into(),
+                kind: IntentKind::DeepStrike,
+                target: Some(origin.into()),
+                status: IntentStatus::Exhausted,
+                settlement_verdict: Some(SettlementVerdict::Opaque {
+                    blocker: OpaqueBlockerKind::EncryptedPayload,
+                    raw_hashes: [opaque_art.hash].into(),
+                    pivot_plan: "Inspect bundle crypto".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .read_arc()
+            .unwrap()
+            .completion_audit()
+            .settled_intents_count,
+        1
+    );
+
+    // Verify raw ledger hash-chain compatibility for all new events!
+    let raw_ledger = std::fs::read_to_string(case_dir.join("events.jsonl")).unwrap();
+    for (idx, line) in raw_ledger.lines().enumerate() {
+        assert!(
+            LedgerEntry::verify_raw_line(line).unwrap(),
+            "Raw ledger hash verification failed at line {idx}"
+        );
+    }
+    let cold_store = CaseStore::new(&case_dir);
+    let replayed = cold_store.read_arc().unwrap();
+    assert_eq!(replayed.anomaly_leads.len(), 1);
+    assert_eq!(replayed.blocked_edges.len(), 2);
+    assert_eq!(replayed.fixture_bag.fixtures.len(), 1);
+}
+
+#[test]
+fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_callsites() {
+    use crate::SettlementVerdict;
+    use crate::model::{
+        EndpointObservation, EndpointSignal, ExecutionRecord, ExecutionStatus, FiveDimOperationKey,
+        PenetrationDepth, RiskCoverageEntry, RiskCoverageOutcome, endpoint_path_template,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-review-5d-gql");
+    let store = CaseStore::new(&case_dir);
+    let origin = "https://gql.acme.test";
+    store
+        .open_case(
+            "case-review-5d-gql",
+            "5-D GraphQL completion audit + IDS outer-gate decay + Rule 7 anon callsites",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // Seed two verified auth roles so cross-role required axes activate when body/params warrant it.
+    let auth_art = store
+        .store_artifact(ActorRole::Worker, "w1", "text/plain", "auth", b"ok")
+        .unwrap();
+    for (pid, role_summary) in [("prim-auth-a", "user_a"), ("prim-auth-b", "user_b")] {
+        store
+            .record_primitive(
+                ActorRole::Worker,
+                "w1",
+                Primitive {
+                    id: pid.into(),
+                    kind: "auth_session".into(),
+                    target: origin.into(),
+                    summary: role_summary.into(),
+                    artifact_hashes: [auth_art.hash.clone()].into(),
+                    verified: true,
+                    ..Primitive::default()
+                },
+            )
+            .unwrap();
+    }
+
+    // Settle initial recon intent so `settled_intents_count > 0`.
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-gql-recon".into(),
+                title: "Map GraphQL operations".into(),
+                description: "Discover gql:me and gql:allOrders".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::ReconMapped {
+                    surface_artifact_hashes: [auth_art.hash.clone()].into(),
+                    summary: "Discovered gql:me and gql:allOrders on POST /graphql".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let register_measured_art = |exec_id: &str, art_hash: &str| {
+        store
+            .append_latest(
+                ActorRole::Worker,
+                "w1",
+                Event::ExecutionRecorded {
+                    record: ExecutionRecord {
+                        id: exec_id.into(),
+                        actor: ActorRole::Worker,
+                        actor_id: "w1".into(),
+                        tool: "http_request".into(),
+                        target: Some(origin.into()),
+                        args_preview: "{}".into(),
+                        status: ExecutionStatus::Succeeded,
+                        exit_code: Some(0),
+                        artifact_hashes: [art_hash.to_string()].into(),
+                        started_at_ms: 1_000,
+                        finished_at_ms: Some(1_010),
+                        intent_id: None,
+                        error: None,
+                        endpoint: None,
+                        intel_usage: None,
+                    },
+                },
+            )
+            .unwrap();
+    };
+
+    let gql_me_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "gql:me",
+            br#"{"data":{"me":{"id":"u1"}}}"#,
+        )
+        .unwrap();
+    register_measured_art("exec-gql-me", &gql_me_art.hash);
+    let mk_gql_obs = |query_body: &str,
+                      role: &str,
+                      status: Option<u16>,
+                      sig: EndpointSignal,
+                      on_wire: bool,
+                      art_hash: Option<String>| {
+        EndpointObservation {
+            method: "POST".into(),
+            origin: origin.into(),
+            path: "/graphql".into(),
+            path_template: endpoint_path_template("/graphql"),
+            operation: EndpointObservation::extract_operation("POST", "/graphql", Some(query_body)),
+            role: role.into(),
+            vector: String::new(),
+            status,
+            signal: sig,
+            content_type: Some("application/json".into()),
+            body_len: 120,
+            actor: ActorRole::Worker,
+            execution_id: None,
+            artifact_hash: art_hash,
+            intent_id: None,
+            on_wire,
+            observed_at_ms: 1_000,
+            req_header_names: BTreeSet::new(),
+            req_body_keys: EndpointObservation::extract_json_body_keys(Some(query_body)),
+            response_envelope_deny_hint: false,
+        }
+    };
+
+    // 1. `gql:me` is probed (`200 OK`), while `gql:allOrders` is only `Discovered` (`Unprobed`).
+    //    3-D `POST /graphql` is marked probed (`unprobed_write_endpoints` is empty),
+    //    AND single_role_auth_gaps is cleared by probing `gql:me` with `user_b` too —
+    //    YET `is_coverage_satisfied` MUST be `false` because 5-D `gql:allOrders` is still `Unprobed`!
+    let me_query = r#"{"operationName":"me","query":"query me { me { id } }"}"#;
+    let all_orders_query = r#"{"operationName":"allOrders","query":"mutation allOrders { updateOrder { id } }","role":"admin"}"#;
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![
+                    mk_gql_obs(
+                        me_query,
+                        "user_a",
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                        Some(gql_me_art.hash.clone()),
+                    ),
+                    mk_gql_obs(
+                        me_query,
+                        "user_b",
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                        Some(gql_me_art.hash.clone()),
+                    ),
+                    mk_gql_obs(
+                        all_orders_query,
+                        "none",
+                        None,
+                        EndpointSignal::Discovered,
+                        false,
+                        None,
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+    // Evaluate `gql:me` axes completely — `gql:allOrders` is STILL `Unprobed`, so completion MUST remain false!
+    store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "w1",
+            RiskCoverageEntry {
+                surface_key: format!("POST {origin}/graphql [gql:me]"),
+                risk_area: "idor_bac".into(),
+                outcome: RiskCoverageOutcome::NoIssueObserved,
+                reason: "[kernel-footprint][axes:param_error_oracle,input_injection_or_traversal,authz_cross_role,mass_assignment_echo] Verified gql:me".into(),
+                artifact_hashes: [gql_me_art.hash.clone()].into(),
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
+                finding_id: None,
+                recorded_by: "w1".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let audit = st.completion_audit();
+        assert!(
+            audit.unprobed_write_endpoints.is_empty() && audit.single_role_auth_gaps.is_empty(),
+            "3-D write & single-role gaps should be empty on POST /graphql: {audit:?}"
+        );
+        assert_eq!(audit.unprobed_operations_count, 1);
+        assert!(
+            !audit.is_coverage_satisfied,
+            "Unprobed 5-D operation gql:allOrders MUST block is_coverage_satisfied! audit={audit:?}"
+        );
+    }
+
+    // Probing `gql:allOrders` (`200 OK`) moves it to `HandlerReached` with required axes
+    // (`AuthzCrossRole` + `MassAssignmentEcho` from `"role"` body key & 2 auth roles):
+    // still NOT `is_coverage_satisfied` until required axes are evaluated!
+    let all_orders_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "gql:allOrders",
+            br#"{"data":{"updateOrder":{"id":"o1"}}}"#,
+        )
+        .unwrap();
+    register_measured_art("exec-gql-orders", &all_orders_art.hash);
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![
+                    mk_gql_obs(
+                        all_orders_query,
+                        "user_a",
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                        Some(all_orders_art.hash.clone()),
+                    ),
+                    mk_gql_obs(
+                        all_orders_query,
+                        "user_b",
+                        Some(200),
+                        EndpointSignal::Allowed,
+                        true,
+                        Some(all_orders_art.hash.clone()),
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let k_orders = FiveDimOperationKey::new(
+            origin,
+            "/graphql",
+            "POST",
+            "gql:allOrders",
+            st.credential_epoch,
+        );
+        assert_eq!(
+            st.penetration_ledger[&k_orders].depth,
+            PenetrationDepth::HandlerReached
+        );
+        assert!(!st.penetration_ledger[&k_orders].required_axes.is_empty());
+        assert!(
+            !st.completion_audit().is_coverage_satisfied,
+            "HandlerReached non-wildcard operation with unsatisfied RequiredAxes must block completion!"
+        );
+    }
+
+    // Evaluating required axes on `gql:allOrders` promotes it to `Evaluated` and satisfies coverage!
+    store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "w1",
+            RiskCoverageEntry {
+                surface_key: format!("POST {origin}/graphql [gql:allOrders]"),
+                risk_area: "idor_bac".into(),
+                outcome: RiskCoverageOutcome::NoIssueObserved,
+                reason: "[kernel-footprint][axes:param_error_oracle,input_injection_or_traversal,authz_cross_role,mass_assignment_echo] Verified cross-role & mass-assignment axes".into(),
+                artifact_hashes: [all_orders_art.hash.clone()].into(),
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
+                finding_id: None,
+                recorded_by: "w1".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let k_orders = FiveDimOperationKey::new(
+            origin,
+            "/graphql",
+            "POST",
+            "gql:allOrders",
+            st.credential_epoch,
+        );
+        assert_eq!(
+            st.penetration_ledger[&k_orders].depth,
+            PenetrationDepth::Evaluated
+        );
+        let audit = st.completion_audit();
+        assert!(
+            audit.is_coverage_satisfied,
+            "Once all 5-D non-wildcard operations are Evaluated, coverage must be satisfied: {audit:?}"
+        );
+    }
+
+    // 2. `record_outer_gate_defended` automatic folding + `ids_frontier_score` decay in `intent_search_score`:
+    let mk_vault_401 = |path: &str, art: Option<String>| EndpointObservation {
+        method: "GET".into(),
+        origin: origin.into(),
+        path: path.into(),
+        path_template: endpoint_path_template(path),
+        operation: "*".into(),
+        role: "none".into(),
+        vector: String::new(),
+        status: Some(401),
+        signal: EndpointSignal::AuthWall,
+        content_type: Some("application/json".into()),
+        body_len: 42,
+        actor: ActorRole::Worker,
+        execution_id: None,
+        artifact_hash: art,
+        intent_id: None,
+        on_wire: true,
+        observed_at_ms: 2_000,
+        req_header_names: BTreeSet::new(),
+        req_body_keys: BTreeSet::new(),
+        response_envelope_deny_hint: false,
+    };
+    let gate_art_a = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "401-a",
+            br#"{"error":"unauthorized"}"#,
+        )
+        .unwrap();
+    register_measured_art("exec-gate-a", &gate_art_a.hash);
+    let gate_art_c = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "401-c",
+            br#"{"error":"unauthorized"}"#,
+        )
+        .unwrap();
+    register_measured_art("exec-gate-c", &gate_art_c.hash);
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "w1",
+            Event::EndpointsObserved {
+                source: "runtime".into(),
+                observations: vec![
+                    mk_vault_401("/api/v1/vault/a", Some(gate_art_a.hash.clone())),
+                    mk_vault_401("/api/v1/vault/b", None),
+                    mk_vault_401("/api/v1/vault/c", Some(gate_art_c.hash.clone())),
+                ],
+            },
+        )
+        .unwrap();
+
+    let vault_b_intent = Intent {
+        id: "int-vault-b".into(),
+        title: "Probe /api/v1/vault/b".into(),
+        description: "Test outer-gated sibling B".into(),
+        kind: IntentKind::ModuleMap,
+        target: Some(format!("{origin}/api/v1/vault/b")),
+        priority: 100,
+        ..Intent::default()
+    };
+    let score_before_defended = store
+        .read_arc()
+        .unwrap()
+        .intent_search_score(&vault_b_intent);
+
+    // Settling sibling A as `Opaque(Auth401Expired)` and sibling C as `Narrowed` automatically
+    // increments `evaluated_defended_count` on their shared `OuterGateEquivalenceClass` and decays B's search score!
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-vault-a".into(),
+                title: "Probe /api/v1/vault/a".into(),
+                description: "Hit 401 outer wall".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(format!("{origin}/api/v1/vault/a")),
+                status: IntentStatus::Completed,
+                evidence_artifact_hashes: [gate_art_a.hash.clone()].into(),
+                settlement_verdict: Some(SettlementVerdict::Opaque {
+                    blocker: crate::OpaqueBlockerKind::Auth401Expired,
+                    raw_hashes: [gate_art_a.hash].into(),
+                    pivot_plan: "Acquire valid token".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Worker,
+            "w1",
+            Intent {
+                id: "int-vault-c".into(),
+                title: "Probe /api/v1/vault/c".into(),
+                description: "Redirected / blocked at outer auth middleware".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(format!("{origin}/api/v1/vault/c")),
+                status: IntentStatus::Completed,
+                evidence_artifact_hashes: [gate_art_c.hash.clone()].into(),
+                settlement_verdict: Some(SettlementVerdict::Opaque {
+                    blocker: crate::OpaqueBlockerKind::Redirect3xxLogin,
+                    raw_hashes: [gate_art_c.hash].into(),
+                    pivot_plan: "Complete SSO login flow".into(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let cls = st.outer_gate_classes.values().next().unwrap();
+        assert_eq!(
+            cls.evaluated_defended_count, 2,
+            "Settling Opaque(Auth401Expired) and Narrowed intents on outer-gated siblings must auto-increment evaluated_defended_count"
+        );
+        let score_after_defended = st.intent_search_score(&vault_b_intent);
+        assert!(
+            score_after_defended < score_before_defended,
+            "Outer-gate defended count must decay sibling intent_search_score via ids_frontier_score: before={score_before_defended}, after={score_after_defended}"
+        );
+    }
+
+    // 3. Rule 7 `anonymous_public_callsites` persistence & cold ledger replay:
+    store
+        .record_anonymous_public_callsites(
+            ActorRole::Worker,
+            "w1",
+            BTreeSet::from([
+                "/api/v1/public/catalog".to_string(),
+                "/api/v1/public/health".to_string(),
+            ]),
+        )
+        .unwrap();
+    let cold_replayed = CaseStore::new(&case_dir).read_arc().unwrap();
+    assert!(
+        cold_replayed
+            .fixture_bag
+            .anonymous_public_callsites
+            .contains("/api/v1/public/catalog")
+            && cold_replayed
+                .fixture_bag
+                .anonymous_public_callsites
+                .contains("/api/v1/public/health"),
+        "anonymous_public_callsites must persist across cold ledger replay: {:?}",
+        cold_replayed.fixture_bag.anonymous_public_callsites
+    );
 }

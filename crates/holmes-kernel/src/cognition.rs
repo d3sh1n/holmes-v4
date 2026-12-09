@@ -535,14 +535,41 @@ impl SettlementVerdict {
 pub enum IntentKind {
     /// Breadth discovery or enumeration.
     Explore,
+    /// Stage 1 module penetration mapping (batch baseline + 5-item micro-checklist).
+    ModuleMap,
     /// Continuous stateful deep-dive (reverse engineering, multi-step state machine, exploit dev).
     DeepDive,
+    /// Stage 2 focused single-target deep strike with causal `setup_chain`.
+    DeepStrike,
     /// Cross-branch chaining combining discovered `Primitive`s to bridge a `Gap`.
     Chain,
     /// Gen-4 neuro-symbolic probe/differential/fuzz script synthesis + batch run.
     ProbeSynthesis,
     /// Independent verification of a candidate finding or primitive.
     Verify,
+}
+
+/// Tool schema mounting tier for Turn-0 token budget control (`v4.1`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceProfile {
+    #[default]
+    HttpCore,
+    BrowserDom,
+    ScriptCrypto,
 }
 
 /// Worker affinity: stateless pool vs. sticky specialist keeping hot context.
@@ -644,6 +671,10 @@ pub struct Intent {
     pub fast_settlement_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_verdict: Option<SettlementVerdict>,
+    #[serde(default)]
+    pub surface_profile: SurfaceProfile,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_chain: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub created_at_ms: u64,
     pub updated_at_revision: u64,
@@ -683,6 +714,8 @@ impl Default for Intent {
             seam_depth: 0,
             fast_settlement_only: false,
             settlement_verdict: None,
+            surface_profile: SurfaceProfile::HttpCore,
+            setup_chain: Vec::new(),
             created_at_ms: 0,
             updated_at_revision: 0,
         }
@@ -732,12 +765,17 @@ impl Intent {
                 "intent risk_area must be 1..=96 ASCII [A-Za-z0-9_.:-] chars",
             )?;
         }
+        ensure(
+            self.setup_chain.len() <= MAX_ARTIFACT_REFS
+                && self.setup_chain.iter().all(|s| valid_text(s, 128)),
+            "intent setup_chain exceeds bounds or contains invalid step reference",
+        )?;
         if let Some(ref verdict) = self.settlement_verdict {
             verdict.validate()?;
             if matches!(verdict, SettlementVerdict::ReconMapped { .. }) {
                 ensure(
-                    self.kind == IntentKind::Explore,
-                    "ReconMapped verdict is restricted to Explore reconnaissance intents",
+                    matches!(self.kind, IntentKind::Explore | IntentKind::ModuleMap),
+                    "ReconMapped verdict is restricted to Explore or ModuleMap reconnaissance intents",
                 )?;
             }
         }
@@ -1010,4 +1048,133 @@ pub struct StaleReference {
     pub referenced_id: String,
     pub referenced_version: u64,
     pub current_version: u64,
+}
+
+/// Dual-entry Stage 2 (`DeepStrike`) anomaly & hypothesis lead classification (`v4.1`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AnomalyLeadKind {
+    #[default]
+    ErrorOracleFastVerify,
+    CrossRoleBusinessLeak,
+    Auth5xxVsAnon4xx,
+    StateTransitionAnomaly,
+    CapabilityUnlock,
+    HypothesisDriven,
+    CrossModuleDataflow,
+}
+
+/// Structured anomaly or hypothesis lead bridging Stage 1 (`ModuleMap` / wire detector) to Stage 2 (`DeepStrike`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AnomalyLead {
+    pub id: String,
+    pub kind: AnomalyLeadKind,
+    pub surface_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_role: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub evidence_artifact_hashes: BTreeSet<String>,
+    #[serde(default)]
+    pub response_skeleton_hash: String,
+    #[serde(default)]
+    pub root_cause_prefix: String,
+    #[serde(default)]
+    pub suggested_profile: SurfaceProfile,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub recorded_at_revision: u64,
+}
+
+impl AnomalyLead {
+    pub fn dedup_key(&self) -> Option<(String, String)> {
+        let skel = self.response_skeleton_hash.trim().to_ascii_lowercase();
+        let rcp = self.root_cause_prefix.trim().to_ascii_lowercase();
+        if skel.is_empty() && rcp.is_empty() {
+            None
+        } else {
+            Some((skel, rcp))
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.id), "anomaly lead id is invalid")?;
+        ensure(
+            valid_text(&self.surface_key, 512),
+            "anomaly lead surface_key is invalid",
+        )?;
+        ensure(
+            self.summary.len() <= MAX_TEXT_BYTES,
+            "anomaly lead summary exceeds MAX_TEXT_BYTES",
+        )?;
+        ensure(
+            self.setup_chain.len() <= MAX_ARTIFACT_REFS
+                && self.setup_chain.iter().all(|s| valid_text(s, 128)),
+            "anomaly lead setup_chain exceeds bounds or contains invalid step reference",
+        )?;
+        if let Some(ref role) = self.active_role {
+            ensure(
+                valid_text(role, 64),
+                "anomaly lead active_role must be non-empty and <= 64 bytes",
+            )?;
+        }
+        for h in &self.evidence_artifact_hashes {
+            ensure(
+                valid_hash(h),
+                "anomaly lead evidence_artifact_hash is malformed",
+            )?;
+        }
+        ensure(
+            self.response_skeleton_hash.len() <= 128 && self.root_cause_prefix.len() <= 256,
+            "anomaly lead deduplication keys exceed bounds",
+        )?;
+        Ok(())
+    }
+}
+
+/// Explicit prerequisite/contract blocker on an unreachable or schema-gated 5-D surface (`v4.1`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct BlockedEdge {
+    pub surface_key: String,
+    pub required_capability: String,
+    pub reason: String,
+    #[serde(default)]
+    pub credential_epoch: u64,
+    #[serde(default)]
+    pub waived: bool,
+}
+
+impl BlockedEdge {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            valid_text(&self.surface_key, 512),
+            "blocked_edge surface_key is invalid",
+        )?;
+        ensure(
+            valid_text(&self.required_capability, 128),
+            "blocked_edge required_capability is invalid",
+        )?;
+        ensure(
+            valid_text(&self.reason, MAX_SUMMARY_BYTES),
+            "blocked_edge reason is invalid",
+        )?;
+        Ok(())
+    }
 }

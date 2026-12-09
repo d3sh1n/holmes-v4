@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::broker::RuntimeBroker;
+pub use crate::footprint::{
+    DetectedErrorOracle, ExercisedWireAxis, SessionWireFootprint, VerifiedCoverageCandidate,
+    detect_error_oracle_signature,
+};
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
 
 pub const TRAFFIC_INDEX_SCHEMA_VERSION: u32 = 1;

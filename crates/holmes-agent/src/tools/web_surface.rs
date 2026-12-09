@@ -553,6 +553,7 @@ pub(super) async fn execute_web_surface_probe(
             origin: target_origin.into(),
             path: route.into(),
             path_template: template,
+            operation: EndpointObservation::extract_operation(method, route, None),
             role: "none".into(),
             vector: String::new(),
             status: None,
@@ -618,6 +619,28 @@ pub(super) async fn execute_web_surface_probe(
                 source: "discovered".into(),
             },
         );
+    }
+
+    let anon_callsites: BTreeSet<String> = extract_anonymous_public_js_callsites(&combined_corpus)
+        .into_iter()
+        .filter(|route| !is_banned(&origin_str, route))
+        .collect();
+    if !anon_callsites.is_empty() {
+        let existing_anon = broker
+            .store()
+            .read_arc()
+            .ok()
+            .map(|s| s.fixture_bag.anonymous_public_callsites.clone())
+            .unwrap_or_default();
+        let delta_anon: BTreeSet<String> =
+            anon_callsites.difference(&existing_anon).cloned().collect();
+        if !delta_anon.is_empty() {
+            let _ = broker.store().record_anonymous_public_callsites(
+                ctx.actor,
+                &ctx.actor_id,
+                delta_anon,
+            );
+        }
     }
 
     let mut auth_and_signing_hints = BTreeSet::new();
@@ -1905,4 +1928,106 @@ pub(crate) fn expand_contracts_with_api_prefixes(
             .then_with(|| a.target_origin.cmp(&b.target_origin))
     });
     out
+}
+
+/// Extract Rule-7 anonymous public callsites (`fetch(...)` / `axios.<method>(...)`) targeting
+/// discovered `/api/...` routes whose call options snippet contains no `Authorization`, `token`,
+/// or `credentials: 'include'` / `withCredentials: true` markers.
+pub(crate) fn extract_anonymous_public_js_callsites(corpus: &str) -> BTreeSet<String> {
+    let call_re = regex::Regex::new(
+        r#"(?i)\b(?:fetch|axios\.(?:get|post|put|patch|delete|request))\s*\(\s*["'`]((?:/|\$\{[^}`"'\s]{1,40}\}/|https?://[^/"'`\s]+/)[^"'`\s?#)]{1,180})["'`]"#,
+    )
+    .unwrap();
+    let creds_include_re = regex::Regex::new(
+        r#"(?i)\bcredentials\s*:\s*["'`](?:include|same-origin)["'`]|\bwithCredentials\s*:\s*(?:true|!0)\b"#,
+    )
+    .unwrap();
+    let auth_token_re = regex::Regex::new(
+        r#"(?i)\b(?:authorization|bearer|x-auth-token|x-api-key|api[_-]?key|access[_-]?token|id[_-]?token|auth[_-]?token|csrf[_-]?token|jwt|token|cookie)\b"#,
+    )
+    .unwrap();
+
+    let extract_call_tail_after_url = |open_paren_pos: usize, after_url_pos: usize| -> &str {
+        let max_end = (after_url_pos + 420).min(corpus.len());
+        let bytes = corpus.as_bytes();
+        let mut depth: i32 = 0;
+        let mut i = open_paren_pos;
+        let mut in_quote: Option<u8> = None;
+        let mut escaped = false;
+        let mut close_pos = max_end;
+        while i < max_end {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    in_quote = None;
+                }
+            } else {
+                match b {
+                    b'\'' | b'"' | b'`' => in_quote = Some(b),
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth <= 0 {
+                            close_pos = i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        let mut end = close_pos.max(after_url_pos).min(corpus.len());
+        while end > after_url_pos && !corpus.is_char_boundary(end) {
+            end -= 1;
+        }
+        &corpus[after_url_pos..end]
+    };
+
+    let mut anon_routes = BTreeSet::new();
+    let mut credentialed_routes = BTreeSet::new();
+
+    for cap in call_re.captures_iter(corpus) {
+        let (Some(full), Some(route_m)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        let Some(norm_path) = normalize_discovered_route(route_m.as_str()) else {
+            continue;
+        };
+        if holmes_kernel::is_static_asset_path(&norm_path) {
+            continue;
+        }
+        let path_lc = norm_path.to_ascii_lowercase();
+        let is_api_surface = path_lc == "/api"
+            || path_lc.starts_with("/api/")
+            || path_lc.starts_with("/graphql")
+            || path_lc.starts_with("/v1/")
+            || path_lc.starts_with("/v2/")
+            || path_lc.starts_with("/v3/");
+        if !is_api_surface {
+            continue;
+        }
+        let Some(rel_paren) = full.as_str().find('(') else {
+            continue;
+        };
+        let open_paren_pos = full.start() + rel_paren;
+        let options_tail = extract_call_tail_after_url(open_paren_pos, full.end());
+        let attaches_creds =
+            creds_include_re.is_match(options_tail) || auth_token_re.is_match(options_tail);
+        let tmpl = endpoint_path_template(&norm_path);
+        if attaches_creds {
+            credentialed_routes.insert(tmpl);
+        } else if anon_routes.len() < 256 {
+            anon_routes.insert(tmpl);
+        }
+    }
+
+    anon_routes
+        .difference(&credentialed_routes)
+        .cloned()
+        .collect()
 }

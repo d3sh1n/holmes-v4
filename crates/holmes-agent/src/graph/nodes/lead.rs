@@ -685,6 +685,7 @@ pub async fn execute_lead_invocation(
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let lead_trace = TraceRecorder::new(broker.clone(), "lead", ctx.actor_id.clone());
     let delta_cb: DeltaCallback = {

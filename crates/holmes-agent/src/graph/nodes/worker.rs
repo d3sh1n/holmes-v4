@@ -37,6 +37,8 @@ use crate::trace::{TraceRecorder, UsageTracker, preview_chars};
 
 pub struct WorkerAttemptOutcome {
     pub worker_id: String,
+    pub intent_id: String,
+    pub intent_kind: IntentKind,
     pub sticky_branch: Option<StickyBranchState>,
     pub consecutive_errors: u32,
     pub backoff: Option<Duration>,
@@ -75,6 +77,235 @@ fn finding_granularity_label(granularity: FindingGranularity) -> &'static str {
     }
 }
 
+fn extract_json_skeleton_keys(raw_body: &str) -> String {
+    let trimmed = raw_body.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(obj) = val.as_object()
+    {
+        let mut keys: Vec<&str> = obj.keys().take(12).map(String::as_str).collect();
+        keys.sort_unstable();
+        return format!("json:{}", keys.join(","));
+    }
+    format!("len_bucket:{}", trimmed.len() / 32)
+}
+
+fn is_valid_64_hex_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn build_deep_strike_setup_chain_block(
+    state: &CaseState,
+    broker: &RuntimeBroker,
+    intent: &Intent,
+) -> Option<String> {
+    if intent.setup_chain.is_empty() {
+        return None;
+    }
+    let mut lines =
+        vec!["[CAUSAL SETUP CHAIN — REPLAY PREREQUISITE STEPS BEFORE STRIKE]".to_string()];
+    for (idx, step_ref) in intent.setup_chain.iter().take(12).enumerate() {
+        let trimmed = step_ref.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(obs) = state.resolve_observation_by_artifact(trimmed) {
+            let snippet = broker
+                .store()
+                .read_artifact(trimmed)
+                .ok()
+                .map(|bytes| {
+                    let text = if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    {
+                        val.pointer("/response/body")
+                            .or_else(|| val.pointer("/response/body_preview"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+                    } else {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    };
+                    let clean = holmes_kernel::strip_ansi_and_control_chars(&text);
+                    let redacted = holmes_kernel::redact_with_extra_secrets(&clean, &[]);
+                    preview_chars(redacted.trim(), 220)
+                })
+                .unwrap_or_default();
+            let req_keys: Vec<&str> = obs
+                .req_body_keys
+                .iter()
+                .take(8)
+                .map(String::as_str)
+                .collect();
+            lines.push(format!(
+                "{}. artifact `{}` — `{} {}{}` (role=`{}`, status={}, req_body_keys=[{}]){}",
+                idx + 1,
+                trimmed,
+                obs.method,
+                obs.origin,
+                obs.path,
+                obs.role,
+                obs.status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                req_keys.join(","),
+                if snippet.is_empty() {
+                    String::new()
+                } else {
+                    format!(" -> resp: {snippet}")
+                }
+            ));
+        } else if is_valid_64_hex_hash(trimmed)
+            && let Ok(bytes) = broker.store().read_artifact(trimmed)
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            let clean = holmes_kernel::strip_ansi_and_control_chars(&text);
+            let redacted = holmes_kernel::redact_with_extra_secrets(&clean, &[]);
+            lines.push(format!(
+                "{}. artifact `{}` -> {}",
+                idx + 1,
+                trimmed,
+                preview_chars(redacted.trim(), 220)
+            ));
+        } else {
+            lines.push(format!("{}. {}", idx + 1, trimmed));
+        }
+    }
+    (lines.len() > 1).then(|| lines.join("\n"))
+}
+
+async fn run_stage1_module_read_prebatch(
+    broker: &RuntimeBroker,
+    worker_id: &str,
+    intent: &Intent,
+    target_origins: &BTreeSet<String>,
+) {
+    let Ok(state) = broker.store().read_arc() else {
+        return;
+    };
+    if state.endpoints.is_empty() || target_origins.is_empty() {
+        return;
+    }
+    let mut concrete_urls: Vec<String> = Vec::new();
+    for node in state.endpoints.values() {
+        if concrete_urls.len() >= 4 {
+            break;
+        }
+        if !target_origins.contains(&node.origin)
+            || holmes_kernel::is_static_asset_path(&node.path_template)
+        {
+            continue;
+        }
+        if !(node.methods.contains_key("GET")
+            || node
+                .methods
+                .contains_key(holmes_kernel::EndpointCoverageNode::DISCOVERED_METHOD))
+            || node.method_probed("GET")
+        {
+            continue;
+        }
+        let probe_intent = Intent {
+            target: Some(format!("{}{}", node.origin, node.path_template)),
+            ..Intent::default()
+        };
+        if crate::graph::triggers::is_session_mutating_intent(&probe_intent) {
+            continue;
+        }
+        let resolved_path = if node.path_template.contains('{') || node.path_template.contains("/:")
+        {
+            let segs: Vec<&str> = node
+                .path_template
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut entity_hint: Option<&str> = None;
+            for win in segs.windows(2) {
+                if win[1].starts_with('{') || win[1].starts_with(':') {
+                    entity_hint = Some(win[0]);
+                    break;
+                }
+            }
+            let Some(hint) = entity_hint else {
+                continue;
+            };
+            let hint_singular = hint.trim_end_matches('s').to_ascii_lowercase();
+            let Some(fx) = state.fixture_bag.verified_fixtures().find(|f| {
+                let et = f.entity_type.trim_end_matches('s').to_ascii_lowercase();
+                et == hint_singular || f.entity_type.eq_ignore_ascii_case(hint)
+            }) else {
+                continue;
+            };
+            let mut replaced = String::new();
+            let mut substituted = false;
+            for seg in segs {
+                replaced.push('/');
+                if !substituted && (seg.starts_with('{') || seg.starts_with(':')) {
+                    replaced.push_str(&fx.id_value);
+                    substituted = true;
+                } else {
+                    replaced.push_str(seg);
+                }
+            }
+            if replaced.contains('{') || replaced.contains("/:") {
+                continue;
+            }
+            replaced
+        } else {
+            node.path_template.clone()
+        };
+        concrete_urls.push(format!("{}{}", node.origin, resolved_path));
+    }
+    if concrete_urls.is_empty() {
+        return;
+    }
+
+    let mut role_profiles: Vec<(String, std::collections::BTreeMap<String, String>)> =
+        vec![("none".to_string(), std::collections::BTreeMap::new())];
+    if let Ok(entries) = broker.ensure_vault_synced() {
+        for entry in entries.iter().take(2) {
+            let role_opt = entry
+                .get("role")
+                .or_else(|| entry.get("id"))
+                .or_else(|| entry.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(role) = role_opt {
+                let hdrs = holmes_runtime::extract_profile_headers(entry);
+                if !hdrs.is_empty() && !role_profiles.iter().any(|(r, _)| r == role) {
+                    role_profiles.push((role.to_string(), hdrs));
+                }
+            }
+        }
+    }
+
+    let mut batch_items = Vec::new();
+    for url in &concrete_urls {
+        for (role, hdrs) in &role_profiles {
+            if batch_items.len() >= 12 {
+                break;
+            }
+            batch_items.push((
+                Some(format!("prebatch:{role}:{url}")),
+                holmes_runtime::HttpProbeRequest {
+                    method: "GET".into(),
+                    url: url.clone(),
+                    headers: hdrs.clone(),
+                    body: None,
+                    timeout_secs: Some(4),
+                    intent_id: Some(intent.id.clone()),
+                    session_slot: None,
+                    follow_redirects: false,
+                    auth_role: Some(role.clone()),
+                },
+            ));
+        }
+    }
+    if !batch_items.is_empty() {
+        let _ = broker
+            .http_batch(ActorRole::Worker, worker_id, batch_items, 4, true)
+            .await;
+    }
+}
+
 struct WorkerTurnHooks<'a> {
     broker: &'a RuntimeBroker,
     executor: &'a ToolExecutor,
@@ -102,6 +333,13 @@ struct WorkerTurnHooks<'a> {
     stall_break: Option<String>,
     control_nonce: String,
     last_web_intel_enabled: bool,
+    deep_strike_seen_skeletons: BTreeSet<(u16, String)>,
+    deep_strike_seen_exec_ids: BTreeSet<String>,
+    deep_strike_no_new_skeleton_streak: usize,
+    deep_strike_turn_made_wire_probe: bool,
+    deep_strike_turn_new_signal: bool,
+    deep_strike_last_findings_count: usize,
+    deep_strike_last_prims_count: usize,
 }
 
 #[async_trait]
@@ -255,12 +493,18 @@ impl TurnHooks for WorkerTurnHooks<'_> {
             && tctx.turn_budget >= 4
             && tctx.turn_index + 2 == tctx.turn_budget
         {
-            messages.push(LlmMessage::User {
-                content: format!(
+            let content = if self.intent.kind == IntentKind::ModuleMap {
+                format!(
+                    "[HOLMES-CTRL:{}] [SYSTEM WRAP-UP NOTICE: 2 turns remaining in ModuleMap budget] Register any multi-step, encrypted, or stateful leads via `record_anomaly_lead`, finish remaining module endpoints, file confirmed 1-2 step flaws via `propose_finding`, and close with `complete_intent(disposition=\"recon_mapped\")`.",
+                    self.control_nonce
+                )
+            } else {
+                format!(
                     "[HOLMES-CTRL:{}] [SYSTEM WRAP-UP NOTICE: 2 turns remaining in this intent budget] Consolidate current findings via `propose_finding` (including reproducible Critical/High/Medium/Low/Info issues), append concise takeaways to `RECON_STATE.md`, and close with `complete_intent`.",
                     self.control_nonce
-                ),
-            });
+                )
+            };
+            messages.push(LlmMessage::User { content });
         }
         ToolChoicePolicy::Auto
     }
@@ -431,6 +675,101 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                 }
             }
         }
+        if phase == LoopPhase::Active && self.intent.kind == IntentKind::DeepStrike {
+            if !out.is_error
+                && matches!(
+                    tc.name.as_str(),
+                    "propose_finding" | "record_primitive" | "save_auth_profile"
+                )
+            {
+                self.deep_strike_turn_new_signal = true;
+            }
+            if let Ok(st_cur) = self.broker.store().read_arc() {
+                if st_cur.findings.len() > self.deep_strike_last_findings_count
+                    || st_cur.primitives.len() > self.deep_strike_last_prims_count
+                {
+                    self.deep_strike_last_findings_count = st_cur.findings.len();
+                    self.deep_strike_last_prims_count = st_cur.primitives.len();
+                    self.deep_strike_turn_new_signal = true;
+                }
+                for (eid, rec) in &st_cur.executions {
+                    if rec.intent_id.as_deref() != Some(self.intent.id.as_str())
+                        && rec.actor_id != self.ctx.actor_id
+                    {
+                        continue;
+                    }
+                    let Some(ref ep) = rec.endpoint else {
+                        continue;
+                    };
+                    if !ep.on_wire || !self.deep_strike_seen_exec_ids.insert(eid.clone()) {
+                        continue;
+                    }
+                    self.deep_strike_turn_made_wire_probe = true;
+                    let status = ep.status.unwrap_or(0);
+                    let skel = format!(
+                        "{:?}:{}:{}",
+                        ep.signal,
+                        ep.response_envelope_deny_hint,
+                        ep.body_len / 32
+                    );
+                    if self.deep_strike_seen_skeletons.insert((status, skel)) {
+                        self.deep_strike_turn_new_signal = true;
+                    }
+                }
+            }
+            if !out.is_error
+                && matches!(
+                    tc.name.as_str(),
+                    "http_request" | "http_batch" | "http_sequence" | "auth_diff_probe"
+                )
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&out.content)
+            {
+                if let Some(st_code) = val.get("status").and_then(serde_json::Value::as_u64) {
+                    self.deep_strike_turn_made_wire_probe = true;
+                    let skel = val
+                        .get("body_preview")
+                        .and_then(serde_json::Value::as_str)
+                        .map(extract_json_skeleton_keys)
+                        .unwrap_or_else(|| {
+                            let bl = val
+                                .get("body_len")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            format!("len_bucket:{}", bl / 32)
+                        });
+                    if self
+                        .deep_strike_seen_skeletons
+                        .insert((st_code as u16, skel))
+                    {
+                        self.deep_strike_turn_new_signal = true;
+                    }
+                } else if let Some(arr) = val.get("outcomes").and_then(serde_json::Value::as_array)
+                {
+                    for item in arr {
+                        if let Some(st_code) =
+                            item.get("status").and_then(serde_json::Value::as_u64)
+                        {
+                            self.deep_strike_turn_made_wire_probe = true;
+                            let bl = item
+                                .get("body_len")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let sig = item
+                                .get("signal")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("-");
+                            let skel = format!("{sig}:{}", bl / 32);
+                            if self
+                                .deep_strike_seen_skeletons
+                                .insert((st_code as u16, skel))
+                            {
+                                self.deep_strike_turn_new_signal = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if phase == LoopPhase::Settlement {
             if tc.name == "complete_intent" && !out.is_error {
                 self.worker_finished_cleanly = true;
@@ -461,6 +800,36 @@ impl TurnHooks for WorkerTurnHooks<'_> {
     fn after_tool_batch(&mut self, phase: LoopPhase, _turn_index: usize) -> AfterBatchAction {
         if self.escalated_early {
             return AfterBatchAction::FinishPhase;
+        }
+        if phase == LoopPhase::Active && self.intent.kind == IntentKind::DeepStrike {
+            let already_settled = self
+                .broker
+                .store()
+                .read_arc()
+                .ok()
+                .and_then(|st| st.intents.get(&self.intent.id).cloned())
+                .is_some_and(|ci| ci.status != IntentStatus::Claimed);
+            if already_settled {
+                self.worker_finished_cleanly = true;
+                return AfterBatchAction::FinishPhase;
+            }
+            if self.deep_strike_turn_made_wire_probe {
+                if self.deep_strike_turn_new_signal {
+                    self.deep_strike_no_new_skeleton_streak = 0;
+                } else {
+                    self.deep_strike_no_new_skeleton_streak += 1;
+                }
+            } else if self.deep_strike_turn_new_signal {
+                self.deep_strike_no_new_skeleton_streak = 0;
+            }
+            self.deep_strike_turn_made_wire_probe = false;
+            self.deep_strike_turn_new_signal = false;
+            if self.deep_strike_no_new_skeleton_streak >= 4 {
+                self.stall_break = Some(
+                    "DeepStrike Valve 5: 4 consecutive active wire-probing turns observed zero new HTTP status/response skeletons, findings, or primitives — wrapping up early into Mandatory Settlement.".into(),
+                );
+                return AfterBatchAction::FinishPhase;
+            }
         }
         if phase == LoopPhase::Settlement {
             let transitioned = self
@@ -516,19 +885,19 @@ impl TurnHooks for WorkerTurnHooks<'_> {
         let settlement_content = if self.ablation.falsification_gate {
             format!(
                 "[HOLMES-CTRL:{}] {}[MANDATORY SETTLEMENT PHASE — execution and network tools disabled]\n\
-                 Active probing has ended for this attempt. Use the settlement write-back tools (`propose_finding`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `record_risk_coverage`, `upsert_hypothesis`, `record_cognition_note`, `fs_write`, `fs_read`, `complete_intent`) to persist verified results:\n\
+                 Active probing has ended for this attempt. Use the settlement write-back & read-only lookup tools (`propose_finding`, `record_anomaly_lead`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `upsert_hypothesis`, `record_cognition_note`, `search_traffic`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`) to persist verified results:\n\
                  1. Call `propose_finding` for each reproducible security defect confirmed so far that is not yet logged.\n\
-                 2. Call `discover_asset`, `record_primitive`, `upsert_hypothesis`, or `record_cognition_note` for verified assets, capabilities, hypotheses, or behavioral notes.\n\
+                 2. Call `record_anomaly_lead` for unresolved multi-step/encrypted/cross-module anomalies, or `discover_asset` / `record_primitive` / `upsert_hypothesis` / `record_cognition_note` for verified capabilities and notes.\n\
                  3. Append concise `[OBSERVED]`, `[INFERRED]`, or `[LEAD-FOR-PLANNER]` takeaways to `RECON_STATE.md` (`mode=\"append\"`).\n\
-                 4. Settle your intent via `complete_intent` with a valid 5-state `verdict` (`kind` = `recon_mapped | broken | narrowed | opaque | gate_blocked`) grounded in on-wire `artifact_hashes` (if `complete_intent` returns an error on turn 1, repair the cited hashes or switch `verdict.kind` to `opaque` / `gate_blocked` on turn 2).",
+                 4. Settle your intent via flat `complete_intent(disposition=\"recon_mapped\" | \"finding_logged\" | \"defended\" | \"business_rule_verified\" | \"lead_escalated\" | \"blocked\", summary=..., evidence_hashes=[...])`.",
                 self.control_nonce, stall_prefix
             )
         } else {
             format!(
                 "[HOLMES-CTRL:{}] {}[MANDATORY SETTLEMENT PHASE — execution and network tools disabled]\n\
-                 Active probing has ended for this attempt. Use the settlement write-back tools (`propose_finding`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `record_risk_coverage`, `fs_write`, `fs_read`, `complete_intent`) to persist verified results:\n\
+                 Active probing has ended for this attempt. Use the settlement write-back & read-only lookup tools (`propose_finding`, `record_anomaly_lead`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `search_traffic`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`) to persist verified results:\n\
                  1. Call `propose_finding` for each reproducible security defect confirmed so far that is not yet logged.\n\
-                 2. Call `discover_asset` or `record_primitive` for newly verified assets or capabilities.\n\
+                 2. Call `discover_asset`, `record_primitive`, or `record_anomaly_lead` for newly verified assets, capabilities, or Stage-2 leads.\n\
                  3. Append concise `[OBSERVED]`, `[INFERRED]`, or `[LEAD-FOR-PLANNER]` takeaways to `RECON_STATE.md` (`mode=\"append\"`).\n\
                  4. Call `complete_intent` if verification for this intent is finished; otherwise return a 1-sentence checkpoint summary of coverage and remaining work.",
                 self.control_nonce, stall_prefix
@@ -578,7 +947,10 @@ pub async fn execute_worker_attempt(
 
     let use_strong = matches!(
         intent.kind,
-        IntentKind::DeepDive | IntentKind::Chain | IntentKind::ProbeSynthesis
+        IntentKind::DeepDive
+            | IntentKind::DeepStrike
+            | IntentKind::Chain
+            | IntentKind::ProbeSynthesis
     ) || intent.escalation_tier >= 2
         || !intent.source_primitive_ids.is_empty();
     let (provider, model) = if use_strong {
@@ -593,24 +965,34 @@ pub async fn execute_worker_attempt(
         )
     };
 
+    let is_fast_oracle_verify =
+        intent.kind == IntentKind::Verify && intent.id.starts_with("int-oracle-verify-");
     let ctx = ToolContext {
         actor: ActorRole::Worker,
         actor_id: worker_id.clone(),
         active_intent_id: Some(intent.id.clone()),
+        surface_profile: (matches!(intent.kind, IntentKind::ModuleMap | IntentKind::DeepStrike)
+            || is_fast_oracle_verify)
+            .then_some(intent.surface_profile),
+        ..ToolContext::default()
     };
     let intent_ws_rel = broker.ensure_intent_workspace(&intent.id);
     let _ = executor.mcp().all_tools().await;
     let frozen_evo = executor.effective_evolution_snapshot();
     let worker_tuning = frozen_evo.tuning.resolve_for_model(&model);
-    let state_r = broker.store().read_arc().unwrap_or_default();
+    let mut state_r = broker.store().read_arc().unwrap_or_default();
     let attempt_start_rev = state_r.revision;
+    let target_origins = extract_intent_target_origins(&state_r, &intent);
+    if intent.kind == IntentKind::ModuleMap && config.ablation.http_batch {
+        run_stage1_module_read_prebatch(&broker, &worker_id, &intent, &target_origins).await;
+        state_r = broker.store().read_arc().unwrap_or_default();
+    }
     let seen_auth_prims: BTreeSet<String> = state_r
         .primitives
         .iter()
         .filter(|(_, prim)| is_active_auth_session_primitive(prim))
         .map(|(pid, _)| pid.clone())
         .collect();
-    let target_origins = extract_intent_target_origins(&state_r, &intent);
     let seen_origin_findings: BTreeSet<String> = if target_origins.is_empty() {
         BTreeSet::new()
     } else {
@@ -626,6 +1008,14 @@ pub async fn execute_worker_attempt(
             .map(|(fid, _)| fid.clone())
             .collect()
     };
+    let init_findings_count = state_r.findings.len();
+    let init_prims_count = state_r.primitives.len();
+    let init_exec_ids: BTreeSet<String> = if intent.kind == IntentKind::DeepStrike {
+        state_r.executions.keys().cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
+    let setup_chain_block = build_deep_strike_setup_chain_block(&state_r, &broker, &intent);
     let CompiledWorkerContext {
         system,
         initial_messages: mut messages,
@@ -644,6 +1034,12 @@ pub async fn execute_worker_attempt(
             sticky_branch: sticky_branch.as_ref(),
         },
     );
+    if let Some(ref sc_block) = setup_chain_block
+        && let Some(LlmMessage::User { content }) = messages.first_mut()
+    {
+        content.push_str("\n\n");
+        content.push_str(sc_block);
+    }
     drop(state_r);
     let worker_trace =
         TraceRecorder::new(broker.clone(), "worker", worker_id.clone()).with_intent_id(&intent.id);
@@ -675,6 +1071,13 @@ pub async fn execute_worker_attempt(
         stall_break: None,
         control_nonce: String::new(),
         last_web_intel_enabled: false,
+        deep_strike_seen_skeletons: BTreeSet::new(),
+        deep_strike_seen_exec_ids: init_exec_ids,
+        deep_strike_no_new_skeleton_streak: 0,
+        deep_strike_turn_made_wire_probe: false,
+        deep_strike_turn_new_signal: false,
+        deep_strike_last_findings_count: init_findings_count,
+        deep_strike_last_prims_count: init_prims_count,
     };
     let active_turn_budget = if intent.fast_settlement_only {
         2
@@ -682,6 +1085,12 @@ pub async fn execute_worker_attempt(
         config
             .max_worker_turns_per_intent
             .min(frozen_evo.tuning.recon_seed_turn_budget.max(1))
+    } else if is_fast_oracle_verify {
+        config.max_worker_turns_per_intent.clamp(1, 4)
+    } else if intent.kind == IntentKind::ModuleMap {
+        config.max_worker_turns_per_intent.clamp(1, 10)
+    } else if intent.kind == IntentKind::DeepStrike {
+        config.max_worker_turns_per_intent.clamp(1, 12)
     } else {
         config.max_worker_turns_per_intent
     };
@@ -710,15 +1119,16 @@ pub async fn execute_worker_attempt(
             user_delta_cb: None,
         },
         settlement_phase: (worker_tuning.enable_two_stage_settlement
-            || config.ablation.falsification_gate)
-            .then(|| SettlementSpec {
-                turn_budget: 2,
-                temperature: Some(0.1),
-                token_policy: TokenEscalationPolicy::worker_settlement(),
-                idle_timeout: effective_stream_idle_timeout(),
-                max_wall: effective_worker_max_wall(),
-                trace_phase_label: Some("settlement"),
-            }),
+            || config.ablation.falsification_gate
+            || matches!(intent.kind, IntentKind::ModuleMap | IntentKind::DeepStrike))
+        .then(|| SettlementSpec {
+            turn_budget: 2,
+            temperature: Some(0.1),
+            token_policy: TokenEscalationPolicy::worker_settlement(),
+            idle_timeout: effective_stream_idle_timeout(),
+            max_wall: effective_worker_max_wall(),
+            trace_phase_label: Some("settlement"),
+        }),
     };
     let outcome = TurnRunner::run(runner_cfg, &mut messages, &mut cancel_rx, &mut hooks).await;
     if matches!(
@@ -815,6 +1225,8 @@ pub async fn execute_worker_attempt(
         abort_cleanup_guard.disarm();
         return WorkerAttemptOutcome {
             worker_id,
+            intent_id: intent.id,
+            intent_kind: intent.kind,
             sticky_branch,
             consecutive_errors,
             backoff: None,
@@ -1327,6 +1739,8 @@ pub async fn execute_worker_attempt(
 
     WorkerAttemptOutcome {
         worker_id,
+        intent_id: intent.id,
+        intent_kind: intent.kind,
         sticky_branch,
         consecutive_errors,
         backoff,

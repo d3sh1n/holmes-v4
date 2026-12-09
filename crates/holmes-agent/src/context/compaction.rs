@@ -16,6 +16,8 @@ pub const COMPACTION_THRESHOLD_MESSAGES: usize = 48;
 pub const COMPACTION_THRESHOLD_CHARS: usize = 140_000;
 pub const COMPACTION_TARGET_CHARS: usize = 84_000;
 pub const COMPACTION_KEEP_TAIL: usize = 12;
+pub const STALE_TOOL_OUTPUT_TURN_AGE: usize = 4;
+pub const STALE_TOOL_OUTPUT_MIN_CHARS: usize = 2_048;
 pub const MAX_SHARED_RECON_CHARS: usize = 6_000;
 pub const MAX_COMPACT_BLACKBOARD_CHARS: usize = 28_000;
 
@@ -253,6 +255,96 @@ pub fn fold_tool_output(content: &str, max_chars: usize) -> String {
     }
 }
 
+/// Summarize a bulky tool output into a single-line `[art:<hash> | status | bytes | key_skeleton]`
+/// capsule (`v4.1`) once it ages past `recent_turns_to_keep` turns.
+pub fn summarize_tool_output_one_line(content: &str, is_error: bool) -> String {
+    let total_bytes = content.len();
+    let art_tag = extract_artifact_hash(content).unwrap_or_else(|| "none".to_string());
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(content)
+        && let Some(obj) = val.as_object()
+    {
+        let status_label = if let Some(code) = obj.get("status").and_then(|v| v.as_u64()) {
+            format!("HTTP {code}")
+        } else if let Some(ec) = obj.get("exit_code").and_then(|v| v.as_i64()) {
+            format!("exit={ec}")
+        } else if obj.get("error").is_some() || is_error {
+            "err".to_string()
+        } else {
+            "ok".to_string()
+        };
+        let byte_len = obj
+            .get("body_len")
+            .or_else(|| obj.get("bytes"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(total_bytes as u64);
+        let top_keys: Vec<&str> = obj.keys().take(6).map(String::as_str).collect();
+        let mut inner_keys: Vec<String> = Vec::new();
+        if let Some(body_str) = obj
+            .get("body_preview")
+            .or_else(|| obj.get("body"))
+            .and_then(|v| v.as_str())
+            && let Ok(body_json) = serde_json::from_str::<serde_json::Value>(body_str)
+            && let Some(bobj) = body_json.as_object()
+        {
+            inner_keys.extend(bobj.keys().take(6).cloned());
+        }
+        let skeleton = if inner_keys.is_empty() {
+            format!("{{{}}}", top_keys.join(","))
+        } else {
+            format!(
+                "{{{} | body:{{{} }}}}",
+                top_keys.join(","),
+                inner_keys.join(",")
+            )
+        };
+        return format!("[art:{art_tag} | {status_label} | {byte_len}B | {skeleton}]");
+    }
+    let status_label = if is_error { "err" } else { "ok" };
+    let preview: String = collapse_ws(char_slice(content, 0, 72))
+        .chars()
+        .take(64)
+        .collect();
+    format!("[art:{art_tag} | {status_label} | {total_bytes}B | {preview}]")
+}
+
+/// Fold bulky `LlmMessage::ToolResult` payloads older than `recent_turns_to_keep` Assistant turns
+/// into single-line `[art:<hash> | status | bytes | key_skeleton]` summaries (`v4.1`).
+pub fn fold_stale_tool_outputs_in_history(
+    messages: &mut [LlmMessage],
+    recent_turns_to_keep: usize,
+) -> usize {
+    let assistant_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| matches!(m, LlmMessage::Assistant { .. }).then_some(idx))
+        .collect();
+    if assistant_positions.len() <= recent_turns_to_keep {
+        return 0;
+    }
+    let cutoff_idx = assistant_positions[assistant_positions.len() - recent_turns_to_keep];
+    let mut folded_count = 0usize;
+    for msg in &mut messages[..cutoff_idx] {
+        if let LlmMessage::ToolResult {
+            name,
+            content,
+            is_error,
+            ..
+        } = msg
+        {
+            let min_chars = if name == "http_batch" {
+                STALE_TOOL_OUTPUT_MIN_CHARS * 3
+            } else {
+                STALE_TOOL_OUTPUT_MIN_CHARS
+            };
+            if content.len() > min_chars && !content.starts_with("[art:") {
+                *content = summarize_tool_output_one_line(content, *is_error);
+                folded_count += 1;
+            }
+        }
+    }
+    folded_count
+}
+
 /// Sliding-window context compaction that preserves the recent message tail cleanly
 /// (never stranding an orphan `ToolResult` without its preceding `Assistant` tool call)
 /// while enforcing a post-compaction byte budget so consecutive turns never thrash.
@@ -263,6 +355,7 @@ pub fn compact_history_sliding(
     shared_recon: &str,
     keep_tail: usize,
 ) {
+    let _ = fold_stale_tool_outputs_in_history(history, STALE_TOOL_OUTPUT_TURN_AGE);
     let mut start = history.len().saturating_sub(keep_tail);
     while start < history.len() && matches!(history[start], LlmMessage::ToolResult { .. }) {
         start += 1;

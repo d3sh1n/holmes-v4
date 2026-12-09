@@ -168,6 +168,15 @@ export interface DiscoveredAsset {
 
 export type GoalStatus = "open" | "in_progress" | "completed" | "abandoned";
 
+export type GoalCreatorRole =
+  | "operator"
+  | "runtime"
+  | "lead"
+  | "worker"
+  | "strategist"
+  | "curator"
+  | "verifier";
+
 export interface Goal {
   id: string;
   parent_id?: string;
@@ -176,6 +185,7 @@ export interface Goal {
   status: GoalStatus;
   assigned_to?: string;
   priority: number;
+  created_by_role?: GoalCreatorRole | string;
   updated_at_revision: number;
 }
 
@@ -216,6 +226,12 @@ export interface CaseCompletionAudit {
   critic_inconclusive?: boolean;
   pending_verifications_count: number;
   is_coverage_satisfied: boolean;
+  unprobed_operations_count?: number;
+  outer_gated_operations_count?: number;
+  schema_rejected_operations_count?: number;
+  handler_evaluated_operations_count?: number;
+  open_anomaly_leads_count?: number;
+  explicit_blocked_edges?: string[];
 }
 
 export interface CaseOverview {
@@ -489,6 +505,8 @@ export interface CaseTraceReport {
   exists: boolean;
   llm_calls: number;
   llm_errors: number;
+  read_only_turns?: number;
+  read_only_turn_pct?: number;
   compactions: number;
   tool_calls: number;
   tool_errors: number;
@@ -528,10 +546,38 @@ export interface CuratorJobStatus {
   updated_at_ms: number;
 }
 
+export interface CaseTelemetrySummary {
+  total_tokens: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  uncached_input_tokens: number;
+  output_tokens: number;
+  cache_hit_pct: number;
+  llm_calls: number;
+  read_only_turn_pct: number;
+  budget_target_tokens: number;
+  unprobed_ops: number;
+  outer_gated_ops: number;
+  schema_rejected_ops: number;
+  handler_evaluated_ops: number;
+  blocked_edges_count: number;
+  wire_requests_total: number;
+  wire_requests_duplicate: number;
+  wire_duplicate_pct: number;
+  anomaly_leads_total: number;
+  anomaly_leads_resolved: number;
+  verified_findings_count: number;
+  total_findings_count: number;
+  goals_total: number;
+  goals_closed: number;
+  goals_completed: number;
+}
+
 export interface CaseSnapshot {
   mission_running: boolean;
   active_mission?: ActiveMissionProfile | null;
   token_usage?: TokenUsageSnapshot;
+  telemetry_summary?: CaseTelemetrySummary;
   curator_status?: CuratorJobStatus;
   risk_coverage_count?: number;
   overview: CaseOverview;

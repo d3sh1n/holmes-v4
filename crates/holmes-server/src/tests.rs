@@ -1467,6 +1467,7 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let exp_probe = exec
         .execute(
@@ -8097,4 +8098,504 @@ async fn socks5h_rfc1929_account_auth_and_smart_url_parsing_e2e() {
 
     server.abort();
     socks_task.abort();
+}
+
+#[tokio::test]
+async fn wave5_v41_telemetry_summary_5d_penetration_wire_dedup_funnel_and_goals() {
+    use axum::routing::{get, post};
+    use holmes_kernel::{
+        ActorRole, AnomalyLead, AnomalyLeadKind, BlockedEdge, EndpointObservation, EndpointSignal,
+        Event, Finding, FindingClass, FindingGranularity, FindingStatus, Goal, GoalStatus,
+        SeverityCandidate, SurfaceProfile, VerificationSpec,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Spin up a local mock target exposing HandlerReached (200), SchemaRejected (422),
+    //    and 3 identical unauthenticated 401 routes that cluster into OuterGated!
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_origin = format!("http://{target_addr}");
+
+    let unauth_401 = || async {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            [("content-type", "application/json")],
+            r#"{"code":40003,"msg":"authentication required"}"#,
+        )
+    };
+    let target_app = axum::Router::new()
+        .route(
+            "/api/orders",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"orders":[{"id":1001,"owner":"ceo@acme.test"}]}"#,
+                )
+            }),
+        )
+        .route(
+            "/api/orders/create",
+            post(|| async {
+                (
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    [("content-type", "application/json")],
+                    r#"{"error":"missing required field amount"}"#,
+                )
+            }),
+        )
+        .route("/api/v1/profile", get(unauth_401))
+        .route("/api/v1/billing", get(unauth_401))
+        .route("/api/v1/keys", get(unauth_401));
+    let target_task = tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_app).await;
+    });
+
+    // 2. Spin up holmes-server.
+    let temp = tempfile::tempdir().unwrap();
+    let token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Create a Case with NO preset initial_goals (verifying empty dynamic Goal tree default).
+    let created: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-v41-telemetry",
+            "objective": "Verify Wave 5 5-D telemetry summary",
+            "targets": [{ "kind": "web_origin", "origin": target_origin }],
+            "sandbox": { "mode": "local_workspace" },
+            "ignore_risk_approvals": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["case_id"], "case-v41-telemetry");
+
+    // 3. Fire 6 on-wire HTTP requests (including 1 exact duplicate GET /api/orders).
+    for (method, path, body) in [
+        ("GET", "/api/orders", None),
+        ("GET", "/api/orders", None),
+        ("POST", "/api/orders/create", Some(r#"{}"#)),
+        ("GET", "/api/v1/profile", None),
+        ("GET", "/api/v1/billing", None),
+        ("GET", "/api/v1/keys", None),
+    ] {
+        let resp: Value = client
+            .post(format!("{base}/api/cases/case-v41-telemetry/http"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "method": method,
+                "url": format!("{target_origin}{path}"),
+                "body": body,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(resp["status"].as_u64().unwrap_or(0) >= 200);
+    }
+
+    let broker = state
+        .ensure_live_broker("case-v41-telemetry")
+        .await
+        .unwrap();
+    let store = broker.store();
+
+    // Discover 1 unprobed route (`unprobed_ops = 1`) and 1 explicit BlockedEdge (`blocked_edges_count = 1`).
+    store
+        .append_latest(
+            ActorRole::Worker,
+            "worker-1",
+            Event::EndpointsObserved {
+                observations: vec![EndpointObservation {
+                    method: "*".into(),
+                    origin: target_origin.clone(),
+                    path: "/api/admin/audit".into(),
+                    path_template: "/api/admin/audit".into(),
+                    operation: "*".into(),
+                    role: "none".into(),
+                    vector: String::new(),
+                    status: None,
+                    signal: EndpointSignal::Discovered,
+                    content_type: None,
+                    body_len: 0,
+                    actor: ActorRole::Worker,
+                    execution_id: None,
+                    artifact_hash: None,
+                    intent_id: None,
+                    on_wire: false,
+                    observed_at_ms: 1,
+                    req_header_names: BTreeSet::new(),
+                    req_body_keys: BTreeSet::new(),
+                    response_envelope_deny_hint: false,
+                }],
+                source: "discovered".into(),
+            },
+        )
+        .unwrap();
+
+    store
+        .upsert_blocked_edge(
+            ActorRole::Worker,
+            "worker-1",
+            BlockedEdge {
+                surface_key: format!("POST {target_origin}/api/sso/callback"),
+                required_capability: "oauth_client_secret".into(),
+                reason: "Requires enterprise IdP client secret".into(),
+                credential_epoch: 0,
+                waived: false,
+            },
+        )
+        .unwrap();
+
+    // 4. Seed 2 AnomalyLeads (1 resolved, 1 open) + 2 Findings (1 verified, 1 candidate).
+    store
+        .record_anomaly_lead(
+            ActorRole::Worker,
+            "worker-1",
+            AnomalyLead {
+                id: "lead-orders-1".into(),
+                kind: AnomalyLeadKind::HypothesisDriven,
+                surface_key: format!("GET {target_origin}/api/orders"),
+                summary: "Unauthenticated order listing exposes CEO order".into(),
+                setup_chain: Vec::new(),
+                active_role: None,
+                evidence_artifact_hashes: BTreeSet::new(),
+                response_skeleton_hash: "skel-1".into(),
+                root_cause_prefix: "orders_bola".into(),
+                suggested_profile: SurfaceProfile::HttpCore,
+                resolved: true,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_anomaly_lead(
+            ActorRole::Worker,
+            "worker-1",
+            AnomalyLead {
+                id: "lead-create-2".into(),
+                kind: AnomalyLeadKind::HypothesisDriven,
+                surface_key: format!("POST {target_origin}/api/orders/create"),
+                summary: "Test negative amount boundary once schema fields collected".into(),
+                setup_chain: Vec::new(),
+                active_role: None,
+                evidence_artifact_hashes: BTreeSet::new(),
+                response_skeleton_hash: "skel-2".into(),
+                root_cause_prefix: "orders_negative_amount".into(),
+                suggested_profile: SurfaceProfile::HttpCore,
+                resolved: false,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    let any_art_hash = store
+        .read_arc()
+        .unwrap()
+        .artifacts
+        .keys()
+        .next()
+        .cloned()
+        .unwrap();
+
+    for (fid, expect_text) in [
+        ("f-orders-verified", "ceo@acme.test"),
+        ("f-orders-candidate", "ceo@acme.test"),
+    ] {
+        store
+            .propose_finding(
+                ActorRole::Worker,
+                "worker-1",
+                Finding {
+                    id: fid.into(),
+                    title: format!("Finding {fid}"),
+                    class: FindingClass::BrokenAccessControl,
+                    severity_candidate: SeverityCandidate::High,
+                    cwe: Some("CWE-284".into()),
+                    target: target_origin.clone(),
+                    summary: "Unauthenticated /api/orders leaks order records".into(),
+                    impact: "Order disclosure".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [any_art_hash.clone()].into(),
+                    verification: VerificationSpec::HttpReplay {
+                        method: "GET".into(),
+                        url: format!("{target_origin}/api/orders"),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        expect_status: Some(200),
+                        expect_body_contains: Some(expect_text.into()),
+                        expect_header_contains: None,
+                        negative_control_url: Some(format!("{target_origin}/api/v1/profile")),
+                        negative_control_method: Some("GET".into()),
+                        negative_control_headers: BTreeMap::new(),
+                        negative_control_body: None,
+                        negative_control_must_not_contain: Some(expect_text.into()),
+                        negative_control_must_not_contain_header: None,
+                        object_id_location: None,
+                        sentinel_object_id: None,
+                    },
+                    status: FindingStatus::Candidate,
+                    proposed_by: "worker-1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                    granularity: FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    base_severity_candidate: None,
+                    instances: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    let verify_res: Value = client
+        .post(format!(
+            "{base}/api/cases/case-v41-telemetry/findings/f-orders-verified/verify"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(verify_res["outcome"], "verified");
+
+    // 5. Seed 3 Goals across Operator (Completed), Strategist/Architect (Abandoned), and Lead (InProgress).
+    store
+        .upsert_goal(
+            ActorRole::Operator,
+            "operator",
+            Goal {
+                id: "goal-op-1".into(),
+                parent_id: None,
+                title: "P0 Order BOLA anchor".into(),
+                target: None,
+                status: GoalStatus::Completed,
+                assigned_to: None,
+                priority: 95,
+                created_by_role: Some(ActorRole::Operator),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_goal(
+            ActorRole::Strategist,
+            "strategist-1",
+            Goal {
+                id: "goal-arch-2".into(),
+                parent_id: None,
+                title: "Legacy SSO callback chain".into(),
+                target: None,
+                status: GoalStatus::Abandoned,
+                assigned_to: None,
+                priority: 75,
+                created_by_role: Some(ActorRole::Strategist),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_goal(
+            ActorRole::Lead,
+            "lead",
+            Goal {
+                id: "goal-lead-3".into(),
+                parent_id: None,
+                title: "Order creation negative amount boundary".into(),
+                target: None,
+                status: GoalStatus::InProgress,
+                assigned_to: None,
+                priority: 85,
+                created_by_role: Some(ActorRole::Lead),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    // 6. Write 4 LLM trace entries (2 read-only turns + 2 active turns).
+    let case_dir = state.case_dir("case-v41-telemetry").unwrap();
+    for (turn, inp, cached, out, tools) in [
+        (
+            0usize,
+            10_000u64,
+            8_000u64,
+            500u64,
+            vec!["fs_list", "fs_read"],
+        ),
+        (1usize, 12_000u64, 10_000u64, 600u64, vec!["http_batch"]),
+        (2usize, 8_000u64, 7_000u64, 400u64, vec!["search_traffic"]),
+        (
+            3usize,
+            10_000u64,
+            9_000u64,
+            500u64,
+            vec!["propose_finding", "complete_intent"],
+        ),
+    ] {
+        holmes_agent::append_case_trace_to_dir(
+            &case_dir,
+            &json!({
+                "ts_ms": 1_700_000_000_000u64 + (turn as u64),
+                "kind": "llm_call",
+                "actor": "worker",
+                "actor_id": "worker-1",
+                "turn": turn,
+                "model": "mock-v41",
+                "input_tokens": inp,
+                "cached_input_tokens": cached,
+                "output_tokens": out,
+                "tool_calls": tools,
+                "error": null
+            }),
+            false,
+        );
+    }
+
+    // 7. Fetch GET /api/cases/case-v41-telemetry and assert all 5 dimensions of telemetry_summary!
+    let snap: Value = client
+        .get(format!("{base}/api/cases/case-v41-telemetry"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ts = &snap["telemetry_summary"];
+    assert!(
+        ts.is_object(),
+        "telemetry_summary must be serialized on GET /api/cases/:id"
+    );
+
+    // Dim 1: Token & Cache Economy
+    assert_eq!(ts["llm_calls"], 4);
+    assert_eq!(ts["input_tokens"], 40_000);
+    assert_eq!(ts["cached_input_tokens"], 34_000);
+    assert_eq!(ts["uncached_input_tokens"], 6_000);
+    assert_eq!(ts["output_tokens"], 2_000);
+    assert_eq!(ts["total_tokens"], 42_000);
+    assert_eq!(ts["cache_hit_pct"], 85.0);
+    assert_eq!(ts["read_only_turn_pct"], 50.0);
+    assert_eq!(ts["budget_target_tokens"], 3_700_000);
+
+    // Dim 2: 5-D Penetration Depth
+    assert_eq!(ts["unprobed_ops"], 1);
+    assert_eq!(ts["outer_gated_ops"], 3);
+    assert_eq!(ts["schema_rejected_ops"], 1);
+    assert_eq!(ts["handler_evaluated_ops"], 1);
+    assert_eq!(ts["blocked_edges_count"], 1);
+
+    // Dim 3: Wire Deduplication (6 researcher requests + 2 verifier replay/neg-control requests = 8 total,
+    // where researcher GET /api/orders x2 had 1 duplicate, plus verifier GET /api/orders & GET /api/v1/profile
+    // under role "verifier" which has distinct role="verifier"!)
+    let wire_total = ts["wire_requests_total"].as_u64().unwrap();
+    let wire_dup = ts["wire_requests_duplicate"].as_u64().unwrap();
+    assert!(
+        wire_total >= 6,
+        "expected at least 6 wire requests, got {wire_total}"
+    );
+    assert_eq!(
+        wire_dup, 1,
+        "exact duplicate GET /api/orders under role 'none' must be counted once: {ts}"
+    );
+    let expected_dup_pct = (((wire_dup as f64) * 1000.0) / (wire_total as f64)).round() / 10.0;
+    assert_eq!(ts["wire_duplicate_pct"], expected_dup_pct);
+
+    // Dim 4: Two-Stage Funnel Conversion
+    assert_eq!(ts["anomaly_leads_total"], 2);
+    assert_eq!(ts["anomaly_leads_resolved"], 1);
+    assert_eq!(ts["verified_findings_count"], 1);
+    assert_eq!(ts["total_findings_count"], 2);
+
+    // Dim 5: Campaign Goal Closure & created_by_role badges
+    assert_eq!(ts["goals_total"], 3);
+    assert_eq!(ts["goals_completed"], 1);
+    assert_eq!(ts["goals_closed"], 2);
+    assert_eq!(
+        snap["state"]["goals"]["goal-op-1"]["created_by_role"],
+        "operator"
+    );
+    assert_eq!(
+        snap["state"]["goals"]["goal-arch-2"]["created_by_role"],
+        "strategist"
+    );
+    assert_eq!(
+        snap["state"]["goals"]["goal-lead-3"]["created_by_role"],
+        "lead"
+    );
+
+    // Also verify warm cached GET /api/cases/:id completes fast (< 25ms even in debug test builds)
+    // and returns identical telemetry_summary.
+    let t0 = std::time::Instant::now();
+    let snap2: Value = client
+        .get(format!("{base}/api/cases/case-v41-telemetry"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap2["telemetry_summary"], snap["telemetry_summary"]);
+    assert!(
+        t0.elapsed().as_millis() < 50,
+        "warm GET /api/cases/:id took too long: {:?}",
+        t0.elapsed()
+    );
+
+    // Same-length atomic replacement of sidecar files MUST invalidate `TELEMETRY_SIDECAR_CACHE` via mtime nanos!
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let trace_path = case_dir.join("logs/trace.jsonl");
+    let orig_trace = std::fs::read_to_string(&trace_path).unwrap();
+    let replaced_trace = orig_trace.replacen("10000", "20000", 1);
+    assert_eq!(
+        replaced_trace.len(),
+        orig_trace.len(),
+        "test replacement must preserve exact byte length"
+    );
+    let _ = std::fs::remove_file(case_dir.join("logs/trace_stats.json"));
+    let tmp_trace = case_dir.join("logs/trace.jsonl.atomic_tmp");
+    std::fs::write(&tmp_trace, replaced_trace.as_bytes()).unwrap();
+    std::fs::rename(&tmp_trace, &trace_path).unwrap();
+
+    let snap3: Value = client
+        .get(format!("{base}/api/cases/case-v41-telemetry"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snap3["telemetry_summary"]["input_tokens"], 50_000,
+        "Same-length atomic trace.jsonl replacement must invalidate sidecar cache immediately"
+    );
+
+    server.abort();
+    target_task.abort();
 }

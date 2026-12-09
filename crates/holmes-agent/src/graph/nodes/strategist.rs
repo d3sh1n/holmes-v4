@@ -13,6 +13,7 @@ use crate::context::{
     strategist_cognitive_signature,
 };
 use crate::engine::{AblationSwitches, MissionConfig};
+use crate::graph::triggers::{ArchitectMilestone, settled_module_map_count};
 use crate::loop_engine::{
     BeforeTurnContext, BeforeTurnFlow, InFlightGuard, LoopPhase, ModelRoute, NoToolCallsDecision,
     OperationalGate, PhaseSpec, PriorityLane, TokenEscalationPolicy, TurnHooks, TurnRunner,
@@ -31,6 +32,9 @@ pub struct StrategistRunOutcome {
     pub post_op_msgs: usize,
     pub post_cog_sig: u64,
     pub post_recon_len: usize,
+    pub post_credential_epoch: u64,
+    pub post_internal_candidates_count: usize,
+    pub post_settled_module_maps: usize,
 }
 
 struct StrategistTurnHooks {
@@ -41,7 +45,7 @@ struct StrategistTurnHooks {
     fallback_state: Arc<CaseState>,
     turn_budget: usize,
     metacognitive_pivot_streak: Option<usize>,
-    post_recon_fanout: bool,
+    milestone: Option<ArchitectMilestone>,
     pivot_directive_pushed: bool,
     current_turn_index: usize,
     emitted_graph_mutation: bool,
@@ -72,12 +76,13 @@ impl TurnHooks for StrategistTurnHooks {
                         streak,
                     ));
                 }
-            } else if self.post_recon_fanout {
+            } else if let Some(ms) = self.milestone {
                 self.pivot_directive_pushed = true;
                 if let Some(LlmMessage::User { content }) = messages.first_mut() {
-                    content.push_str(&format!(
-                        "\n\n[HOLMES-CTRL:{}] [POST-RECON TACTICAL FANOUT] Initial rapid recon seed(s) have mapped the target surface and auth contracts. Emit up to `6` concise prioritized `upsert_intent` calls across Phase 1 (auth/key/signing prerequisite unlocks) and Phase 2 (core authorization, IDOR/BAC, business-logic, SSRF, and injection impact) with explicit `domain_cell` and `risk_area` tags where applicable (`description <= 480 chars` each).",
-                        self.control_nonce
+                    content.push_str(&build_architect_milestone_directive(
+                        &self.control_nonce,
+                        ms,
+                        &self.fallback_state,
                     ));
                 }
             }
@@ -151,7 +156,11 @@ impl TurnHooks for StrategistTurnHooks {
             } else if open_ready_count < worker_cap.saturating_mul(2)
                 && !zero_addressable_open_surfaces
             {
-                let cap = if self.post_recon_fanout { 6 } else { 3 };
+                let cap = if self.milestone == Some(ArchitectMilestone::ReconFanout) {
+                    6
+                } else {
+                    3
+                };
                 let content = format!(
                     "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..={cap} concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or return a 1-sentence status if no changes are needed.",
                     self.control_nonce
@@ -234,8 +243,60 @@ fn build_metacognitive_pivot_directive(nonce: &str, streak: usize) -> String {
     )
 }
 
+fn build_architect_milestone_directive(
+    nonce: &str,
+    milestone: ArchitectMilestone,
+    state: &CaseState,
+) -> String {
+    match milestone {
+        ArchitectMilestone::ReconFanout => {
+            let need_goals_note = if state.active_campaign_goals().is_empty() {
+                "1. **Seed Business Campaign Goals (`upsert_goal`)**: No active campaign goals exist yet — create `2..=5` falsifiable Business Campaign `Goals` grounded in discovered product domains (e.g. cross-tenant BOLA boundaries, wallet/checkout/coupon state invariants, internal asset fetch sinks, client-side signing/auth gates).\n"
+            } else {
+                "1. **Align Business Campaign Goals (`upsert_goal`)**: Review active campaign goals and add/refine any missing domain goals (`<= 5` active).\n"
+            };
+            format!(
+                "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 1 — POST-RECON SEMANTIC ARCHITECT FANOUT]\n\
+                 Initial Phase-1 reconnaissance has mapped the initial surface and auth/route contracts.\n\
+                 {need_goals_note}\
+                 2. **Stage-1 Cohesive Module Fanout (`upsert_intent`)**: Group discovered routes and operations by cohesive business module into `IntentKind::ModuleMap` (`kind=\"module_map\"`, `6..=10` related operations per module, `surface_profile=\"http_core\"` by default, up to `6` module intents, `description <= 480 chars` each), plus any Phase-1 `CapabilityUnlock` (`surface_profile=\"script_crypto\"` or `\"browser_dom\"`) if login/payload encryption gates downstream routes."
+            )
+        }
+        ArchitectMilestone::CapabilityOrInternalAssetUnlock => {
+            let internal_preview: Vec<&str> = state
+                .fixture_bag
+                .internal_target_candidates
+                .iter()
+                .take(6)
+                .map(String::as_str)
+                .collect();
+            let internal_note = if internal_preview.is_empty() {
+                "none".to_string()
+            } else {
+                internal_preview.join(", ")
+            };
+            format!(
+                "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 2 — CAPABILITY OR INTERNAL ASSET UNLOCK (credential_epoch={}, internal_candidates=[{internal_note}])]\n\
+                 New authentication capabilities or leaked internal host/URL candidates have entered the Case blackboard:\n\
+                 1. **`Read -> Outbound Fetch / Auth Sink` Second-Order Chains (`G7`)**: If internal URLs/hosts/tokens exist in `internal_candidates` or `RECON_STATE.md`, synthesize targeted `IntentKind::DeepStrike` (`kind=\"deep_strike\"`) intents feeding those internal targets into outbound URL/webhook/avatar/import parameters across discovered modules.\n\
+                 2. **Newly Unlocked Authenticated Modules**: Schedule `IntentKind::ModuleMap` (`kind=\"module_map\"`, `surface_profile=\"http_core\"`) intents for previously `OuterGated` authenticated surfaces now reachable at `credential_epoch={}`, and update Business Campaign `Goals` via `upsert_goal`.",
+                state.credential_epoch, state.credential_epoch
+            )
+        }
+        ArchitectMilestone::ModuleBatchDrained => {
+            format!(
+                "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 3 — STAGE-1 MODULE BATCH DRAINED: BIDIRECTIONAL 2ND-ORDER & STATE-MACHINE SYNTHESIS]\n\
+                 All Stage-1 `ModuleMap` intents have finished (`0` Open/Claimed `ModuleMap` remaining). Perform cross-module semantic synthesis:\n\
+                 1. **Bidirectional Second-Order Chains (`Write -> Render` & `Read -> Fetch`)**: Synthesize `1..=3` high-signal `IntentKind::DeepStrike` (`kind=\"deep_strike\"`) intents connecting cross-module producer/consumer pairs (stored/second-order sinks and `Read -> Outbound Fetch/Auth` sinks).\n\
+                 2. **Coupled Multi-Step Transaction State Machines (`setup_chain`, `G9`)**: Synthesize `IntentKind::DeepStrike` intents for multi-step financial/order/coupon/refund sequences (e.g. `cart/lock -> coupon/apply -> partial-refund`) populating `setup_chain` with causal prerequisite steps or artifact hashes and verified `DomainFixtureBag` handles.\n\
+                 3. **Campaign Goal Closure (`upsert_goal`)**: Close any Business Campaign `Goals` whose invariants have been proven broken or empirically defended (`status=\"completed\"` or `\"abandoned\"`)."
+            )
+        }
+    }
+}
+
 /// Execute ONE Async Strategist planning synthesis pass (`2` turns normal `E5`, `3` turns on
-/// `E5:metacognitive_pivot` when `metacognitive_pivot_streak` is `Some(streak)`) inside `GraphReactor`'s `JoinSet`.
+/// `E5:metacognitive_pivot` or Milestones 2/3) inside `GraphReactor`'s `JoinSet`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_strategist_invocation(
     executor: ToolExecutor,
@@ -247,7 +308,7 @@ pub async fn execute_strategist_invocation(
     pre_acquired_inflight: bool,
     metacognitive_pivot_streak: Option<usize>,
 ) -> StrategistRunOutcome {
-    execute_strategist_invocation_with_options(
+    execute_strategist_milestone_invocation(
         executor,
         config,
         cancel_rx,
@@ -256,7 +317,7 @@ pub async fn execute_strategist_invocation(
         strategist_inflight,
         pre_acquired_inflight,
         metacognitive_pivot_streak,
-        false,
+        None,
     )
     .await
 }
@@ -265,13 +326,39 @@ pub async fn execute_strategist_invocation(
 pub async fn execute_strategist_invocation_with_options(
     executor: ToolExecutor,
     config: MissionConfig,
-    mut cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
     usage: Arc<UsageTracker>,
     lead_inflight: Arc<AtomicUsize>,
     strategist_inflight: Arc<AtomicUsize>,
     pre_acquired_inflight: bool,
     metacognitive_pivot_streak: Option<usize>,
     post_recon_fanout: bool,
+) -> StrategistRunOutcome {
+    execute_strategist_milestone_invocation(
+        executor,
+        config,
+        cancel_rx,
+        usage,
+        lead_inflight,
+        strategist_inflight,
+        pre_acquired_inflight,
+        metacognitive_pivot_streak,
+        post_recon_fanout.then_some(ArchitectMilestone::ReconFanout),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_strategist_milestone_invocation(
+    executor: ToolExecutor,
+    config: MissionConfig,
+    mut cancel_rx: watch::Receiver<bool>,
+    usage: Arc<UsageTracker>,
+    lead_inflight: Arc<AtomicUsize>,
+    strategist_inflight: Arc<AtomicUsize>,
+    pre_acquired_inflight: bool,
+    metacognitive_pivot_streak: Option<usize>,
+    milestone: Option<ArchitectMilestone>,
 ) -> StrategistRunOutcome {
     let _strat_guard = if pre_acquired_inflight {
         InFlightGuard::from_acquired(strategist_inflight)
@@ -297,6 +384,9 @@ pub async fn execute_strategist_invocation_with_options(
             post_op_msgs: operator_chat_cursor(&st),
             post_cog_sig: strategist_cognitive_signature(&st),
             post_recon_len: recon_len,
+            post_credential_epoch: st.credential_epoch,
+            post_internal_candidates_count: st.fixture_bag.internal_target_candidates.len(),
+            post_settled_module_maps: settled_module_map_count(&st),
         };
     }
 
@@ -309,6 +399,7 @@ pub async fn execute_strategist_invocation_with_options(
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let strat_trace = TraceRecorder::new(broker.clone(), "strategist", ctx.actor_id.clone());
 
@@ -341,7 +432,14 @@ pub async fn execute_strategist_invocation_with_options(
         config.ablation,
         config.system_prompt_appendix.as_deref(),
     );
-    let turn_budget = if metacognitive_pivot_streak.is_some() {
+    let turn_budget = if metacognitive_pivot_streak.is_some()
+        || matches!(
+            milestone,
+            Some(
+                ArchitectMilestone::CapabilityOrInternalAssetUnlock
+                    | ArchitectMilestone::ModuleBatchDrained
+            )
+        ) {
         3
     } else {
         2
@@ -359,7 +457,7 @@ pub async fn execute_strategist_invocation_with_options(
         fallback_state: Arc::clone(&state),
         turn_budget,
         metacognitive_pivot_streak,
-        post_recon_fanout,
+        milestone,
         pivot_directive_pushed: false,
         current_turn_index: 0,
         emitted_graph_mutation: false,
@@ -413,5 +511,8 @@ pub async fn execute_strategist_invocation_with_options(
         post_op_msgs: operator_chat_cursor(&post_state),
         post_cog_sig: strategist_cognitive_signature(&post_state),
         post_recon_len,
+        post_credential_epoch: post_state.credential_epoch,
+        post_internal_candidates_count: post_state.fixture_bag.internal_target_candidates.len(),
+        post_settled_module_maps: settled_module_map_count(&post_state),
     }
 }

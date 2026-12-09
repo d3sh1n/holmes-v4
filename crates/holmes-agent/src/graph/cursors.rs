@@ -55,6 +55,14 @@ pub struct GraphCursors {
     pub pending_recon_fanout_due_ms: Option<u64>,
     #[serde(default)]
     pub first_recon_fanout_done: bool,
+    #[serde(default)]
+    pub last_architect_credential_epoch: u64,
+    #[serde(default)]
+    pub last_architect_internal_candidates_count: usize,
+    #[serde(default)]
+    pub last_module_batch_drained_count: usize,
+    #[serde(default)]
+    pub last_completion_sweep_epoch: Option<u64>,
 }
 
 fn read_private_file_to_string(path: &Path) -> Option<String> {
@@ -237,6 +245,19 @@ pub fn load_or_init_graph_cursors(
         lead_auto_wakeups_this_cycle: 0,
         last_curated_finding_rev,
         curator_runs_done,
+        last_architect_credential_epoch: state.credential_epoch,
+        last_architect_internal_candidates_count: state
+            .fixture_bag
+            .internal_target_candidates
+            .len(),
+        last_module_batch_drained_count: state
+            .intents
+            .values()
+            .filter(|i| {
+                i.kind == holmes_kernel::IntentKind::ModuleMap
+                    && !matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+            })
+            .count(),
         ..GraphCursors::default()
     };
     seed_preexisting_verifier_specs(&mut cur, state);

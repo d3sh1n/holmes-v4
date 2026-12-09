@@ -1530,6 +1530,59 @@ impl CaseStore {
             },
         )
     }
+
+    pub fn record_anomaly_lead(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        lead: crate::cognition::AnomalyLead,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(actor, actor_id, Event::AnomalyLeadRecorded { lead })
+    }
+
+    pub fn update_domain_fixtures(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        fixtures: Vec<crate::model::DomainFixture>,
+        internal_candidates: BTreeSet<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::DomainFixturesUpdated {
+                fixtures,
+                internal_candidates,
+                anonymous_public_callsites: BTreeSet::new(),
+            },
+        )
+    }
+
+    pub fn record_anonymous_public_callsites(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        anonymous_public_callsites: BTreeSet<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::DomainFixturesUpdated {
+                fixtures: Vec::new(),
+                internal_candidates: BTreeSet::new(),
+                anonymous_public_callsites,
+            },
+        )
+    }
+
+    pub fn upsert_blocked_edge(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        edge: crate::cognition::BlockedEdge,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(actor, actor_id, Event::BlockedEdgeUpserted { edge })
+    }
 }
 
 /// Replace a rule for the same `(host, path)` in place (re-activation) or append it.

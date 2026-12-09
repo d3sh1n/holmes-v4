@@ -1479,6 +1479,7 @@ async fn sliding_compaction_shared_recon_shell_wrap_and_trace_jsonl_work_end_to_
                 actor: ActorRole::Lead,
                 actor_id: "lead-1".into(),
                 active_intent_id: None,
+                ..Default::default()
             },
             "shell_exec",
             json!({ "command": "echo hello_holmes | tr a-z A-Z" }),
@@ -1751,6 +1752,7 @@ async fn audit_fixes_utf8_sse_split_malformed_args_coalesce_and_tolerant_http_to
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // Malformed tool JSON surfaces explicit error through ToolExecutor::execute.
@@ -1926,6 +1928,7 @@ async fn prompt_cache_stability_non_thrashing_compaction_worker_error_reopen_and
                 actor: ActorRole::Lead,
                 actor_id: "lead-1".into(),
                 active_intent_id: None,
+                ..Default::default()
             },
             "upsert_product_model",
             json!({
@@ -2309,6 +2312,7 @@ async fn http_telemetry_input_gate_and_complete_intent_reactive_wakeup() {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-admin-export".into()),
+        ..Default::default()
     };
 
     // 1. 401 on /api/admin/export auto-records an Open auth_session Gap via HTTP Input Gate.
@@ -2485,6 +2489,7 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 2. `web_surface_probe` catches SPA catch-all 200, extracts JS routes + X-Sign + .js.map!
@@ -2806,6 +2811,7 @@ async fn reasoning_models_gemini_thought_sig_cookie_jar_recon_dedup_and_worker_e
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let _ = exec
         .execute(
@@ -2996,6 +3002,7 @@ async fn workspace_prefix_missing_read_strategist_noise_filter_and_mid_turn_chat
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 1. Missing workspace file read (`workspace/auth_profiles.json` or `RECON_STATE.md`) returns
@@ -3195,6 +3202,7 @@ async fn full_spectrum_low_medium_finding_prefix_resolution_and_worker_wrapup_no
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 1. Oversized `Primitive.summary` (>512 bytes) + 16-char short artifact prefix auto-resolve cleanly!
@@ -3539,6 +3547,7 @@ async fn worker_crystallize_and_run_automated_enum_tool_plus_zero_ceremony_findi
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 1. Worker has BOTH `crystallize_tool` and `run_crystallized_tool` in its tool schema!
@@ -3732,6 +3741,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
     let proxy_art = store
@@ -4069,6 +4079,7 @@ async fn strategist_commit_turn_finding_dedup_lease_guard_and_workspace_symlink_
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 1. Self-linking `workspace/workspace -> .` prevents nested `workspace/workspace/` split-brain!
@@ -4268,6 +4279,7 @@ async fn strategist_commit_turn_finding_dedup_lease_guard_and_workspace_symlink_
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let js_skip = exec
         .execute(
@@ -4313,6 +4325,7 @@ async fn exhausted_dag_capability_unlock_shell_pipeline_autowrap_and_cwd_workspa
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 1. `shell_exec` auto-wraps full shell pipelines in `command` (empty `args`) AND normalizes `cwd="workspace"`!
@@ -4696,6 +4709,7 @@ async fn bundled_chromium_chrome_hook_jev_xhr_hook_replay_and_session_sync_e2e()
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // Out-of-scope URL must fail closed BEFORE reaching Chromium!
@@ -4978,6 +4992,7 @@ async fn bundled_chromium_chrome_hook_jev_xhr_hook_replay_and_session_sync_e2e()
         actor: ActorRole::Worker,
         actor_id: "worker-7".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let w7_launch = exec
         .execute(
@@ -5112,6 +5127,7 @@ async fn post_audit_7_fixes_autochain_verifier_refresh_sms_guard_heredoc_and_ded
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-audit-1".into()),
+        ..Default::default()
     };
 
     // --- Fix #3: `autochain` bridges `Open` gap ONCE and never re-spawns on `Bridged` gaps or prose mentions ---
@@ -5608,6 +5624,7 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let _ = exec
         .execute(
@@ -5703,7 +5720,6 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
             "fs_read",
             "curate_findings",
             "calibrate_origin_baseline",
-            "record_risk_coverage",
         ]
     );
 
@@ -5730,6 +5746,7 @@ async fn curator_role_deduplicates_merges_artifacts_repairs_verification_and_enf
         actor: ActorRole::Curator,
         actor_id: "curator-test".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let bad_archive = exec
         .execute(
@@ -6354,8 +6371,9 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
     let sup_defs = exec.definitions_for_swarm_supervisor().await;
     let sup_names: Vec<&str> = sup_defs.iter().map(|d| d.name.as_str()).collect();
     assert!(!sup_names.contains(&"shell_exec"));
-    assert!(!sup_names.contains(&"http_request"));
-    assert!(!sup_names.contains(&"web_surface_probe"));
+    assert!(!sup_names.contains(&"http_batch"));
+    assert!(sup_names.contains(&"http_request"));
+    assert!(sup_names.contains(&"web_surface_probe"));
     assert!(!sup_names.contains(&"fs_write"));
     assert!(!sup_names.contains(&"fs_search"));
     assert!(sup_names.contains(&"upsert_intent"));
@@ -6366,6 +6384,7 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let blocked_shell = exec
         .execute_swarm_supervisor_only(&lead_ctx, "shell_exec", json!({ "command": "ls" }))
@@ -6408,6 +6427,7 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-op-graphql-batchexport".into()),
+        ..Default::default()
     };
     let worker_fission = exec
         .execute(
@@ -6439,6 +6459,7 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let census_out = exec
         .execute(
@@ -6802,6 +6823,7 @@ async fn operator_chat_ban_becomes_a_hard_rule_not_a_prompt_suggestion() {
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let refused = exec
         .execute(
@@ -7041,6 +7063,7 @@ async fn propose_finding_needs_replayable_evidence_or_an_explicit_spec() {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let proposal = |id: &'static str, hash: String, verification: Option<Value>| {
         let mut v = json!({
@@ -7932,6 +7955,7 @@ async fn http_batch_and_coverage_tools_follow_the_ablation_switches() {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-tools".into()),
+        ..Default::default()
     };
     let names = |defs: Vec<ToolDefinition>| defs.into_iter().map(|d| d.name).collect::<Vec<_>>();
     let one = json!({ "requests": [{ "method": "GET", "url": format!("{origin}/a") }] });
@@ -7968,6 +7992,7 @@ async fn http_batch_and_coverage_tools_follow_the_ablation_switches() {
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let out = on
         .execute_swarm_supervisor_only(&lead_ctx, "http_batch", one)
@@ -8418,6 +8443,7 @@ async fn parent_intent_id_hands_a_continuation_the_parents_capsule() {
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     // The schema advertises the parameter only while the subsystem is switched on.
     async fn upsert_has_parent_param(executor: &ToolExecutor) -> bool {
@@ -9006,6 +9032,7 @@ async fn http_batch_headers_prefix_fs_read_differential_stall_guard_and_capsule_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-seed-1".into()),
+        ..Default::default()
     };
 
     // 1. `http_batch` sends unquoted string headers and returns a 12-char artifact id readable via `fs_read`.
@@ -9233,6 +9260,7 @@ async fn scope_sync_authority_and_chrome_hook_parameter_guards_hold() {
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let denied_strat = executor
         .execute(
@@ -9247,6 +9275,7 @@ async fn scope_sync_authority_and_chrome_hook_parameter_guards_hold() {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-1".into()),
+        ..Default::default()
     };
     let bad_path = executor
         .execute(
@@ -9480,6 +9509,7 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     assert!(
         exec.execute(
@@ -9499,6 +9529,7 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
         actor: ActorRole::Curator,
         actor_id: "curator-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     assert!(
         exec.execute(
@@ -9515,6 +9546,7 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let _ = exec
         .execute(
@@ -9555,6 +9587,7 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-a".into()),
+        ..Default::default()
     };
     assert!(
         exec.execute(
@@ -9684,21 +9717,33 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
             "propose_finding",
             json!({
                 "id": "f-no-spec-leak",
-                "title": "Homepage/API capture without verification",
+                "title": "Structured JSON leak auto-synthesizes HttpReplay",
                 "class": "sensitive_data_exposure",
                 "severity_candidate": "high",
                 "target": format!("{origin}/api/leak"),
-                "summary": "Omitted verification must not auto-synthesize",
+                "summary": "Auto-synthesized from cited on-wire JSON leak artifact",
                 "impact": "Auth bypass",
                 "artifact_hashes": [leak_hash]
             }),
         )
         .await;
     assert!(
-        prop_no_spec.is_error && prop_no_spec.content.contains("verification is required"),
-        "omitted verification must be rejected (#59): {}",
+        !prop_no_spec.is_error,
+        "structured JSON leak artifact should auto-synthesize HttpReplay in v4.1: {}",
         prop_no_spec.content
     );
+    let _ = exec
+        .execute(
+            &lead_ctx,
+            "curate_findings",
+            json!({
+                "patches": [{
+                    "finding_id": "f-no-spec-leak",
+                    "archive_reason": "test explicit spec next"
+                }]
+            }),
+        )
+        .await;
 
     let prop = exec
         .execute(
@@ -9818,6 +9863,7 @@ async fn wave3_round2_wildcard_auth_wakeup_chat_ban_matrix_capsule_budget_and_ab
         actor: ActorRole::Lead,
         actor_id: "lead".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let save_out = exec
         .execute(
@@ -10189,6 +10235,7 @@ async fn wave3_round3_chat_ban_lists_trailing_colon_stream_retry_whitelist_and_t
         actor: ActorRole::Lead,
         actor_id: "lead".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let js_bypass = exec
         .execute_swarm_supervisor_only(&lead_ctx, "fs_read", json!({ "path": "app.bundle.js/" }))
@@ -10202,6 +10249,7 @@ async fn wave3_round3_chat_ban_lists_trailing_colon_stream_retry_whitelist_and_t
         actor: ActorRole::Worker,
         actor_id: "w1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let empty_spec_out = exec
         .execute(
@@ -10422,6 +10470,7 @@ export async function removeProject(projectId: string) {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-seed-1".into()),
+        ..Default::default()
     };
 
     // 1. `web_surface_probe` decodes the inline base64 SourceMap past the 4KB preview boundary
@@ -10777,6 +10826,7 @@ async fn issue_86_web_surface_probe_two_hop_dynamic_chunks_and_api_prefix_assemb
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-seed-86".into()),
+        ..Default::default()
     };
 
     let probe_res = exec
@@ -11127,6 +11177,7 @@ async fn issue_86_dynamic_chunk_parsers_and_waf_budget_guardrails() {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-guard-86".into()),
+        ..Default::default()
     };
 
     // 3a. `max_dynamic_chunks: 1` caps Hop 2 fetches to strictly 1 chunk.
@@ -11260,11 +11311,13 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let w2 = ToolContext {
         actor: ActorRole::Worker,
         actor_id: "worker-2".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 1. Step 3: `web_surface_probe(..., check_cors: true)` sends its Origin probe strictly via
@@ -11874,6 +11927,7 @@ async fn issue_87_precheck_contract_origin_binding_and_large_vendor_bundle() {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-87".into()),
+        ..Default::default()
     };
 
     // 1. Probe >4.4 MiB bundle: extracts `DELETE /v1/workspaces/{id}` bound ONLY to `api_origin`,
@@ -12339,11 +12393,13 @@ async fn issue_88_tier2_narrative_blind_judge_anti_sycophancy_and_fn_rescue_e2e(
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let curator_ctx = ToolContext {
         actor: ActorRole::Curator,
         actor_id: "curator-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // --- Pillar 1: Hard Anti-Sycophancy Narrative Isolation + JWT Secret Stripping ---
@@ -12759,6 +12815,7 @@ async fn issue_89_graphql_prefix_append_and_same_origin_bare_fetch_preservation_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-89".into()),
+        ..Default::default()
     };
 
     let probe_res = exec
@@ -12956,6 +13013,7 @@ fn worker_ctx() -> ToolContext {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("intent-90".into()),
+        ..Default::default()
     }
 }
 
@@ -13855,17 +13913,19 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
     let sup_defs = executor.definitions_for_swarm_supervisor().await;
     assert!(sup_defs.iter().any(|d| d.name == "web_search"));
     assert!(sup_defs.iter().any(|d| d.name == "web_fetch"));
-    assert!(!sup_defs.iter().any(|d| d.name == "http_request"));
+    assert!(sup_defs.iter().any(|d| d.name == "http_request"));
+    assert!(!sup_defs.iter().any(|d| d.name == "http_batch"));
     let sup_ctx = ToolContext {
         actor: ActorRole::Lead,
         actor_id: "lead".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let sup_probe_denied = executor
         .execute_swarm_supervisor_only(
             &sup_ctx,
-            "http_request",
-            json!({ "url": "https://app.acme-bank.test/" }),
+            "http_batch",
+            json!({ "requests": [{ "url": "https://app.acme-bank.test/" }] }),
         )
         .await;
     assert!(
@@ -13919,6 +13979,7 @@ async fn issue_90_review_fixes_structured_routing_supervisor_mcp_gate_xsearch_an
                 actor: ActorRole::Worker,
                 actor_id: "worker-1".into(),
                 active_intent_id: Some("intent-90".into()),
+                ..Default::default()
             },
             "mcp__chrome-hook__browser_eval",
             json!({ "expression": "1+1" }),
@@ -14011,11 +14072,13 @@ async fn issue_91_end_to_end_digest_seed_guard_truncation_strategist_and_crystal
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let worker_ctx = ToolContext {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-seed-1".into()),
+        ..Default::default()
     };
 
     // --- Item 5: Zero-Touch Seed Guard (`58.34.165.76/31`) ---
@@ -14877,6 +14940,7 @@ async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_orig
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 1. #94 Item 6: `ensure_origin_baseline_intents` seeds ONLY 2 baseline intents (`origin_a` + `https://10.88.0.1`),
@@ -15453,11 +15517,13 @@ async fn slice_a2_agent_dynamic_tool_projection_sibling_fs_taint_and_normalizati
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-upstream".into()),
+        ..Default::default()
     };
     let clean_ctx = ToolContext {
         actor: ActorRole::Worker,
         actor_id: "worker-2".into(),
         active_intent_id: Some("int-b".into()),
+        ..Default::default()
     };
     let tainted_names: Vec<String> = executor
         .definitions_for_context(&tainted_ctx, &st_now, AblationSwitches::all_on())
@@ -15478,7 +15544,8 @@ async fn slice_a2_agent_dynamic_tool_projection_sibling_fs_taint_and_normalizati
             .any(|n| n == "mcp__chrome-hook__browser_close")
     );
     assert!(tainted_names.iter().any(|n| n == "dns_lookup"));
-    assert!(tainted_names.iter().any(|n| n == "record_risk_coverage"));
+    assert!(!tainted_names.iter().any(|n| n == "record_risk_coverage"));
+    assert!(tainted_names.iter().any(|n| n == "record_anomaly_lead"));
     assert!(tainted_names.iter().any(|n| n == "search_traffic"));
 
     let clean_names: Vec<String> = executor
@@ -15571,6 +15638,7 @@ async fn slice_a2_agent_dynamic_tool_projection_sibling_fs_taint_and_normalizati
         actor: ActorRole::Worker,
         actor_id: "worker-3".into(),
         active_intent_id: Some("int-c".into()),
+        ..Default::default()
     };
     let sib_read = executor
         .execute(
@@ -15603,6 +15671,7 @@ async fn slice_a2_agent_dynamic_tool_projection_sibling_fs_taint_and_normalizati
         actor: ActorRole::Worker,
         actor_id: "worker-4".into(),
         active_intent_id: Some("int-d".into()),
+        ..Default::default()
     };
     assert!(!store.read_arc().unwrap().web_intel_exec_gate_active_for(
         ActorRole::Worker,
@@ -15837,6 +15906,7 @@ async fn slice_a2_agent_dynamic_tool_projection_sibling_fs_taint_and_normalizati
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let up_apidoc = executor
         .execute(
@@ -16828,6 +16898,7 @@ async fn issue_83_agent_untrusted_preview_post_batch_reduction_trace_merge_and_p
         actor: ActorRole::Worker,
         actor_id: "worker-83".into(),
         active_intent_id: Some("int-83".into()),
+        ..Default::default()
     };
     let stdin_err = exec2
         .execute(
@@ -16998,6 +17069,7 @@ async fn issue_93_intel_guard_synergy_and_native_browser_tools() {
         actor: ActorRole::Worker,
         actor_id: "worker-2".into(),
         active_intent_id: Some("int-clean".into()),
+        ..Default::default()
     };
     let non_loopback = exec
         .execute(
@@ -17023,6 +17095,7 @@ async fn issue_93_intel_guard_synergy_and_native_browser_tools() {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-tainted".into()),
+        ..Default::default()
     };
     let defs: Vec<String> = exec
         .definitions_for_context(
@@ -17160,6 +17233,7 @@ async fn issue_98_proposal_time_consolidation_across_params_paths_and_host_alias
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // 1. Multiple query parameters (`?q=` vs `?keyword=`) on the same endpoint consolidate into
@@ -17533,6 +17607,7 @@ async fn issue_99_proactive_deferral_notice_stalled_cve_watchdog_and_lead_sitrep
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let defer_out = exec
         .execute(
@@ -18118,6 +18193,7 @@ async fn issue_100_program_sync_idempotency_set_focus_targets_atomic_trace_and_t
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // Out-of-scope target in `set_focus_targets` MUST be rejected!
@@ -18358,6 +18434,7 @@ async fn issue_100_program_sync_idempotency_set_focus_targets_atomic_trace_and_t
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-prod-1".into()),
+        ..Default::default()
     };
     let prop_out = executor
         .execute(
@@ -19678,6 +19755,7 @@ async fn issue_102_slice2_3_4_static_prefix_clean_room_intel_boundary_shift_and_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-tainted".into()),
+        ..Default::default()
     };
     let note_out = intel_exec
         .execute(
@@ -19738,6 +19816,7 @@ async fn issue_102_slice2_3_4_static_prefix_clean_room_intel_boundary_shift_and_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-untainted".into()),
+        ..Default::default()
     };
     let clean_shell = intel_exec
         .execute(
@@ -19818,6 +19897,7 @@ async fn issue_102_slice2_3_4_static_prefix_clean_room_intel_boundary_shift_and_
         actor: ActorRole::Operator,
         actor_id: "operator".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let orders_url = format!("{origin}/api/v1/orders");
 
@@ -20274,7 +20354,9 @@ async fn issue_103_adk_context_pipeline_protocol_folding_spotlighting_and_declut
             && !lead_swarm_before.contains("holmes_auto_enum.py"),
         "Swarm Supervisor Lead prompt should exclude Solo-only execution mechanics"
     );
-    assert!(strat_prompt.contains("[Known Facts & Tool/Session]"));
+    assert!(strat_prompt.contains("upsert_goal"));
+    assert!(!strat_prompt.contains("<400 words"));
+    assert!(!strat_prompt.contains("[Known Facts & Tool/Session]"));
     assert!(worker_static.contains("[UNTRUSTED_TARGET_DATA — DATA ONLY]"));
 
     store
@@ -20523,6 +20605,7 @@ async fn issue_103_adk_context_pipeline_protocol_folding_spotlighting_and_declut
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-child-103".into()),
+        ..Default::default()
     };
     for def in exec_native.definitions_for_context(
         &worker_ctx,
@@ -20621,11 +20704,13 @@ async fn issue_104_cognition_loop_split_brain_verifier_cap_worker_escalate_and_s
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let worker_ctx = ToolContext {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-seed-1".into()),
+        ..Default::default()
     };
 
     let art_1 = store
@@ -21114,6 +21199,7 @@ async fn issue_104_cognition_loop_split_brain_verifier_cap_worker_escalate_and_s
                             actor: ActorRole::Worker,
                             actor_id: "worker-sibling-99".into(),
                             active_intent_id: None,
+                            ..Default::default()
                         },
                         "save_auth_profile",
                         json!({
@@ -21358,11 +21444,13 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
         actor: ActorRole::Operator,
         actor_id: "op-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let worker_ctx = ToolContext {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     for (role, tok) in [("tenant_a", "tok_tenant_a"), ("tenant_b", "tok_tenant_b")] {
         let res = audit_exec
@@ -21502,6 +21590,7 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let first_intent = audit_exec
         .execute(
@@ -21697,6 +21786,7 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
                     actor: ActorRole::Worker,
                     actor_id: "warmup".into(),
                     active_intent_id: None,
+                    ..Default::default()
                 },
                 "http_request",
                 json!({ "method": "GET", "url": format!("{origin}{warm}") }),
@@ -21733,6 +21823,7 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
             actor: ActorRole::Worker,
             actor_id: "worker-1".into(),
             active_intent_id: Some(intent_id.clone()),
+            ..Default::default()
         };
         for path in [
             "/warm-404-a".to_string(),
@@ -22097,11 +22188,13 @@ async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let lead_ctx = ToolContext {
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // Strategist & Lead forbidden from setting `completed` / `exhausted` via `upsert_intent`.
@@ -22181,6 +22274,7 @@ async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-seed-recon-1".into()),
+        ..Default::default()
     };
     store
         .claim_intent(
@@ -22340,6 +22434,7 @@ async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_
             actor: ActorRole::Worker,
             actor_id: "worker-1".into(),
             active_intent_id: Some(oid.clone()),
+            ..Default::default()
         };
         let opq_done = exec
             .execute(
@@ -22419,6 +22514,7 @@ async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: Some("int-seam-1".into()),
+        ..Default::default()
     };
     let own_200 = exec
         .execute(
@@ -23752,6 +23848,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
             actor: ActorRole::Worker,
             actor_id: "w-erg".into(),
             active_intent_id: Some(iid.into()),
+            ..Default::default()
         };
         let res = exec
             .execute(
@@ -23852,6 +23949,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                 actor: ActorRole::Worker,
                 actor_id: "w-race".into(),
                 active_intent_id: Some("int-race-merged".into()),
+                ..Default::default()
             },
             "complete_intent",
             json!({
@@ -23892,6 +23990,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
         actor: ActorRole::Worker,
         actor_id: "w-chain".into(),
         active_intent_id: Some("int-jwt-forge-xtenant-read".into()),
+        ..Default::default()
     };
     let proj_http = exec
         .execute(
@@ -24028,6 +24127,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                 actor: ActorRole::Worker,
                 actor_id: "w-bola".into(),
                 active_intent_id: None,
+                ..Default::default()
             },
             "http_request",
             json!({
@@ -24049,6 +24149,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                 actor: ActorRole::Worker,
                 actor_id: "w-bola".into(),
                 active_intent_id: None,
+                ..Default::default()
             },
             "propose_finding",
             json!({
@@ -24272,21 +24373,25 @@ async fn test_memory_and_dedup_four_layer_closed_loop_matrix() {
         actor: ActorRole::Worker,
         actor_id: "worker-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let lead_ctx = ToolContext {
         actor: ActorRole::Lead,
         actor_id: "lead-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let strat_ctx = ToolContext {
         actor: ActorRole::Strategist,
         actor_id: "strategist-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
     let verifier_ctx = ToolContext {
         actor: ActorRole::Verifier,
         actor_id: "verifier-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     // --- Layer 1A: Canary 401 creates 0 Gaps; 4 distinct /v1/* pre-auth 401s coalesce into ONE Gap & ONE autochain ---
@@ -24390,6 +24495,7 @@ async fn test_memory_and_dedup_four_layer_closed_loop_matrix() {
                 actor: ActorRole::Worker,
                 actor_id: "worker-1".into(),
                 active_intent_id: Some(autochain_id.clone()),
+                ..Default::default()
             },
             "complete_intent",
             json!({
@@ -24855,4 +24961,1214 @@ async fn test_memory_and_dedup_four_layer_closed_loop_matrix() {
     );
 
     srv_handle.abort();
+}
+
+#[tokio::test]
+async fn wave3_v41_two_mode_settlement_captcha_gate_lead_probes_profiles_and_context() {
+    use crate::context::{
+        ContextCompiler, WorkerCompileParams, fold_stale_tool_outputs_in_history,
+    };
+    use crate::engine::AblationSwitches;
+    use crate::tools::{CANONICAL_RISK_AREAS, is_prohibited_captcha_solver_text};
+    use holmes_kernel::{
+        DomainFixture, EvolutionSnapshot, FiveDimOperationKey, IntentKind,
+        OperationPenetrationRecord, PenetrationDepth, RequiredAxis, SettlementVerdict,
+        SurfaceProfile,
+    };
+
+    assert_eq!(CANONICAL_RISK_AREAS.len(), 13);
+    assert!(CANONICAL_RISK_AREAS.contains(&"crypto_protocol"));
+
+    // Spin up a local mock HTTP target supporting CSRF-protected order cancel, canary 404/405, & leak endpoints.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let req_lc = req_str.to_ascii_lowercase();
+                let has_csrf = req_lc.contains("x-csrf-token:");
+                let is_user_b = req_lc.contains("bearer tok-user-b");
+
+                let (status, body) = if path == "/api/orders/1002/cancel" && method == "POST" {
+                    if !has_csrf {
+                        (403, "{\"error\":\"missing X-CSRF-Token\"}")
+                    } else if is_user_b {
+                        (
+                            200,
+                            "{\"ok\":true,\"order_id\":1002,\"status\":\"cancelled\"}",
+                        )
+                    } else {
+                        (403, "{\"error\":\"order_not_owned\"}")
+                    }
+                } else if path.contains("canary") || path.contains("404") {
+                    (404, "{\"error\":\"route_not_found\"}")
+                } else if path == "/api/profile" {
+                    (
+                        200,
+                        "{\"account_email\":\"alice.victim@corp.test\",\"tier\":\"enterprise\"}",
+                    )
+                } else {
+                    (200, "{\"service\":\"wave3-mock\",\"healthy\":true}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-wave3"));
+    store
+        .open_case(
+            "case-wave3",
+            "Wave 3 v4.1 verification suite",
+            vec![loopback_origin_target(&origin)],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(128);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new())
+        .with_ablation(AblationSwitches::all_on());
+
+    // Seed `user_a` and `user_b` vault profiles.
+    for (role, tok) in [
+        ("user_a", "Bearer tok-user-a"),
+        ("user_b", "Bearer tok-user-b"),
+    ] {
+        let out = exec
+            .execute(
+                &ToolContext::new(ActorRole::Operator, "operator", None),
+                "save_auth_profile",
+                json!({
+                    "role": role,
+                    "header_name": "Authorization",
+                    "header_value": tok,
+                    "origin": &origin
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+
+    // =========================================================================
+    // 1. Two-Mode `complete_intent` (Explicit `verdict` vs Flat `disposition`)
+    // =========================================================================
+    for iid in ["int-mode1-legacy", "int-mode2-flat"] {
+        store
+            .upsert_intent(
+                ActorRole::Lead,
+                "lead-1",
+                Intent {
+                    id: iid.into(),
+                    title: format!("Test cancel order on {iid}"),
+                    description: "Verify cross-role cancel defense".into(),
+                    kind: IntentKind::DeepStrike,
+                    target: Some(format!("{origin}/api/orders/1002/cancel")),
+                    status: IntentStatus::Open,
+                    risk_area: Some("idor_bac".into()),
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+
+    // Claim `int-mode1-legacy` and generate owner 200 (with X-CSRF-Token) + attacker 403 (omitting X-CSRF-Token).
+    store
+        .claim_intent(
+            store.read_arc().unwrap().revision,
+            "int-mode1-legacy",
+            "worker-1",
+            120_000,
+        )
+        .unwrap();
+    let w1_mode1 = ToolContext::new(
+        ActorRole::Worker,
+        "worker-1",
+        Some("int-mode1-legacy".into()),
+    );
+    let owner_res = exec
+        .execute(
+            &w1_mode1,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/api/orders/1002/cancel"),
+                "auth_profile": "user_b",
+                "headers": { "X-CSRF-Token": "csrf-valid-b" }
+            }),
+        )
+        .await;
+    let owner_hash = serde_json::from_str::<Value>(&owner_res.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let atk_res = exec
+        .execute(
+            &w1_mode1,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/api/orders/1002/cancel"),
+                "auth_profile": "user_a"
+            }),
+        )
+        .await;
+    let atk_hash = serde_json::from_str::<Value>(&atk_res.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Mode 1: Explicit `verdict` missing `X-CSRF-Token` MUST STILL return `is_error = true`!
+    let mode1_err = exec
+        .execute(
+            &w1_mode1,
+            "complete_intent",
+            json!({
+                "intent_id": "int-mode1-legacy",
+                "verdict": {
+                    "kind": "narrowed",
+                    "guard_evidence_hashes": [&atk_hash],
+                    "owner_control_artifact_hash": &owner_hash,
+                    "inferred_guard_mechanism": "403 Forbidden"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        mode1_err.is_error
+            && mode1_err
+                .content
+                .to_ascii_lowercase()
+                .contains("x-csrf-token"),
+        "Mode 1 explicit verdict must preserve strict error: {}",
+        mode1_err.content
+    );
+
+    // Mode 2: Flat `disposition = "defended"` missing `X-CSRF-Token`:
+    // - Active turn 1st call -> 1-shot anti-masking nudge (`is_error = true`)
+    // - Mandatory settlement phase (`execute_settlement_only`) -> auto-downgrades to `Opaque` (`is_error = false`)!
+    store
+        .claim_intent(
+            store.read_arc().unwrap().revision,
+            "int-mode2-flat",
+            "worker-2",
+            120_000,
+        )
+        .unwrap();
+    let w2_mode2 = ToolContext::new(ActorRole::Worker, "worker-2", Some("int-mode2-flat".into()));
+    let _ = exec
+        .execute(
+            &w2_mode2,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/api/orders/1002/cancel"),
+                "auth_profile": "user_b",
+                "headers": { "X-CSRF-Token": "csrf-valid-b", "X-Tenant-Scope": "t1" }
+            }),
+        )
+        .await;
+    let atk2 = exec
+        .execute(
+            &w2_mode2,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/api/orders/1002/cancel"),
+                "auth_profile": "user_a"
+            }),
+        )
+        .await;
+    let atk2_hash = serde_json::from_str::<Value>(&atk2.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let nudge_out = exec
+        .execute(
+            &w2_mode2,
+            "complete_intent",
+            json!({
+                "disposition": "defended",
+                "summary": "Cross-role cancel returned 403",
+                "evidence_hashes": [&atk2_hash]
+            }),
+        )
+        .await;
+    assert!(
+        nudge_out.is_error
+            && nudge_out.content.contains("Anti-masking check")
+            && nudge_out
+                .content
+                .to_ascii_lowercase()
+                .contains("x-csrf-token"),
+        "Active-turn flat defended missing X-CSRF-Token must trigger 1-shot anti-masking nudge: {}",
+        nudge_out.content
+    );
+
+    let settle_downgrade = exec
+        .execute_settlement_only(
+            &w2_mode2,
+            "complete_intent",
+            json!({
+                "disposition": "defended",
+                "summary": "Turn budget reached before CSRF replay",
+                "evidence_hashes": [&atk2_hash],
+                "verified_risk_areas": ["crypto_protocol"]
+            }),
+        )
+        .await;
+    assert!(
+        !settle_downgrade.is_error,
+        "execute_settlement_only must auto-downgrade cleanly without deadlock: {}",
+        settle_downgrade.content
+    );
+    let settle_val: Value = serde_json::from_str(&settle_downgrade.content).unwrap();
+    assert_eq!(settle_val["auto_downgraded"], json!(true));
+    assert!(matches!(
+        store.read_arc().unwrap().intents["int-mode2-flat"].settlement_verdict,
+        Some(SettlementVerdict::Opaque { .. })
+    ));
+
+    // =========================================================================
+    // 2. `execute_settlement_only` Whitelist (`search_traffic`, `fs_search`, `fs_list`, `record_anomaly_lead`)
+    // =========================================================================
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-map-settle".into(),
+                title: "Stage 1 ModuleMap orders".into(),
+                description: "Map orders module".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(origin.clone()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .claim_intent(
+            store.read_arc().unwrap().revision,
+            "int-map-settle",
+            "worker-3",
+            120_000,
+        )
+        .unwrap();
+    let w3_ctx = ToolContext::new(ActorRole::Worker, "worker-3", Some("int-map-settle".into()));
+    let _ = exec
+        .execute(
+            &w3_ctx,
+            "fs_write",
+            json!({ "path": "clue.txt", "content": "ORDER_CANCEL_ANOMALY_TOKEN" }),
+        )
+        .await;
+
+    let st_traffic = exec
+        .execute_settlement_only(&w3_ctx, "search_traffic", json!({ "limit": 5 }))
+        .await;
+    assert!(!st_traffic.is_error, "{}", st_traffic.content);
+
+    let st_list = exec
+        .execute_settlement_only(&w3_ctx, "fs_list", json!({}))
+        .await;
+    assert!(
+        !st_list.is_error && st_list.content.contains("clue.txt"),
+        "{}",
+        st_list.content
+    );
+
+    let st_search = exec
+        .execute_settlement_only(
+            &w3_ctx,
+            "fs_search",
+            json!({ "pattern": "ORDER_CANCEL_ANOMALY_TOKEN" }),
+        )
+        .await;
+    assert!(
+        !st_search.is_error && st_search.content.contains("clue.txt"),
+        "{}",
+        st_search.content
+    );
+
+    for idx in 1..=3 {
+        let st_lead = exec
+            .execute_settlement_only(
+                &w3_ctx,
+                "record_anomaly_lead",
+                json!({
+                    "surface_key": format!("POST {origin}/api/orders/{{id}}/cancel [op_{idx}]"),
+                    "summary": format!("State transition anomaly #{idx}"),
+                    "kind": "state_transition_anomaly",
+                    "suggested_profile": "script_crypto"
+                }),
+            )
+            .await;
+        assert!(
+            !st_lead.is_error,
+            "lead #{idx} should succeed: {}",
+            st_lead.content
+        );
+    }
+    // 4th manual lead on `ModuleMap` intent is capped!
+    let lead_cap = exec
+        .execute_settlement_only(
+            &w3_ctx,
+            "record_anomaly_lead",
+            json!({
+                "surface_key": format!("POST {origin}/api/orders/{{id}}/cancel [op_4]"),
+                "summary": "4th lead over quota"
+            }),
+        )
+        .await;
+    assert!(lead_cap.is_error && lead_cap.content.contains("maximum of 3"));
+
+    // =========================================================================
+    // 3. Platform Anti-CAPTCHA Hard Gate
+    // =========================================================================
+    assert!(!is_prohibited_captcha_solver_text(
+        "login has captcha, skipping"
+    ));
+    assert!(!is_prohibited_captcha_solver_text(
+        "bypass captcha via alternative distributed login endpoint"
+    ));
+    assert!(is_prohibited_captcha_solver_text(
+        "Write Python PIL + pytesseract OCR solver to recognize login captcha"
+    ));
+
+    let lead_ctx = ToolContext::new(ActorRole::Lead, "lead-1", None);
+    let cap_intent = exec
+        .execute(
+            &lead_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-captcha-ocr",
+                "title": "Crack login captcha with PIL OCR",
+                "description": "Use pillow and tesseract solver to decode /api/captcha bitmap",
+                "target": format!("{origin}/api/login")
+            }),
+        )
+        .await;
+    assert!(
+        cap_intent.is_error && cap_intent.content.contains("Anti-CAPTCHA Hard Gate"),
+        "{}",
+        cap_intent.content
+    );
+    let cap_shell = exec
+        .execute(
+            &w3_ctx,
+            "shell_exec",
+            json!({
+                "command": "python3",
+                "args": ["-c", "from PIL import Image; import pytesseract; # captcha ocr"]
+            }),
+        )
+        .await;
+    assert!(
+        cap_shell.is_error && cap_shell.content.contains("Anti-CAPTCHA Hard Gate"),
+        "{}",
+        cap_shell.content
+    );
+    {
+        let st_cap = store.read_arc().unwrap();
+        assert!(
+            st_cap
+                .blocked_edges
+                .values()
+                .any(|e| e.required_capability == "auth_session"),
+            "Anti-CAPTCHA hard gate must record BlockedEdge(required_capability='auth_session')"
+        );
+        assert!(
+            st_cap
+                .gaps
+                .values()
+                .any(|g| g.required_capability == "auth_session"),
+            "Anti-CAPTCHA hard gate must record Gap(required_capability='auth_session')"
+        );
+    }
+
+    // =========================================================================
+    // 4. Swarm `Lead` Bounded Direct Probe (`<= 4` Read-Only Probes)
+    // =========================================================================
+    let swarm_lead_ctx = ToolContext::new(ActorRole::Lead, "lead-swarm", None);
+    let blocked_lead_shell = exec
+        .execute_swarm_supervisor_only(&swarm_lead_ctx, "shell_exec", json!({ "command": "id" }))
+        .await;
+    assert!(blocked_lead_shell.is_error);
+
+    let blocked_lead_mut_post = exec
+        .execute_swarm_supervisor_only(
+            &swarm_lead_ctx,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/api/orders/1002/cancel"),
+                "body": "{\"force\":true}"
+            }),
+        )
+        .await;
+    assert!(
+        blocked_lead_mut_post.is_error && blocked_lead_mut_post.content.contains("Mutating"),
+        "Mutating POST must be rejected without consuming probe budget: {}",
+        blocked_lead_mut_post.content
+    );
+
+    // 4 allowed read-only / canary probes:
+    for (idx, (tool, args_v)) in [
+        (
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/api/health") }),
+        ),
+        (
+            "http_request",
+            json!({ "method": "HEAD", "url": format!("{origin}/api/profile") }),
+        ),
+        (
+            "http_request",
+            json!({ "method": "POST", "url": format!("{origin}/api/__holmes_404_canary") }),
+        ),
+        (
+            "web_surface_probe",
+            json!({ "origin": &origin, "max_scripts": 1, "max_dynamic_chunks": 0 }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = exec
+            .execute_swarm_supervisor_only(&swarm_lead_ctx, tool, args_v)
+            .await;
+        assert!(
+            !out.is_error,
+            "Swarm Lead probe #{} ({tool}) must succeed: {}",
+            idx + 1,
+            out.content
+        );
+    }
+    // 5th network probe must be rejected!
+    let fifth_probe = exec
+        .execute_swarm_supervisor_only(
+            &swarm_lead_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/api/extra") }),
+        )
+        .await;
+    assert!(
+        fifth_probe.is_error && fifth_probe.content.contains("4/4"),
+        "5th Swarm Lead probe must hit 4/4 cap: {}",
+        fifth_probe.content
+    );
+
+    // =========================================================================
+    // 5. Strategist Prune, `shell_exec` default `sh`, `fs_write` `..` folding, `noop`, & 3-Tier Profiles
+    // =========================================================================
+    let strat_ctx = ToolContext::new(ActorRole::Strategist, "strategist-1", None);
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-seed-root".into(),
+                title: "Root seed".into(),
+                description: "Seed recon".into(),
+                kind: IntentKind::Explore,
+                target: Some(origin.clone()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-strat-redundant".into(),
+                title: "Redundant unattempted intent".into(),
+                description: "Duplicate shard".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(origin.clone()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let seed_prune_err = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-seed-root",
+                "status": "pruned",
+                "prune_reason": "attempting to prune seed"
+            }),
+        )
+        .await;
+    assert!(
+        seed_prune_err.is_error,
+        "Strategist must NOT prune int-seed-*"
+    );
+
+    let strat_prune_ok = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-strat-redundant",
+                "status": "pruned",
+                "prune_reason": "Consolidated into module batch"
+            }),
+        )
+        .await;
+    assert!(
+        !strat_prune_ok.is_error
+            && store.read_arc().unwrap().intents["int-strat-redundant"].status
+                == IntentStatus::Pruned,
+        "Strategist must be permitted to prune unattempted non-seed Open intent: {}",
+        strat_prune_ok.content
+    );
+
+    // `shell_exec` omitting `command` defaults to `"sh"`:
+    let sh_default = exec
+        .execute(
+            &w3_ctx,
+            "shell_exec",
+            json!({ "args": ["-c", "printf WAVE3_SH_DEFAULT_OK"] }),
+        )
+        .await;
+    assert!(
+        !sh_default.is_error && sh_default.content.contains("WAVE3_SH_DEFAULT_OK"),
+        "shell_exec without command must default to sh: {}",
+        sh_default.content
+    );
+
+    // `fs_write` folds internal `..` (`intents/int-map-settle/../RECON_STATE.md` -> `RECON_STATE.md`)
+    // while strictly blocking `../../escape`!
+    let folded_recon = exec
+        .execute(
+            &w3_ctx,
+            "fs_write",
+            json!({
+                "path": "intents/int-map-settle/../RECON_STATE.md",
+                "mode": "append",
+                "content": "- [OBSERVED] Wave 3 folded path append succeeded\n"
+            }),
+        )
+        .await;
+    assert!(
+        !folded_recon.is_error
+            && broker
+                .fs_read("RECON_STATE.md", None, None)
+                .unwrap()
+                .contains("Wave 3 folded path append succeeded"),
+        "fs_write must fold internal `..` to RECON_STATE.md: {}",
+        folded_recon.content
+    );
+    let blocked_escape = exec
+        .execute(
+            &w3_ctx,
+            "fs_write",
+            json!({ "path": "../../escape.txt", "content": "nope" }),
+        )
+        .await;
+    assert!(
+        blocked_escape.is_error
+            && blocked_escape
+                .content
+                .contains("escapes workspace boundary"),
+        "fs_write must block ../../escape.txt: {}",
+        blocked_escape.content
+    );
+
+    // `run_crystallized_tool` `"noop"` / `"none"` returns `is_error = false`:
+    let noop_out = exec
+        .execute(&w3_ctx, "run_crystallized_tool", json!({ "id": "noop" }))
+        .await;
+    assert!(
+        !noop_out.is_error && noop_out.content.contains("\"noop\": true"),
+        "{}",
+        noop_out.content
+    );
+
+    // 3-Tier Frozen `SurfaceProfile` schema counts & byte-frozen prefix stability:
+    let http_core_a =
+        exec.definitions_for_with_profile(ActorRole::Worker, false, Some(SurfaceProfile::HttpCore));
+    let http_core_b =
+        exec.definitions_for_with_profile(ActorRole::Worker, false, Some(SurfaceProfile::HttpCore));
+    assert_eq!(
+        serde_json::to_string(&http_core_a).unwrap(),
+        serde_json::to_string(&http_core_b).unwrap(),
+        "HttpCore tool definitions must be 100% deterministically sorted and byte-frozen!"
+    );
+    let http_core_names: Vec<&str> = http_core_a.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(
+        http_core_names.len(),
+        14,
+        "HttpCore lean profile should mount exactly 14 tools (web_intel=false), got: {http_core_names:?}"
+    );
+    assert!(!http_core_names.contains(&"record_risk_coverage"));
+    assert!(!http_core_names.contains(&"shell_exec"));
+    assert!(!http_core_names.contains(&"crystallize_tool"));
+    assert!(!http_core_names.iter().any(|n| n.starts_with("browser_")));
+    assert!(http_core_names.contains(&"record_anomaly_lead"));
+    assert!(http_core_names.contains(&"complete_intent"));
+
+    let browser_dom_defs = exec.definitions_for_with_profile(
+        ActorRole::Worker,
+        false,
+        Some(SurfaceProfile::BrowserDom),
+    );
+    assert!(browser_dom_defs.iter().any(|d| d.name == "browser_launch"));
+    assert!(!browser_dom_defs.iter().any(|d| d.name == "shell_exec"));
+
+    let script_crypto_defs = exec.definitions_for_with_profile(
+        ActorRole::Worker,
+        false,
+        Some(SurfaceProfile::ScriptCrypto),
+    );
+    assert!(script_crypto_defs.iter().any(|d| d.name == "shell_exec"));
+    assert!(
+        script_crypto_defs
+            .iter()
+            .any(|d| d.name == "crystallize_tool")
+    );
+    assert!(
+        !script_crypto_defs
+            .iter()
+            .any(|d| d.name == "browser_launch")
+    );
+
+    // `propose_finding` 1-shot dry-run body mismatch diagnostic + preview:
+    let prof_res = exec
+        .execute(
+            &w3_ctx,
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/api/profile") }),
+        )
+        .await;
+    let prof_hash = serde_json::from_str::<Value>(&prof_res.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dry_mismatch = exec
+        .execute(
+            &w3_ctx,
+            "propose_finding",
+            json!({
+                "id": "finding-wave3-dryrun",
+                "title": "Profile email leak",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "medium",
+                "target": format!("{origin}/api/profile"),
+                "summary": "Leaks victim email",
+                "impact": "PII exposure",
+                "artifact_hashes": [&prof_hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/api/profile"),
+                    "expect_status": 200,
+                    "expect_body_contains": "HALLUCINATED_SUBSTRING_NOT_IN_BODY"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        dry_mismatch.is_error
+            && dry_mismatch.content.contains("Local dry-run precheck")
+            && dry_mismatch.content.contains("alice.victim@corp.test"),
+        "Dry-run precheck must preview actual response body so Worker fixes it in 1 turn: {}",
+        dry_mismatch.content
+    );
+
+    // ContextCompiler 5-D Objective Coverage Delta + 3-Line Inline Startup Capsule + 4-turn folding:
+    store
+        .update_domain_fixtures(
+            ActorRole::Runtime,
+            "harvester",
+            vec![DomainFixture {
+                entity_type: "orders".into(),
+                id_value: "1002".into(),
+                owner_role: "user_b".into(),
+                created_by_holmes: false,
+                verified: true,
+                tombstoned: false,
+                credential_epoch: 0,
+            }],
+            ["http://metadata.internal.corp/v1".to_string()].into(),
+        )
+        .unwrap();
+    let mut state_mut = (*store.read_arc().unwrap()).clone();
+    let op_k = FiveDimOperationKey {
+        origin: origin.clone(),
+        path_template: "/api/orders/{id}/cancel".into(),
+        method: "POST".into(),
+        operation: "*".into(),
+        credential_epoch: 0,
+    };
+    state_mut.penetration_ledger.insert(
+        op_k.clone(),
+        OperationPenetrationRecord {
+            key: op_k,
+            depth: PenetrationDepth::HandlerReached,
+            required_axes: [
+                RequiredAxis::AuthzCrossRole,
+                RequiredAxis::MassAssignmentEcho,
+            ]
+            .into(),
+            evaluated_axes: [RequiredAxis::MassAssignmentEcho].into(),
+            ..OperationPenetrationRecord::default()
+        },
+    );
+    let map_intent = state_mut.intents["int-map-settle"].clone();
+    let compiled = ContextCompiler::compile_worker_turn(
+        &state_mut,
+        &broker,
+        WorkerCompileParams {
+            worker_id: "worker-3",
+            intent: &map_intent,
+            intent_ws_rel: "intents/int-map-settle",
+            evolution: &EvolutionSnapshot::default_seeded(),
+            max_mounted_playbooks: 2,
+            ablation: AblationSwitches::all_on(),
+            appendix: None,
+            sticky_branch: None,
+        },
+    );
+    let user_msg = match &compiled.initial_messages[0] {
+        LlmMessage::User { content } => content.as_str(),
+        other => panic!("expected user msg, got {other:?}"),
+    };
+    assert!(!user_msg.contains("[VERIFIED CELL GUARD MECHANISMS]"));
+    assert!(user_msg.contains("[INLINE STARTUP CAPSULE]"));
+    assert!(
+        user_msg.contains("user_a(") && user_msg.contains("order@user_b=[1002]"),
+        "{user_msg}"
+    );
+    assert!(user_msg.contains("[5-D OBJECTIVE COVERAGE DELTA]"));
+    assert!(user_msg.contains("AuthzCrossRole"));
+
+    // 4-turn stale tool-output folding:
+    let mut hist: Vec<LlmMessage> = vec![LlmMessage::User {
+        content: "start".into(),
+    }];
+    for turn in 0..6 {
+        hist.push(LlmMessage::Assistant {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: format!("tc-{turn}"),
+                name: "http_request".into(),
+                arguments: json!({}),
+            }],
+        });
+        hist.push(LlmMessage::ToolResult {
+            tool_call_id: format!("tc-{turn}"),
+            name: "http_request".into(),
+            content: json!({
+                "status": 200,
+                "body_len": 2600,
+                "artifact_hash": prof_hash,
+                "body_preview": format!("{{\"turn\":{turn},\"pad\":\"{}\"}}", "x".repeat(2_200))
+            })
+            .to_string(),
+            is_error: false,
+        });
+    }
+    let folded_n = fold_stale_tool_outputs_in_history(&mut hist, 4);
+    assert_eq!(
+        folded_n, 2,
+        "Turns 0 and 1 (>4 turns old) must fold to 1-line capsules"
+    );
+    match &hist[2] {
+        LlmMessage::ToolResult { content, .. } => {
+            assert!(
+                content.starts_with("[art:")
+                    && content.contains("HTTP 200")
+                    && !content.contains('\n'),
+                "expected 1-line [art:...] capsule, got: {content}"
+            );
+        }
+        other => panic!("expected ToolResult, got {other:?}"),
+    }
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn review_fix_two_step_http_sequence_templating_js_anon_callsites_and_strategist_goal_guard()
+{
+    use holmes_kernel::{
+        ActorRole, BoundaryPolicy, CaseStore, FindingStatus, Goal, GoalStatus, Intent, IntentKind,
+        IntentStatus, TargetSpec, VerificationOutcome, VerificationSpec,
+    };
+    use holmes_runtime::{ApprovalHub, RuntimeBroker};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let checkout_seq = Arc::new(AtomicU32::new(9912));
+    let active_checkouts: Arc<std::sync::Mutex<BTreeSet<String>>> =
+        Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let seq_srv = Arc::clone(&checkout_seq);
+    let locks_srv = Arc::clone(&active_checkouts);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seq_c = Arc::clone(&seq_srv);
+            let locks_c = Arc::clone(&locks_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let req_line = raw.lines().next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let req_body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                let (status, ct, resp_body) = match (method, path) {
+                    ("GET", "/") => (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><head><script src="/app.js"></script></head><body>Shop</body></html>"#
+                            .to_string(),
+                    ),
+                    ("GET", "/app.js") => (
+                        "200 OK",
+                        "application/javascript",
+                        concat!(
+                            r#"fetch("/api/v1/public/catalog");"#,
+                            r#"axios.get("/api/v1/public/promos", { timeout: 2000 });"#,
+                            r#"fetch("/api/v1/orders", { headers: { Authorization: "Bearer " + jwt } });"#,
+                            r#"fetch("/api/v1/me", { credentials: 'include' });"#,
+                            r#"axios.get("/api/v1/wallet", { headers: { "X-Auth-Token": userToken } });"#
+                        )
+                        .to_string(),
+                    ),
+                    ("POST", "/cart/lock") => {
+                        let next_n = seq_c.fetch_add(1, Ordering::SeqCst);
+                        let cid = format!("chk-{next_n}");
+                        locks_c.lock().unwrap().insert(cid.clone());
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(r#"{{"code":200,"status":"ok","checkout_id":"{cid}"}}"#),
+                        )
+                    }
+                    ("POST", "/coupon/apply") => {
+                        let parsed = serde_json::from_str::<Value>(req_body).unwrap_or_default();
+                        let cid = parsed["checkout_id"].as_str().unwrap_or("");
+                        // One-time checkout handle consumption: stale hardcoded `"chk-9912"` fails with 404!
+                        if locks_c.lock().unwrap().remove(cid) {
+                            (
+                                "200 OK",
+                                "application/json",
+                                r#"{"coupon_status":"VIP_STACKED_DISCOUNT_APPLIED","discount_cents":9500}"#
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "404 Not Found",
+                                "application/json",
+                                r#"{"error":"stale_or_unknown_checkout_id"}"#.to_string(),
+                            )
+                        }
+                    }
+                    _ => (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"not_found"}"#.to_string(),
+                    ),
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-review-agent");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-review-agent",
+            "2-step HttpSequence + JS callsites + Strategist goal queue-hygiene guard",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (ev_tx, _) = tokio::sync::broadcast::channel(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+
+    // 1. `[Important #3]` `web_surface_probe` harvests ONLY anonymous `/api/...` JS callsites into ledger:
+    let recon_ctx = ToolContext::new(ActorRole::Worker, "worker-1", None);
+    let probe_out = exec
+        .execute(
+            &recon_ctx,
+            "web_surface_probe",
+            json!({ "origin": &origin, "max_scripts": 2, "max_dynamic_chunks": 0 }),
+        )
+        .await;
+    assert!(!probe_out.is_error, "{}", probe_out.content);
+    {
+        let st = store.read_arc().unwrap();
+        let callsites = &st.fixture_bag.anonymous_public_callsites;
+        assert!(
+            callsites.contains("/api/v1/public/catalog")
+                && callsites.contains("/api/v1/public/promos"),
+            "Expected anonymous callsites to be recorded, got: {callsites:?}"
+        );
+        assert!(
+            !callsites.contains("/api/v1/orders")
+                && !callsites.contains("/api/v1/me")
+                && !callsites.contains("/api/v1/wallet"),
+            "Credentialed callsites MUST NOT be marked anonymous public: {callsites:?}"
+        );
+    }
+
+    // 2. `[Important #2]` 2-step `POST /cart/lock -> POST /coupon/apply` (`setup_chain.len() == 1` + primary)
+    //    auto-synthesizes a 2-step `HttpSequence` with `extract_json_pointers` & `{{checkout_id}}` placeholder
+    //    that passes live dynamic Verifier replay!
+    let lock_res = exec
+        .execute(
+            &recon_ctx,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/cart/lock"),
+                "headers": { "Content-Type": "application/json" },
+                "body": "{}"
+            }),
+        )
+        .await;
+    assert!(!lock_res.is_error, "{}", lock_res.content);
+    let lock_hash = serde_json::from_str::<Value>(&lock_res.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let apply_res = exec
+        .execute(
+            &recon_ctx,
+            "http_request",
+            json!({
+                "method": "POST",
+                "url": format!("{origin}/coupon/apply"),
+                "headers": { "Content-Type": "application/json" },
+                "body": r#"{"checkout_id":"chk-9912","coupon":"VIP99"}"#
+            }),
+        )
+        .await;
+    assert!(!apply_res.is_error, "{}", apply_res.content);
+    let apply_hash = serde_json::from_str::<Value>(&apply_res.content).unwrap()["artifact_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-strike-coupon".into(),
+                title: "DeepStrike coupon stacking".into(),
+                description: "Replay lock -> coupon apply".into(),
+                kind: IntentKind::DeepStrike,
+                target: Some(format!("{origin}/coupon/apply")),
+                status: IntentStatus::Claimed,
+                claimed_by: Some("worker-1".into()),
+                lease_expires_at_ms: Some(u64::MAX / 2),
+                setup_chain: vec![lock_hash.clone()],
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    let strike_ctx = ToolContext::new(
+        ActorRole::Worker,
+        "worker-1",
+        Some("int-strike-coupon".into()),
+    );
+    let prop_res = exec
+        .execute(
+            &strike_ctx,
+            "propose_finding",
+            json!({
+                "id": "finding-2step-seq",
+                "title": "Unauthenticated VIP coupon stacking on locked checkout",
+                "class": "business_logic_flaw",
+                "severity_candidate": "high",
+                "target": format!("{origin}/coupon/apply"),
+                "summary": "POST /cart/lock mints checkout_id which allows VIP99 coupon stacking on POST /coupon/apply",
+                "impact": "95% unauthorized price reduction",
+                "artifact_hashes": [&apply_hash]
+            }),
+        )
+        .await;
+    assert!(!prop_res.is_error, "{}", prop_res.content);
+
+    {
+        let st = store.read_arc().unwrap();
+        let finding = &st.findings["finding-2step-seq"];
+        match &finding.verification {
+            VerificationSpec::HttpSequence { steps } => {
+                assert_eq!(steps.len(), 2, "Expected 2-step HttpSequence: {steps:?}");
+                assert_eq!(
+                    steps[0]
+                        .extract_json_pointers
+                        .get("checkout_id")
+                        .map(String::as_str),
+                    Some("/checkout_id"),
+                    "Step 0 must extract /checkout_id into checkout_id: {:?}",
+                    steps[0].extract_json_pointers
+                );
+                assert!(
+                    !steps[0].extract_json_pointers.contains_key("code")
+                        && !steps[0].extract_json_pointers.contains_key("status"),
+                    "Blacklisted metadata keys must not be extracted: {:?}",
+                    steps[0].extract_json_pointers
+                );
+                assert!(
+                    steps[1].body.as_deref().is_some_and(
+                        |b| b.contains("\"{{checkout_id}}\"") && !b.contains("chk-9912")
+                    ),
+                    "Step 1 body must template chk-9912 -> {{{{checkout_id}}}}: {:?}",
+                    steps[1].body
+                );
+            }
+            other => panic!("Expected auto-synthesized 2-step HttpSequence, got: {other:?}"),
+        }
+    }
+
+    // Prove live Verifier replay succeeds when server mints `"chk-9913"` and rejects `"chk-9912"`!
+    let receipt = broker
+        .run_verification(
+            "verifier-1",
+            Some("deterministic".into()),
+            "finding-2step-seq",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.outcome,
+        VerificationOutcome::Verified,
+        "Auto-synthesized 2-step HttpSequence must verify Verified on fresh minted checkout_id: {receipt:?}"
+    );
+    assert_eq!(
+        store.read_arc().unwrap().findings["finding-2step-seq"].status,
+        FindingStatus::Verified
+    );
+
+    // 3. `[Important #4]` `Strategist`-created Goal MUST NOT trigger P0 `priority = 450` boost in
+    //    `enforce_hygiene_and_operator_bans_on_open_queue`, whereas `Operator` Goal DOES!
+    store
+        .upsert_goal(
+            ActorRole::Strategist,
+            "strategist-1",
+            Goal {
+                id: "goal-strat-campaign".into(),
+                title: "Strategist dynamic campaign milestone".into(),
+                status: GoalStatus::InProgress,
+                priority: 160,
+                ..Goal::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_goal(
+            ActorRole::Operator,
+            "operator",
+            Goal {
+                id: "goal-operator-p0".into(),
+                title: "Operator urgent objective".into(),
+                status: GoalStatus::Open,
+                priority: 450,
+                ..Goal::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-strat-goal-linked".into(),
+                title: "Advance goal-strat-campaign checkout checks".into(),
+                description: "Linked to goal-strat-campaign".into(),
+                kind: IntentKind::ModuleMap,
+                target: Some(origin.clone()),
+                goal_id: Some("goal-strat-campaign".into()),
+                priority: 95,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-op-goal-linked".into(),
+                title: "Advance goal-operator-p0".into(),
+                description: "Linked to goal-operator-p0".into(),
+                kind: IntentKind::DeepStrike,
+                target: Some(origin.clone()),
+                goal_id: Some("goal-operator-p0".into()),
+                priority: 95,
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    crate::enforce_hygiene_and_operator_bans_on_open_queue(&broker);
+    {
+        let st = store.read_arc().unwrap();
+        assert_eq!(
+            st.intents["int-strat-goal-linked"].priority, 95,
+            "Strategist-created Goal must NEVER escalate Open intent priority to 450!"
+        );
+        assert_eq!(
+            st.intents["int-op-goal-linked"].priority, 450,
+            "Operator-created Goal must still escalate Open intent priority to 450!"
+        );
+    }
+
+    srv.abort();
 }

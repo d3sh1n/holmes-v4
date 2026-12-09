@@ -14,7 +14,10 @@ mod web_surface;
 mod workspace_exec;
 
 pub use browser_auth::is_native_browser_tool;
-pub use cognition::{build_risk_coverage_summary_json, detect_semantic_duplicate_intent};
+pub use cognition::{
+    build_risk_coverage_summary_json, detect_semantic_duplicate_intent,
+    is_prohibited_captcha_solver_text,
+};
 pub use policy_intel::{enforce_hygiene_and_operator_bans_on_open_queue, sync_operator_ban_rules};
 
 pub(crate) use findings::{
@@ -30,11 +33,12 @@ use crate::mcp::McpRegistry;
 use crate::provider::ToolDefinition;
 use crate::web_intel::WebIntelBackend;
 use async_trait::async_trait;
-use holmes_kernel::{ActorRole, VersionedObjectRef};
+use holmes_kernel::{ActorRole, SurfaceProfile, VersionedObjectRef};
 use holmes_runtime::RuntimeBroker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// Curated 13-tool offensive SPA + JS hook + HuntProxy subset exposed from embedded `chrome-hook`
@@ -61,6 +65,37 @@ pub struct ToolContext {
     pub actor: ActorRole,
     pub actor_id: String,
     pub active_intent_id: Option<String>,
+    pub surface_profile: Option<SurfaceProfile>,
+    pub in_settlement_phase: bool,
+    pub swarm_probe_count: Arc<AtomicUsize>,
+}
+
+impl Default for ToolContext {
+    fn default() -> Self {
+        Self {
+            actor: ActorRole::Worker,
+            actor_id: String::new(),
+            active_intent_id: None,
+            surface_profile: None,
+            in_settlement_phase: false,
+            swarm_probe_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl ToolContext {
+    pub fn new(
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        active_intent_id: Option<String>,
+    ) -> Self {
+        Self {
+            actor,
+            actor_id: actor_id.into(),
+            active_intent_id,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +135,10 @@ pub struct ToolExecutor {
     pub(super) reactor_managed_verifiers: bool,
     /// Frozen per-mission `EvolutionSnapshot` (`#83`: tuning, playbooks, and global operators).
     pub(super) evolution_snapshot: Option<Arc<holmes_kernel::EvolutionSnapshot>>,
+    /// Tracks intents that already received the 1-shot active-turn symmetric anti-masking nudge.
+    pub(super) anti_masking_nudged_intents: Arc<Mutex<BTreeSet<String>>>,
+    /// Tracks `(actor_id, finding_id)` pairs that already received the 1-shot dry-run body preview diagnostic.
+    pub(super) dry_run_nudged_findings: Arc<Mutex<BTreeSet<String>>>,
 }
 
 pub const CANONICAL_RISK_AREAS: &[&str] = &[
@@ -115,6 +154,7 @@ pub const CANONICAL_RISK_AREAS: &[&str] = &[
     "file_upload",
     "cors_misconfig",
     "info_leak",
+    "crypto_protocol",
 ];
 
 impl ToolExecutor {
@@ -128,6 +168,8 @@ impl ToolExecutor {
             defer_curator_reverify: false,
             reactor_managed_verifiers: false,
             evolution_snapshot: None,
+            anti_masking_nudged_intents: Arc::new(Mutex::new(BTreeSet::new())),
+            dry_run_nudged_findings: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -227,6 +269,7 @@ impl ToolExecutor {
                     | "dns_lookup"
                     | "calibrate_origin_baseline"
                     | "record_risk_coverage"
+                    | "record_anomaly_lead"
                     | "search_traffic"
                     | "discover_asset"
                     | "record_primitive"
@@ -257,6 +300,7 @@ impl ToolExecutor {
                         | "dns_lookup"
                         | "calibrate_origin_baseline"
                         | "record_risk_coverage"
+                        | "record_anomaly_lead"
                         | "search_traffic"
                         | "shell_exec"
                         | "fs_read"
@@ -458,6 +502,7 @@ impl ToolExecutor {
             }
 
             "record_risk_coverage"
+            | "record_anomaly_lead"
             | "upsert_product_model"
             | "upsert_invariant"
             | "upsert_assumption"

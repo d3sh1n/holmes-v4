@@ -518,6 +518,7 @@ pub(crate) async fn run_curator_pass_scoped(
         actor: ActorRole::Curator,
         actor_id: "curator-1".into(),
         active_intent_id: None,
+        ..Default::default()
     };
 
     let recon_excerpt = broker

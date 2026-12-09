@@ -1371,3 +1371,140 @@ pub fn find_vault_profile_by_name<'a>(entries: &'a [Value], name: &str) -> Optio
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case(needle))
     })
 }
+
+/// Collect all non-synthetic test role identifiers (`role`, `id`, `name`) configured in the Case vault.
+pub fn collect_known_vault_roles(store: &CaseStore) -> BTreeSet<String> {
+    let mut roles = BTreeSet::new();
+    let Ok(entries) = ensure_case_vault_synced(store) else {
+        return roles;
+    };
+    for entry in &entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        for key in ["role", "id", "name"] {
+            if let Some(raw) = obj
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('_'))
+                && !holmes_kernel::is_synthetic_role(raw)
+            {
+                roles.insert(raw.to_string());
+            }
+        }
+    }
+    roles
+}
+
+/// Compute the 8-hex-char secret fingerprint for a candidate vault profile object.
+pub fn compute_vault_entry_secret_fingerprint(obj: &Map<String, Value>) -> String {
+    infer_auth_kind_and_fingerprint(obj).1
+}
+
+/// True when `entries` already holds the same secret fingerprint, bearer token, or session cookie material.
+pub fn vault_contains_session_secret(
+    entries: &[Value],
+    candidate_obj: &Map<String, Value>,
+    cookie_pairs: &[String],
+    bearer_tok: Option<&str>,
+) -> bool {
+    let cand_fp = compute_vault_entry_secret_fingerprint(candidate_obj);
+    let clean_bearer = bearer_tok
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+                .unwrap_or(s)
+                .trim()
+        });
+    for existing in entries {
+        let Some(obj) = existing.as_object() else {
+            continue;
+        };
+        let (_, existing_fp) = infer_auth_kind_and_fingerprint(obj);
+        if !cand_fp.is_empty() && existing_fp == cand_fp {
+            return true;
+        }
+        if let Some(bt) = clean_bearer {
+            let matches_bearer = obj
+                .get("bearer")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim() == bt)
+                || obj
+                    .get("header_value")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| {
+                        s.trim()
+                            .strip_prefix("Bearer ")
+                            .or_else(|| s.trim().strip_prefix("bearer "))
+                            .unwrap_or(s.trim())
+                            .trim()
+                            == bt
+                    })
+                || obj
+                    .get("headers")
+                    .and_then(Value::as_object)
+                    .is_some_and(|hm| {
+                        hm.iter().any(|(k, v)| {
+                            k.eq_ignore_ascii_case("authorization")
+                                && v.as_str().is_some_and(|sv| {
+                                    sv.trim()
+                                        .strip_prefix("Bearer ")
+                                        .or_else(|| sv.trim().strip_prefix("bearer "))
+                                        .unwrap_or(sv.trim())
+                                        .trim()
+                                        == bt
+                                })
+                        })
+                    });
+            if matches_bearer {
+                return true;
+            }
+        }
+        if clean_bearer.is_none() && !cookie_pairs.is_empty() {
+            let existing_cookie_blob = obj
+                .get("cookies")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    obj.get("headers")
+                        .and_then(Value::as_object)
+                        .and_then(|hm| {
+                            hm.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                                .and_then(|(_, v)| v.as_str())
+                                .map(ToOwned::to_owned)
+                        })
+                })
+                .or_else(|| {
+                    let is_cookie_hdr = obj
+                        .get("header_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|h| h.trim().eq_ignore_ascii_case("cookie"));
+                    is_cookie_hdr
+                        .then(|| {
+                            obj.get("header_value")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .flatten()
+                });
+            if let Some(blob) = existing_cookie_blob {
+                let existing_tokens: BTreeSet<&str> = blob
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if cookie_pairs
+                    .iter()
+                    .all(|pair| existing_tokens.contains(pair.as_str()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
